@@ -8,6 +8,31 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.25 (2026-11-29)
+
+- **The PHP cutover window is about 0.2 s instead of 2.5 s.**  The
+  migration stopped the Sury master first and only then moved Sury's
+  `conf.d` links, activated the build, wrote the `/etc/php` layout and the
+  unit, reloaded systemd five times and re-enabled the unit: on a busy
+  XenForo the socket was unbound for 2.47 s and about 850 requests failed.
+  All of that now happens while the Sury master still serves (it reads none
+  of those files again); then the master gets TERM (php-fpm's immediate
+  stop: the unit loaded by then is ours, whose graceful SIGQUIT stop would
+  hold the socket unaccepted for up to 15 s) and ours starts.  On that
+  host the two steps took 68 ms and 107 ms.  php-fpm refuses to bind a
+  path another master holds, so the two cannot overlap.  `php-fpm -t` and
+  the CLI load-warning and OPcache checks run against the laid-out tree
+  before the switch, so a configuration our build rejects never costs a
+  stop.  A failure before the switch leaves the Sury master serving (the
+  files come back and systemd gets its unit back); that is decided by the
+  running binary (`/usr/sbin/php-fpmX.Y`), so a reboot during the
+  preparation, which starts our build under our unit, still ends with
+  Sury started.  A failure after the switch rolls back as before.  A
+  real-systemd check: a running Type=notify unit keeps its PID across the
+  unit swap, and TERM leaves it inactive with result success in 8 ms.
+  The PHP success-path test now runs on hosts whose `sleep` is a uutils
+  multicall binary (a compiled stand-in, as for Valkey).
+
 ## 1.22.24 (2026-11-29)
 
 - **The Angie to nginx cutover has no gap.**  The cutover stopped Angie

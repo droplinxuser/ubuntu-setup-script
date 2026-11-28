@@ -1135,10 +1135,14 @@ sudo bash setup.sh --optimize          # migrates, then tunes as usual
    `/etc/nginx/scripts/cloudflare.sh`.  Directives the build cannot serve
    (for example `sub_filter`) are commented out with the
    `# setup-nginx-build-off: ` marker and reported.
-7. PHP, per active version: snapshot of `/etc/php/X.Y`, the Sury unit stops,
-   Sury's `conf.d` module links move to the backups (`extension=` lines in
-   operator `.ini` files are commented with `; setup-1.22-off: `), our layout
-   and unit are written, and the version starts on the same socket.  It must
+7. PHP, per active version: snapshot of `/etc/php/X.Y`; while the Sury
+   master still serves, Sury's `conf.d` module links move to the backups
+   (`extension=` lines in operator `.ini` files are commented with
+   `; setup-1.22-off: `), our build, layout and unit are written and systemd
+   reloads; then the Sury master gets TERM and ours starts on the same
+   socket, with nothing in between (1.22.25; php-fpm refuses to bind a path
+   another master holds, so the two cannot overlap).  A failure before the
+   switch leaves the Sury master serving.  It must
    pass `php-fpm -t` without load warnings, show OPcache active and answer a
    PHP page of every detected root with a status below 500.  The build is
    minimal (1.22.13): of the extensions the Sury PHP loaded, it keeps only
@@ -1207,8 +1211,9 @@ sudo bash setup.sh --optimize          # migrates, then tunes as usual
 
 Expected cutover windows: none for nginx when Angie's listens use
 `reuseport` (the default rendered by this project), otherwise the stop
-and start themselves (well under a second); about 1-3 s per PHP version
-(the shared socket is unbound while the build is activated), and one Valkey restart (the
+and start themselves (well under a second); about 0.2 s per PHP version
+(the Sury master's TERM exit and our start; it was 2.5 s on a busy host
+before 1.22.25, when the build was activated inside the window), and one Valkey restart (the
 dataset reloads); replacing Redis takes the stop, a copy of `dump.rdb` and
 the Valkey start (about 1-2 s for a small cache).  PHP workers that need a
 new group to reach the socket get it through a graceful reload (1.22.17;

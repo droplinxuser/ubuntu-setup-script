@@ -2916,16 +2916,20 @@ migrate_php_cutover() {
   migrate_log_offsets > "$offs"
 
   migrate_inflight_set "php-${v}"
-  # (1) stop while the package definition is loaded (its ExecStopPost runs)
-  systemctl stop "php${v}-fpm" || true
-  [[ -L /run/php/php-fpm.sock ]] && migrate_stash /run/php/php-fpm.sock "$snap/runtime"
+  # (1) Everything that does not need the socket happens while the Sury
+  # master still serves (1.22.25): a live cutover spent 2.5 s with the
+  # socket unbound on these steps (about 850 failed requests on a busy
+  # forum).  The running master reads none of these files again; the unit
+  # swap (daemon-reload) only changes how systemd stops it, and the stop
+  # below signals it directly.
   # The 1.21 drop-in would override our ExecStart (it is in the snapshot).
   [[ -e $MIGRATE_UNIT_DIR/php${v}-fpm.service.d/zz-setup-build.conf ]] \
     && migrate_stash "$MIGRATE_UNIT_DIR/php${v}-fpm.service.d/zz-setup-build.conf" "$snap/live"
   # (1b) Sury conf.d entries out, before any managed file is written
   migrate_php_convert_confd "$v" "$snap"
   migrate_php_ini_carry "$v"
-  # (2) our binary, unit and layout (tmpfiles applied inside, R89)
+  # (2) our binary, unit and layout (tmpfiles applied inside, R89); the
+  # migrate context never starts the unit
   if ! PHP_EXT_DETECT_TREE=$(migrate_php_detect_tree) php_build_ensure "$v" activate migrate migrate_out; then
     migrate_php_rollback "$v" "activating the PHP ${v} build failed"; return 1
   fi
@@ -2937,10 +2941,9 @@ migrate_php_cutover() {
   # (3) reenable re-points the wants link at our file
   systemctl reenable "php${v}-fpm" >/dev/null 2>&1 || true
   [[ $en == enabled ]] || [[ -z $en ]] || systemctl disable "php${v}-fpm" >/dev/null 2>&1 || true
-  # (4) start and verify
-  if ! systemctl start "php${v}-fpm"; then
-    migrate_php_rollback "$v" "php${v}-fpm did not start on the source build"; return 1
-  fi
+  # (3b) What can be checked without the socket is checked against the
+  # laid-out tree while Sury still serves: a configuration our build
+  # rejects rolls back with the Sury master never stopped (1.22.25 review).
   if ! msg=$(php_fpm_test "$v" 2>&1) || grep -qiE 'Unable to load|already loaded' <<<"$msg"; then
     migrate_php_rollback "$v" "php-fpm -t: $(printf '%s' "$msg" | grep -m2 -iE 'error|unable|already' | paste -sd' ' -)"; return 1
   fi
@@ -2950,6 +2953,18 @@ migrate_php_cutover() {
   fi
   if ! "$(migrate_php_cli_bin "$v")" -r 'exit(function_exists("opcache_get_status") ? 0 : 1);' >/dev/null 2>&1; then
     migrate_php_rollback "$v" "OPcache is not loaded in the CLI"; return 1
+  fi
+  # (4) The switch: the Sury master ends at once (TERM; the unit now loaded
+  # is ours, whose graceful SIGQUIT stop would leave the socket unaccepted
+  # for up to 15 s), the alternatives link goes (Sury's ExecStopPost no
+  # longer runs), ours starts.  php-fpm refuses to bind a path another
+  # master holds, so the two cannot overlap.  Recorded first: a rollback
+  # must know whether Sury was stopped.
+  migrate_state_set "php-${v}.stopped" 1
+  migrate_php_fast_stop "php${v}-fpm"
+  [[ -L /run/php/php-fpm.sock ]] && migrate_stash /run/php/php-fpm.sock "$snap/runtime"
+  if ! systemctl start "php${v}-fpm"; then
+    migrate_php_rollback "$v" "php${v}-fpm did not start on the source build"; return 1
   fi
   pid=$(systemctl show -p MainPID --value "php${v}-fpm" 2>/dev/null || true)
   exe=$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)
@@ -3003,6 +3018,7 @@ migrate_php_cutover() {
     migrate_php_set_active "$v"
   fi
   migrate_state_set "php-${v}" "done"
+  migrate_state_del "php-${v}.stopped"
   migrate_inflight_clear
   migrate_note "PHP ${v} serves from the source build (${msg#ok }); Sury unit replaced, configuration snapshot ${snap}"
   return 0
@@ -3102,12 +3118,41 @@ migrate_php_retire_old_layout() {
   fi
 }
 
+# End a php-fpm unit's master at once (TERM: php-fpm's immediate stop) and
+# wait for the unit to go inactive; the unit's own stop (ours is a
+# graceful SIGQUIT of up to 15 s) only cleans up after it (1.22.25).
+migrate_php_fast_stop() { # unit
+  local u=$1 w
+  migrate_unit_signal_main "$u" TERM || systemctl kill -s TERM "$u" >/dev/null 2>&1 || true
+  for (( w = 0; w < ${MIGRATE_PHP_STOP_WAIT_TENTHS:-100}; w++ )); do
+    systemctl is-active --quiet "$u" 2>/dev/null || break
+    sleep 0.1
+  done
+  systemctl is-active --quiet "$u" 2>/dev/null && systemctl kill -s KILL "$u" >/dev/null 2>&1
+  systemctl stop "$u" >/dev/null 2>&1 || true
+  systemctl reset-failed "$u" >/dev/null 2>&1 || true
+}
+
 migrate_php_rollback() {
-  local v=$1 why=$2 snap frag en
+  local v=$1 why=$2 snap frag en stopped
   warn "migrate: PHP ${v} cutover failed (${why}); back to the package"
   snap=$(migrate_state_get "php-${v}.snap")
+  # Before the switch (1.22.25) the Sury master still serves: it is left
+  # running; the restored files and the reload hand its unit back.  That is
+  # decided by the running binary, not by "active": a reboot or a restart
+  # during the preparation starts OUR build under our unit (systemd finds
+  # /etc/systemd/system first), and that master must go like any other.
+  stopped=$(migrate_state_get "php-${v}.stopped")
+  if [[ -z $stopped ]] && systemctl is-active --quiet "php${v}-fpm" 2>/dev/null; then
+    local rpid rexe
+    rpid=$(systemctl show -p MainPID --value "php${v}-fpm" 2>/dev/null || true)
+    rexe=$(readlink -f "/proc/${rpid}/exe" 2>/dev/null || true)
+    [[ -n $rexe && $rexe == "$(readlink -f "$MIGRATE_SURY_SBIN/php-fpm${v}" 2>/dev/null)" ]] || stopped=1
+  fi
   migrate_php_undivert_cli "$v" || warn "migrate: could not remove the diversion of ${MIGRATE_USR_BIN}/php${v} (dpkg-divert --list)"
-  systemctl stop "php${v}-fpm" >/dev/null 2>&1 || systemctl kill -s KILL "php${v}-fpm" >/dev/null 2>&1 || true
+  if [[ -n $stopped ]]; then
+    systemctl stop "php${v}-fpm" >/dev/null 2>&1 || systemctl kill -s KILL "php${v}-fpm" >/dev/null 2>&1 || true
+  fi
   if [[ -n $snap && -d $snap ]]; then
     [[ -e $(migrate_unit_file "php${v}-fpm") ]] && migrate_stash "$(migrate_unit_file "php${v}-fpm")" "$snap/ours"
     # The 1.21 drop-in is NOT restored: its tool is retired; the package
@@ -3129,7 +3174,10 @@ migrate_php_rollback() {
   systemctl reenable "php${v}-fpm" >/dev/null 2>&1 || true
   en=$(cat "$snap/enabled" 2>/dev/null || true)
   [[ $en == enabled ]] || systemctl disable "php${v}-fpm" >/dev/null 2>&1 || true
-  systemctl start "php${v}-fpm" >/dev/null 2>&1 || warn "migrate: php${v}-fpm did not start on the package either; check 'systemctl status php${v}-fpm'"
+  if [[ -n $stopped ]] || ! systemctl is-active --quiet "php${v}-fpm" 2>/dev/null; then
+    systemctl start "php${v}-fpm" >/dev/null 2>&1 || warn "migrate: php${v}-fpm did not start on the package either; check 'systemctl status php${v}-fpm'"
+  fi
+  migrate_state_del "php-${v}.stopped"
   frag=$(migrate_fragment_path "php${v}-fpm")
   [[ $frag == /lib/* || $frag == /usr/lib/* ]] || warn "migrate: php${v}-fpm FragmentPath is ${frag:-unknown} after the rollback"
   migrate_state_set "php-${v}" "failed:${why}"
@@ -4827,7 +4875,7 @@ migrate_plan() {
   migrate_old_triggers_present && printf '  retire the 1.21 build timers, APT hooks and rebuild units\n'
   [[ -n $(migrate_state_get inflight) ]] && printf '  an earlier run stopped during %s: rolled back first\n' "$(migrate_state_get inflight)"
   migrate_preflight 1 || true
-  printf '  cutover windows: nginx none (binds beside Angie with reuseport; else a stop and a start); PHP ~1-3 s per version; Valkey one restart (dataset reload)\n'
+  printf '  cutover windows: nginx none (binds beside Angie with reuseport; else a stop and a start); PHP ~0.2 s per version (TERM + start); Valkey one restart (dataset reload)\n'
   printf '  removals run only after every cutover verified; .debs and configuration are kept in %s\n' "$MIGRATE_BACKUP_ROOT"
   return 0
 }

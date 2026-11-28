@@ -1603,7 +1603,7 @@ check "cutover rollback while draining: nginx is down" not grep -qxF nginx "$STU
 check "cutover rollback while draining: the marker is cleared" eqv "$(st nginx.angie-draining)" ""
 
 # ---------------------------------------------------------------------------
-# Step 9: PHP unit handover (stop before the unit write) and rollback
+# Step 9: PHP unit handover (prepared while Sury serves, then TERM + start) and rollback
 # ---------------------------------------------------------------------------
 php_fixture() {
   fresh
@@ -1637,6 +1637,10 @@ php_cutover_run() (
     rec "unit written"
     return 0
   }
+  # The Sury master gets TERM through its PID; with no PID in the stub the
+  # unit-wide TERM follows (the stub unit then reads inactive).
+  migrate_unit_signal_main() { rec "signal $*"; return 1; }
+  if [[ ${LAYOUT_FAIL:-0} == 1 ]]; then php_build_layout() { rec "php_build_layout $*"; return 1; }; fi
   migrate_php_cutover 8.3
   echo "rc=$?"
   printf 'R %s\n' "${MIGRATE_REPORT[@]}"
@@ -1646,22 +1650,29 @@ php_cutover_run() (
 if [[ -L /run/php/php-fpm.sock || -e /run/setup-php-build/8.3 ]]; then
   t_skip "PHP cutover: this host has /run/php/php-fpm.sock or /run/setup-php-build/8.3"
 else
+  # A failure after the switch (the master is not our build): the full
+  # rollback order.
   php_fixture
-  touch "$STUBD/php-fpm-test-fail"
   out=$(php_cutover_run 2>&1)
   PE=$T_PHPETC/8.3
-  check "php cutover: a failed php-fpm -t fails the version" has "$out" "rc=1"
-  check "php handover: the package unit stops before our unit file is written" \
-    in_order "systemctl stop php8.3-fpm" "php_build_ensure 8.3 activate migrate migrate_out" "unit written"
-  check "php handover: the package unit is not running when our build is activated" not_called "at-ensure: package unit running"
+  check "php cutover: a master that is not the source build fails the version" has "$out" "rc=1"
+  check "php handover: build, unit, layout, reload and enablement go in while the package serves; the switch comes last" \
+    in_order "php_build_ensure 8.3 activate migrate migrate_out" "unit written" "php_build_layout 8.3 adopt" \
+             "systemctl daemon-reload" "systemctl reenable php8.3-fpm" "signal php8.3-fpm TERM" \
+             "systemctl kill -s TERM php8.3-fpm" "systemctl start php8.3-fpm"
+  check "php handover: the package master still serves when our build is activated" called "at-ensure: package unit running"
+  check "php handover: nothing but the stop and the start is inside the window" \
+    bash -c 'awk "/signal php8.3-fpm TERM/{f=1} f&&/systemctl start php8.3-fpm/{exit} f&&/daemon-reload|php_build_|reenable|php_fpm_test/{bad=1} END{exit bad}" "$1"' _ "$TCALLS"
   check "php handover: the 1.21 drop-in is out before activation" not_called "at-ensure: legacy drop-in present"
   check "php handover: Sury's conf.d symlinks are out before activation" not_called "at-ensure: sury conf.d symlink present"
   check "php handover: operator .ini extension lines are commented before activation" called "at-ensure: operator ini commented"
   check "php handover: reload, reenable and start follow the layout" \
     in_order "unit written" "php_build_layout 8.3 adopt" "systemctl daemon-reload" "systemctl reenable php8.3-fpm" \
-             "systemctl start php8.3-fpm" "php_fpm_test 8.3"
+             "php_fpm_test 8.3" "systemctl start php8.3-fpm"
+  check "php handover: php-fpm -t and the CLI checks run before the switch" \
+    in_order "php_fpm_test 8.3" "signal php8.3-fpm TERM"
   check "php rollback: ours stops, then reload, reset-failed, reenable, start, FragmentPath check" \
-    in_order "php_fpm_test 8.3" "systemctl stop php8.3-fpm" "systemctl daemon-reload" "systemctl reset-failed php8.3-fpm" \
+    in_order "systemctl start php8.3-fpm" "systemctl stop php8.3-fpm" "systemctl daemon-reload" "systemctl reset-failed php8.3-fpm" \
              "systemctl reenable php8.3-fpm" "systemctl start php8.3-fpm" "systemctl show -p FragmentPath --value php8.3-fpm"
   check "php rollback: the package FragmentPath raises no warning" lacks "$out" "FragmentPath is"
   check "php rollback: our unit file leaves the unit directory" not test -e "$T_UNITS/php8.3-fpm.service"
@@ -1674,10 +1685,76 @@ else
   check "php rollback: Sury's conf.d symlink is back" eqv "$(readlink "$PE/fpm/conf.d/10-opcache.ini")" /etc/php/8.3/mods-available/opcache.ini
   check "php rollback: the dpkg-owned CLI .ini is back" test -f "$PE/cli/conf.d/20-pkg.ini"
   check "php rollback: the package unit serves again" grep -qxF php8.3-fpm "$STUBD/active"
-  check "php rollback: the version is failed with the reason" has "$(st php-8.3)" "failed:php-fpm -t: ERROR: stub failure"
+  check "php rollback: the version is failed with the reason" has "$(st php-8.3)" "failed:the running master is unknown, not the source build"
   check "php rollback: inflight is cleared" eqv "$(st inflight)" ""
   check "php rollback: the scan digest is recorded" test -n "$(st php-8.3.scan)"
   check "php rollback: the report says Sury is not purged" has "$out" "PHP 8.3 rolled back to the Sury package"
+  check "php rollback: the switch marker is cleared" eqv "$(st php-8.3.stopped)" ""
+
+  # Failures before the switch (the layout, php-fpm -t): the Sury master was
+  # never stopped and is left serving; the files come back.  A compiled
+  # stand-in runs as the Sury master (the rollback decides from its binary).
+  T_SURYRUN="$TMP/sury-run"
+  mkdir -p "$T_SURYRUN"
+  sury_build() { # a compiled stand-in at $T_SURYRUN/php-fpm8.3
+    local cc
+    for cc in cc gcc clang /usr/lib/llvm-*/bin/clang; do
+      command -v "$cc" >/dev/null 2>&1 || continue
+      printf '#include <unistd.h>\nint main(void){sleep(120);return 0;}\n' | "$cc" -x c -o "$T_SURYRUN/php-fpm8.3" - 2>/dev/null && break
+    done
+  }
+  # Started here, not inside $( ): a command substitution would wait for it.
+  sury_build; spid=""
+  if [[ -x $T_SURYRUN/php-fpm8.3 ]]; then
+    "$T_SURYRUN/php-fpm8.3" >/dev/null 2>&1 &
+    spid=$!
+    [[ $(readlink -f "/proc/$spid/exe" 2>/dev/null) == "$T_SURYRUN/php-fpm8.3" ]] || { kill "$spid" 2>/dev/null; spid=""; }
+  fi
+  if [[ -n $spid ]]; then
+    for mode in layout fpmtest; do
+      php_fixture
+      printf '%s\n' "$spid" > "$STUBD/show.MainPID.php8.3-fpm"
+      if [[ $mode == layout ]]; then
+        out=$(MIGRATE_SURY_SBIN=$T_SURYRUN LAYOUT_FAIL=1 php_cutover_run 2>&1)
+        why="failed:writing the /etc/php/8.3 layout failed"
+      else
+        touch "$STUBD/php-fpm-test-fail"
+        out=$(MIGRATE_SURY_SBIN=$T_SURYRUN php_cutover_run 2>&1)
+        why="failed:php-fpm -t: ERROR: stub failure"
+      fi
+      check "php pre-switch failure (${mode}): the version fails" has "$out" "rc=1"
+      check "php pre-switch failure (${mode}): the reason" has "$(st php-8.3)" "$why"
+      check "php pre-switch failure (${mode}): the Sury master is never signalled" not_called "TERM php8.3-fpm"
+      check "php pre-switch failure (${mode}): ... nor stopped" not_called "systemctl stop php8.3-fpm"
+      check "php pre-switch failure (${mode}): ... nor restarted (it never stopped)" not_called "systemctl start php8.3-fpm"
+      check "php pre-switch failure (${mode}): the Sury master still runs" kill -0 "$spid"
+      check "php pre-switch failure (${mode}): the package unit still serves" grep -qxF php8.3-fpm "$STUBD/active"
+      check "php pre-switch failure (${mode}): /etc/php/8.3 is restored (operator .ini)" \
+        eqv "$(paste -sd'|' "$PE/fpm/conf.d/99-operator.ini")" "extension=redis.so|memory_limit = 256M"
+      check "php pre-switch failure (${mode}): systemd gets the package unit back" in_order "php_build_layout 8.3 adopt" "systemctl daemon-reload"
+      check "php pre-switch failure (${mode}): no switch marker is left" eqv "$(st php-8.3.stopped)" ""
+    done
+    kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null
+
+    # A reboot (or a restart) during the preparation started OUR build under
+    # our unit; no switch marker exists.  The rollback must stop it and
+    # start Sury, not leave our master serving under Sury's unit.
+    php_fixture
+    ours="$(migrate_php_root)/8.3/sbin/php-fpm"
+    mkdir -p "$(dirname "$ours")"
+    cp -- "$T_SURYRUN/php-fpm8.3" "$ours"
+    "$ours" >/dev/null 2>&1 &
+    opid=$!
+    printf '%s\n' "$opid" > "$STUBD/show.MainPID.php8.3-fpm"
+    migrate_state_set php-8.3.snap "$(migrate_snapshot_dir php-8.3)"
+    out=$( ( MIGRATE_SURY_SBIN=$T_SURYRUN; migrate_php_rollback 8.3 "interrupted" ) 2>&1 )
+    check "php rollback after a reboot in the preparation: our master is stopped" called "systemctl stop php8.3-fpm"
+    check "php rollback after a reboot in the preparation: ... and Sury started after the restore" \
+      in_order "systemctl stop php8.3-fpm" "systemctl daemon-reload" "systemctl start php8.3-fpm"
+    kill "$opid" 2>/dev/null; wait "$opid" 2>/dev/null
+  else
+    t_skip "php pre-switch rollback: no compiled stand-in for the Sury master on this host"
+  fi
 
   # A rollback that leaves the unit resolving to our file is reported.
   printf '%s\n' "$T_UNITS/php8.3-fpm.service" > "$STUBD/show.FragmentPath.php8.3-fpm"
@@ -1691,8 +1768,19 @@ else
   master="$(migrate_php_root)/8.3/sbin/php-fpm"
   mkdir -p "$(dirname "$master")"
   cp -- "$(type -P sleep)" "$master" && chmod 755 "$master"
-  "$master" 120 &
+  "$master" 120 2>/dev/null &
   mpid=$!
+  # uutils coreutils (Ubuntu 26.04) dispatches on its name: a copy named
+  # php-fpm exits at once.  A compiled stand-in, as for Valkey.
+  if [[ $(readlink -f "/proc/$mpid/exe" 2>/dev/null) != "$master" ]]; then
+    kill "$mpid" 2>/dev/null; wait "$mpid" 2>/dev/null
+    for cc in cc gcc clang /usr/lib/llvm-*/bin/clang; do
+      command -v "$cc" >/dev/null 2>&1 || continue
+      printf '#include <unistd.h>\nint main(void){sleep(120);return 0;}\n' | "$cc" -x c -o "$master" - 2>/dev/null && break
+    done
+    "$master" 2>/dev/null &
+    mpid=$!
+  fi
   if [[ $(readlink -f "/proc/$mpid/exe" 2>/dev/null) == "$master" ]]; then
     printf '%s\n' "$mpid" > "$STUBD/show.MainPID.php8.3-fpm"
     printf '%s\n/usr/bin/php8.3\n' "$(migrate_php_cli_bin 8.3)" > "$STUBD/alternatives"
@@ -1700,6 +1788,7 @@ else
     check "php cutover: a verified switch is done" has "$out" "rc=0"
     check "php cutover: the version is recorded as done" eqv "$(st php-8.3)" "done"
     check "php cutover: inflight is cleared" eqv "$(st inflight)" ""
+    check "php cutover: the switch marker is cleared after the verified switch" eqv "$(st php-8.3.stopped)" ""
     check "php cutover: the listener is probed" called "curl -s -o /dev/null --max-time 3 http://127.0.0.1:9083/"
     check "php cutover: an alternatives entry of ours is removed" \
       called "update-alternatives --remove php $(migrate_php_cli_bin 8.3)"
