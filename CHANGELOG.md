@@ -8,6 +8,18 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.21 (2026-11-29)
+
+- **A build no longer fails because Ubuntu's daily apt run is busy.**  The
+  build tools' package step waited for dpkg's lock (`DPkg::Lock::Timeout`)
+  but not for the package-list lock that `apt-get update` takes, which
+  `apt-daily.service` holds for a few seconds every day.  A live migration
+  started its PHP build in that second: "Could not get lock
+  /var/lib/apt/lists/lock", the PHP part was postponed and the packaged
+  PHP kept serving (nothing broke; the next `--optimize` retries it).  The
+  update is now retried on a lock message for up to 5 minutes; any other
+  failure still stops at once.
+
 ## 1.22.20 (2026-11-29)
 
 - **The Cloudflare TLS proof now asks Cloudflare.**  After pointing a

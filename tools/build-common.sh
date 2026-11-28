@@ -505,7 +505,23 @@ ensure_packages() {
     asroot=(sudo -n)
   fi
   say "installing: ${missing[*]}"
-  ${asroot[@]+"${asroot[@]}"} apt-get -o DPkg::Lock::Timeout=900 update -qq
+  # DPkg::Lock::Timeout waits for dpkg's lock only; `update` also takes
+  # /var/lib/apt/lists/lock, which apt-daily.service holds for a few seconds
+  # every day.  A migration that hit that moment failed its PHP build on a
+  # live host (1.22.21).  A lock message is retried for up to 5 minutes;
+  # any other failure stops at once, as before.
+  local try=0 rc out
+  while :; do
+    rc=0
+    out=$(${asroot[@]+"${asroot[@]}"} apt-get -o DPkg::Lock::Timeout=900 update -qq 2>&1) || rc=$?
+    (( rc == 0 )) && break
+    if (( ++try < ${BUILD_APT_LOCK_TRIES:-60} )) && grep -qE 'Could not get lock|Unable to lock' <<<"$out"; then
+      sleep "${BUILD_APT_LOCK_WAIT:-5}"
+      continue
+    fi
+    printf '%s\n' "$out" >&2
+    return "$rc"
+  done
   ${asroot[@]+"${asroot[@]}"} apt-get -o DPkg::Lock::Timeout=900 install -y --no-install-recommends "${missing[@]}" >/dev/null
 }
 

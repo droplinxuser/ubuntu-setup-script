@@ -800,6 +800,43 @@ out=$(VC_WARN='PHP Warning:  Module "curl" is already loaded in Unknown on line 
   vc 8.4 "$C84 cgi-fcgi curl phar" "$C84 curl phar pcntl" "$SET") || true
 check "verify: a start-up warning is refused" has "$out" "fpm candidate starts with warnings"
 
+
+# ensure_packages (1.22.21): apt-daily's `apt-get update` holds the lists
+# lock for a few seconds; a lock message is retried, any other error stops.
+ep_case() { # MODE -> the apt calls and the status
+  local calls
+  calls=$(mktemp -u "$TMP/ep-calls.XXXXXX")
+  tool_run "
+    dpkg-query() { return 1; }
+    sleep() { :; }
+    sudo() { shift; \"\$@\"; }   # -n, then the command (CI runs tests unprivileged)
+    apt-get() {
+      echo \"apt-get \$*\" >> '$calls'
+      if [[ \" \$* \" == *' update '* ]]; then
+        n=\$(grep -c ' update ' '$calls')
+        case $1 in
+          lock-once)  [[ \$n -ge 2 ]] && return 0; echo 'E: Could not get lock /var/lib/apt/lists/lock. It is held by process 1 (apt-get)'; return 100 ;;
+          lock-ever)  echo 'E: Unable to lock directory /var/lib/apt/lists/'; return 100 ;;
+          other)      echo 'E: Failed to fetch http://x/InRelease'; return 100 ;;
+        esac
+      fi
+      return 0
+    }
+    BUILD_APT_LOCK_TRIES=4
+    if ensure_packages nasm; then echo rc=0; else echo rc=1; fi
+  "
+  cat "$calls" 2>/dev/null
+}
+out=$(ep_case lock-once) || true
+check "ensure_packages: a busy lists lock is retried, then the install runs" \
+  bash -c '[[ $1 == *rc=0* && $(grep -c " update " <<<"$1") -eq 2 && $1 == *" install "* ]]' _ "$out"
+out=$(ep_case other) || true
+check "ensure_packages: another update failure stops at once" \
+  bash -c '[[ $1 == *rc=1* && $(grep -c " update " <<<"$1") -eq 1 && $1 != *" install "* ]]' _ "$out"
+out=$(ep_case lock-ever) || true
+check "ensure_packages: a lock that never clears gives up after the tries" \
+  bash -c '[[ $1 == *rc=1* && $(grep -c " update " <<<"$1") -eq 4 && $1 != *" install "* ]]' _ "$out"
+
 # restart_checked (1.22.18): a binary swap on a running master is a reload
 # (FPM re-execs from its path and keeps the socket), verified by the
 # master's exe; anything else is the restart it was before.
