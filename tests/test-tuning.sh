@@ -6683,6 +6683,24 @@ check "probe: a Cloudflare challenge with cf-ray is not" not probe_real challeng
 check "probe: a 526 is not" not probe_real strict
 check "probe: no answer is not" not probe_real down
 check "probe: the last status is printed for the report" test "$(probe_real strict || true)" = 526
+# 1.22.20: the probe connects to the public (Cloudflare) address, not to
+# what /etc/hosts says (a loopback line sent it back to this nginx: 000).
+probe_args() ( # NAME -> the curl arguments of the first attempt
+  sleep() { :; }
+  curl() { printf '%s\n' "$*" >> "$TMP/probe-args"; return 7; }
+  : > "$TMP/probe-args"
+  cf_tls_probe "$1" >/dev/null 2>&1 || true
+  head -n 1 "$TMP/probe-args"
+)
+check "probe: the first public IPv4 answer is used (--resolve)" \
+  bash -c '[[ $1 == *"--resolve cf.test:443:104.21.5.113 "* ]]' _ "$(probe_args cf.test)"
+check "probe: the address helper prefers IPv4" test "$(cf_tls_probe_addr cf.test)" = 104.21.5.113
+v6res() ( cf_tls_resolve() { printf '2606:4700:3030::6815:571\n127.0.1.1\n'; }; cf_tls_probe_addr v6.test )
+check "probe: an IPv6-only answer is bracketed and loopback skipped" test "$(v6res)" = "[2606:4700:3030::6815:571]"
+lores() ( cf_tls_resolve() { printf '127.0.1.1\n'; }; cf_tls_probe_addr lo.test )
+check "probe: a loopback-only answer gives no address (the resolver decides)" test -z "$(lores)"
+check "probe: without an address no --resolve is passed" \
+  bash -c '[[ $1 != *--resolve* ]]' _ "$( ( cf_tls_resolve() { :; }; probe_args nodns.test ) )"
 cf_tls_probe() {
   printf '%s' "${CF_TEST_CODE:-200}"
   [[ ${CF_TEST_CODE:-200} != 52? && ${CF_TEST_CODE:-200} != 000 ]]

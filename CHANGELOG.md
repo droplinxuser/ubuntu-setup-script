@@ -8,6 +8,23 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.20 (2026-11-29)
+
+- **The Cloudflare TLS proof now asks Cloudflare.**  After pointing a
+  Cloudflare-proxied vhost at the host's self-signed certificate,
+  `--optimize` proves through Cloudflare that the origin answers with it,
+  and puts the old certificate back otherwise.  The probe resolved the name
+  locally: a host whose `/etc/hosts` maps its own name to 127.0.1.1 (a
+  WebSocket proxy, 1.22.8 fixed the same thing in the detection) sent the
+  probe straight back to its own nginx, where the self-signed certificate
+  failed curl's check (000).  The vhost went back on its Let's Encrypt
+  certificate, whose renewal needs the certbot nginx plugin the migration
+  removes with the distro nginx packages.  The probe now connects to the
+  name's public answer (`--resolve`, IPv4 first) whenever local resolution
+  gives only loopback, as the detection does.  A vhost a failed proof
+  marked to keep its certificate is retried once the marker line is
+  deleted.
+
 ## 1.22.19 (2026-11-29)
 
 - **The restart right after a new PHP build is gone too.**  The 1.22.18

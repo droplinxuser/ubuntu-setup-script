@@ -1030,12 +1030,30 @@ cf_tls_rewrite_blocks() {
 # A cached answer, a Cloudflare challenge/WAF/redirect/Worker response, an
 # old worker or a 52x carries no echo.  A few attempts cover the reload.
 # Prints the last status; returns 0 only with the echo (tests replace it).
+# The address the probe connects to: the name's public (Cloudflare) answer
+# when the local resolver gives only loopback, as cf_tls_resolve does for
+# the detection (1.22.20).  An /etc/hosts line mapping the host's own name
+# to 127.0.1.1 sent the probe straight back to this nginx, where the
+# self-signed certificate failed curl's verification (000): the proof was
+# never asked of Cloudflare and the vhost went back on its old certificate.
+cf_tls_probe_addr() { # name -> one address, or nothing (use the resolver)
+  local a first4="" first6=""
+  while IFS= read -r a; do
+    [[ -n $a ]] || continue
+    [[ $a =~ ^(127\.|::1$|::ffff:127\.) ]] && continue
+    if [[ $a == *:* ]]; then [[ -n $first6 ]] || first6=$a; else [[ -n $first4 ]] || first4=$a; fi
+  done < <(cf_tls_resolve "$1")
+  if [[ -n $first4 ]]; then printf '%s' "$first4"; elif [[ -n $first6 ]]; then printf '[%s]' "$first6"; fi
+}
 cf_tls_probe() {
-  local name=$1 hdr status="000" nonce try
+  local name=$1 hdr status="000" nonce try addr
+  local -a via=()
   command -v curl >/dev/null 2>&1 || { printf 'no-curl'; return 1; }
+  addr=$(cf_tls_probe_addr "$name")
+  [[ -n $addr ]] && via=(--resolve "${name}:443:${addr}")
   for try in 1 2 3 4 5; do
     nonce="${RANDOM}${RANDOM}${try}$$"
-    hdr=$(curl -s -o /dev/null -D - --max-time 15 -H 'Cache-Control: no-cache' \
+    hdr=$(curl -s -o /dev/null -D - --max-time 15 -H 'Cache-Control: no-cache' "${via[@]}" \
           "https://${name}/.setup-cf-tls-probe-${nonce}" 2>/dev/null) || hdr=""
     hdr=$(printf '%s\n' "$hdr" | tr -d '\r')
     status=$(printf '%s\n' "$hdr" | awk 'toupper($1) ~ /^HTTP\// { s = $2 } END { print s }')
