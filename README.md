@@ -1123,7 +1123,13 @@ sudo bash setup.sh --optimize          # migrates, then tunes as usual
    `/var/lib/angie/acme` go to the backups.  Each changed vhost is reported,
    and a vhost that is not behind Cloudflare is listed in a warning block.
 6. `nginx -t` with the new binary, then the hardware profile, then the
-   cutover: Angie stops (and is masked), nginx starts and every vhost is
+   cutover: the build, its units and the enablement go in while Angie
+   still serves; nginx then binds the web ports next to Angie (both use
+   `reuseport`), Angie closes its listeners and finishes its requests
+   (QUIT, bounded by `worker_shutdown_timeout`), is stopped and masked, so
+   no connection is refused (1.22.24).  Where nginx cannot bind beside
+   Angie (a listen without `reuseport`), Angie stops and nginx starts with
+   nothing in between (`SETUP_MIGRATE_NGINX_OVERLAP=0` forces this).  Every vhost is
    probed through 127.0.0.1 with its Host header, `auth_basic` locations
    included (401 expected).  The Angie cron lines are rewritten to
    `/etc/nginx/scripts/cloudflare.sh`.  Directives the build cannot serve
@@ -1199,8 +1205,10 @@ sudo bash setup.sh --optimize          # migrates, then tunes as usual
     renewal hooks).  BOLT passes are queued 5 minutes later
     (`setup-migrate-bolt-1.22`), after traffic has warmed the new binaries.
 
-Expected cutover windows: about 1-3 s for nginx between the Angie stop and
-the nginx start, about 1 s per PHP version, and one Valkey restart (the
+Expected cutover windows: none for nginx when Angie's listens use
+`reuseport` (the default rendered by this project), otherwise the stop
+and start themselves (well under a second); about 1-3 s per PHP version
+(the shared socket is unbound while the build is activated), and one Valkey restart (the
 dataset reloads); replacing Redis takes the stop, a copy of `dump.rdb` and
 the Valkey start (about 1-2 s for a small cache).  PHP workers that need a
 new group to reach the socket get it through a graceful reload (1.22.17;

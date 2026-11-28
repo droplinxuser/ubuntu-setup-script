@@ -8,6 +8,43 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.24 (2026-11-29)
+
+- **The Angie to nginx cutover has no gap.**  The cutover stopped Angie
+  and only then activated the build, reloaded systemd and enabled nginx,
+  so the web ports were closed for 1-3 s.  The build, its units and the
+  enablement now go in while Angie still serves; nginx then binds the
+  ports next to Angie (both use `reuseport`), Angie's main process gets
+  QUIT (its PID: `systemctl --kill-whom` is systemd 252+), closes its
+  listeners and finishes its requests (bounded by
+  `worker_shutdown_timeout`), and is stopped and masked;
+  `net.ipv4.tcp_migrate_req` is on for the drain so connections still
+  queued on Angie's sockets move to nginx's (restored after).  Two real
+  servers on one port with four request loops through the handover
+  answered 16,000 of 16,000.  Only a bind conflict (a listen without
+  `reuseport`) falls back to a stop and a start with nothing in between;
+  any other failure of nginx's start rolls back with Angie never stopped.
+  A rollback that runs while Angie drains (an interruption, a crash and
+  resume) waits for it to exit, starts it beside nginx and only then
+  stops nginx, so the ports never close.  `SETUP_MIGRATE_NGINX_OVERLAP=0`
+  forces the stop-and-start.
+- **A broken third-party apt repository no longer breaks the nginx
+  build.**  A live migration's nginx build failed: Sury's mirror was
+  mid-sync, the LLVM install's own full `apt-get update` failed on it, the
+  build fell back to LLVM's GitHub tarball, and that toolchain has no
+  `LLVMgold.so`, so AWS-LC's cmake compiler check (ThinLTO through the
+  system `ld`) failed.  Angie kept serving.  Two fixes: the LLVM install
+  updates the apt.llvm.org lists alone (other repositories cannot fail it;
+  a lock is waited for, anything else falls back to a full update and the
+  install decides), and the AWS-LC and Brotli cmake builds link through
+  lld (`-fuse-ld=lld`), so they configure with either toolchain (an nginx
+  build with `LLVMgold.so` hidden completed).  zlib-ng's configure links
+  its test programs through lld too.
+- **A build's package step no longer restarts running services.**
+  Ubuntu's needrestart restarted the packaged php8.5-fpm three times while
+  a live nginx build installed its compilers (about 90 failed requests on
+  a busy forum).  The build tools run apt with `NEEDRESTART_SUSPEND=1`.
+
 ## 1.22.23 (2026-11-29)
 
 - **A Valkey package without persistence keeps its sessions through the

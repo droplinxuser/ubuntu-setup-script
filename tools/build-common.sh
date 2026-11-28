@@ -24,6 +24,12 @@ LLVM_SOURCES=${SETUP_BUILD_LLVM_SOURCES:-${PHP_BUILD_LLVM_SOURCES:-/etc/apt/sour
 LLVM_PIN=${SETUP_BUILD_LLVM_PIN:-${PHP_BUILD_LLVM_PIN:-/etc/apt/preferences.d/setup-llvm.pref}}
 # LLVM from its GitHub release tarball when apt.llvm.org is unreachable.
 LLVM_OPT=${SETUP_BUILD_LLVM_OPT:-${PHP_BUILD_LLVM_OPT:-/opt/setup-llvm}}
+# A build only installs compilers and libraries: Ubuntu's needrestart hook
+# must not restart running services from those apt runs (1.22.24: a live
+# nginx build restarted the packaged php8.5-fpm of a busy forum mid-day).
+# Services are restarted by the cutovers and by setup.sh, never as a side
+# effect of a build's package step.
+export NEEDRESTART_SUSPEND=1
 # Upstream lookups are cached this long (seconds): GitHub, PECL, php.net.
 RESOLVE_TTL=${SETUP_BUILD_RESOLVE_TTL:-${PHP_BUILD_RESOLVE_TTL:-3600}}
 # nginx.org's release-signing keys (https://nginx.org/en/pgp_keys.html), as
@@ -1099,6 +1105,32 @@ log_excerpt() { # FILE [N]
   tail -n "$n" -- "$f" | head -n "$n" >&2 || true
 }
 
+# The package lists of apt.llvm.org only (1.22.24).  A full `apt-get update`
+# fails as a whole when any other repository does (Sury's mirror mid-sync:
+# "File has unexpected size"), and that failure sent a live nginx build to
+# LLVM's GitHub tarball, whose missing LLVMgold.so then broke the AWS-LC
+# configure.  The scoped update reads $LLVM_SOURCES alone and keeps every
+# other list (List-Cleanup=0).  A lock message is waited for as in
+# ensure_packages; any other failure falls back to a full update whose
+# status is ignored: the install below decides, and only its failure means
+# "apt.llvm.org unusable".
+llvm_apt_update() {
+  local out="" rc=1 try tries=${BUILD_APT_LOCK_TRIES:-60}
+  (( tries >= 1 )) || tries=1
+  for (( try = 1; try <= tries; try++ )); do
+    rc=0
+    out=$(apt-get -o DPkg::Lock::Timeout=900 -o Dir::Etc::sourcelist="$LLVM_SOURCES" -o Dir::Etc::sourceparts=- \
+      -o APT::Get::List-Cleanup=0 update -qq 2>&1) || rc=$?
+    (( rc == 0 )) && return 0
+    grep -qiE 'Could not get lock|Unable to lock|is held by process' <<<"$out" || break
+    (( try < tries )) && sleep "${BUILD_APT_LOCK_WAIT:-5}"
+  done
+  [[ -n $out ]] && printf '%s\n' "$out" >&2
+  say "apt.llvm.org list update failed (status $rc); trying a full apt-get update, the install decides"
+  apt-get -o DPkg::Lock::Timeout=900 update -qq >/dev/null 2>&1 || true
+  return 0
+}
+
 llvm_apt_install() { # major codename packages...
   local n=$1 c=$2 key fpr src pin gnupg_home; shift 2
   ensure_packages ca-certificates curl gnupg
@@ -1125,7 +1157,7 @@ llvm_apt_install() { # major codename packages...
   [[ -f $LLVM_PIN && $(cat "$LLVM_PIN") == "$pin" ]] || { install -d "$(dirname "$LLVM_PIN")"; printf '%s\n' "$pin" > "$LLVM_PIN"; }
   if [[ ! -f $LLVM_SOURCES || $(cat "$LLVM_SOURCES") != "$src" ]]; then
     printf '%s\n' "$src" > "$LLVM_SOURCES"
-    apt-get -o DPkg::Lock::Timeout=900 update -qq || return 1
+    llvm_apt_update
   fi
   local -a missing=() p
   for p in "$@"; do

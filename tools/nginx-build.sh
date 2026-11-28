@@ -524,6 +524,7 @@ build_deps() { # work jobs cflags: Brotli's static libraries for the static ngx_
   cmake -S "$nb/deps/brotli" -B "$nb/deps/brotli/out" -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBROTLI_DISABLE_TESTS=ON \
     -DCMAKE_C_COMPILER="$CC" -DCMAKE_AR="$AR" -DCMAKE_RANLIB="$RANLIB" \
+    -DCMAKE_EXE_LINKER_FLAGS="${CMAKE_LD:-}" -DCMAKE_SHARED_LINKER_FLAGS="${CMAKE_LD:-}" -DCMAKE_MODULE_LINKER_FLAGS="${CMAKE_LD:-}" \
     -DCMAKE_C_FLAGS="$f" >> "$LOG_FILE" 2>&1
   cmake --build "$nb/deps/brotli/out" -j "$j" --target brotlienc brotlicommon >> "$LOG_FILE" 2>&1
   # Only the filter is built (--add-module=.../ngx_brotli/filter, 1.22.1).
@@ -546,6 +547,7 @@ tls_lib_build() { # work jobs cflags
     -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
     -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="${CXX:-c++}" -DCMAKE_AR="$AR" -DCMAKE_RANLIB="$RANLIB" \
     -DCMAKE_C_FLAGS="$f" -DCMAKE_CXX_FLAGS="$f" \
+    -DCMAKE_EXE_LINKER_FLAGS="${CMAKE_LD:-}" -DCMAKE_SHARED_LINKER_FLAGS="${CMAKE_LD:-}" -DCMAKE_MODULE_LINKER_FLAGS="${CMAKE_LD:-}" \
     -DCMAKE_C_FLAGS_RELEASE="-DNDEBUG -Wno-error" -DCMAKE_CXX_FLAGS_RELEASE="-DNDEBUG -Wno-error" \
     "${opts[@]}" >> "$LOG_FILE" 2>&1 || return 1
   cmake --build "$bld" -j "$j" --target ssl crypto >> "$LOG_FILE" 2>&1 || return 1
@@ -656,12 +658,17 @@ cmd_build() { # [normal|cpu]
     # No -pie: clang builds a PIE by default.  --emit-relocs keeps what BOLT
     # needs in nginx.lto (stripped from the binary that runs).
     ld="-fuse-ld=lld $lto $(build_thinlto_flag "$j") -Wl,--emit-relocs -Wl,-z,relro,-z,now -Wl,--gc-sections"
+    # The cmake builds (AWS-LC, Brotli) compile with -flto=thin too: their
+    # compiler checks must link through lld, not the system ld, which needs
+    # LLVMgold.so (LLVM's GitHub tarball has none; 1.22.24).
+    CMAKE_LD="-fuse-ld=lld"
   else
     # CI: the runner's cc, generic code, no LTO (minutes, not a fleet binary).
     CC=$(command -v cc); AR=$(command -v ar); RANLIB=$(command -v ranlib)
     export CC AR RANLIB
     flags="-O2"
     ld="-Wl,-z,relro,-z,now -Wl,--gc-sections"
+    CMAKE_LD=""
   fi
   flags+=" -pipe -fPIC -fstack-protector-strong -fstack-clash-protection -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -ffunction-sections -fdata-sections"
   if [[ $(uname -m) == x86_64 ]]; then flags+=" -fcf-protection=full"; else flags+=" -mbranch-protection=standard"; fi
@@ -704,7 +711,9 @@ cmd_build() { # [normal|cpu]
   # Ubuntu's zlib, -19 % against zlib 1.4), built first and linked in through
   # -I/-L like a system zlib (only libz.a exists in that directory).
   fetch_unpack zlib-ng "${VERS[zlib-ng]}" "$work/zlib-ng"
-  ( cd "$work/zlib-ng" && CC=$CC CFLAGS="$(zlibng_cflags "$flags $lto")" ./configure --static --zlib-compat \
+  # LDFLAGS: its configure links test programs with -flto=thin (lld, as for
+  # the cmake builds: a failed feature test would silently drop SIMD paths).
+  ( cd "$work/zlib-ng" && CC=$CC CFLAGS="$(zlibng_cflags "$flags $lto")" LDFLAGS="${CMAKE_LD:-}" ./configure --static --zlib-compat \
       && make -j"$j" libz.a ) >> "$LOG_FILE" 2>&1 || { log_excerpt "$LOG_FILE" 30; die "zlib-ng failed to build (log: $LOG_FILE)"; }
   build_deps "$work" "$j" "$flags $lto" || { log_excerpt "$LOG_FILE" 30; die "Brotli failed to build (log: $LOG_FILE)"; }
   if [[ ! -x $src/configure ]]; then   # a Git snapshot keeps it in auto/

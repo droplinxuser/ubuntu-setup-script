@@ -2483,8 +2483,10 @@ migrate_nginx_cutover() {
   migrate_state_set nginx.angie-enabled "${angie_enabled:-enabled}"
 
   migrate_inflight_set nginx
-  systemctl stop angie.service || true
-  systemctl mask angie.service >/dev/null 2>&1 || true
+  # (1) Everything that does not need the ports happens while Angie still
+  # serves (1.22.24): the build and its units go in (migrate context never
+  # starts nginx), systemd reloads, nginx is enabled.  A live cutover spent
+  # its whole window on these steps before.
   if ! nginx_build_ensure activate migrate migrate_out; then
     migrate_nginx_rollback "activating the nginx build failed"
     return 1
@@ -2492,9 +2494,56 @@ migrate_nginx_cutover() {
   systemctl daemon-reload || true
   migrate_clear_dsh_state nginx
   systemctl enable nginx.service >/dev/null 2>&1 || true
-  if ! systemctl start nginx.service; then
-    migrate_nginx_rollback "nginx did not start"
+  # (2) The ports.  Angie's listens carry reuseport (the rendered nginx has
+  # the same ones), so nginx can bind next to the running Angie: both serve
+  # for a moment, then Angie closes its listeners and finishes its requests
+  # (QUIT; worker_shutdown_timeout bounds it).  With tcp_migrate_req the
+  # kernel hands connections still queued on Angie's sockets to nginx's,
+  # so no TCP connection is refused (QUIC sessions, if any, reconnect).
+  # Only a bind conflict (a listen without reuseport) hands the ports over
+  # by a stop and a start, now with nothing between; any other failure of
+  # nginx's start rolls back with Angie never stopped.
+  local overlap=0 quit=0 w t0 mig_req=""
+  t0=$(date +%s)
+  if [[ ${SETUP_MIGRATE_NGINX_OVERLAP:-1} == 1 ]] && systemctl start nginx.service 2>/dev/null; then
+    overlap=1
+    mig_req=$(sysctl -n net.ipv4.tcp_migrate_req 2>/dev/null || true)
+    [[ $mig_req == 0 ]] && sysctl -qw net.ipv4.tcp_migrate_req=1 >/dev/null 2>&1
+    # Recorded first: a rollback that runs while Angie drains (an
+    # interruption, a crash and resume) must wait for it to exit and start
+    # it again before nginx goes, or nothing would listen.
+    migrate_state_set nginx.angie-draining 1
+    if migrate_unit_signal_main angie.service QUIT; then
+      quit=1
+      for (( w = 0; w < ${MIGRATE_ANGIE_DRAIN_WAIT:-40}; w++ )); do
+        systemctl is-active --quiet angie.service 2>/dev/null || break
+        sleep 1
+      done
+    fi
+    systemctl stop angie.service || true
+    systemctl reset-failed angie.service >/dev/null 2>&1 || true
+    migrate_state_del nginx.angie-draining
+    [[ $mig_req == 0 ]] && sysctl -qw net.ipv4.tcp_migrate_req=0 >/dev/null 2>&1
+  elif [[ ${SETUP_MIGRATE_NGINX_OVERLAP:-1} == 1 ]] && ! migrate_nginx_bind_conflict "$t0"; then
+    migrate_nginx_rollback "nginx did not start beside Angie (not a port conflict; Angie was never stopped): $(migrate_unit_tail nginx.service "$t0")"
     return 1
+  else
+    systemctl reset-failed nginx.service >/dev/null 2>&1 || true
+    systemctl stop angie.service || true
+    if ! systemctl start nginx.service; then
+      migrate_nginx_rollback "nginx did not start"
+      return 1
+    fi
+  fi
+  systemctl mask angie.service >/dev/null 2>&1 || true
+  if ! systemctl is-active --quiet nginx.service 2>/dev/null; then
+    migrate_nginx_rollback "nginx did not stay up after Angie stopped"
+    return 1
+  fi
+  if (( overlap && quit )); then
+    migrate_note "nginx took the ports next to Angie (reuseport); Angie drained, no gap"
+  elif (( overlap )); then
+    migrate_note "nginx took the ports next to Angie (reuseport); Angie's main process could not be signalled, so it was stopped (its open requests were cut)"
   fi
   sleep 1
   if ! bad=$(migrate_compare_baseline "$base"); then
@@ -2527,16 +2576,60 @@ migrate_nginx_finish_cutover() {
   fi
 }
 
+# Send SIG to a unit's main process (systemctl's --kill-whom is systemd 252+,
+# --kill-who is deprecated there; the PID works everywhere).
+migrate_unit_signal_main() { # unit sig
+  local pid
+  pid=$(systemctl show -p MainPID --value "$1" 2>/dev/null || true)
+  [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+  kill -s "$2" "$pid" 2>/dev/null
+}
+
+# 0 when nginx's failed start since T0 was a port conflict (bind() ...
+# Address already in use), or when the journal cannot tell.
+migrate_nginx_bind_conflict() { # t0
+  local j
+  command -v journalctl >/dev/null 2>&1 || return 0
+  j=$(journalctl -u nginx.service --since "@$1" -o cat --no-pager 2>/dev/null) || return 0
+  [[ -z $j ]] && return 0
+  grep -qiE 'Address already in use|bind\(\) to .* failed \(98' <<<"$j"
+}
+
+# The last lines of a unit's journal since T0, on one line (a reason).
+migrate_unit_tail() { # unit t0
+  journalctl -u "$1" --since "@$2" -o cat --no-pager 2>/dev/null | grep -iE 'emerg|error|fail' | tail -n 2 | paste -sd' ' - || true
+}
+
 migrate_nginx_rollback() {
-  local why=$1 snap en
+  local why=$1 snap en w angie_up=0
   warn "migrate: nginx cutover failed (${why}); back to Angie"
-  systemctl stop nginx.service >/dev/null 2>&1 || true
-  systemctl disable nginx.service >/dev/null 2>&1 || true
   systemctl unmask angie.service >/dev/null 2>&1 || true
   en=$(migrate_state_get nginx.angie-enabled)
   [[ $en == enabled ]] && systemctl enable angie.service >/dev/null 2>&1
-  systemctl reset-failed angie.service >/dev/null 2>&1 || true
-  systemctl start angie.service >/dev/null 2>&1 || warn "migrate: Angie did not start again; check 'systemctl status angie'"
+  # While nginx serves, Angie comes back beside it first (reuseport), so the
+  # ports never close.  An Angie that was told to drain (QUIT) still reads
+  # active with no listener: wait for it to exit before starting it again,
+  # or `start` would be a no-op and nothing would listen once nginx stops.
+  if systemctl is-active --quiet nginx.service 2>/dev/null; then
+    if [[ -n $(migrate_state_get nginx.angie-draining) ]]; then
+      for (( w = 0; w < ${MIGRATE_ANGIE_DRAIN_WAIT:-40}; w++ )); do
+        systemctl is-active --quiet angie.service 2>/dev/null || break
+        sleep 1
+      done
+      systemctl stop angie.service >/dev/null 2>&1 || true
+    fi
+    systemctl reset-failed angie.service >/dev/null 2>&1 || true
+    if systemctl start angie.service >/dev/null 2>&1 && systemctl is-active --quiet angie.service 2>/dev/null; then
+      angie_up=1
+    fi
+  fi
+  migrate_state_del nginx.angie-draining
+  systemctl stop nginx.service >/dev/null 2>&1 || true
+  systemctl disable nginx.service >/dev/null 2>&1 || true
+  if (( ! angie_up )); then
+    systemctl reset-failed angie.service >/dev/null 2>&1 || true
+    systemctl start angie.service >/dev/null 2>&1 || warn "migrate: Angie did not start again; check 'systemctl status angie'"
+  fi
   if [[ -d $MIGRATE_NGINX_ETC ]]; then
     snap=$(migrate_snapshot_dir nginx-failed 2>/dev/null) && migrate_stash "$MIGRATE_NGINX_ETC" "$snap"
   fi
@@ -4734,7 +4827,7 @@ migrate_plan() {
   migrate_old_triggers_present && printf '  retire the 1.21 build timers, APT hooks and rebuild units\n'
   [[ -n $(migrate_state_get inflight) ]] && printf '  an earlier run stopped during %s: rolled back first\n' "$(migrate_state_get inflight)"
   migrate_preflight 1 || true
-  printf '  cutover windows: nginx ~1-3 s between the Angie stop and the nginx start; PHP ~1 s per version; Valkey one restart (dataset reload)\n'
+  printf '  cutover windows: nginx none (binds beside Angie with reuseport; else a stop and a start); PHP ~1-3 s per version; Valkey one restart (dataset reload)\n'
   printf '  removals run only after every cutover verified; .debs and configuration are kept in %s\n' "$MIGRATE_BACKUP_ROOT"
   return 0
 }

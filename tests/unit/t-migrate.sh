@@ -80,6 +80,8 @@ del_active() {
 hook() { if [ -x "$STUB_DIR/hook.$1.$2" ]; then "$STUB_DIR/hook.$1.$2"; fi; return 0; }
 do_start() {
   if grep -qxF -- "$1" "$STUB_DIR/fail-start" 2>/dev/null; then exit 1; fi
+  # A listen without reuseport: nginx cannot bind while Angie holds the ports.
+  if [ "$1" = nginx ] && [ -f "$STUB_DIR/ports-exclusive" ] && has_active angie; then exit 1; fi
   add_active "$1"
   hook start "$1"
 }
@@ -1503,28 +1505,40 @@ cutover_fixture() {
 }
 cutover_run() (
   nginx_build_ensure() { rec "nginx_build_ensure $*"; return 0; }
+  # Angie's main process gets QUIT through its PID; the stub unit then reads
+  # inactive.  The kernel knob and the journal are stubbed (never the host's).
+  migrate_unit_signal_main() { rec "signal $*"; systemctl kill "$1" >/dev/null 2>&1; }
+  migrate_nginx_bind_conflict() { [[ -f $STUBD/ports-exclusive ]]; }
+  migrate_unit_tail() { printf 'nginx: [emerg] stub'; }
+  sysctl() { rec "sysctl $*"; [[ $1 == -n ]] && echo 0; return 0; }
   migrate_nginx_cutover
   echo "rc=$?"
   printf 'R %s\n' "${MIGRATE_REPORT[@]}"
 )
+# nginx fails to start for a reason other than the ports: Angie is never
+# stopped, the part rolls back.
 cutover_fixture
 printf 'nginx\n' > "$STUBD/fail-start"
 out=$(cutover_run 2>&1)
 check "cutover: an nginx that does not start fails the part" has "$out" "rc=1"
-check "cutover: Angie stops and is masked before the nginx build is activated" \
-  in_order "systemctl stop angie.service" "systemctl mask angie.service" "nginx_build_ensure activate migrate migrate_out" \
-           "systemctl enable nginx.service" "systemctl start nginx.service"
-check "cutover rollback: nginx down first, then Angie unmasked, enabled and started" \
-  in_order "systemctl start nginx.service" "systemctl stop nginx.service" "systemctl disable nginx.service" \
-           "systemctl unmask angie.service" "systemctl enable angie.service" "systemctl reset-failed angie.service" \
+check "cutover: the build, units and enablement go in while Angie still serves" \
+  in_order "nginx_build_ensure activate migrate migrate_out" "systemctl daemon-reload" "systemctl enable nginx.service" \
+           "systemctl start nginx.service"
+check "cutover: a start failure that is not a port conflict never stops Angie" not_called "systemctl stop angie.service"
+check "cutover rollback: Angie unmasked and enabled, nginx down, Angie (re)started" \
+  in_order "systemctl start nginx.service" "systemctl unmask angie.service" "systemctl enable angie.service" \
+           "systemctl stop nginx.service" "systemctl disable nginx.service" "systemctl reset-failed angie.service" \
            "systemctl start angie.service"
 check "cutover rollback: Angie serves again" grep -qxF angie "$STUBD/active"
-check "cutover rollback: the part is rolled-back with the reason" eqv "$(st nginx)" "rolled-back:nginx did not start"
+check "cutover rollback: the part is rolled-back with the reason and nginx's error" \
+  has "$(st nginx)" "rolled-back:nginx did not start beside Angie (not a port conflict; Angie was never stopped): nginx: [emerg] stub"
 check "cutover rollback: inflight is cleared" eqv "$(st inflight)" ""
 check "cutover rollback: the rendered /etc/nginx leaves the live path" not test -e "$T_NGINX"
 check "cutover rollback: the rendered tree is kept in the backups" in_backups "$T_NGINX/nginx.conf"
 check "cutover rollback: the report says it rolled back to Angie" has "$out" "nginx cutover rolled back to Angie: nginx did not start"
 
+# A failed verification after the overlap: Angie comes back beside nginx
+# before nginx stops (the ports never close).
 cutover_fixture
 printf '#!/bin/sh\ntouch "$STUB_DIR/nginx-up"\n' > "$STUBD/hook.start.nginx"
 chmod 755 "$STUBD/hook.start.nginx"
@@ -1534,15 +1548,59 @@ check "cutover: a vhost answering differently than under Angie rolls back" has "
 check "cutover: the mismatch names the vhost and both codes" has "$(st nginx)" "http://site.example.test/ was 200, now 502"
 check "cutover: the baseline was recorded before Angie stopped" \
   in_order "curl " "systemctl stop angie.service"
-check "cutover: Angie is started again after a failed verification" in_order "systemctl stop nginx.service" "systemctl start angie.service"
+check "cutover rollback: Angie is started beside nginx before nginx stops" \
+  in_order "systemctl unmask angie.service" "systemctl start angie.service" "systemctl stop nginx.service" "systemctl disable nginx.service"
+check "cutover rollback: Angie serves after the rollback" grep -qxF angie "$STUBD/active"
 
+# The verified switch: nginx binds beside Angie, Angie drains.
 cutover_fixture
 out=$(cutover_run 2>&1)
 check "cutover: a verified switch is done" eqv "$(st nginx)" "done"
 check "cutover: inflight is cleared after the verified switch" eqv "$(st inflight)" ""
 check "cutover: cron is handed over after the verified start" in_order "systemctl start nginx.service" "cron_handover"
 check "cutover: Angie stays masked until the purge" not_called "systemctl unmask angie.service"
+check "cutover: nginx binds beside Angie, then Angie drains (QUIT to its PID) and is stopped, cleared and masked" \
+  in_order "systemctl enable nginx.service" "systemctl start nginx.service" "signal angie.service QUIT" \
+           "systemctl stop angie.service" "systemctl reset-failed angie.service" "systemctl mask angie.service"
+check "cutover: Angie is never stopped before nginx serves (no gap)" \
+  in_order "systemctl start nginx.service" "systemctl stop angie.service"
+check "cutover: queued connections migrate during the drain (tcp_migrate_req on, then restored)" \
+  in_order "sysctl -qw net.ipv4.tcp_migrate_req=1" "signal angie.service QUIT" "sysctl -qw net.ipv4.tcp_migrate_req=0"
+check "cutover: the draining marker is cleared" eqv "$(st nginx.angie-draining)" ""
+check "cutover: the report says there was no gap" has "$out" "Angie drained, no gap"
 check "cutover: the web server state reads nginx" eqv "$(web_server_state)" nginx
+
+# A listen without reuseport: the overlap start fails on the ports, the
+# ports move by a stop and a start (nothing reloaded between them).
+cutover_fixture
+: > "$STUBD/ports-exclusive"
+out=$(cutover_run 2>&1)
+check "cutover (exclusive ports): a verified switch is done" eqv "$(st nginx)" "done"
+check "cutover (exclusive ports): tried beside Angie, then Angie stopped and nginx started" \
+  in_order "systemctl start nginx.service" "systemctl reset-failed nginx.service" "systemctl stop angie.service" \
+           "systemctl start nginx.service" "systemctl mask angie.service"
+check "cutover (exclusive ports): no drain signal" not_called "signal angie.service"
+check "cutover (exclusive ports): nothing is reloaded inside the window" \
+  bash -c 'awk "/systemctl stop angie.service/{f=1} f&&/systemctl start nginx.service/{exit} f&&/daemon-reload|nginx_build_ensure/{bad=1} END{exit bad}" "$1"' _ "$TCALLS"
+
+# Opt-out: SETUP_MIGRATE_NGINX_OVERLAP=0 keeps the stop-and-start.
+cutover_fixture
+out=$(SETUP_MIGRATE_NGINX_OVERLAP=0 cutover_run 2>&1)
+check "cutover (overlap off): done by a stop and a start" eqv "$(st nginx)" "done"
+check "cutover (overlap off): no drain signal" not_called "signal angie.service"
+
+# A rollback while Angie drains (an interruption, a crash and resume): it
+# waits for Angie to exit, starts it again and only then stops nginx.
+cutover_fixture
+active nginx
+migrate_state_set nginx.angie-draining 1
+mkdir -p "$T_NGINX"
+out=$( ( MIGRATE_ANGIE_DRAIN_WAIT=1; migrate_nginx_rollback "interrupted" ) 2>&1 )
+check "cutover rollback while draining: Angie is stopped, started, and only then nginx goes" \
+  in_order "systemctl stop angie.service" "systemctl start angie.service" "systemctl stop nginx.service"
+check "cutover rollback while draining: Angie serves" grep -qxF angie "$STUBD/active"
+check "cutover rollback while draining: nginx is down" not grep -qxF nginx "$STUBD/active"
+check "cutover rollback while draining: the marker is cleared" eqv "$(st nginx.angie-draining)" ""
 
 # ---------------------------------------------------------------------------
 # Step 9: PHP unit handover (stop before the unit write) and rollback
