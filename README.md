@@ -1150,7 +1150,14 @@ sudo bash setup.sh --optimize          # migrates, then tunes as usual
    changed in Sury's `php.ini` are kept in `conf.d/10-migrated-php-ini.ini`.
 8. Valkey: the package server stops first (so a persisting configuration
    writes its RDB), then `/etc/valkey` and `/var/lib/valkey` are
-   snapshotted, our unit starts and must answer PING.
+   snapshotted, our unit starts and must answer PING.  A cache without
+   persistence (`save ""`) that holds keys (XenForo sessions) is carried
+   since 1.22.23, as on the Redis path: a `BGSAVE` must finish with
+   `rdb_last_bgsave_status:ok` (else the part waits, the package serving),
+   a one-off save point makes the stop write `dump.rdb` (a new inode is
+   checked), and the build must load at least 95 % of the keys of every
+   database.  An empty cache starts empty: an RDB left from an earlier
+   configuration is moved to the snapshot first.
    8b. Redis (1.22.17): Ubuntu's `redis-server` package is replaced by the
    same build, on any host (1.21 or not).  While Redis still serves,
    `redis.conf` becomes `/etc/valkey/valkey.conf` (every directive kept;

@@ -1761,7 +1761,7 @@ migrate_preflight() {
       else migrate_state_set valkey refused-mem; migrate_warn "Valkey: host below the 4 GB class; left on the package"; fi
     else
       MIGRATE_DO_VALKEY=1
-      (( dry )) && printf '  Valkey: package -> source build (%s)\n' "$(migrate_valkey_persists && echo 'persistence on: dataset snapshot after a clean stop' || echo 'cache only')"
+      (( dry )) && printf '  Valkey: package -> source build (%s)\n' "$(migrate_valkey_persists && echo 'persistence on: dataset snapshot after a clean stop' || migrate_valkey_carry_desc)"
     fi
   elif migrate_redis_pkg_present; then
     # Ubuntu's redis-server -> the compiled Valkey (1.22.17): the dataset
@@ -3077,6 +3077,20 @@ migrate_valkey_persists() {
   [[ -n $save || ${aof,,} == yes ]]
 }
 
+# Dry-run wording for a cache without persistence: whether the cutover
+# will carry its keys (migrate_valkey_cutover, 1.22.23).
+migrate_valkey_carry_desc() {
+  local cli keys dir
+  cli=$(command -v valkey-cli || command -v redis-cli || true)
+  [[ -n $cli ]] && keys=$(migrate_cache_keys migrate_valkey_cmd "$cli")
+  [[ -n $cli ]] && dir=$(migrate_valkey_cmd "$cli" CONFIG GET dir | sed -n 2p | tr -d '\r' || true)
+  if [[ ${keys:-} =~ ^[0-9]+$ ]] && (( keys > 0 )) && [[ -n ${dir:-} && $(readlink -f -- "$dir" 2>/dev/null) == "$(readlink -f -- "$MIGRATE_VALKEY_DATA" 2>/dev/null)" ]]; then
+    printf 'cache without persistence: %s keys (sessions) carried by a snapshot at the stop' "$keys"
+  else
+    printf 'cache only'
+  fi
+}
+
 # valkey-cli CLI ARGS... against the configured socket/port; the password
 # goes through the environment, never the command line.
 migrate_valkey_cmd() {
@@ -3109,27 +3123,92 @@ migrate_cache_cmd() { # conf default-socket cli args...
 }
 
 migrate_valkey_cutover() {
-  local snap out en before="" after pid exe pkgcli
+  local snap out en before="" after pid exe pkgcli before_vol=0
   migrate_assert_no_old_triggers || { migrate_state_set valkey "failed:1.21 triggers present"; return 1; }
   snap=$(migrate_snapshot_dir valkey) || return 1
   migrate_state_set valkey.snap "$snap"
   pkgcli=$(command -v valkey-cli || command -v redis-cli || true)
   # Asked while the package server still runs (it knows its real settings).
   migrate_valkey_persists "$pkgcli" && echo 1 > "$snap/persists"
-  [[ -n $pkgcli ]] && before=$(migrate_valkey_cmd "$pkgcli" DBSIZE | tr -dc '0-9')
+  # Every database counts (XenForo's cache is often db 1, where DBSIZE on
+  # db 0 reads 0); DBSIZE is the fallback when INFO keyspace does not answer.
+  if [[ -n $pkgcli ]]; then
+    before=$(migrate_cache_keys migrate_valkey_cmd "$pkgcli")
+    [[ $before =~ ^[0-9]+$ ]] || before=$(migrate_valkey_cmd "$pkgcli" DBSIZE | tr -dc '0-9')
+    before_vol=$(migrate_cache_expires migrate_valkey_cmd "$pkgcli")
+  fi
   printf '%s' "$before" > "$snap/dbsize"
   systemctl is-enabled valkey-server > "$snap/enabled" 2>/dev/null || true
   en=$(cat "$snap/enabled")
+  # A cache without persistence (save "", appendonly no) still holds what
+  # the sites put there: XenForo sessions (cache.sessions) and the view
+  # counters SV/RedisCache flushes later.  Starting the new build empty would
+  # log out every visitor without "stay logged in" (1.22.23).  As on the
+  # Redis path, the dataset is carried: a BGSAVE proves the server can write
+  # its snapshot, a one-off save point makes the stop write it again (the
+  # writes after the BGSAVE move too), and a new inode proves it did.
+  local carry=0 rdir="" dbf="" ino_before=none
+  if [[ -n $pkgcli ]]; then
+    rdir=$(migrate_valkey_cmd "$pkgcli" CONFIG GET dir | sed -n 2p | tr -d '\r' || true)
+    dbf=$(migrate_valkey_cmd "$pkgcli" CONFIG GET dbfilename | sed -n 2p | tr -d '\r' || true)
+  fi
+  [[ -n $dbf ]] || dbf=dump.rdb
+  printf '%s' "$dbf" > "$snap/dbfilename"
+  # A running cache whose keys cannot be counted could not be verified
+  # after the switch: it waits, as on the Redis path (review 1.22.23).
+  if [[ ! -s $snap/persists && ! $before =~ ^[0-9]+$ ]] && systemctl is-active --quiet valkey-server 2>/dev/null; then
+    migrate_state_set valkey "postponed:no key count"
+    migrate_fail "Valkey postponed: the package server's keys could not be counted (valkey-cli: ${pkgcli:-missing}); it keeps serving"
+    return 1
+  fi
+  if [[ ! -s $snap/persists && -n $pkgcli && $before =~ ^[0-9]+$ ]] && (( before > 0 )); then
+    if [[ -n $rdir && $(readlink -f -- "$rdir" 2>/dev/null) == "$(readlink -f -- "$MIGRATE_VALKEY_DATA" 2>/dev/null)" ]]; then
+      local p="" i
+      migrate_valkey_cmd "$pkgcli" BGSAVE >/dev/null 2>&1 || true
+      for i in $(seq 1 "${MIGRATE_VALKEY_BGSAVE_WAIT:-300}"); do
+        p=$(migrate_valkey_cmd "$pkgcli" INFO persistence | tr -d '\r' || true)
+        [[ $p == *rdb_bgsave_in_progress:0* ]] && break
+        sleep 1
+      done
+      if [[ $p != *rdb_bgsave_in_progress:0* || $p != *rdb_last_bgsave_status:ok* ]]; then
+        migrate_state_set valkey "postponed:snapshot failed"
+        migrate_fail "Valkey postponed: the package server could not write its snapshot (BGSAVE did not finish with rdb_last_bgsave_status:ok); its ${before} keys (sessions) would be lost, so the package serves on"
+        return 1
+      fi
+      migrate_valkey_cmd "$pkgcli" CONFIG SET save "3600 1" >/dev/null 2>&1 || true
+      # A shutdown save that fails must not hold the stop until systemd's
+      # timeout: the server exits anyway and the inode check below sees it.
+      migrate_valkey_cmd "$pkgcli" CONFIG SET shutdown-on-sigterm force >/dev/null 2>&1 || true
+      ino_before=$(stat -c %i "$MIGRATE_VALKEY_DATA/$dbf" 2>/dev/null || echo none)
+      carry=1
+      echo 1 > "$snap/persists"
+      echo 1 > "$snap/carried"
+    else
+      migrate_note "Valkey: the package server writes to ${rdir:-an unknown directory}, not ${MIGRATE_VALKEY_DATA}: its ${before} keys are not carried (cache only)"
+    fi
+  fi
 
   migrate_inflight_set valkey
   # (1) stop the package server first: with persistence on it writes its
   # RDB/AOF now, so the snapshot below is consistent (R28).
   systemctl stop valkey-server || true
+  if (( carry )); then
+    local ino_after
+    ino_after=$(stat -c %i "$MIGRATE_VALKEY_DATA/$dbf" 2>/dev/null || echo none)
+    if [[ $ino_after == none || $ino_after == "$ino_before" ]]; then
+      # The file left is the BGSAVE copy, older than the writes since:
+      # the package must not load it (stale values), it starts empty.
+      [[ -f $MIGRATE_VALKEY_DATA/$dbf ]] && migrate_stash "$MIGRATE_VALKEY_DATA/$dbf" "$snap/uncarried"
+      rm -f "$snap/carried" "$snap/persists"
+      migrate_valkey_rollback "the package server's stop did not write ${MIGRATE_VALKEY_DATA}/${dbf} (the cache, sessions included, would be lost)"; return 1
+    fi
+  fi
   # (0) snapshot while nothing runs; disk checked against the current size.
   local need msg
   need=$(( $(migrate_size_mb "$MIGRATE_VALKEY_DATA" "$MIGRATE_VALKEY_ETC") + 64 ))
   if ! msg=$(migrate_disk_fits "$MIGRATE_BACKUP_ROOT" "$need"); then
     systemctl start valkey-server >/dev/null 2>&1 || true
+    migrate_valkey_retire_carried "$snap"
     migrate_inflight_clear
     migrate_state_set valkey "postponed:disk"
     migrate_fail "Valkey postponed: no room for the dataset snapshot (${msg}); the package serves again"
@@ -3143,6 +3222,18 @@ migrate_valkey_cutover() {
   id -g valkey > "$snap/gid" 2>/dev/null || true
   [[ -e $MIGRATE_UNIT_DIR/valkey-server.service.d/zz-setup-build.conf ]] \
     && migrate_stash "$MIGRATE_UNIT_DIR/valkey-server.service.d/zz-setup-build.conf" "$snap/live"
+  if (( carry )); then
+    # A fresh guard: the first start under it loads the carried snapshot (F4).
+    rm -f "$MIGRATE_VALKEY_DATA/.setup-started" "$MIGRATE_VALKEY_DATA/.setup-clean-stop"
+  elif [[ ! -s $snap/persists ]]; then
+    # Cache only and nothing carried: an RDB left from an earlier
+    # configuration is stale; the new build must not load it (it reads the
+    # same valkey.conf, so the package's own dir is the one to clear).
+    local stale
+    for stale in "${rdir:-$MIGRATE_VALKEY_DATA}"/*.rdb "$MIGRATE_VALKEY_DATA"/*.rdb; do
+      [[ -f $stale ]] && migrate_stash "$stale" "$snap/stale"
+    done
+  fi
   if ! valkey_build_ensure activate migrate migrate_out; then
     migrate_valkey_rollback "activating the Valkey build failed"; return 1
   fi
@@ -3170,9 +3261,15 @@ migrate_valkey_cutover() {
   done
   [[ $pong == PONG ]] || { migrate_valkey_rollback "PING through $(migrate_valkey_cli) failed"; return 1; }
   if [[ -s $snap/persists && $before =~ ^[0-9]+$ ]] && (( before > 0 )); then
-    after=$(migrate_valkey_cmd "$(migrate_valkey_cli)" DBSIZE | tr -dc '0-9')
-    if [[ ! $after =~ ^[0-9]+$ ]] || (( after * 100 < before * 95 )); then
-      migrate_valkey_rollback "the dataset did not load (${before} keys before, ${after:-?} after)"; return 1
+    after=$(migrate_cache_keys migrate_valkey_cmd "$(migrate_valkey_cli)")
+    [[ $after =~ ^[0-9]+$ ]] || after=$(migrate_valkey_cmd "$(migrate_valkey_cli)" DBSIZE | tr -dc '0-9')
+    # Keys with a TTL may expire between the count and the load (and an
+    # expired key the old server had not reclaimed yet is dropped by the
+    # load): only the keys without one must all arrive, and something must.
+    local must=$(( before - before_vol ))
+    (( must < 0 )) && must=0
+    if [[ ! $after =~ ^[0-9]+$ ]] || (( after == 0 || after * 100 < must * 95 )); then
+      migrate_valkey_rollback "the dataset did not load (${before} keys before, ${before_vol} with a TTL, ${after:-?} after)"; return 1
     fi
   fi
   [[ -d $(migrate_valkey_root)/build ]] && migrate_stash "$(migrate_valkey_root)/build" "$snap/old-layout"
@@ -3181,7 +3278,7 @@ migrate_valkey_cutover() {
   [[ -n $legacy && -d $legacy ]] && migrate_stash "$legacy" "$snap/old-layout" && migrate_state_del legacy-valkey
   migrate_state_set valkey "done"
   migrate_inflight_clear
-  migrate_note "Valkey serves from the source build$( [[ -s $snap/persists ]] && printf ' (dataset %s keys)' "${before:-?}"); snapshot ${snap}"
+  migrate_note "Valkey serves from the source build$( [[ -s $snap/persists ]] && printf ' (dataset %s keys%s)' "${before:-?}" "$( [[ -s $snap/carried ]] && printf ', carried by a snapshot at the stop' )"); snapshot ${snap}"
   return 0
 }
 
@@ -3218,6 +3315,7 @@ migrate_valkey_rollback() {
   systemctl reset-failed valkey-server >/dev/null 2>&1 || true
   systemctl enable --now valkey-server >/dev/null 2>&1 || systemctl start valkey-server >/dev/null 2>&1 \
     || warn "migrate: valkey-server did not start on the package either"
+  migrate_valkey_retire_carried "$snap"
   uid=$(migrate_fragment_path valkey-server)
   [[ $uid == /lib/* || $uid == /usr/lib/* ]] || warn "migrate: valkey-server FragmentPath is ${uid:-unknown} after the rollback"
   migrate_state_set valkey "failed:${why}"
@@ -3531,6 +3629,36 @@ migrate_cache_keys() { # cmd cli
   out=$("$1" "$2" INFO keyspace) || return 0
   [[ $out == *"# Keyspace"* || $out == *db[0-9]*:keys=* ]] || return 0
   printf '%s\n' "$out" | tr -d '\r' | awk -F'[:=,]' '/^db[0-9]+:keys=/ { n += $3 } END { print n + 0 }'
+}
+
+# Keys with a TTL over every database (INFO keyspace expires=), 0 when the
+# server does not answer.
+migrate_cache_expires() { # cmd cli
+  local out
+  out=$("$1" "$2" INFO keyspace) || { printf 0; return 0; }
+  printf '%s\n' "$out" | tr -d '\r' | awk -F'[:=,]' '/^db[0-9]+:keys=/ { n += $5 } END { print n + 0 }'
+}
+
+# After a rollback or a postponement that follows a carry, the package
+# serves again from the carried dump.rdb.  It runs without persistence, so
+# it would never rewrite that file and would load it again on every later
+# restart (a reboot, a package upgrade): logged-out sessions and outdated
+# cache values would come back.  Once the package answers (it has loaded
+# the file), the file moves to the snapshot (review 1.22.23).
+migrate_valkey_retire_carried() { # snap
+  local snap=$1 dbf cli try pong=""
+  [[ -n $snap && -s $snap/carried ]] || return 0
+  dbf=$(cat "$snap/dbfilename" 2>/dev/null || true)
+  [[ -n $dbf ]] || dbf=dump.rdb
+  cli=$(command -v valkey-cli || command -v redis-cli || true)
+  for try in $(seq 1 "${MIGRATE_VALKEY_LOAD_WAIT:-120}"); do
+    pong=$(migrate_valkey_cmd "$cli" PING 2>/dev/null || true)
+    [[ $pong == PONG ]] && break
+    sleep 1
+  done
+  [[ -f $MIGRATE_VALKEY_DATA/$dbf ]] && migrate_stash "$MIGRATE_VALKEY_DATA/$dbf" "$snap/carried-retired"
+  rm -f "$snap/carried"
+  return 0
 }
 
 # Why this redis-server cannot be replaced unattended ("" = it can).  Each

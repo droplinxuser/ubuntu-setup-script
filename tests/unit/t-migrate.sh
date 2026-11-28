@@ -324,11 +324,20 @@ while [ $# -gt 0 ]; do
   shift
 done
 case "${args[*]}" in
-  "CONFIG GET save") printf 'save\n3600 1\n' ;;
+  "CONFIG GET save") if [ -f "$STUB_DIR/vsave" ]; then printf 'save\n%s\n' "$(cat "$STUB_DIR/vsave")"; else printf 'save\n3600 1\n'; fi ;;
   "CONFIG GET appendonly") printf 'appendonly\nno\n' ;;
-  DBSIZE) cat "$STUB_DIR/dbsize" 2>/dev/null || echo 5 ;;
+  "CONFIG GET dir") printf 'dir\n%s\n' "$(cat "$STUB_DIR/vdir" 2>/dev/null)" ;;
+  "CONFIG GET dbfilename") printf 'dbfilename\ndump.rdb\n' ;;
+  "CONFIG SET save 3600 1") echo OK ;;
+  BGSAVE) echo "Background saving started" ;;
+  "INFO persistence") if [ -f "$STUB_DIR/vpersist" ]; then cat "$STUB_DIR/vpersist"; else printf 'rdb_bgsave_in_progress:0\r\nrdb_last_bgsave_status:ok\r\n'; fi ;;
+  DBSIZE) [ -f "$STUB_DIR/vnokeys" ] && exit 1; cat "$STUB_DIR/dbsize" 2>/dev/null || echo 5 ;;
   PING) echo PONG ;;
-  "INFO keyspace") printf '# Keyspace\r\ndb1:keys=%s,expires=0,avg_ttl=0\r\n' "$(cat "$STUB_DIR/vkeys" 2>/dev/null || echo 830)" ;;
+  "INFO keyspace")
+    [ -f "$STUB_DIR/vnokeys" ] && exit 1
+    k=$(cat "$STUB_DIR/vkeys" 2>/dev/null || echo 830)
+    if [ "$0" != "$(command -v valkey-cli)" ] && [ -f "$STUB_DIR/vkeys_new" ]; then k=$(cat "$STUB_DIR/vkeys_new"); fi
+    printf '# Keyspace\r\ndb1:keys=%s,expires=%s,avg_ttl=0\r\n' "$k" "$(cat "$STUB_DIR/vexp" 2>/dev/null || echo 0)" ;;
 esac
 exit 0
 EOF
@@ -1689,7 +1698,8 @@ check "valkey: nothing of the package server runs at activation" not_called "at-
 check "valkey: the dataset snapshot is taken after the stop (holds the RDB written at stop)" \
   eqv "$(cat "$vsnap/data/dump.rdb" 2>/dev/null)" saved-at-stop
 check "valkey: the persistence verdict is kept in the snapshot" eqv "$(cat "$vsnap/persists" 2>/dev/null)" 1
-check "valkey: the key count before the switch is kept" eqv "$(cat "$vsnap/dbsize" 2>/dev/null)" 5
+check "valkey: the key count before the switch is kept (every database, INFO keyspace)" eqv "$(cat "$vsnap/dbsize" 2>/dev/null)" 830
+check "valkey: a persisted dataset is not BGSAVEd by the migration (the stop writes it)" not_called " BGSAVE"
 check "valkey: the configuration is in the snapshot" test -f "$vsnap/etc/valkey.conf"
 check "valkey rollback: ours shuts down WITHOUT saving, then the package order" \
   in_order "valkey_build_ensure" "valkey-cli[$(migrate_valkey_cli)] -h 127.0.0.1 -p 6379 SHUTDOWN NOSAVE" \
@@ -1715,6 +1725,153 @@ check "valkey: nothing is activated without a snapshot" not_called "valkey_build
 check "valkey: no dataset is copied without room" \
   bash -c '[[ -z $(find "$1" -path "*/valkey-*/data" -print -quit) ]]' _ "$MIGRATE_BACKUP_ROOT"
 check "valkey: inflight is cleared after the postponement" eqv "$(st inflight)" ""
+
+# A cache without persistence (save "") holding keys (XenForo sessions in
+# db 1): the dataset is carried (1.22.23).  The package stop writes a new
+# dump.rdb (a new inode, as Valkey's temp-file-and-rename does).
+vk_cache_fixture() {
+  vk_fixture
+  printf 'port 6379\nsave ""\nappendonly no\n' > "$MIGRATE_VALKEY_ETC/valkey.conf"
+  : > "$STUBD/vsave"
+  printf '%s' "$MIGRATE_VALKEY_DATA" > "$STUBD/vdir"
+  printf '#!/bin/sh\nprintf "carried-at-stop\\n" > "$SETUP_MIGRATE_VALKEY_DATA/dump.tmp" && mv -f "$SETUP_MIGRATE_VALKEY_DATA/dump.tmp" "$SETUP_MIGRATE_VALKEY_DATA/dump.rdb"\nrm -f "$0"\n' > "$STUBD/hook.stop.valkey-server"
+  chmod 755 "$STUBD/hook.stop.valkey-server"
+}
+vk_cache_fixture
+out=$(vk_run 2>&1)
+vsnap=$(st valkey.snap)
+check "valkey cache: a BGSAVE proves the snapshot can be written, then a one-off save point, then the stop" \
+  in_order "valkey-cli[$TBIN/valkey-cli] -h 127.0.0.1 -p 6379 BGSAVE" "valkey-cli[$TBIN/valkey-cli] -h 127.0.0.1 -p 6379 INFO persistence" \
+           "valkey-cli[$TBIN/valkey-cli] -h 127.0.0.1 -p 6379 CONFIG SET save 3600 1" "systemctl stop valkey-server"
+check "valkey cache: the dataset was carried (its dump retired by the rollback)" test -d "$vsnap/carried-retired"
+check "valkey cache: the carried dataset is verified and rolled back like a persisted one" eqv "$(cat "$vsnap/persists" 2>/dev/null)" 1
+check "valkey cache: the key count over every database is kept (db 1)" eqv "$(cat "$vsnap/dbsize" 2>/dev/null)" 830
+check "valkey cache: the snapshot holds the RDB written at the stop" eqv "$(cat "$vsnap/data/dump.rdb" 2>/dev/null)" carried-at-stop
+check "valkey cache: the build is activated after the verified stop" called "valkey_build_ensure activate migrate migrate_out"
+check "valkey cache: a save failure cannot hold the stop (shutdown-on-sigterm force for this stop)" \
+  in_order "CONFIG SET save 3600 1" "CONFIG SET shutdown-on-sigterm force" "systemctl stop valkey-server"
+check "valkey cache rollback: the package is started on the carried dataset, then asked to answer" \
+  in_order "systemctl enable --now valkey-server" "valkey-cli[$TBIN/valkey-cli] -h 127.0.0.1 -p 6379 PING"
+check "valkey cache rollback: once loaded, the carried dump leaves the data dir (no reload on later restarts)" \
+  not test -e "$MIGRATE_VALKEY_DATA/dump.rdb"
+check "valkey cache rollback: ... it is kept in the snapshot" \
+  eqv "$(cat "$(find "$MIGRATE_BACKUP_ROOT" -path "*/carried-retired*/dump.rdb" -print -quit 2>/dev/null)" 2>/dev/null)" carried-at-stop
+
+# The stop wrote nothing (same inode): the keys would be lost -> rollback
+# before anything is activated; the package serves on with the BGSAVE copy.
+vk_cache_fixture
+printf '#!/bin/sh\nrm -f "$0"\n' > "$STUBD/hook.stop.valkey-server"
+out=$(vk_run 2>&1)
+check "valkey cache: a stop that wrote no snapshot rolls back" has "$(st valkey)" "failed:the package server's stop did not write"
+check "valkey cache: ... before our build is activated" not_called "valkey_build_ensure"
+check "valkey cache: ... and the package server runs again" grep -qxF valkey-server "$STUBD/active"
+check "valkey cache: ... on no dump at all (the BGSAVE copy is older than the writes since)" not test -e "$MIGRATE_VALKEY_DATA/dump.rdb"
+check "valkey cache: ... the BGSAVE copy is kept in the snapshot" in_backups "/uncarried$MIGRATE_VALKEY_DATA/dump.rdb"
+check "valkey cache: ... the switch reports a failure" has "$out" "rc=1"
+
+# BGSAVE fails: postponed, nothing stops.
+vk_cache_fixture
+printf 'rdb_bgsave_in_progress:0\r\nrdb_last_bgsave_status:err\r\n' > "$STUBD/vpersist"
+out=$(vk_run 2>&1)
+check "valkey cache: a failed BGSAVE postpones Valkey" eqv "$(st valkey)" "postponed:snapshot failed"
+check "valkey cache: ... the package server is never stopped" not_called "systemctl stop valkey-server"
+check "valkey cache: ... no save point is set" not_called "CONFIG SET save"
+check "valkey cache: ... nothing is activated" not_called "valkey_build_ensure"
+check "valkey cache: ... the switch reports a failure" has "$out" "rc=1"
+
+# The server writes somewhere else than the data directory the build uses:
+# not carried (cache only, as before), with a note.
+vk_cache_fixture
+printf '/srv/elsewhere' > "$STUBD/vdir"
+out=$(vk_run 2>&1)
+check "valkey cache: another dir is not carried" not_called " BGSAVE"
+check "valkey cache: ... and says so" has "$out" "keys are not carried (cache only)"
+
+# An empty cache: nothing to carry, and an RDB left from an earlier
+# configuration is moved aside (the new build must not load stale values).
+vk_cache_fixture
+printf '0' > "$STUBD/vkeys"
+printf 'stale-from-2025\n' > "$MIGRATE_VALKEY_DATA/dump.rdb"
+rm -f "$STUBD/hook.stop.valkey-server"
+out=$(vk_run 2>&1)
+vsnap=$(st valkey.snap)
+check "valkey cache: an empty cache is not BGSAVEd" not_called " BGSAVE"
+check "valkey cache: ... the stale RDB is moved aside before the build starts" in_backups "/stale$MIGRATE_VALKEY_DATA/dump.rdb"
+check "valkey cache: ... not marked carried" not test -e "$vsnap/carried"
+
+# Keys that cannot be counted on a running package: postponed (as Redis).
+vk_cache_fixture
+: > "$STUBD/vnokeys"
+out=$(vk_run 2>&1)
+check "valkey cache: uncountable keys postpone Valkey" eqv "$(st valkey)" "postponed:no key count"
+check "valkey cache: ... the package server is never stopped" not_called "systemctl stop valkey-server"
+rm -f "$STUBD/vnokeys"
+
+# No room for the snapshot after a carry: the package serves again and the
+# carried dump is retired once it answers.
+vk_cache_fixture
+printf '104857600 1024\n' > "$STUBD/df.root"
+out=$(vk_run 2>&1)
+check "valkey cache: postponed:disk after a carry" eqv "$(st valkey)" "postponed:disk"
+check "valkey cache: ... the carried dump leaves the data dir once the package answers" not test -e "$MIGRATE_VALKEY_DATA/dump.rdb"
+
+# The verified switch with a carried cache (a compiled stand-in runs as our
+# valkey-server; see the Redis section).
+vk_cache_fixture
+vkexe="$(migrate_valkey_root)/bin/valkey-server"
+mkdir -p "$(dirname "$vkexe")"
+for cc in cc gcc clang /usr/lib/llvm-*/bin/clang; do
+  command -v "$cc" >/dev/null 2>&1 || continue
+  printf '#include <unistd.h>\nint main(void){sleep(120);return 0;}\n' | "$cc" -x c -o "$vkexe" - 2>/dev/null && break
+done
+if [[ -x $vkexe ]]; then "$vkexe" 2>/dev/null & vkpid=$!; else vkpid=0; fi
+vk_ok_run() (
+  valkey_build_ensure() { rec "valkey_build_ensure $*"; printf '[Service]\n' > "$(migrate_unit_file valkey-server)"; return 0; }
+  migrate_valkey_cutover
+  echo "rc=$?"
+  printf 'R %s\n' "${MIGRATE_REPORT[@]}"
+)
+if (( vkpid > 0 )) && [[ $(readlink -f "/proc/$vkpid/exe" 2>/dev/null) == "$vkexe" ]]; then
+  printf '%s\n' "$vkpid" > "$STUBD/show.MainPID.valkey-server"
+  printf '830' > "$STUBD/vkeys"; printf '200' > "$STUBD/vexp"; printf '700' > "$STUBD/vkeys_new"
+  touch "$MIGRATE_VALKEY_DATA/.setup-started" "$MIGRATE_VALKEY_DATA/.setup-clean-stop"
+  out=$(vk_ok_run 2>&1)
+  vsnap=$(st valkey.snap)
+  check "valkey cache: a verified carry is done" has "$out" "rc=0"
+  check "valkey cache: ... state done" eqv "$(st valkey)" "done"
+  check "valkey cache: TTL keys may expire on the way (700 of 830, 200 with a TTL)" lacks "$out" "did not load"
+  check "valkey cache: the carried dump stays for the build" eqv "$(cat "$MIGRATE_VALKEY_DATA/dump.rdb" 2>/dev/null)" carried-at-stop
+  check "valkey cache: the first start under the guard loads it (fresh guard markers)" \
+    bash -c '[[ ! -e $1/.setup-started && ! -e $1/.setup-clean-stop ]]' _ "$MIGRATE_VALKEY_DATA"
+  check "valkey cache: the report names the carried keys" has "$out" "(dataset 830 keys, carried by a snapshot at the stop)"
+  check "valkey cache: the keys are counted on our build after the start" \
+    in_order "systemctl start valkey-server" "valkey-cli[$(migrate_valkey_cli)] -h 127.0.0.1 -p 6379 INFO keyspace"
+
+  vk_cache_fixture
+  printf '%s\n' "$vkpid" > "$STUBD/show.MainPID.valkey-server"
+  printf '830' > "$STUBD/vkeys"; printf '200' > "$STUBD/vexp"; printf '500' > "$STUBD/vkeys_new"
+  out=$(vk_ok_run 2>&1)
+  check "valkey cache: keys without a TTL missing after the load roll back" \
+    eqv "$(st valkey)" "failed:the dataset did not load (830 keys before, 200 with a TTL, 500 after)"
+  check "valkey cache: ... the package keeps nothing to reload later" not test -e "$MIGRATE_VALKEY_DATA/dump.rdb"
+
+  vk_cache_fixture
+  printf '%s\n' "$vkpid" > "$STUBD/show.MainPID.valkey-server"
+  printf '830' > "$STUBD/vkeys"; printf '830' > "$STUBD/vexp"; printf '0' > "$STUBD/vkeys_new"
+  out=$(vk_ok_run 2>&1)
+  check "valkey cache: an empty load rolls back even when every key had a TTL" has "$(st valkey)" "failed:the dataset did not load"
+else
+  t_skip "valkey cache carry success path: no compiled stand-in for valkey-server on this host"
+fi
+(( vkpid > 0 )) && { kill "$vkpid" 2>/dev/null; wait "$vkpid" 2>/dev/null; }
+rm -f "$STUBD/vkeys" "$STUBD/vexp" "$STUBD/vkeys_new"
+
+# Dry-run wording.
+vk_cache_fixture
+check "valkey dry run: a cache with keys says they are carried" \
+  has "$(migrate_valkey_carry_desc)" "830 keys (sessions) carried by a snapshot at the stop"
+printf '0' > "$STUBD/vkeys"
+check "valkey dry run: an empty cache is cache only" eqv "$(migrate_valkey_carry_desc)" "cache only"
 
 # ---------------------------------------------------------------------------
 # Step 11: exact purge lists, policy-rc.d, deferred Sury purge

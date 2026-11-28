@@ -8,6 +8,32 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.23 (2026-11-29)
+
+- **A Valkey package without persistence keeps its sessions through the
+  migration.**  A `valkey-server` package configured as a pure cache
+  (`save ""`, `appendonly no`) was stopped without a snapshot and the
+  compiled build started empty.  On a large XenForo with
+  `cache.sessions` on (about 39,000 keys in db 1: sessions and
+  SV/RedisCache view counters) that would have logged out every visitor
+  without "stay logged in" and dropped unflushed view counts.  The cutover
+  now carries the dataset the way the Redis replacement does: a `BGSAVE`
+  must finish with `rdb_last_bgsave_status:ok` (otherwise Valkey is
+  postponed and the package keeps serving), a one-off save point makes
+  the stop write `dump.rdb` (a new inode proves it, and
+  `shutdown-on-sigterm force` keeps a failed save from holding the stop),
+  and the build must load the keys: all of those without a TTL (95 %), and
+  at least one (keys with a TTL may expire on the way).  The key count
+  covers every database (`INFO keyspace`; `DBSIZE` only counted db 0); a
+  running cache whose keys cannot be counted is postponed.  After a
+  rollback or a postponement the package serves the carried keys once and
+  the file then moves to the snapshot: a server without persistence would
+  otherwise reload it on every later restart.  A stop that wrote no new
+  file leaves the package empty rather than on the older BGSAVE copy.  An
+  empty cache still starts empty, and an RDB left from an earlier
+  configuration is moved to the snapshot so the build cannot load stale
+  values.  The dry run says which applies.
+
 ## 1.22.22 (2026-11-29)
 
 - **The whole database fits in the InnoDB buffer pool whenever RAM
