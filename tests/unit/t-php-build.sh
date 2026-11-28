@@ -336,6 +336,10 @@ out=$(effp PHP_BUILD_ROOT="$NOROOT" PHP_BUILD_NGINX="$TMP/t-wp" PHP_EXT_EXTRA=oc
 check "SETUP_PHP_ALLOW_MISSING_EXT=1 drops the unbuildable name" csv_lacks "$out" oci8
 check "SETUP_PHP_ALLOW_MISSING_EXT=1 keeps the rest of the set" csv_has "$out" mysqli
 # Series ceilings of PECL extensions (1.22.3): redis 6.3.0 builds up to 8.5.
+# Since 1.22.22 the shipped ceiling is 8.6 (phpredis 6.4.0RC1); the mechanism
+# below runs with the former 8.5 ceiling pinned, restored after it.
+check "series ceiling: the shipped redis ceiling is PHP 8.6" test "${PHP_EXT_SERIES_MAX[redis]}" = 8.6
+PHP_EXT_SERIES_MAX[redis]=8.5
 check "series ceiling: redis is buildable for PHP 8.5" php_build_ext_buildable_for 8.5 redis
 check "series ceiling: redis is not buildable for PHP 8.6" not php_build_ext_buildable_for 8.6 redis
 check "series ceiling: an extension without a ceiling builds on 8.6" php_build_ext_buildable_for 8.6 igbinary
@@ -345,10 +349,34 @@ check "series ceiling: Chevereto on PHP 8.6 fails the set (it needs redis)" test
 check "series ceiling: the failure names the ceiling" has "$out" "redis builds up to PHP 8.5"
 out=$(effp PHP_BUILD_ROOT="$NOROOT" PHP_BUILD_NGINX="$TMP/t-none" PHP_BUILD_APPS=chevereto 8.5) || true
 check "series ceiling: Chevereto on PHP 8.5 keeps redis" csv_has "$out" redis
+# 1.22.22: an application wants redis on 8.6, but the PHP serving it now
+# (Sury 8.6 without php8.6-redis) does not load it either: the sites already
+# run without it, so it is left out instead of failing the migration build.
+out=$( ( PHP_BUILD_ROOT=$NOROOT; PHP_BUILD_NGINX=$TMP/t-none
+         php_build_detect_apps() { printf 'chevereto\t%s\n' "$TMP/chev-live"; }
+         php_upgrade_loaded_modules() { printf '%s\n' core curl mysqli pdo_mysql gd mbstring; }
+         php_build_effective_exts 8.6 ) 2>&1 ) && st=0 || st=$?
+check "series ceiling: wanted but not loaded by the serving PHP 8.6: the set resolves" test "$st" = 0
+check "series ceiling: ... without redis" bash -c '[[ ,$(tail -n 1 <<<"$1"), != *,redis,* ]]' _ "$out"
+check "series ceiling: ... and says why" has "$out" "the PHP serving the sites now does not load it either"
+out=$( ( PHP_BUILD_ROOT=$NOROOT; PHP_BUILD_NGINX=$TMP/t-none
+         php_build_detect_apps() { printf 'chevereto\t%s\n' "$TMP/chev-live"; }
+         php_upgrade_loaded_modules() { printf '%s\n' core curl redis igbinary; }
+         php_build_effective_exts 8.6 >/dev/null ) 2>&1 ) && st=0 || st=$?
+check "series ceiling: a serving PHP that loads redis still refuses (it would be lost)" test "$st" = 1
+out=$( ( PHP_BUILD_ROOT=$NOROOT; PHP_BUILD_NGINX=$TMP/t-none; PHP_BUILD_APPS=chevereto
+         php_upgrade_loaded_modules() { :; }
+         php_build_effective_exts 8.6 >/dev/null ) 2>&1 ) && st=0 || st=$?
+check "series ceiling: no serving PHP to ask (fresh install) still refuses" test "$st" = 1
+out=$( ( PHP_BUILD_ROOT=$NOROOT; PHP_BUILD_NGINX=$TMP/t-none; PHP_BUILD_APPS=chevereto
+         php_upgrade_loaded_modules() { printf '%s\n' core curl mysqli; }
+         php_build_effective_exts 8.6 >/dev/null ) 2>&1 ) && st=0 || st=$?
+check "series ceiling: a site being created (--domain app=) is never waived" test "$st" = 1
 out=$(effp PHP_BUILD_ROOT="$NOROOT" PHP_BUILD_NGINX="$TMP/t-wp" PHP_EXT_EXTRA=redis 8.6) && st=0 || st=$?
 check "series ceiling: redis kept only by PHP_EXT_EXTRA is left out on 8.6, the set still resolves" test "$st" = 0
 check "series ceiling: ... and redis is not in it" csv_lacks "$out" redis
 check "series ceiling: ... the rest of the set stays" csv_has "$out" mysqli
+PHP_EXT_SERIES_MAX[redis]=8.6
 # Purging our build takes the migration's CLI diversion back (1.22.3).
 undivert_case() ( # with-sury-copy(yes|no) -> "link-gone renamed-back calls"
   d=$(mktemp -d "$TMP/udv.XXXXXX"); PHP_BUILD_USR_BIN=$d; PHP_BUILD_ROOT=$d/root
@@ -817,9 +845,10 @@ ep_case() { # MODE -> the apt calls and the status
         case $1 in
           lock-once)  [[ \$n -ge 2 ]] && return 0; echo 'E: Could not get lock /var/lib/apt/lists/lock. It is held by process 1 (apt-get)'; return 100 ;;
           lock-ever)  echo 'E: Unable to lock directory /var/lib/apt/lists/'; return 100 ;;
-          other)      echo 'E: Failed to fetch http://x/InRelease'; return 100 ;;
+          other|other-noinst) echo 'E: Failed to fetch http://x/InRelease  File has unexpected size'; return 100 ;;
         esac
       fi
+      [[ $1 == other-noinst && \" \$* \" == *' install '* ]] && return 100
       return 0
     }
     BUILD_APT_LOCK_TRIES=4
@@ -829,13 +858,39 @@ ep_case() { # MODE -> the apt calls and the status
 }
 out=$(ep_case lock-once) || true
 check "ensure_packages: a busy lists lock is retried, then the install runs" \
-  bash -c '[[ $1 == *rc=0* && $(grep -c " update " <<<"$1") -eq 2 && $1 == *" install "* ]]' _ "$out"
+  bash -c '[[ $1 == *rc=0* && $(grep -c "^apt-get .* update " <<<"$1") -eq 2 && $1 == *" install "* ]]' _ "$out"
 out=$(ep_case other) || true
-check "ensure_packages: another update failure stops at once" \
-  bash -c '[[ $1 == *rc=1* && $(grep -c " update " <<<"$1") -eq 1 && $1 != *" install "* ]]' _ "$out"
+check "ensure_packages: one failing repository in the update still installs (1.22.22)" \
+  bash -c '[[ $1 == *rc=0* && $(grep -c "^apt-get .* update " <<<"$1") -eq 1 && $1 == *" install "* ]]' _ "$out"
+out=$(ep_case other-noinst) || true
+check "ensure_packages: an install that fails after a failed update fails the step" \
+  bash -c '[[ $1 == *rc=1* && $1 == *" install "* ]]' _ "$out"
 out=$(ep_case lock-ever) || true
 check "ensure_packages: a lock that never clears gives up after the tries" \
-  bash -c '[[ $1 == *rc=1* && $(grep -c " update " <<<"$1") -eq 4 && $1 != *" install "* ]]' _ "$out"
+  bash -c '[[ $1 == *rc=1* && $(grep -c "^apt-get .* update " <<<"$1") -eq 4 && $1 != *" install "* ]]' _ "$out"
+
+# phpredis for PHP 8.6+ (operator exemption, 1.22.22): REDIS_PHP86_VERSION
+# (6.4.0RC1) until PECL's newest stable is at least that new; 8.5 and older
+# keep the stable channel.
+rv() { # STABLE PIN SERIES [LAST-BUILT] -> the version latest_of picks
+  tool_run "
+    bc_latest_of() { [[ \$1 == redis ]] && printf '%s' '$1'; }
+    last_known() { [[ \$1 == redis ]] && printf '%s' '${4:-}'; }
+    conf_get() { if [[ \$1 == redis-php86 ]]; then printf '%s' '$2'; else printf latest; fi; }
+    latest_of redis '$3'
+  "
+}
+check "phpredis: PHP 8.6 builds 6.4.0RC1 while the stable release is 6.3.0" test "$(rv 6.3.0 6.4.0RC1 8.6)" = 6.4.0RC1
+check "phpredis: PHP 8.7 too" test "$(rv 6.3.0 6.4.0RC1 8.7)" = 6.4.0RC1
+check "phpredis: PHP 8.5 keeps the stable 6.3.0" test "$(rv 6.3.0 6.4.0RC1 8.5)" = 6.3.0
+check "phpredis: a stable 6.4.0 replaces the RC on 8.6" test "$(rv 6.4.0 6.4.0RC1 8.6)" = 6.4.0
+check "phpredis: a newer stable (6.5.1) is used on 8.6" test "$(rv 6.5.1 6.4.0RC1 8.6)" = 6.5.1
+check "phpredis: REDIS_PHP86_VERSION=latest turns the exemption off" test "$(rv 6.3.0 latest 8.6)" = 6.3.0
+check "phpredis: with PECL unreachable the RC still serves 8.6" test "$(rv '' 6.4.0RC1 8.6)" = 6.4.0RC1
+check "phpredis: offline after a stable 6.4.0 build: nothing printed, so the last build (6.4.0) stands" test -z "$(rv '' 6.4.0RC1 8.6 6.4.0)"
+check "phpredis: offline after an RC build: the RC" test "$(rv '' 6.4.0RC1 8.6 6.4.0RC1)" = 6.4.0RC1
+check "phpredis: offline after a 6.3.0 build (8.6 cannot use it): the RC" test "$(rv '' 6.4.0RC1 8.6 6.3.0)" = 6.4.0RC1
+check "phpredis: the shipped php-build.conf names 6.4.0RC1" file_has "$ROOT/php-build.conf" "REDIS_PHP86_VERSION=6.4.0RC1"
 
 # restart_checked (1.22.18): a binary swap on a running master is a reload
 # (FPM re-execs from its path and keeps the socket), verified by the

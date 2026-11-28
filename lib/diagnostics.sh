@@ -1094,18 +1094,21 @@ run_diagnostics() {
     if [[ $db_mb =~ ^[0-9]+$ && $pool_mb =~ ^[0-9]+$ ]]; then
       # --optimize sizes the pool to data+5%, so data at ~95% of the pool is
       # the plan, not a problem; only data beyond the pool is.
-      # A pool below the data is deliberate when it is an explicit size or the
-      # plan's RAM cap (half of RAM beside other services); only a pool below
-      # both is something --optimize would change.
+      # A pool below the data is deliberate when it is an explicit size or at
+      # the plan's RAM ceiling (80% of RAM, 1.22.22); below both, --optimize
+      # raises it as far as the other services' reservations allow.
       local pool_explicit="" pool_cap_mb
       pool_explicit=$(explicit_option mariadb_size_mb 2>/dev/null || true)
-      pool_cap_mb=$(( $(mem_total_mb) / 2 ))
+      pool_cap_mb=$(( $(mem_total_mb) * 80 / 100 ))
       if (( db_mb > pool_mb )) && [[ $pool_explicit =~ ^[0-9]+$ ]]; then
         diag "MariaDB buffer pool" printf '%s\n' "${pool_mb}MB (explicit --mariadb size=) for ${db_mb}MB of live data"
       elif (( db_mb > pool_mb && pool_mb * 100 >= pool_cap_mb * 98 )); then
         diag "MariaDB buffer pool" printf '%s\n' "${pool_mb}MB for ${db_mb}MB of live data: at the plan's RAM cap; add RAM to hold it all"
       elif (( db_mb > pool_mb )); then
-        diag "MariaDB buffer pool" printf '%s\n' "WARNING: live data ${db_mb}MB is larger than the ${pool_mb}MB pool; run --optimize to re-plan it (data+5%)"
+        # Beside PHP, Valkey and Elasticsearch the plan's share for the pool
+        # is below the 80% ceiling, so a pool under the data may simply be all
+        # RAM allows: `--optimize --dry-run` shows the share (1.22.22 review).
+        diag "MariaDB buffer pool" printf '%s\n' "${pool_mb}MB for ${db_mb}MB of live data: below the data (either all the RAM budget leaves beside the other services, or a stale plan; \`--optimize --dry-run\` shows the share)"
       else
         diag "MariaDB buffer pool" printf '%s\n' "${pool_mb}MB for ${db_mb}MB of live data (ok)"
       fi

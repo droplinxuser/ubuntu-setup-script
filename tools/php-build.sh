@@ -332,6 +332,37 @@ latest_of() {
         | grep -oE '<r><v>[0-9]+\.[0-9]+\.[0-9]+</v><s>stable</s>' \
         | sed -E 's#<r><v>([^<]+)</v>.*#\1#' | sort -V | tail -n 1 || true)
       [[ -n $v ]] || v=$(git_latest Imagick/imagick '^([0-9]+\.[0-9]+\.[0-9]+)$') ;;
+    redis)
+      # PHP 8.6 and later (operator exemption, 1.22.22): phpredis 6.3.0, the
+      # newest stable release, does not compile against 8.6 (its session
+      # handler uses the PS() fields 8.6 turned into zend_strings).  Until a
+      # stable release of at least REDIS_PHP86_VERSION exists, 8.6+ builds
+      # that pre-release (6.4.0RC1); 8.5 and older keep the stable channel.
+      # A stable 6.4.0 or newer wins as soon as PECL publishes it.
+      v=$(bc_latest_of redis 2>/dev/null || true)
+      if [[ -n ${2:-} ]] && ver_ge "$2" 8.6; then
+        local pre base
+        pre=$(conf_get redis-php86)
+        base=${pre%%[A-Za-z]*}          # 6.4.0RC1 -> 6.4.0
+        if [[ $pre != latest && -n $base ]]; then
+          if [[ -n $v ]]; then
+            ver_ge "$v" "$base" || v=$pre
+          else
+            # No source answered.  The version this series was last built
+            # with stands when it is already at least the pre-release's
+            # (a stable 6.4.x must not fall back to the RC during an
+            # outage: resolve() keeps last_known when nothing is printed);
+            # otherwise the pinned pre-release is the only one that builds.
+            local known
+            known=$(last_known redis "$2" 2>/dev/null || true)
+            if [[ -n $known ]] && ver_ge "${known%%[A-Za-z]*}" "$base" && [[ $known != "$pre" ]]; then
+              v=""
+            else
+              v=$pre
+            fi
+          fi
+        fi
+      fi ;;
     openssl)
       # PHP 8.1 does not compile against OpenSSL 4 (ERR_NUM_ERRORS and other
       # removed API; 1.22.0 downgrade test): it gets the newest 3.x release.

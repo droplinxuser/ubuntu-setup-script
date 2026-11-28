@@ -943,22 +943,20 @@ plan_memory_budget() {
       # cache, and a pool smaller than the working set turns random reads
       # into disk I/O; measured on this host with a 935 MB table, a 128 MB
       # pool answered 71 k point queries/s with 92% physical reads, while a
-      # pool larger than the table answered 212 k/s with none.  A
-      # database-only host may use up to 80% of total RAM (the same ceiling
-      # as the shared budget); a host that also runs PHP, Valkey or
-      # Elasticsearch caps the pool at half of RAM so those tiers and the
-      # page cache keep room.  The scaling below trims it proportionally when
-      # the targets do not fit.  A fresh install has no data at all, so it
-      # keeps the RAM-proportional operational floor; an existing but empty
-      # database gets the 128 MB operational minimum.
+      # pool larger than the table answered 212 k/s with none.  The whole
+      # database is meant to fit whenever RAM allows (operator rule,
+      # 1.22.22): the ceiling is the shared budget itself (80% of total
+      # RAM), and the fit below gives PHP, Valkey, Elasticsearch, HugePages
+      # and the non-pool memory their reservations first, trimming only when
+      # all of them together do not fit.  Until 1.22.22 a host that also ran
+      # PHP, Valkey or Elasticsearch capped the pool at half of RAM even with
+      # room to spare: a 71 GB database on a 125 GB host got a 64 GB pool
+      # while ~25 GB of the budget stayed unbooked.  A fresh install has no
+      # data at all, so it keeps the RAM-proportional operational floor; an
+      # existing but empty database gets the 128 MB operational minimum.
       if (( data > 0 )); then
         maria_target=$(( data + data / 20 ))
-        local pool_cap
-        if (( ! has_php && ! has_cache && ! has_es )); then
-          pool_cap=$(( total * 80 / 100 ))
-        else
-          pool_cap=$(( total / 2 ))
-        fi
+        local pool_cap=$(( total * 80 / 100 ))
         (( pool_cap < 256 )) && pool_cap=256
         (( maria_target > pool_cap )) && maria_target=$pool_cap maria_capped=1
         (( maria_target < 128 )) && maria_target=128
@@ -1259,6 +1257,43 @@ plan_memory_budget() {
       maria_alloc=$(( maria_alloc - dec )); excess=$(( excess - dec ))
     fi
   fi
+  # A pool trimmed below its data target (the database does not fit beside
+  # the other services) books MariaDB's memory outside the pool from its own
+  # share (1.22.22 review): with the whole budget given to the pool, the
+  # room PHP leaves was ~0, tmp_table_size fell to its 16 MB floor and the
+  # session buffers spilled into the 20% OS margin.  The share moves out of
+  # the pool and is held for MariaDB, not handed to PHP below.  A database
+  # that fits keeps the old order (PHP first, non-pool from what is left).
+  # Only the part of the pool above half of RAM (the pre-1.22.22 cap) is
+  # used for it: below that the pool is what earlier releases wrote, and the
+  # 1.22.5 rule (the short part stays in the 20% OS margin, the pool is not
+  # cut for it) still holds, so small hosts keep their pools.
+  local maria_np_reserve=0
+  if (( has_maria && ! maria_fixed && maria_alloc < maria_target && maria_alloc > total / 2 )); then
+    local np_threads=$cpu np_above=$(( maria_alloc - total / 2 ))
+    (( np_threads > 64 )) && np_threads=64
+    maria_np_reserve=$(mariadb_nonpool_mb "$total" "$np_threads" "$(mariadb_tmp_table_mb "$total" "$maria_alloc")")
+    [[ $maria_np_reserve =~ ^[0-9]+$ ]] || maria_np_reserve=0
+    (( maria_np_reserve > np_above )) && maria_np_reserve=$np_above
+    maria_alloc=$(( maria_alloc - maria_np_reserve ))
+    # The trimmed share moves with PHP's measured worker allowance and
+    # Valkey's data from run to run; without a band every --optimize would
+    # resize the live pool by a few hundred MB (online, but each shrink
+    # evicts hot pages).  A live pool within one 5% step plus one chunk of
+    # the new share is kept, as for an untrimmed pool; what it holds above
+    # the share comes off PHP's flexible part below (remaining).
+    local live_pool chunk2
+    live_pool=$(mariadb_current_pool_mb 2>/dev/null || true)
+    chunk2=$(mariadb_current_chunk_mb 2>/dev/null || true)
+    [[ $chunk2 =~ ^[0-9]+$ ]] && (( chunk2 >= 128 )) || chunk2=128
+    if [[ $live_pool =~ ^[0-9]+$ ]] && (( live_pool > 0 )); then
+      local band=$(( maria_alloc / 20 + chunk2 ))
+      if (( live_pool >= maria_alloc - band && live_pool <= maria_alloc + band && live_pool < maria_target )); then
+        maria_alloc=$live_pool
+        kept_pool=$live_pool
+      fi
+    fi
+  fi
   # A "kept" live value that the split then changed is no longer kept: the
   # heap must be normalised below, or this run writes an odd size (913 MB)
   # and the next run rewrites it (two restarts for the same inputs).
@@ -1266,7 +1301,7 @@ plan_memory_budget() {
   (( kept_pool != 0 && maria_alloc != kept_pool )) && kept_pool=0
   # PHP gets what the data tier did not need, bounded by CPU and the 50%-RAM
   # ceiling.  Eight workers are always kept when PHP is installed.
-  remaining=$(( svc_usable - maria_alloc - valkey_alloc - es_alloc - es_book ))
+  remaining=$(( svc_usable - maria_alloc - valkey_alloc - es_alloc - es_book - maria_np_reserve ))
   (( remaining < 0 )) && remaining=0
   # The whole Elasticsearch index should sit in RAM: the heap holds no index
   # data, the OS page cache does, and index.store.preload loads every file
@@ -1337,8 +1372,11 @@ plan_memory_budget() {
     (( m_threads > 64 )) && m_threads=64
     m_tmp=$(mariadb_tmp_table_mb "$total" "$maria_alloc")
     maria_nonpool=$(mariadb_nonpool_mb "$total" "$m_threads" "$m_tmp")
+    # The reserve is MariaDB's: a PHP floor or Elasticsearch page-cache
+    # deficit in remaining must not use it up.
     m_room=$(( remaining - php_budget ))
     (( m_room < 0 )) && m_room=0
+    m_room=$(( m_room + maria_np_reserve ))
     if (( maria_nonpool > m_room )); then
       m_avail=$(( m_room - $(mariadb_fixed_nonpool_mb "$total") - (m_threads * 5 + 1) / 2 ))
       m_fit=0

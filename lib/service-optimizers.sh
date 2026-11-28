@@ -866,14 +866,10 @@ optimize_mariadb() {
   fi
   if (( OPT_DB_SIZE_MB > 0 )); then
     local pct_mb=$(( OPT_DB_SIZE_MB + OPT_DB_SIZE_MB / 20 ))
-    local raw_mb=$pct_mb pool_cap
-    if [[ " ${OPT_DETECTED[*]} " != *" php:"* ]] \
-       && [[ " ${OPT_DETECTED[*]} " != *" valkey "* && " ${OPT_DETECTED[*]} " != *" redis "* ]] \
-       && [[ " ${OPT_DETECTED[*]} " != *" elastic "* ]]; then
-      pool_cap=$(( $(mem_total_mb) * 80 / 100 ))
-    else
-      pool_cap=$(( $(mem_total_mb) / 2 ))
-    fi
+    # The ceiling is the shared budget (80% of RAM, 1.22.22): the memory
+    # plan fits the other services first, so the whole database gets its
+    # pool whenever RAM allows.
+    local raw_mb=$pct_mb pool_cap=$(( $(mem_total_mb) * 80 / 100 ))
     (( pool_cap < 256 )) && pool_cap=256
     (( pct_mb > pool_cap )) && pct_mb=$pool_cap
     (( pct_mb < 128 )) && pct_mb=128
@@ -881,6 +877,11 @@ optimize_mariadb() {
     # report used to call the capped figure "data+5%", which on a 74 GB
     # database next to PHP read as 64388MB = 73892MB + 5%.
     local target="target ${pct_mb}MB (data+5% = ${raw_mb}MB, 128MB minimum, cap ${pool_cap}MB)"
+    # Below the target without a kept pool: the plan trimmed it to fit the
+    # PHP, Valkey, Elasticsearch and HugePages reservations (1.22.22 review).
+    if (( size_mb < pct_mb && ${OPT_MARIADB_KEPT_MB:-0} == 0 )); then
+      target+="; trimmed to ${size_mb}MB: all the 80% budget leaves beside PHP, the cache, search and MariaDB's own non-pool memory"
+    fi
     if (( ${OPT_MARIADB_KEPT_MB:-0} > 0 )); then
       opt_report "- Database data+index=${OPT_DB_SIZE_MB}MB; buffer pool=${size_mb}MB (kept existing pool; ${target})"
     else
@@ -2850,7 +2851,7 @@ optimize_plan() {
     db_size_mb=${OPT_DB_SIZE_MB:-0}
     db_fit=""
     if (( db_size_mb > 0 )); then
-      db_fit=", database=${db_size_mb}MB (data+5% = $(( db_size_mb + db_size_mb / 20 ))MB, 128MB minimum, cap 50% RAM beside PHP/cache/search, 80% on a database-only host"
+      db_fit=", database=${db_size_mb}MB (data+5% = $(( db_size_mb + db_size_mb / 20 ))MB, 128MB minimum, cap 80% RAM after PHP/cache/search reservations"
       (( ${OPT_MARIADB_KEPT_MB:-0} > 0 )) && db_fit+="; existing pool kept"
       db_fit+=")"
     fi

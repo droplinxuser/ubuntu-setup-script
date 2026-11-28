@@ -1241,6 +1241,10 @@ check "local_php: with PHP-FPM running a dead listener is warned about" has "$ou
 # A PECL extension past its series ceiling (1.22.3): redis on PHP 8.6 is
 # unbuildable, so an application that needs it refuses the version in the
 # pre-flight instead of a build that fails on every run.
+# (Since 1.22.22 the shipped ceiling is 8.6 through phpredis 6.4.0RC1; the
+# mechanism is tested with the former 8.5 ceiling pinned here.)
+check "ceiling: the shipped redis ceiling is PHP 8.6 (6.4.0RC1 exemption)" eqv "${PHP_EXT_SERIES_MAX[redis]}" 8.6
+PHP_EXT_SERIES_MAX[redis]=8.5
 fresh
 printf '8.6\n' > "$STUBD/php-newest"; MIGRATE_SERIES_OK=()
 pkgs "ii php8.6-fpm"
@@ -1260,6 +1264,7 @@ check "ceiling: redis on PHP 8.5 is kept" has "$(migrate_php_ext_union 8.5)" "ke
 d1=$(migrate_state_get php-8.6.scan)
 check "ceiling: an application that stops needing redis changes the scan (the refusal retries)" \
   not eqv "$( migrate_php_app_required_exts() { :; }; migrate_php_scan_digest 8.6 )" "$d1"
+PHP_EXT_SERIES_MAX[redis]=8.6
 
 # Disk
 disk_probe() (

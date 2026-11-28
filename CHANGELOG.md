@@ -8,6 +8,47 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.22 (2026-11-29)
+
+- **The whole database fits in the InnoDB buffer pool whenever RAM
+  allows** (operator rule).  A host that also ran PHP, Valkey or
+  Elasticsearch capped the pool at half of RAM even with room to spare: a
+  live 71 GB XenForo database on a 125 GB host got a 64 GB pool (lowered
+  from 88 GB) while about 25 GB of the memory budget stayed unbooked.  The
+  pool's ceiling is now the shared budget itself (80% of RAM); the plan
+  still funds PHP, Valkey, Elasticsearch, HugePages and MariaDB's non-pool
+  memory first and trims (Elasticsearch, then Valkey, then MariaDB) only
+  when everything together does not fit.  A pool trimmed below its data
+  books MariaDB's non-pool memory (session buffers, tmp tables) out of the
+  part above half of RAM instead of leaving it to the 20% OS margin, and a
+  live trimmed pool within one 5% step plus one chunk of the new share is
+  kept, so runs do not resize it by a few hundred MB each time.  Pools at
+  or below half of RAM are planned as before.  The report, the dry run and
+  `--diagnostics` say so (a pool below its data is informational).
+- **A failed `apt-get update` no longer stops a build.**  apt fails the
+  whole update when one repository does (Sury's mirror mid-sync: "File has
+  unexpected size ... Mirror sync in progress?") while keeping the lists it
+  has; a live migration's nginx build stopped on it.  The build packages
+  come from the distribution, so the update failure is now a warning and
+  the install decides (a lock message is still waited for).
+- **phpredis 6.4.0RC1 for PHP 8.6** (operator exemption).  phpredis 6.3.0,
+  the newest stable release, does not compile against 8.6; PHP 8.6 and
+  later now build `REDIS_PHP86_VERSION` (php-build.conf, 6.4.0RC1) until
+  PECL publishes a stable release at least that new, which then takes over
+  by itself.  PHP 8.5 and older keep the stable channel.  The redis series
+  ceiling moves from 8.5 to 8.6.
+- **PHP 8.6 builds without phpredis where the sites already run without
+  it** (the fallback for a series past the ceiling).  A XenForo with the SV
+  RedisCache add-on on Sury PHP 8.6 (no php8.6-redis package; the
+  add-on falls back to Credis) failed its migration build on it, while the
+  pre-flight, which waives what the current PHP does not load, had planned
+  it.  A module past its series ceiling that an application wants is now
+  left out, with a warning, when the PHP serving X.Y does not load it
+  either; with nothing serving to ask, when it does load it, or for a site
+  being created (`--domain app=`), the build still refuses.  Offline, a
+  host that already built a stable phpredis at least as new as the RC
+  keeps it instead of falling back to the RC.
+
 ## 1.22.21 (2026-11-29)
 
 - **A build no longer fails because Ubuntu's daily apt run is busy.**  The

@@ -146,11 +146,12 @@ _pb_retired() { [[ " ${PHP_RETIRED_EXTS[*]} " == *" ${1,,} "* ]]; }
 
 # PECL extensions whose newest release does not compile against a newer PHP
 # series yet: EXT=newest series it builds for.  redis 6.3.0 (the newest
-# phpredis) fails on PHP 8.6.0: its session handler uses the PS() fields
-# 8.6 turned into zend_strings (1.22.3; the removed aliases themselves are
-# restored by tools/php-build.sh php86_pecl_compat).  Remove an entry when
-# a release supports the series.
-declare -gA PHP_EXT_SERIES_MAX=([redis]=8.5)
+# stable phpredis) fails on PHP 8.6.0: its session handler uses the PS()
+# fields 8.6 turned into zend_strings (1.22.3).  Since 1.22.22 8.6 builds
+# phpredis 6.4.0RC1 (REDIS_PHP86_VERSION in php-build.conf, operator
+# exemption), so the ceiling is 8.6.  Raise or remove an entry when a
+# release supports the next series.
+declare -gA PHP_EXT_SERIES_MAX=([redis]=8.6)
 php_build_ext_buildable_for() { # X.Y EXT
   local v=$1 e=${2,,} max
   php_build_ext_buildable "$e" || return 1
@@ -350,8 +351,8 @@ _pb_prev_union() { # X.Y
 # Fails (status 1, reason on stderr) when a name has no build path, unless
 # SETUP_PHP_ALLOW_MISSING_EXT=1 (dropped with a warning).
 php_build_effective_exts() { # [X.Y]
-  local ver=${1:-} app root name prev any=0 rc
-  local -A set=() prevset=() req=()
+  local ver=${1:-} app root name prev any=0 rc serving_mods="" serving_asked=0
+  local -A set=() prevset=() req=() newreq=()
   local -a bad=()
   [[ -n $ver ]] || ver=$(php_active_version 2>/dev/null || true)
   for name in "${PHP_BASE_EXTS[@]}"; do set[$name]=1; done
@@ -377,7 +378,7 @@ php_build_effective_exts() { # [X.Y]
   done < <(php_build_detect_apps)
   for app in ${PHP_BUILD_APPS:-}; do
     any=1
-    for name in $(php_build_app_exts "$app"); do set[${name,,}]=1; req[${name,,}]=1; done
+    for name in $(php_build_app_exts "$app"); do set[${name,,}]=1; req[${name,,}]=1; newreq[${name,,}]=1; done
   done
   for name in $(_pb_norm "${PHP_EXT_EXTRA:-}"); do
     if _pb_retired "$name"; then
@@ -420,6 +421,28 @@ php_build_effective_exts() { # [X.Y]
     # dropped with a warning instead of failing every build (1.22.3).
     if php_build_ext_buildable "$name" && [[ -z ${req[$name]:-} ]]; then
       _pb_warn "PHP ${ver}: ${name} has no release that builds for this series yet (up to ${PHP_EXT_SERIES_MAX[$name]:-?}); left out (no detected application requires it)"
+      unset "set[$name]"
+      continue
+    fi
+    # Wanted by an application, but the PHP that serves the sites now does
+    # not load it either (1.22.22): those sites already run without it, so
+    # leaving it out changes nothing.  A live XenForo with the SV RedisCache
+    # add-on on Sury PHP 8.6 (no php8.6-redis package; Credis fallback)
+    # failed its migration build on "redis builds up to PHP 8.5" while the
+    # pre-flight, which waives what the current PHP does not load, had
+    # planned it.  "Serving" is asked of PHP X.Y itself (Sury's binary in a
+    # migration, our build otherwise: php_upgrade_loaded_modules); without
+    # an answer (a fresh install, nothing serving X.Y), or when it does load
+    # the module, the build still refuses.
+    if (( ! serving_asked )); then
+      serving_asked=1
+      declare -F php_upgrade_loaded_modules >/dev/null 2>&1 \
+        && serving_mods=$(php_upgrade_loaded_modules "$ver" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)
+    fi
+    # A site being created (--domain app=, PHP_BUILD_APPS) is never waived: it
+    # has no current PHP that runs it without the module.
+    if php_build_ext_buildable "$name" && [[ -z ${newreq[$name]:-} && -n $serving_mods ]] && ! grep -qxF -- "$name" <<<"$serving_mods"; then
+      _pb_warn "PHP ${ver}: ${name} has no release that builds for this series yet (up to ${PHP_EXT_SERIES_MAX[$name]:-?}); left out: the PHP serving the sites now does not load it either"
       unset "set[$name]"
       continue
     fi

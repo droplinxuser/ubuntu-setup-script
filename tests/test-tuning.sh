@@ -2137,8 +2137,10 @@ php_pool_max_children() { printf '128'; }
 OPT_DETECTED=(nginx php:8.3 mariadb redis elastic)
 
 # The buffer pool is sized from the live data+index size plus 5% for growth
-# (a working-set cache, not a mirror of the database).  A mixed host caps it
-# at half of RAM; a database-only host may use 80% of RAM.
+# (a working-set cache, not a mirror of the database).  Since 1.22.22 the
+# whole database fits whenever the shared 80% budget allows, beside PHP,
+# the cache and search (operator rule); it is trimmed only when they do not
+# all fit.
 # A 20 GB database therefore gets 21 GB (the cap is not reached on 64 GB).
 mariadb_data_size_mb() { printf '20000'; }
 plan_memory_budget
@@ -2189,13 +2191,16 @@ OPT_DETECTED=(nginx php:8.3 mariadb redis elastic)
 # PHP floor would legitimately trim the database share on this 64 GB host.
 effective_cpus() { printf '2'; }
 
-# A database larger than the remaining budget gets the largest feasible pool.
+# A 40 GB database on a 64 GB host with PHP, Redis and Elasticsearch: the
+# budget has room, so the whole database fits (1.22.22: it was capped at
+# half of RAM, 32768 MB).
 mariadb_data_size_mb() { printf '40960'; }
 plan_memory_budget
-check "live pool for a 40 GB database is capped at half of RAM" \
-  test "$OPT_MARIADB_BUDGET_MB" -eq 32768
-check "40 GB database pool stays proportional, not data-sized" \
-  test "$OPT_DB_SIZE_MB" -eq 40960 -a "$OPT_MARIADB_BUDGET_MB" -eq 32768
+check "a 40 GB database fits its pool beside PHP, Redis and Elasticsearch (40960 + 5% = 43008 MB)" \
+  test "$OPT_MARIADB_BUDGET_MB" -eq 43008
+check "the fitted pool keeps the plan inside the 80% budget" \
+  test $(( OPT_PHP_BUDGET_MB + OPT_MARIADB_BUDGET_MB + OPT_VALKEY_BUDGET_MB + OPT_ES_BUDGET_MB + OPT_ES_DIRECT_BOOKED_MB + OPT_HUGEPAGES_MB )) \
+       -le $(( 65536 * 80 / 100 ))
 
 # A pool far above the data+5% target is shrunk to it (online, no restart):
 # the RAM it held beyond the data was booked for nothing.
@@ -2242,11 +2247,40 @@ check "capped pool is not marked as preserved" \
 mariadb_current_pool_mb() { printf '0'; }
 mariadb_data_size_mb() { printf '300000'; }
 plan_memory_budget
-check "a database larger than the shared budget is capped at half of RAM" \
-  test "$OPT_MARIADB_BUDGET_MB" -eq 131072
+check "a database larger than the shared budget gets all the budget leaves beside its non-pool memory (207698 MB, not half of RAM)" \
+  test "$OPT_MARIADB_BUDGET_MB" -eq 207698
 check "capped data-sized plan still fits the 80% budget" \
   test $(( OPT_PHP_BUDGET_MB + OPT_MARIADB_BUDGET_MB + OPT_VALKEY_BUDGET_MB + OPT_ES_BUDGET_MB + OPT_ES_DIRECT_BOOKED_MB + OPT_HUGEPAGES_MB )) \
        -le $(( 262144 * 80 / 100 ))
+
+# 1.22.22 review: a database larger than its share (64 GB host, PHP + Valkey,
+# 60 GB of data) books MariaDB's non-pool memory from the pool's share, so
+# tmp_table_size keeps its RAM-scaled size and nothing spills into the OS
+# margin; and the trimmed pool is not resized when PHP's measured worker
+# allowance moves between runs.
+mem_total_mb() { printf '65536'; }
+effective_cpus() { printf '8'; }
+php_pool_max_children() { printf '0'; }
+mariadb_current_pool_mb() { printf '0'; }
+mariadb_data_size_mb() { printf '60000'; }
+elasticsearch_data_size_mb() { printf '0'; }
+OPT_DETECTED=(nginx php:8.3 mariadb valkey)
+plan_memory_budget
+check "a trimmed pool leaves MariaDB its non-pool memory (no tmp_table_size cap)" \
+  test "${OPT_MARIADB_TMP_CAP_MB:-0}" -eq 0
+check "... and nothing of it spills into the OS margin" \
+  test "${OPT_MARIADB_NONPOOL_SHORT_MB:-0}" -eq 0
+check "... the pool is trimmed below data+5% (the database does not fit beside PHP and Valkey)" \
+  test "$OPT_MARIADB_BUDGET_MB" -lt 63000
+check "... and the plan stays inside the 80% budget" \
+  test $(( OPT_PHP_BUDGET_MB + OPT_MARIADB_BUDGET_MB + OPT_VALKEY_BUDGET_MB + OPT_ES_BUDGET_MB + OPT_ES_DIRECT_BOOKED_MB + OPT_HUGEPAGES_MB )) \
+       -le $(( 65536 * 80 / 100 ))
+trimmed_first=$OPT_MARIADB_BUDGET_MB
+mariadb_current_pool_mb() { printf '%s' "$trimmed_first"; }
+out=$( php_worker_allowance_mb() { printf '96'; }; plan_memory_budget >/dev/null 2>&1; printf '%s:%s' "$OPT_MARIADB_BUDGET_MB" "$OPT_MARIADB_KEPT_MB" )
+check "a trimmed live pool is kept when the worker allowance moves (no resize every run)" \
+  test "$out" = "$trimmed_first:$trimmed_first"
+mariadb_current_pool_mb() { printf '0'; }
 
 # A MariaDB-only host reserves no PHP budget; the database pool is funded first.
 mem_total_mb() { printf '65536'; }
@@ -6039,7 +6073,7 @@ mariadb_data_size_mb() { printf '4000'; }
 elasticsearch_data_size_mb() { printf '8000'; }
 plan_memory_budget
 mid_first=$(plan_snapshot)
-check "8 GB host: MariaDB is scaled to 3260 MB" test "$OPT_MARIADB_BUDGET_MB" -eq 3260
+check "8 GB host: MariaDB is scaled to 3294 MB (its 4200 MB data+5% target, trimmed to fit beside the 8 GB index; 3260 under the old half-RAM cap)" test "$OPT_MARIADB_BUDGET_MB" -eq 3294
 check "8 GB host: the heap is 1536 MB with 768 MB direct" \
   test "$OPT_ES_BUDGET_MB:$OPT_ES_DIRECT_MB:$OPT_ES_DIRECT_BOOKED_MB" = 1536:768:768
 check "8 GB host: huge pages booked, no overcommit" \
@@ -6052,21 +6086,21 @@ plan_memory_budget
 check "8 GB host: the next --optimize writes the same plan" test "$(plan_snapshot)" = "$mid_first"
 
 # (e) A pool far above its data target is shrunk to the target and then
-#     scaled with the others in one run (5000 -> 3260, not via 3533).
+#     scaled with the others in one run (5000 -> 3294 since 1.22.22).
 mariadb_current_pool_mb() { printf '5000'; }
 elasticsearch_current_heap_mb() { printf '0'; }
 plan_memory_budget
-check "a 5000 MB pool settles at 3260 MB in one run" \
-  test "$OPT_MARIADB_BUDGET_MB:$OPT_MARIADB_KEPT_MB" = 3260:0
+check "a 5000 MB pool settles at 3294 MB in one run" \
+  test "$OPT_MARIADB_BUDGET_MB:$OPT_MARIADB_KEPT_MB" = 3294:0
 elasticsearch_data_size_mb() { printf '0'; }
 mariadb_current_pool_mb() { printf '5500'; }
 plan_memory_budget
-check "a 5500 MB pool for 4000 MB of data shrinks to its target (data+5%, capped at half of RAM: 4096 MB)" \
-  test "$OPT_MARIADB_BUDGET_MB:$OPT_MARIADB_KEPT_MB" = 4096:0
+check "a 5500 MB pool for 4000 MB of data shrinks to data+5% (4200 MB; it fits the budget)" \
+  test "$OPT_MARIADB_BUDGET_MB:$OPT_MARIADB_KEPT_MB" = 4200:0
 mariadb_current_pool_mb() { printf '4300'; }
 plan_memory_budget
-check "a 4300 MB pool above the 4096 MB RAM cap is not kept by the band" \
-  test "$OPT_MARIADB_BUDGET_MB:$OPT_MARIADB_KEPT_MB" = 4096:0
+check "a 4300 MB pool inside the keep band of 4200 MB is kept (no resize every run)" \
+  test "$OPT_MARIADB_BUDGET_MB:$OPT_MARIADB_KEPT_MB" = 4300:4300
 mariadb_data_size_mb() { printf '3000'; }
 mariadb_current_pool_mb() { printf '3400'; }
 plan_memory_budget

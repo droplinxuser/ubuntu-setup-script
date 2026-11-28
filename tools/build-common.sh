@@ -508,8 +508,13 @@ ensure_packages() {
   # DPkg::Lock::Timeout waits for dpkg's lock only; `update` also takes
   # /var/lib/apt/lists/lock, which apt-daily.service holds for a few seconds
   # every day.  A migration that hit that moment failed its PHP build on a
-  # live host (1.22.21).  A lock message is retried for up to 5 minutes;
-  # any other failure stops at once, as before.
+  # live host (1.22.21).  A lock message is retried for up to 5 minutes.
+  # Any other update failure is a warning (1.22.22): apt fails the whole
+  # update when ONE repository does (a third-party mirror mid-sync: "File
+  # has unexpected size ... Mirror sync in progress?") while keeping the
+  # lists it has, and the build packages come from the distribution's own
+  # repositories.  The install decides: it fails if a package really cannot
+  # be had.
   local try=0 rc out
   while :; do
     rc=0
@@ -520,7 +525,9 @@ ensure_packages() {
       continue
     fi
     printf '%s\n' "$out" >&2
-    return "$rc"
+    if grep -qE 'Could not get lock|Unable to lock' <<<"$out"; then return "$rc"; fi
+    say "apt-get update failed (status $rc, see above); installing from the package lists apt already has"
+    break
   done
   ${asroot[@]+"${asroot[@]}"} apt-get -o DPkg::Lock::Timeout=900 install -y --no-install-recommends "${missing[@]}" >/dev/null
 }
