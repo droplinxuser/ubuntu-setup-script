@@ -1212,9 +1212,18 @@ sudo bash setup.sh --optimize          # migrates, then tunes as usual
 
 Expected cutover windows: none for nginx when Angie's listens use
 `reuseport` (the default rendered by this project), otherwise the stop
-and start themselves (well under a second); about 0.2 s per PHP version
-(the Sury master's TERM exit and our start; it was 2.5 s on a busy host
-before 1.22.25, when the build was activated inside the window), and one Valkey restart (the
+and start themselves (well under a second); none for PHP when the vhosts
+reach it through `upstream local_php`, as every repository vhost does
+(1.22.31): a temporary pool of the new build becomes that upstream's
+`backup` server, the socket nginx connects to is renamed away so new
+connections fail at connect() and nginx retries them on the backup (a POST
+too: nothing was sent yet), the Sury master finishes the requests it
+already accepted and only then stops, and the backup is removed again
+before the checks.  `SETUP_MIGRATE_PHP_HANDOVER=0` turns it off.  Without
+it (or where it does not fit: a TCP or multi-server local_php, a vhost
+passing to the socket directly, a file with several pools) the switch
+takes about 0.2 s per PHP version (the Sury master's TERM exit and our
+start; 18 requests failed in it on a busy forum), and one Valkey restart (the
 dataset reloads); replacing Redis takes the stop, a copy of `dump.rdb` and
 the Valkey start (about 1-2 s for a small cache).  PHP workers that need a
 new group to reach the socket get it through a graceful reload (1.22.17;

@@ -8,6 +8,38 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.31 (2026-11-29)
+
+- **The PHP switch of the migration has no gap any more.**  The Sury
+  master and the source build cannot hold one socket at once, so the switch
+  left it unbound for about 0.25 s: on a busy live forum 18 requests got a
+  502.  Now a temporary pool of the new build (a copy of the pool behind
+  `upstream local_php`, its own socket, workers on demand) becomes that
+  upstream's `backup` server.  The socket nginx connects to is renamed away:
+  new connections fail at connect() and nginx retries them on the backup
+  (POSTs too, since nothing was sent), while the Sury master finishes the
+  requests it had accepted (the TERM used to cut them off) and only then
+  stops.  The backup is removed before the checks, so they exercise the new
+  master.  After a reload the switch also waits for the old nginx workers to
+  exit: they keep answering their keep-alive connections with the old
+  configuration, which caused 4,061 failures in the first test.  On the test
+  host (real nginx and PHP-FPM, constant GET and POST load, plus 3-second
+  requests running at the switch) every switch failed 0 requests and every
+  long request finished; the old switch failed thousands under the same
+  load and cut all the long requests off.  The drain counts the old
+  master's requests from `ss` by the listener's name (with one state and
+  one table ss prints neither Netid nor State).  The handover is refused,
+  and the switch runs as before, when any vhost of the loaded configuration
+  (`nginx -T`) or the tree could not fall back: fastcgi_pass to the socket
+  directly or through a variable, another upstream naming it,
+  fastcgi_next_upstream without `error`, or `fastcgi_next_upstream_tries 1`.
+  An interruption is safe: the primary gets `max_fails=0` during the
+  handover, so a backup line left behind never costs a request while the
+  primary works, and the next run restores the primary before it removes
+  the backup, which stays as long as nothing answers on the primary
+  (crash tests under load: 0 failed requests).  Hosts where it does not fit
+  switch as before; `SETUP_MIGRATE_PHP_HANDOVER=0` turns it off.
+
 ## 1.22.30 (2026-11-29)
 
 - **A build that cannot install its packages now says why.**  The build

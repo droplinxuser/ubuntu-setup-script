@@ -2972,8 +2972,14 @@ migrate_php_cutover() {
   # longer runs), ours starts.  php-fpm refuses to bind a path another
   # master holds, so the two cannot overlap.  Recorded first: a rollback
   # must know whether Sury was stopped.
+  # The handover (1.22.31) closes that gap: a pool of the new build backs
+  # local_php up, and the Sury master drains before the TERM reaches it.
+  local handover=0
+  migrate_handover_start "$v" "$snap" && handover=1
   migrate_state_set "php-${v}.stopped" 1
+  (( handover )) && { migrate_handover_retire "$v" "php${v}-fpm" || handover=0; }
   migrate_php_fast_stop "php${v}-fpm"
+  (( handover )) && migrate_handover_after_stop
   [[ -L /run/php/php-fpm.sock ]] && migrate_stash /run/php/php-fpm.sock "$snap/runtime"
   if ! systemctl start "php${v}-fpm"; then
     migrate_php_rollback "$v" "php${v}-fpm did not start on the source build"; return 1
@@ -2988,6 +2994,10 @@ migrate_php_cutover() {
     [[ -n $l ]] || continue
     migrate_listener_up "$l" || { migrate_php_rollback "$v" "listener ${l} does not accept connections"; return 1; }
   done < "$snap/listeners"
+  # The backup stays until the switch is verified (or rolled back): with
+  # max_fails=0 on the primary every request, the checks below included,
+  # reaches the new master first and the backup only when it refuses one,
+  # and a rollback's package restart is covered too.
   rc=0; msg=$(migrate_php_probe "$v") || rc=$?
   if (( rc == 1 )); then
     migrate_php_rollback "$v" "probe: ${msg}"; return 1
@@ -3029,9 +3039,11 @@ migrate_php_cutover() {
   if [[ $v == "$(migrate_primary_version)" || ! -s $MIGRATE_PHP_ETC/setup-active ]]; then
     migrate_php_set_active "$v"
   fi
+  migrate_handover_end "$v" || true
   migrate_state_set "php-${v}" "done"
   migrate_state_del "php-${v}.stopped"
   migrate_inflight_clear
+  (( handover )) && migrate_note "PHP ${v}: switched with no gap (a pool of the new build was local_php's backup; the Sury master finished its requests first)"
   migrate_note "PHP ${v} serves from the source build (${msg#ok }); Sury unit replaced, configuration snapshot ${snap}"
   return 0
 }
@@ -3145,6 +3157,480 @@ migrate_php_fast_stop() { # unit
   systemctl reset-failed "$u" >/dev/null 2>&1 || true
 }
 
+# ---------------------------------------------------------------------------
+# Zero-gap PHP switch (1.22.31)
+# ---------------------------------------------------------------------------
+# The package master and ours cannot hold one socket path at once, so the
+# switch left it unbound for about 0.25 s: 18 requests got a 502 on a busy
+# live forum.  Every repository vhost reaches PHP through `upstream
+# local_php`; for the switch that upstream gets a `backup` server, a
+# temporary pool of the new build on its own socket.  nginx's default
+# fastcgi_next_upstream (error) retries a failed connect() there, and since
+# nothing was sent yet a POST is retried too.  The socket nginx connects to
+# is first renamed away, so the package master only finishes the requests
+# it already accepted (TERM used to cut those off) and then stops idle.
+# A host the handover does not fit (no single-unix-socket local_php, a vhost
+# passing to the socket directly, a multi-pool file) switches as before.
+MIGRATE_HANDOVER_MARK='# setup.sh php-handover'
+MIGRATE_HANDOVER_SUFFIX='.setup-retired'
+MIGRATE_HANDOVER_PATH=""
+
+migrate_handover_sock() { printf '%s/setup-handover-%s.sock' "${MIGRATE_RUN_PHP:-/run/php}" "$1"; }
+migrate_handover_dir()  { printf '%s/setup-handover-%s' "${MIGRATE_RUN_PHP:-/run/php}" "$1"; }
+migrate_handover_unit() { printf 'setup-php-handover-%s' "${1//./}"; }
+
+# Main file and unit of the web server that serves now.
+migrate_web_main_conf() {
+  if [[ $(web_server_state) == angie-legacy ]]; then printf '%s/angie.conf' "$MIGRATE_ANGIE_ETC"
+  else printf '%s/nginx.conf' "$MIGRATE_NGINX_ETC"; fi
+}
+migrate_web_unit_name() {
+  if [[ $(web_server_state) == angie-legacy ]]; then printf angie; else printf nginx; fi
+}
+migrate_web_conf_test() { # conf
+  local bin
+  if [[ $(web_server_state) == angie-legacy ]]; then bin=${MIGRATE_ANGIE_BIN:-/usr/sbin/angie}
+  else bin="$(migrate_nginx_root)/sbin/nginx"; fi
+  "$bin" -t -q -c "$1" >/dev/null 2>&1
+}
+# Reload the web server and wait until the new configuration serves: a worker
+# of the new generation runs (5 s at most; `systemctl reload` returns before
+# it does) and the old workers are gone (SETUP_MIGRATE_WEB_RELOAD_WAIT
+# seconds at most, default 10).  An old worker keeps answering the requests of
+# its open keep-alive connections with the old configuration for a while:
+# under load those got the 502s the backup server was added to prevent
+# (test host, 1.22.31: 4,061 failures without this wait, 0 with it).  An old
+# worker still alive at the limit holds long-lived connections only.
+migrate_web_reload_wait() {
+  local u master before p i new=0 old max
+  u=$(migrate_web_unit_name)
+  master=$(systemctl show -p MainPID --value "$u" 2>/dev/null || true)
+  [[ $master =~ ^[1-9][0-9]*$ ]] || return 1
+  before=" $(pgrep -P "$master" 2>/dev/null | tr '\n' ' ') "
+  systemctl reload "$u" >/dev/null 2>&1 || return 1
+  for (( i = 0; i < 50 && !new; i++ )); do
+    for p in $(pgrep -P "$master" 2>/dev/null); do
+      [[ $before == *" $p "* ]] || { new=1; break; }
+    done
+    (( new )) || sleep 0.1
+  done
+  (( new )) || return 1
+  max=$(( ${SETUP_MIGRATE_WEB_RELOAD_WAIT:-10} * 10 ))
+  for (( i = 0; i < max; i++ )); do
+    old=0
+    for p in $(pgrep -P "$master" 2>/dev/null); do
+      [[ $before == *" $p "* ]] && { old=1; break; }
+    done
+    (( old )) || return 0
+    sleep 0.1
+  done
+  return 0
+}
+
+# The unix socket of `upstream local_php` in CONF, printed only when the
+# upstream can take a backup server: exactly one server, a unix: one, and no
+# hash/ip_hash/random balancing (nginx refuses `backup` with those).
+migrate_handover_upstream_sock() { # conf
+  awk '
+    /^[[:space:]]*upstream[[:space:]]+local_php[[:space:]]*\{/ { f = 1; next }
+    f && /^[[:space:]]*\}/ { exit }
+    f && /^[[:space:]]*(hash|ip_hash|random)([[:space:];]|$)/ { bad = 1 }
+    f && /^[[:space:]]*server[[:space:]]/ { n++; s = $2; sub(/;.*/, "", s) }
+    END { if (f && n == 1 && !bad && s ~ /^unix:\//) print substr(s, 6) }' "$1" 2>/dev/null || true
+}
+# CONF with the handover socket added as local_php's backup (status 1 when
+# the upstream has no server line).  The primary line is kept as a comment
+# and repeated with max_fails=0: nginx then tries the primary on every
+# request (and the backup only after it failed for that request), instead
+# of skipping it for fail_timeout after one failure.  So the new master gets
+# the traffic as soon as it binds, and a backup line an interruption left
+# behind costs nothing while the primary works (tested with nginx 1.28:
+# missing primary -> backup serves; dead backup -> primary serves).
+MIGRATE_HANDOVER_ORIG='#setup.sh-handover-orig '
+migrate_handover_conf_add() { # conf sock
+  awk -v line="  server unix:$2 backup; ${MIGRATE_HANDOVER_MARK}" -v mark="$MIGRATE_HANDOVER_MARK" \
+      -v orig="$MIGRATE_HANDOVER_ORIG" '
+    /^[[:space:]]*upstream[[:space:]]+local_php[[:space:]]*\{/ { f = 1 }
+    f && !done && /^[[:space:]]*server[[:space:]]/ {
+      s = $2; sub(/;.*/, "", s)
+      print orig $0
+      print "  server " s " max_fails=0; " mark
+      print line
+      done = 1; next
+    }
+    f && /^[[:space:]]*\}/ { f = 0 }
+    { print }
+    END { exit (done ? 0 : 1) }' "$1"
+}
+# CONF without the handover lines (the primary line as it was).
+migrate_handover_conf_del() { # conf
+  awk -v mark="$MIGRATE_HANDOVER_MARK" -v orig="$MIGRATE_HANDOVER_ORIG" '
+    index($0, mark) { next }
+    index($0, orig) == 1 { print substr($0, length(orig) + 1); next }
+    { print }' "$1"
+}
+# The configuration the web server loads, every included file expanded
+# (`nginx -T` / `angie -T`): it also covers vhosts linked or included from
+# outside the tree, which a walk of the tree does not read.
+migrate_web_dump() { # conf
+  local bin
+  if [[ $(web_server_state) == angie-legacy ]]; then bin=${MIGRATE_ANGIE_BIN:-/usr/sbin/angie}
+  else bin="$(migrate_nginx_root)/sbin/nginx"; fi
+  "$bin" -T -q -c "$1" 2>/dev/null
+}
+# nginx configuration text without its comments: as nginx reads them, a '#'
+# starts one only at the start of a token and outside quotes (a colour in a
+# sub_filter string or "a#b" in add_header is not one).
+migrate_strip_conf_comments() {
+  awk '{
+    out = ""; q = ""; prev = " "; n = length($0)
+    for (i = 1; i <= n; i++) {
+      c = substr($0, i, 1)
+      if (q != "") {
+        out = out c
+        if (c == "\\" && i < n) { i++; out = out substr($0, i, 1) }
+        else if (c == q) q = ""
+        prev = c; continue
+      }
+      if (c == "\"" || c == "\047") { q = c; out = out c; prev = c; continue }
+      if (c == "#" && prev ~ /[[:space:];{}]/) break
+      out = out c; prev = c
+    }
+    print out
+  }'
+}
+# Why the handover cannot cover every PHP request (empty when it can).  A
+# request survives the renamed socket only when nginx retries it on
+# local_php's backup, so it must not fit when a vhost reaches the socket
+# another way (fastcgi_pass unix:..., another upstream naming it, a
+# variable), or disables or limits the retry.  What the server loads counts
+# (`-T`), and so does every file of the tree, loaded or not (followed
+# symlinks included): a false refusal only means the old switch.
+migrate_handover_blockers() { # tree conf path...
+  local tree=$1 conf=$2 p alt esc n loaded all nu; shift 2
+  local -a cands=()
+  for p in "$@"; do
+    [[ -n $p ]] || continue
+    cands+=("$p")
+    case $p in
+      /run/*) alt="/var$p" ;;
+      /var/run/*) alt=${p#/var} ;;
+      *) alt="" ;;
+    esac
+    [[ -n $alt ]] && cands+=("$alt")
+  done
+  if ! loaded=$(migrate_web_dump "$conf") || [[ -z $loaded ]]; then
+    printf 'the loaded configuration could not be read (-T)'; return 0
+  fi
+  all=$loaded$'\n'$(grep -Rhs '' -- "$tree" 2>/dev/null || true)
+  # Comments out; a directive may follow `{` or `;` on the same line
+  # (`location ~ \.php$ { fastcgi_pass ...; }`).  No pipelines into grep -q:
+  # under pipefail grep -q's early exit makes the writer fail with SIGPIPE,
+  # and the condition would read "fits".
+  loaded=$(migrate_strip_conf_comments <<<"$loaded")
+  all=$(migrate_strip_conf_comments <<<"$all")
+  local d='(^|[;{}[:space:]])'
+  nu=$(grep -oE "${d}fastcgi_next_upstream[[:space:]][^;]*" <<<"$all" || true)
+  if [[ -n $nu ]] && grep -qvE '[[:space:]]error([[:space:]]|$)' <<<"$nu"; then
+    printf 'a vhost sets fastcgi_next_upstream without "error"'; return 0
+  fi
+  if grep -qE "${d}fastcgi_next_upstream_tries[[:space:]]+1[[:space:]]*;" <<<"$all"; then
+    printf 'a vhost sets fastcgi_next_upstream_tries 1'; return 0
+  fi
+  if grep -qE "${d}fastcgi_pass[[:space:]]+[\"']?\\\$" <<<"$all"; then
+    printf 'a vhost passes to PHP through a variable'; return 0
+  fi
+  for p in "${cands[@]}"; do
+    esc=$(printf '%s' "$p" | sed 's/[][\.*^$/|]/\\&/g')
+    if grep -qE "${d}fastcgi_pass[[:space:]]+[\"']?unix:${esc}[\"']?[[:space:]]*;" <<<"$all"; then
+      printf 'a vhost passes to %s directly, not through local_php' "$p"; return 0
+    fi
+    # In what is loaded, local_php's own line is the one expected use.
+    n=$(grep -oE "${d}server[[:space:]]+[\"']?unix:${esc}[\"']?([[:space:];]|$)" <<<"$loaded" | wc -l)
+    if (( n > 1 )) || { (( n == 1 )) && ! grep -qsE "^[[:space:]]*server[[:space:]]+unix:${esc}[[:space:];]" "$conf"; }; then
+      printf 'another upstream names %s' "$p"; return 0
+    fi
+  done
+  return 0
+}
+# The new layout's pool file of version V that listens on one of PATHS (a
+# file with one pool only: the copy rewrites a single section).
+migrate_handover_pool_file() { # v path...
+  local v=$1 f l p; shift
+  for f in "$MIGRATE_PHP_ETC/$v"/fpm/pool.d/*.conf; do
+    [[ -f $f ]] || continue
+    [[ $(grep -cE '^[[:space:]]*\[[^]]+\]' "$f") -eq 1 ]] || continue
+    l=$(awk -F= '/^[[:space:]]*listen[[:space:]]*=/ { v = $2; gsub(/^[[:space:]]+|[[:space:]]+$/, "", v); print v; exit }' "$f")
+    for p in "$@"; do
+      [[ -n $p && $l == "$p" ]] && { printf '%s' "$f"; return 0; }
+    done
+  done
+  return 1
+}
+# The handover copy of POOL: the same settings with its own socket and name;
+# workers on demand, since it is idle unless the primary socket is missing.
+migrate_handover_pool_conf() { # poolfile sock
+  awk -v sock="$2" '
+    /^[[:space:]]*\[[^]]+\]/ { sub(/\][[:space:]]*$/, "-handover]"); print; next }
+    /^[[:space:]]*listen[[:space:]]*=/ { print "listen = " sock; next }
+    /^[[:space:]]*pm[[:space:]]*=/ { print "pm = ondemand"; print "pm.process_idle_timeout = 30s"; pm = 1; next }
+    /^[[:space:]]*pm\.(start_servers|min_spare_servers|max_spare_servers|process_idle_timeout|max_spawn_rate)[[:space:]]*=/ { next }
+    { print }
+    END { if (!pm) { print "pm = ondemand"; print "pm.process_idle_timeout = 30s" } }' "$1"
+}
+# process_control_timeout: the unit stops the pool with SIGQUIT, which then
+# lets running requests finish instead of ending them at once.
+migrate_handover_global_conf() { # v dir
+  printf '[global]\npid = %s/fpm.pid\nerror_log = syslog\nsyslog.ident = php-fpm-handover-%s\ndaemonize = no\nprocess_control_timeout = 50s\ninclude = %s/pool.conf\n' \
+    "$2" "$1" "$2"
+}
+
+# Processes of UNIT (its cgroup: the master and its workers).
+migrate_unit_pids() { # unit
+  local cg r=${MIGRATE_CGROUP_ROOT:-/sys/fs/cgroup}
+  cg=$(systemctl show -p ControlGroup --value "$1" 2>/dev/null || true)
+  [[ -n $cg && -r $r$cg/cgroup.procs ]] || return 0
+  cat -- "$r$cg/cgroup.procs"
+}
+# Requests the PIDS still hold on a listener bound as one of PATHS (newline
+# separated): accepted connections plus the ones waiting in its backlog.  An
+# accepted socket keeps the listener's bound name after a rename, and a
+# pool's own client sockets (Valkey, MariaDB, syslog) are not bound to it,
+# so they do not count.  The path is found by value, not by column: with
+# `-A unix_stream` and one state ss prints neither Netid nor State
+# (`Recv-Q Send-Q path inode peer peer-inode users`), plain -x prints both;
+# Recv-Q is two fields before the path either way (iproute2 5.15-6.19).
+migrate_php_listener_busy() { # paths pid...
+  local names=$1 re; shift
+  (( $# )) || { echo 0; return 0; }
+  re=$(printf 'pid=%s,|' "$@"); re="(${re%|})"
+  {
+    ss -Hxp -A unix_stream state established 2>/dev/null \
+      | awk -v ps="$names" -v re="$re" 'BEGIN { split(ps, a, "\n"); for (k in a) if (a[k] != "") want[a[k]] = 1 }
+          $0 ~ re { for (i = 3; i <= NF; i++) if ($i in want) { n++; break } } END { print n + 0 }'
+    ss -Hxp -A unix_stream state listening 2>/dev/null \
+      | awk -v ps="$names" -v re="$re" 'BEGIN { split(ps, a, "\n"); for (k in a) if (a[k] != "") want[a[k]] = 1 }
+          $0 ~ re { for (i = 3; i <= NF; i++) if ($i in want) { q += $(i - 2); break } } END { print q + 0 }'
+  } | awk '{ s += $1 } END { print s + 0 }'
+}
+# Wait until UNIT serves nothing more on PATHS (two idle samples in a row),
+# SETUP_MIGRATE_PHP_DRAIN seconds at most (default 30).  Status 1 on timeout.
+migrate_php_drain() { # unit paths
+  local u=$1 names=$2 i max idle=0 n
+  local -a pids
+  max=$(( ${SETUP_MIGRATE_PHP_DRAIN:-30} * 10 ))
+  for (( i = 0; i < max; i++ )); do
+    mapfile -t pids < <(migrate_unit_pids "$u")
+    n=$(migrate_php_listener_busy "$names" "${pids[@]}")
+    if (( n == 0 )); then (( ++idle >= 2 )) && return 0; else idle=0; fi
+    sleep 0.1
+  done
+  return 1
+}
+
+# Start the handover pool of V and make it local_php's backup.  Status 0 with
+# MIGRATE_HANDOVER_PATH set to the socket path nginx connects to (and
+# MIGRATE_HANDOVER_DRAIN to the listener names the package master's
+# requests are counted on); status 1 when this host cannot use a handover
+# (nothing is left behind then, and the switch runs as before).
+MIGRATE_HANDOVER_DRAIN=""
+migrate_handover_start() { # v snap
+  local v=$1 snap=$2 conf tree up real pool dir sock unit bin ini scan tmp i why l
+  local -a opts=(-d opcache.memory_consumption=128 -d opcache.jit_buffer_size=0 -d opcache.huge_code_pages=0)
+  MIGRATE_HANDOVER_PATH="" MIGRATE_HANDOVER_DRAIN=""
+  [[ ${SETUP_MIGRATE_PHP_HANDOVER:-1} == 1 ]] || return 1
+  # Leftovers of an interrupted run first (they would also hide local_php's
+  # single server from the check below).
+  migrate_handover_end "$v" || return 1
+  conf=$(migrate_web_main_conf)
+  tree=$(migrate_web_tree)
+  [[ -f $conf ]] || return 1
+  systemctl is-active --quiet "$(migrate_web_unit_name)" 2>/dev/null || return 1
+  up=$(migrate_handover_upstream_sock "$conf")
+  if [[ -z $up ]]; then
+    migrate_note "PHP ${v}: switch without a handover (upstream local_php is not one unix socket)"
+    return 1
+  fi
+  real=$(readlink -f -- "$up" 2>/dev/null || printf '%s' "$up")
+  # Only the version that serves that socket now gets one.
+  grep -qxF -e "$up" -e "$real" "$snap/listeners" 2>/dev/null || return 1
+  why=$(migrate_handover_blockers "$tree" "$conf" "$up" "$real")
+  if [[ -n $why ]]; then
+    migrate_note "PHP ${v}: switch without a handover (${why})"
+    return 1
+  fi
+  if ! pool=$(migrate_handover_pool_file "$v" "$up" "$real"); then
+    migrate_note "PHP ${v}: switch without a handover (no single-pool file of the new layout listens on ${up})"
+    return 1
+  fi
+  bin=$(migrate_php_active_bin "$v")
+  ini=$MIGRATE_PHP_ETC/$v/fpm/php.ini
+  scan=$MIGRATE_PHP_ETC/$v/fpm/conf.d
+  [[ -x $bin ]] || return 1
+  sock=$(migrate_handover_sock "$v"); dir=$(migrate_handover_dir "$v"); unit=$(migrate_handover_unit "$v")
+  install -d -m 755 "$dir" || return 1
+  migrate_handover_global_conf "$v" "$dir" > "$dir/php-fpm.conf"
+  migrate_handover_pool_conf "$pool" "$sock" > "$dir/pool.conf"
+  if ! PHP_INI_SCAN_DIR=$scan "$bin" -t --fpm-config "$dir/php-fpm.conf" -c "$ini" "${opts[@]}" >/dev/null 2>&1; then
+    migrate_note "PHP ${v}: switch without a handover (php-fpm -t refused the handover pool)"
+    migrate_handover_end "$v"; return 1
+  fi
+  migrate_state_set "php-${v}.handover" "$up"
+  if ! systemd-run --quiet --collect --unit="$unit" -p KillSignal=SIGQUIT -p TimeoutStopSec=60 \
+         -p LimitNOFILE=524288 --setenv=PHP_INI_SCAN_DIR="$scan" \
+         "$bin" --nodaemonize --fpm-config "$dir/php-fpm.conf" -c "$ini" "${opts[@]}" >/dev/null 2>&1; then
+    migrate_note "PHP ${v}: switch without a handover (its pool did not start)"
+    migrate_handover_end "$v"; return 1
+  fi
+  for (( i = 0; i < 100; i++ )); do
+    migrate_listener_up "$sock" && break
+    sleep 0.1
+  done
+  if ! migrate_listener_up "$sock"; then
+    migrate_note "PHP ${v}: switch without a handover (its pool does not accept connections)"
+    migrate_handover_end "$v"; return 1
+  fi
+  # The temporary copy lives outside the tree (a leftover there would be
+  # read as a second upstream naming the socket), the original goes to the
+  # snapshot, and the file is rewritten in place (owner, mode and inode
+  # stay).
+  cp -p -- "$conf" "$snap/handover-web.conf.orig" 2>/dev/null || true
+  tmp=$(mktemp "${TMPDIR:-/tmp}/setup-handover.XXXXXX") || { migrate_handover_end "$v"; return 1; }
+  if ! migrate_handover_conf_add "$conf" "$sock" > "$tmp"; then
+    rm -f -- "$tmp"; migrate_handover_end "$v"; return 1
+  fi
+  cat -- "$tmp" > "$conf"; rm -f -- "$tmp"
+  if ! migrate_web_conf_test "$conf" || ! migrate_web_reload_wait; then
+    migrate_note "PHP ${v}: switch without a handover (the web server did not take the backup server)"
+    migrate_handover_end "$v"; return 1
+  fi
+  # ss reports a listener under the name its pool bound (the Sury pool's
+  # listen = value, maybe /var/run/...), not the resolved path.
+  MIGRATE_HANDOVER_DRAIN=$(printf '%s\n%s\n' "$up" "$real"
+    while IFS= read -r l; do
+      [[ -n $l && ( $l == "$up" || $(readlink -f -- "$l" 2>/dev/null) == "$real" ) ]] && printf '%s\n' "$l"
+    done < "$snap/listeners")
+  MIGRATE_HANDOVER_PATH=$up
+  return 0
+}
+
+# Rename the socket path nginx connects to and let UNIT (the package master)
+# finish what it accepted: new connections fail at connect() and go to the
+# backup.  The wait is bounded; the switch then ends what still runs.
+migrate_handover_retire() { # v unit
+  local v=$1 u=$2 p=$MIGRATE_HANDOVER_PATH
+  [[ -n $p ]] || return 0
+  if ! mv -f -- "$p" "${p}${MIGRATE_HANDOVER_SUFFIX}" 2>/dev/null; then
+    MIGRATE_HANDOVER_PATH=""; return 1
+  fi
+  migrate_php_drain "$u" "${MIGRATE_HANDOVER_DRAIN:-$p}" \
+    || migrate_warn "PHP ${v}: requests still running after ${SETUP_MIGRATE_PHP_DRAIN:-30} s on the package master; the switch ends them"
+  return 0
+}
+# After the package master stopped: a renamed symlink comes back (the switch
+# stashes it as before); a renamed socket is stale.
+migrate_handover_after_stop() {
+  local p=$MIGRATE_HANDOVER_PATH r
+  [[ -n $p ]] || return 0
+  r="${p}${MIGRATE_HANDOVER_SUFFIX}"
+  if [[ -L $r ]]; then
+    [[ -e $p || -L $p ]] || mv -f -- "$r" "$p"
+  else
+    rm -f -- "$r"
+  fi
+}
+# Take the handover lines out of local_php (the primary line comes back as
+# it was) and put that live.  Status 1 when the file could not be changed or
+# the web server refused it; the backup line then stays.
+migrate_handover_detach() {
+  local conf tmp orig
+  conf=$(migrate_web_main_conf)
+  [[ -f $conf ]] || return 0
+  grep -qF -e "$MIGRATE_HANDOVER_MARK" -e "$MIGRATE_HANDOVER_ORIG" -- "$conf" || return 0
+  tmp=$(mktemp "${TMPDIR:-/tmp}/setup-handover.XXXXXX") || return 1
+  orig=$(mktemp "${TMPDIR:-/tmp}/setup-handover.XXXXXX") || { rm -f -- "$tmp"; return 1; }
+  cat -- "$conf" > "$orig"
+  migrate_handover_conf_del "$conf" > "$tmp" || { rm -f -- "$tmp" "$orig"; return 1; }
+  cat -- "$tmp" > "$conf"; rm -f -- "$tmp"
+  # A test or reload that fails puts the marked file back: disk, running
+  # configuration, pool and state then still agree, and the next run retries.
+  if systemctl is-active --quiet "$(migrate_web_unit_name)" 2>/dev/null \
+     && ! { migrate_web_conf_test "$conf" && migrate_web_reload_wait; }; then
+    cat -- "$orig" > "$conf"; rm -f -- "$orig"
+    migrate_warn "the web server refused its configuration without the handover lines (-t or reload failed); they stay"
+    return 1
+  fi
+  rm -f -- "$orig"
+  return 0
+}
+# Detach, drain and stop the handover pool of V and remove every trace of it,
+# also what an interrupted run left: a renamed package socket that still
+# serves goes back to its path while nothing else holds it (nginx reaches
+# it only there); a stale one goes.  When the backup line cannot be taken
+# out, the pool keeps running behind it (status 1): a dead backup would
+# fail the requests a primary error sends there.
+migrate_handover_end() { # v
+  local v=$1 k
+  local -a recs=()
+  if [[ -f $MIGRATE_STATE_FILE ]]; then
+    mapfile -t recs < <(sed -n 's/^php-\([0-9][0-9.]*\)\.handover=.*/\1/p' "$MIGRATE_STATE_FILE" | sort -u)
+  fi
+  # The primary must serve before the backup goes, or nginx would have
+  # neither: a package socket an interruption left renamed comes back first
+  # (a crash test under load failed 10,862 requests while the backup was
+  # removed ahead of it), and with no master on the primary (an
+  # interruption between the stop and the start) the backup stays.
+  for k in "${recs[@]}"; do
+    [[ -n $k ]] || continue
+    if ! migrate_handover_restore_path "$k"; then
+      migrate_warn "PHP ${k}: nothing answers on $(migrate_state_get "php-${k}.handover") yet; the handover pool $(migrate_handover_unit "$k") stays local_php's backup"
+      return 1
+    fi
+  done
+  if ! migrate_handover_detach; then
+    migrate_warn "PHP ${v}: could not remove the handover backup from upstream local_php (the lines marked '${MIGRATE_HANDOVER_MARK}'); its pool keeps running as $(migrate_handover_unit "$v") until they are gone"
+    return 1
+  fi
+  # No marked line names a handover pool any more: every recorded one goes,
+  # also one an earlier version left when its own detach failed.
+  for k in "${recs[@]}"; do
+    if [[ -n $k && $k != "$v" ]]; then migrate_handover_teardown "$k"; fi
+  done
+  migrate_handover_teardown "$v"
+}
+# 0 when the socket path nginx connects to for V's handover answers again
+# (or there is no record): a renamed package socket that still serves moves
+# back while nothing else holds the path.
+migrate_handover_restore_path() { # v
+  local up r
+  up=$(migrate_state_get "php-${1}.handover")
+  [[ -n $up ]] || return 0
+  r="${up}${MIGRATE_HANDOVER_SUFFIX}"
+  if [[ ! -e $up && ! -L $up ]] && [[ -e $r || -L $r ]] && { [[ -L $r ]] || migrate_listener_up "$r"; }; then
+    mv -f -- "$r" "$up"
+  fi
+  migrate_listener_up "$up"
+}
+# The pool, socket, directory and state of V's handover (the backup line is
+# already gone, the primary serves).
+migrate_handover_teardown() { # v
+  local v=$1 sock dir unit up
+  sock=$(migrate_handover_sock "$v"); dir=$(migrate_handover_dir "$v"); unit=$(migrate_handover_unit "$v")
+  up=$(migrate_state_get "php-${v}.handover")
+  # A renamed path still there is stale now.
+  [[ -n $up ]] && rm -f -- "${up}${MIGRATE_HANDOVER_SUFFIX}"
+  if systemctl is-active --quiet "$unit" 2>/dev/null; then
+    [[ -S $sock ]] && mv -f -- "$sock" "${sock}${MIGRATE_HANDOVER_SUFFIX}"
+    migrate_php_drain "$unit" "$sock" || true
+    systemctl stop "$unit" >/dev/null 2>&1 || systemctl kill -s KILL "$unit" >/dev/null 2>&1 || true
+  fi
+  systemctl reset-failed "$unit" >/dev/null 2>&1 || true
+  rm -f -- "$sock" "${sock}${MIGRATE_HANDOVER_SUFFIX}"
+  rm -rf -- "$dir"
+  migrate_state_del "php-${v}.handover"
+  return 0
+}
+
 migrate_php_rollback() {
   local v=$1 why=$2 snap frag en stopped
   warn "migrate: PHP ${v} cutover failed (${why}); back to the package"
@@ -3188,6 +3674,14 @@ migrate_php_rollback() {
   [[ $en == enabled ]] || systemctl disable "php${v}-fpm" >/dev/null 2>&1 || true
   if [[ -n $stopped ]] || ! systemctl is-active --quiet "php${v}-fpm" 2>/dev/null; then
     systemctl start "php${v}-fpm" >/dev/null 2>&1 || warn "migrate: php${v}-fpm did not start on the package either; check 'systemctl status php${v}-fpm'"
+  fi
+  # The handover pool (when there was one) served while the package came
+  # back; it goes only now, and only when the package serves: otherwise it
+  # is the last PHP that answers (it stays local_php's backup, reported).
+  if systemctl is-active --quiet "php${v}-fpm" 2>/dev/null; then
+    migrate_handover_end "$v" || true
+  elif [[ -n $(migrate_state_get "php-${v}.handover") ]]; then
+    migrate_warn "PHP ${v}: the package did not start again; the handover pool $(migrate_handover_unit "$v") keeps serving as local_php's backup"
   fi
   migrate_state_del "php-${v}.stopped"
   frag=$(migrate_fragment_path "php${v}-fpm")
@@ -4887,7 +5381,7 @@ migrate_plan() {
   migrate_old_triggers_present && printf '  retire the 1.21 build timers, APT hooks and rebuild units\n'
   [[ -n $(migrate_state_get inflight) ]] && printf '  an earlier run stopped during %s: rolled back first\n' "$(migrate_state_get inflight)"
   migrate_preflight 1 || true
-  printf '  cutover windows: nginx none (binds beside Angie with reuseport; else a stop and a start); PHP ~0.2 s per version (TERM + start); Valkey one restart (dataset reload)\n'
+  printf '  cutover windows: nginx none (binds beside Angie with reuseport; else a stop and a start); PHP none where the vhosts reach it through upstream local_php (a pool of the new build is its backup during the switch), else ~0.2 s per version; Valkey one restart (dataset reload)\n'
   printf '  removals run only after every cutover verified; .debs and configuration are kept in %s\n' "$MIGRATE_BACKUP_ROOT"
   return 0
 }

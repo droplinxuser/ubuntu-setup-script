@@ -1823,6 +1823,202 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# Step 9b: zero-gap PHP switch (1.22.31): a pool of the new build is
+# local_php's backup while the Sury master drains and the units swap
+# ---------------------------------------------------------------------------
+HO=$TMP/handover
+mkdir -p "$HO"
+SCN_CONF=${NGINX_TREE:-$ROOT/../server-configs-nginx}/nginx.conf
+if [[ -f $SCN_CONF ]]; then
+  check "handover: the repository nginx.conf names one unix socket in local_php" \
+    eqv "$(migrate_handover_upstream_sock "$SCN_CONF")" /run/php/php-fpm.sock
+else
+  t_skip "handover: no server-configs-nginx tree beside the checkout"
+fi
+printf 'http {\nupstream local_php {\n  zone localphp_zone 256k;\n  server unix:/run/php/php-fpm.sock;\n}\nserver { listen 80; }\n}\n' > "$HO/nginx.conf"
+check "handover: the socket of a plain local_php" eqv "$(migrate_handover_upstream_sock "$HO/nginx.conf")" /run/php/php-fpm.sock
+printf 'upstream local_php {\n  hash $remote_addr;\n  server unix:/run/php/a.sock;\n}\n' > "$HO/hash.conf"
+check "handover: a hash-balanced local_php cannot take a backup" eqv "$(migrate_handover_upstream_sock "$HO/hash.conf")" ""
+printf 'upstream local_php {\n  server unix:/run/php/a.sock;\n  server unix:/run/php/b.sock;\n}\n' > "$HO/two.conf"
+check "handover: a local_php with two servers is left alone" eqv "$(migrate_handover_upstream_sock "$HO/two.conf")" ""
+printf 'upstream local_php {\n  server 127.0.0.1:9000;\n}\n' > "$HO/tcp.conf"
+check "handover: a TCP local_php is left alone" eqv "$(migrate_handover_upstream_sock "$HO/tcp.conf")" ""
+printf 'upstream other {\n  server unix:/run/php/a.sock;\n}\n' > "$HO/none.conf"
+check "handover: no local_php, no socket" eqv "$(migrate_handover_upstream_sock "$HO/none.conf")" ""
+
+out=$(migrate_handover_conf_add "$HO/nginx.conf" /run/php/setup-handover-8.3.sock)
+check "handover: the primary is kept as a comment, repeated with max_fails=0, the backup follows" \
+  eqv "$(sed -n 4,6p <<<"$out" | paste -sd'|' -)" "#setup.sh-handover-orig   server unix:/run/php/php-fpm.sock;|  server unix:/run/php/php-fpm.sock max_fails=0; # setup.sh php-handover|  server unix:/run/php/setup-handover-8.3.sock backup; # setup.sh php-handover"
+printf '%s\n' "$out" > "$HO/with.conf"
+check "handover: removing the lines gives the file back exactly" eqv "$(migrate_handover_conf_del "$HO/with.conf")" "$(cat "$HO/nginx.conf")"
+check "handover: while it is in, local_php is not read as one socket (a leftover is cleaned first)" \
+  eqv "$(migrate_handover_upstream_sock "$HO/with.conf")" ""
+check "handover: a file without local_php gets no line (status 1)" not migrate_handover_conf_add "$HO/none.conf" /x.sock
+
+printf '[www]\nuser = www-data\nlisten = /run/php/php-fpm.sock\nlisten.owner = www-data\npm = static\npm.max_children = 24\npm.start_servers = 4\npm.max_requests = 500\n' > "$HO/www.conf"
+out=$(migrate_handover_pool_conf "$HO/www.conf" /run/php/setup-handover-8.3.sock)
+check "handover pool: its own name" has "$out" "[www-handover]"
+check "handover pool: its own socket" has "$out" "listen = /run/php/setup-handover-8.3.sock"
+check "handover pool: workers on demand" has "$out" "pm = ondemand"
+check "handover pool: the static/dynamic sizing lines go" lacks "$out" "pm.start_servers"
+check "handover pool: the worker cap, owner and other settings stay" \
+  bash -c '[[ $1 == *"pm.max_children = 24"* && $1 == *"listen.owner = www-data"* && $1 == *"pm.max_requests = 500"* && $1 == *"user = www-data"* ]]' _ "$out"
+printf '[www]\nlisten = /run/php/x.sock\n' > "$HO/nopm.conf"
+check "handover pool: a pool without a pm line gets one" has "$(migrate_handover_pool_conf "$HO/nopm.conf" /s)" "pm = ondemand"
+
+( fresh
+  mkdir -p "$T_PHPETC/8.3/fpm/pool.d"
+  printf '[a]\nlisten = /run/php/a.sock\n[b]\nlisten = /run/php/php-fpm.sock\n' > "$T_PHPETC/8.3/fpm/pool.d/multi.conf"
+  printf '[www]\nlisten = /run/php/php8.3-fpm.sock\n' > "$T_PHPETC/8.3/fpm/pool.d/www.conf"
+  check "handover: the pool file listening on the socket's target is found" \
+    eqv "$(migrate_handover_pool_file 8.3 /run/php/php-fpm.sock /run/php/php8.3-fpm.sock)" "$T_PHPETC/8.3/fpm/pool.d/www.conf"
+  check "handover: a file with two pools is never copied" not migrate_handover_pool_file 8.3 /run/php/php-fpm.sock
+) || FAIL=$((FAIL + 1))
+
+hob() { # files... (name=content) -> the blocker text for a fresh tree
+  rm -rf "$HO/tree"; mkdir -p "$HO/tree/conf.d" "$HO/tree/sites-enabled"
+  cp "$HO/nginx.conf" "$HO/tree/nginx.conf"
+  printf 'location ~ \\.php$ {\n    fastcgi_pass local_php;\n}\n' > "$HO/tree/conf.d/a.conf"
+  local kv
+  for kv in "$@"; do printf '%b\n' "${kv#*=}" > "$HO/tree/${kv%%=*}"; done
+  # What nginx -T would print: the loaded files (conf.d, plus a vhost
+  # included from outside the tree when HO_OUT names one).
+  migrate_web_dump() {
+    [[ ${HO_DUMP_FAIL:-0} == 1 ]] && return 1
+    cat "$HO/tree/nginx.conf" "$HO/tree"/conf.d/*.conf ${HO_OUT:+"$HO_OUT"}
+  }
+  migrate_handover_blockers "$HO/tree" "$HO/tree/nginx.conf" /run/php/php-fpm.sock /run/php/php8.3-fpm.sock
+}
+check "handover: vhosts through local_php fit" eqv "$(hob)" ""
+check "handover: a commented direct fastcgi_pass does not count" eqv "$(hob 'conf.d/c.conf=#  fastcgi_pass unix:/run/php/php-fpm.sock;')" ""
+check "handover: a direct fastcgi_pass to the socket blocks" has "$(hob 'conf.d/b.conf=  fastcgi_pass unix:/run/php/php-fpm.sock;')" "passes to /run/php/php-fpm.sock directly"
+check "handover: ... also in a sites-enabled file without .conf" has "$(hob 'sites-enabled/site=  fastcgi_pass unix:/run/php/php-fpm.sock;')" "directly"
+check "handover: ... also spelled /var/run and quoted" has "$(hob 'conf.d/b.conf=  fastcgi_pass "unix:/var/run/php/php8.3-fpm.sock";')" "directly"
+check "handover: another upstream naming the socket blocks" has "$(hob 'conf.d/u.conf=upstream php {\n  server unix:/run/php/php8.3-fpm.sock;\n}')" "another upstream names"
+check "handover: fastcgi_next_upstream off blocks" has "$(hob 'conf.d/n.conf=  fastcgi_next_upstream off;')" 'without "error"'
+check "handover: fastcgi_next_upstream without error blocks" has "$(hob 'conf.d/n.conf=  fastcgi_next_upstream http_500;')" 'without "error"'
+check "handover: fastcgi_next_upstream with error fits" eqv "$(hob 'conf.d/n.conf=  fastcgi_next_upstream error timeout;')" ""
+check "handover: fastcgi_next_upstream_tries 1 blocks" has "$(hob 'conf.d/n.conf=  fastcgi_next_upstream_tries 1;')" "tries 1"
+check "handover: a fastcgi_pass through a variable blocks" has "$(hob 'conf.d/v.conf=  fastcgi_pass $php_upstream;')" "variable"
+printf 'server {\n  location ~ \\.php$ { fastcgi_pass unix:/run/php/php-fpm.sock; }\n}\n' > "$HO/outside.conf"
+check "handover: a vhost included from outside the tree is checked too (-T)" has "$(HO_OUT=$HO/outside.conf hob)" "directly"
+check "handover: a configuration that cannot be dumped blocks" has "$(HO_DUMP_FAIL=1 hob)" "could not be read"
+check "handover: a '#' inside a quoted string does not hide a direct fastcgi_pass after it" \
+  has "$(hob $'conf.d/q.conf=  sub_filter \x27x\x27 \x27<b style=color:#fff>\x27; fastcgi_pass unix:/run/php/php-fpm.sock;')" "directly"
+check "handover: comment stripping keeps quoted '#' and drops real comments" \
+  eqv "$(printf '%s\n' 'add_header X "a#b"; # note' 'a b#c; #x' '# all' | migrate_strip_conf_comments | paste -sd'|' -)" 'add_header X "a#b"; |a b#c; |'
+
+# Busy counting: only connections on the pool's own listener and only the
+# pool's processes; its client sockets (Valkey) never count.
+# Rows as iproute2 6.19 prints them (captured on Ubuntu 26.04 with three
+# requests running): `-A unix_stream` with one state has neither Netid nor
+# State.
+ho_ss() ( # established listening [paths] -> busy count for pids 101 102
+  ss() { case " $* " in *" established "*) printf '%b' "$HO_EST" ;; *) printf '%b' "$HO_LST" ;; esac; }
+  HO_EST=$1 HO_LST=$2 migrate_php_listener_busy "${3:-/run/php/php-fpm.sock}" 101 102
+)
+HO_L0='0      4096                             /run/php/php-fpm.sock 24150977 * 0 users:(("php-fpm8.5",pid=102,fd=10),("php-fpm8.5",pid=101,fd=7))\n'
+HO_E1='8      0                                      /run/php/php-fpm.sock 24196152 * 24521422 users:(("php-fpm8.5",pid=102,fd=5))\n'
+check "handover drain: an idle pool is not busy" eqv "$(ho_ss "" "$HO_L0")" 0
+check "handover drain: an accepted request counts (real ss row)" eqv "$(ho_ss "$HO_E1" "$HO_L0")" 1
+check "handover drain: queued connections count (Recv-Q of the listener)" \
+  eqv "$(ho_ss "" '3      4096   /run/php/php-fpm.sock 24150977 * 0 users:(("php-fpm8.5",pid=101,fd=7))\n')" 3
+check "handover drain: plain -x rows (Netid and State shown) read the same" \
+  eqv "$(ho_ss 'u_str ESTAB 8 0 /run/php/php-fpm.sock 24196152 * 24521422 users:(("php-fpm8.5",pid=101,fd=5))\n' "")" 1
+check "handover drain: a Valkey client socket of a worker does not count" \
+  eqv "$(ho_ss '0 0 * 21 /run/valkey/valkey.sock 20 users:(("php-fpm8.5",pid=102,fd=9))\n' "")" 0
+check "handover drain: another pool's connection on the same path does not count" \
+  eqv "$(ho_ss '8 0 /run/php/php-fpm.sock 31 * 30 users:(("php-fpm8.5",pid=999,fd=4))\n' "")" 0
+check "handover drain: a listener bound under /var/run counts when that name is given" \
+  eqv "$(ho_ss '8 0 /var/run/php/php8.3-fpm.sock 31 * 30 users:(("php-fpm8.3",pid=101,fd=4))\n' "" $'/run/php/php-fpm.sock\n/var/run/php/php8.3-fpm.sock')" 1
+
+# Where the handover sits in the switch (the steps themselves are stubbed).
+if [[ -L /run/php/php-fpm.sock || -e /run/setup-php-build/8.3 ]]; then
+  t_skip "handover order: this host has /run/php/php-fpm.sock or /run/setup-php-build/8.3"
+else
+  php_fixture
+  master="$(migrate_php_root)/8.3/sbin/php-fpm"
+  mkdir -p "$(dirname "$master")"
+  for cc in cc gcc clang /usr/lib/llvm-*/bin/clang; do
+    command -v "$cc" >/dev/null 2>&1 || continue
+    printf '#include <unistd.h>\nint main(void){sleep(120);return 0;}\n' | "$cc" -x c -o "$master" - 2>/dev/null && break
+  done
+  if [[ -x $master ]]; then
+    "$master" 2>/dev/null &
+    mpid=$!
+    printf '%s\n' "$mpid" > "$STUBD/show.MainPID.php8.3-fpm"
+    out=$( (
+      migrate_handover_start() { rec "handover start $*"; MIGRATE_HANDOVER_PATH=/run/php/php-fpm.sock; return 0; }
+      migrate_handover_retire() { rec "handover retire $* stopped=$(migrate_state_get php-8.3.stopped)"; return 0; }
+      migrate_handover_after_stop() { rec "handover after-stop"; }
+      migrate_handover_detach() { rec "handover detach"; return 0; }
+      migrate_handover_end() { rec "handover end $*"; }
+      migrate_php_probe() { rec "php probe"; echo "ok 8.3 opcache"; return 0; }
+      php_cutover_run
+    ) 2>&1 )
+    check "handover order: the switch is done" has "$out" "rc=0"
+    check "handover order: start (after the checks), retire (marker set), TERM, after-stop, start of ours" \
+      in_order "php_fpm_test 8.3" "handover start 8.3" "handover retire 8.3 php8.3-fpm stopped=1" "signal php8.3-fpm TERM" \
+               "handover after-stop" "systemctl start php8.3-fpm"
+    check "handover order: the backup and the pool go only after the verification" \
+      in_order "systemctl start php8.3-fpm" "php probe" "handover end 8.3"
+    check "handover order: nothing takes the backup out before the checks" not_called "handover detach"
+    check "handover order: the report says there was no gap" has "$out" "PHP 8.3: switched with no gap"
+    kill "$mpid" 2>/dev/null; wait "$mpid" 2>/dev/null
+
+    # A rollback after the switch ends the handover after Sury is back.
+    php_fixture
+    out=$( (
+      migrate_handover_start() { MIGRATE_HANDOVER_PATH=/run/php/php-fpm.sock; return 0; }
+      migrate_handover_retire() { return 0; }
+      migrate_handover_after_stop() { :; }
+      migrate_handover_detach() { :; }
+      migrate_handover_end() { rec "handover end $*"; }
+      php_cutover_run
+    ) 2>&1 )
+    check "handover rollback: the pool goes only after the package unit started again" \
+      in_order "systemctl reenable php8.3-fpm" "systemctl start php8.3-fpm" "handover end 8.3"
+
+    # A package that does not start again: the handover pool is the last PHP
+    # that answers, so it stays.
+    php_fixture
+    migrate_state_set php-8.3.handover /run/php/php-fpm.sock
+    printf 'php8.3-fpm\n' > "$STUBD/fail-start"
+    out=$( (
+      migrate_handover_end() { rec "handover end $*"; }
+      migrate_php_rollback 8.3 "test"
+    ) 2>&1 )
+    check "handover rollback: a package that does not start keeps the handover pool" not_called "handover end 8.3"
+    check "handover rollback: ... and says so" has "$out" "keeps serving as local_php's backup"
+    rm -f "$STUBD/fail-start"
+  else
+    t_skip "handover order: no compiled stand-in for php-fpm on this host"
+  fi
+fi
+( fresh
+  migrate_state_set php-8.1.handover /run/php/php-fpm.sock
+  migrate_state_set php-8.3.handover /run/php/php-fpm.sock
+  migrate_handover_detach() { rec "detach"; return 0; }
+  migrate_handover_teardown() { rec "teardown $1"; }
+  migrate_handover_restore_path() { rec "restore $1"; [[ ! -e $STUBD/primary-down ]]; }
+  migrate_handover_end 8.3
+  check "handover end: primaries first, then the detach, then every recorded pool (another version's too)" \
+    in_order "restore 8.1" "restore 8.3" "detach" "teardown 8.1" "teardown 8.3"
+  : > "$TCALLS"; touch "$STUBD/primary-down"
+  migrate_handover_end 8.3 >/dev/null 2>&1 && e=0 || e=1
+  check "handover end: with nothing on the primary the backup and its pool stay (status 1)" \
+    bash -c '[[ $1 == 1 ]] && ! grep -qE "detach|teardown" "$2"' _ "$e" "$TCALLS"
+  rm -f "$STUBD/primary-down"
+  migrate_handover_detach() { return 1; }
+  : > "$TCALLS"
+  migrate_handover_end 8.3 >/dev/null 2>&1 && e=0 || e=1
+  check "handover end: a backup line that cannot be removed keeps every pool (status 1)" \
+    bash -c '[[ $1 == 1 ]] && ! grep -q teardown "$2"' _ "$e" "$TCALLS"
+) || FAIL=$((FAIL + 1))
+SETUP_MIGRATE_PHP_HANDOVER=0 migrate_handover_start 8.3 /nonexistent && ho_rc=0 || ho_rc=1
+check "handover: SETUP_MIGRATE_PHP_HANDOVER=0 turns it off" eqv "$ho_rc" 1
+
+# ---------------------------------------------------------------------------
 # Step 10: Valkey: the package server stops before the snapshot
 # ---------------------------------------------------------------------------
 vk_fixture() {
