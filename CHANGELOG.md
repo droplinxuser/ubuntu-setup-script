@@ -8,6 +8,29 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.26 (2026-11-29)
+
+- **A Composer project keeps the extensions it requires.**  The minimal
+  build gave a PHP root that is none of the three applications the generic
+  set only, so a live Lychee (Laravel) migration from Sury PHP 8.6 would
+  have dropped `sodium`, which its JWT library (`lcobucci/jwt`) requires,
+  and `intl`, which its shop prices call (`new NumberFormatter`)
+  unguarded.  A root (or its parent, for a `public/` document root) with a
+  `composer.json` now adds every buildable `ext-NAME` its own `require` and
+  its installed packages' `require` lists (`vendor/composer/installed.json`;
+  never `suggest` or `require-dev`, nor the packages Composer lists in
+  `dev-package-names`; imagick stays opt-in), and intl when the project's
+  own code calls ext/intl: its classes (`NumberFormatter`, `Collator`,
+  `IntlDateFormatter`...), `\Normalizer::`, its functions (`numfmt_*`,
+  `grapheme_*`, `idn_to_*`, the `locale_*` API...), or Laravel's `Number`
+  formatting in a file that imports `Illuminate\Support\Number` (any alias)
+  or in a Blade view.  An application's own `Locale` enum or `Number` class
+  is not a use; `vendor/` is not scanned; a scan that times out counts as a
+  use; `SETUP_PHP_INTL_SCAN=0` turns the scan off.  Both
+  count as application requirements, so the minimal migration keeps them.
+  Names with no source build (`ldap`, `xsl`) are still listed as "cannot be
+  built".  No PHP or jq is needed to read the files.
+
 ## 1.22.25 (2026-11-29)
 
 - **The PHP cutover window is about 0.2 s instead of 2.5 s.**  The

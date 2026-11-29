@@ -303,6 +303,106 @@ _pb_sqlite_scan() { # root
   return "$rc"
 }
 
+# Composer projects (Laravel, Symfony, Lychee, Flarum...) at ROOT or its
+# parent (a public/ document root).  Prints the project directory.
+_pb_composer_base() { # root
+  local r=${1%/} d
+  for d in "$r" "${r%/*}"; do
+    [[ -n $d && -f $d/composer.json ]] && { printf '%s' "$d"; return 0; }
+  done
+  return 1
+}
+
+# The buildable extensions a Composer project declares it cannot run
+# without (1.22.26): "ext-NAME" under "require" in its composer.json and in
+# every installed package (vendor/composer/installed.json), never "suggest"
+# or "require-dev", and not the packages installed only for development
+# (Composer 2's "dev-package-names": a tree installed without --no-dev
+# lists phpunit and the like).  A live Lychee (Laravel) lost sodium in its
+# minimal build although lcobucci/jwt requires it.  Composer writes
+# installed.json pretty-printed (one key per line, a package's "name"
+# before its "require"); a one-line object is read as well.  No PHP or jq
+# needed (a fresh host has neither).  Left out: names with no source build
+# (ldap, xsl...: the migration lists them as "cannot be built") and
+# imagick, which stays opt-in (--php ext=imagick, or kept because the
+# serving PHP loads it).
+_pb_composer_exts() { # root
+  local base f name
+  base=$(_pb_composer_base "$1") || return 0
+  for f in "$base/composer.json" "$base/vendor/composer/installed.json"; do
+    [[ -r $f ]] || continue
+    awk '
+      FNR == NR {
+        if ($0 ~ /"dev-package-names"[[:space:]]*:/) { indev = 1; sub(/.*"dev-package-names"[[:space:]]*:/, "") }
+        if (indev) {
+          l = $0; e = index(l, "]"); if (e) l = substr(l, 1, e - 1)
+          while (match(l, /"[^"]+"/)) { devp[substr(l, RSTART + 1, RLENGTH - 2)] = 1; l = substr(l, RSTART + RLENGTH) }
+          if (e) indev = 0
+        }
+        next
+      }
+      /"name"[[:space:]]*:[[:space:]]*"/ && !inreq {
+        l = $0; sub(/.*"name"[[:space:]]*:[[:space:]]*"/, "", l); sub(/".*/, "", l); cur = l
+      }
+      /"require"[[:space:]]*:[[:space:]]*\{/ { inreq = 1; sub(/.*"require"[[:space:]]*:[[:space:]]*\{/, "") }
+      inreq {
+        line = $0; end = index(line, "}")
+        if (end) line = substr(line, 1, end - 1)
+        while (match(line, /"ext-[A-Za-z0-9_]+"/)) {
+          if (!(cur in devp)) print substr(line, RSTART + 5, RLENGTH - 6)
+          line = substr(line, RSTART + RLENGTH)
+        }
+        if (end) inreq = 0
+      }' "$f" "$f" 2>/dev/null
+  done | tr '[:upper:]' '[:lower:]' | sort -u | while read -r name; do
+    [[ $name == imagick ]] && continue
+    php_build_ext_buildable "$name" && printf '%s\n' "$name"
+  done
+  return 0
+}
+
+# intl for a Composer project whose own code calls it (1.22.26).  Composer
+# rarely lists ext-intl (Laravel's Number helper and Lychee's shop prices
+# call NumberFormatter without requiring it), and intl stays out of the
+# generic set (ICU doubles the binary), so the project's code is asked:
+# its own directories only (not vendor/ or node_modules/), bounded by
+# PHP_BUILD_SCAN_TIMEOUT; a scan that times out counts as a use.  A use is
+#   - an ext/intl class (global names: an application class of the same
+#     name is not told apart) as `Class::` or `new Class`, `\Normalizer::`
+#     (fully qualified: Symfony's *Normalizer classes are not it), or an
+#     ext/intl function (numfmt_*, datefmt_*, collator_*, grapheme_*,
+#     idn_to_*, the locale_* API, ...);
+#   - Laravel's Number formatting (format, currency, ... which call
+#     NumberFormatter): in a file that names Illuminate\Support\Number
+#     (any import alias), or `Number::` in a Blade view (the global alias);
+#     an application's own Number class elsewhere is not it.
+# SETUP_PHP_INTL_SCAN=0 turns the scan off (intl then only by --php
+# ext=intl or a Composer requirement).
+_PB_INTL_RE='\b(NumberFormatter|IntlDateFormatter|IntlDatePatternGenerator|IntlCalendar|IntlGregorianCalendar|IntlTimeZone|IntlBreakIterator|IntlRuleBasedBreakIterator|IntlCodePointBreakIterator|IntlChar|Collator|Transliterator|ResourceBundle|Spoofchecker|MessageFormatter|UConverter)::|\bnew[[:space:]]+\\?(NumberFormatter|IntlDateFormatter|IntlDatePatternGenerator|IntlGregorianCalendar|Collator|MessageFormatter|Spoofchecker|ResourceBundle|UConverter)\b|\\Normalizer::|\b(numfmt|datefmt|msgfmt|collator|transliterator|resourcebundle|intlcal|intltz|intlgregcal|normalizer|grapheme)_[a-z_]+[[:space:]]*\(|\bidn_to_(ascii|utf8)[[:space:]]*\(|\blocale_(get_default|set_default|accept_from_http|canonicalize|compose|parse|lookup|filter_matches|get_display_[a-z]+|get_primary_language|get_region|get_script|get_keywords|get_all_variants)[[:space:]]*\('
+_PB_NUMBER_FMT='::[[:space:]]*(format|currency|percentage|spell|spellOrdinal|ordinal|fileSize|forHumans|abbreviate|parse|parseInt|parseFloat)[[:space:]]*\('
+_PB_INTL_SCAN='
+  re=$1 fmt=$2; shift 2
+  grep -rqE --include="*.php" -- "$re" "$@" 2>/dev/null && exit 0
+  while IFS= read -r -d "" f; do
+    grep -qE -- "$fmt" "$f" 2>/dev/null && exit 0
+  done < <(grep -rlZE --include="*.php" -- "Illuminate\\\\+Support\\\\+Number\\b" "$@" 2>/dev/null)
+  for d; do
+    case $d in */resources/views) grep -rqE --include="*.php" -- "\\bNumber$fmt" "$d" 2>/dev/null && exit 0 ;; esac
+  done
+  exit 1'
+_pb_intl_used() { # root
+  local base d rc=0
+  local -a dirs=()
+  [[ ${SETUP_PHP_INTL_SCAN:-1} != 0 ]] || return 1
+  base=$(_pb_composer_base "$1") || return 1
+  for d in app src lib config routes resources/views; do
+    [[ -d $base/$d ]] && dirs+=("$base/$d")
+  done
+  (( ${#dirs[@]} )) || return 1
+  timeout "${PHP_BUILD_SCAN_TIMEOUT:-20}" bash -c "$_PB_INTL_SCAN" _ "$_PB_INTL_RE" "$_PB_NUMBER_FMT" "${dirs[@]}" 2>/dev/null || rc=$?
+  (( rc == 0 || rc == 124 || rc == 137 ))
+}
+
 _pb_want_file() { printf '%s/%s/exts.want' "$PHP_BUILD_ROOT" "$1"; }
 
 # The set the current build of X.Y was made for (exts.want, else build.info).
@@ -367,6 +467,8 @@ php_build_effective_exts() { # [X.Y]
       for name in $(php_upgrade_app_required_extensions "$app" "$root" install "$ver" 2>/dev/null); do set[${name,,}]=1; req[${name,,}]=1; done
     fi
     if _pb_redis_needed "$app" "$root"; then set[redis]=1; set[igbinary]=1; req[redis]=1; fi
+    for name in $(_pb_composer_exts "$root"); do set[$name]=1; req[$name]=1; done
+    _pb_intl_used "$root" && { set[intl]=1; req[intl]=1; }
     if [[ $app != php ]]; then
       rc=0; _pb_sqlite_scan "$root" || rc=$?
       case $rc in

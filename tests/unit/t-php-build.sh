@@ -313,6 +313,125 @@ check "chevereto: no sodium" csv_lacks "$out" sodium
 out=$(effp PHP_BUILD_ROOT="$NOROOT" PHP_BUILD_NGINX="$TMP/t-generic") || true
 check "a generic PHP root gets the generic set" csv_has_all "$out" mysqli pdo_mysql pdo tokenizer bcmath sqlite3 pdo_sqlite xml xmlwriter zip
 check "the generic set leaves out intl and redis" csv_lacks_all "$out" intl redis
+# Composer projects (1.22.26): a Laravel tree served from public/.
+L=$APPS/laravel
+mkdir -p "$L/public" "$L/vendor/composer" "$L/app/Services" "$L/resources/views"
+printf '<?php require __DIR__."/../vendor/autoload.php";\n' > "$L/public/index.php"
+cat > "$L/composer.json" <<'EOF'
+{
+    "require": {
+        "php": "^8.4",
+        "ext-bcmath": "*",
+        "ext-ldap": "*",
+        "ext-JSON": "*"
+    },
+    "require-dev": { "ext-xdebug": "*", "ext-soap": "*" },
+    "suggest": {
+        "ext-gmp": "for big numbers",
+        "ext-intl": "for prices"
+    }
+}
+EOF
+cat > "$L/vendor/composer/installed.json" <<'EOF'
+{
+    "packages": [
+        {
+            "name": "lcobucci/jwt",
+            "require": {
+                "ext-openssl": "*",
+                "ext-sodium": "*",
+                "php": "~8.2.0"
+            },
+            "suggest": {
+                "ext-sockets": "*"
+            }
+        },
+        {
+            "name": "one/line",
+            "require": {"ext-calendar": "*", "ext-zend-opcache": "*"},
+            "require-dev": {
+                "ext-shmop": "*"
+            }
+        }
+    ],
+    "dev": true
+}
+EOF
+printf '<?php\nclass Money { function f() { return 1; } }\n' > "$L/app/Services/MoneyService.php"
+mk_vhost "$TMP/t-laravel" laravel "$L/public"
+out=$(effp PHP_BUILD_ROOT="$NOROOT" PHP_BUILD_NGINX="$TMP/t-laravel") || true
+check "composer: the require lists of the project and its packages are in the set (1.22.26)" \
+  csv_has_all "$out" bcmath sodium openssl calendar
+check "composer: suggest and require-dev add nothing; unbuildable ldap does not fail the build" \
+  csv_lacks_all "$out" gmp intl sockets shmop soap ldap
+printf '<?php\nclass Money { function f($l) { $n = new \\NumberFormatter($l, \\NumberFormatter::CURRENCY); return $n; } }\n' > "$L/app/Services/MoneyService.php"
+out=$(effp PHP_BUILD_ROOT="$NOROOT" PHP_BUILD_NGINX="$TMP/t-laravel") || true
+check "composer: the project's own NumberFormatter call adds intl" csv_has "$out" intl
+printf '<?php\nuse Symfony\\Component\\Serializer\\Normalizer\\AbstractObjectNormalizer;\n$x = AbstractObjectNormalizer::SKIP_NULL_VALUES;\n' > "$L/app/Services/MoneyService.php"
+mkdir -p "$L/vendor/money"; printf '<?php new \\NumberFormatter("en", 1);\n' > "$L/vendor/money/f.php"
+out=$(effp PHP_BUILD_ROOT="$NOROOT" PHP_BUILD_NGINX="$TMP/t-laravel") || true
+check "composer: a Serializer *Normalizer class or vendor code alone does not add intl" csv_lacks "$out" intl
+printf '@php echo Illuminate\\Support\\Number::currency($p); @endphp\n' > "$L/resources/views/p.blade.php"
+out=$(effp PHP_BUILD_ROOT="$NOROOT" PHP_BUILD_NGINX="$TMP/t-laravel") || true
+check "composer: Laravel's Number::currency in a view adds intl" csv_has "$out" intl
+check "composer: the generic set is still there for the project" csv_has_all "$out" pdo_mysql xmlwriter zip
+check "composer: a root with no composer.json is unchanged" \
+  csv_lacks_all "$(effp PHP_BUILD_ROOT="$NOROOT" PHP_BUILD_NGINX="$TMP/t-generic")" intl sodium calendar
+# Review fixes: dev-only packages, imagick, intl false positives/negatives.
+L2=$APPS/laravel2
+mkdir -p "$L2/public" "$L2/vendor/composer" "$L2/app/Enums" "$L2/app/Support" "$L2/resources/views"
+printf '<?php\n' > "$L2/public/index.php"
+printf '{\n    "require": {\n        "php": "^8.4"\n    }\n}\n' > "$L2/composer.json"
+cat > "$L2/vendor/composer/installed.json" <<'EOF'
+{
+    "packages": [
+        {
+            "name": "phpunit/phpunit",
+            "require": {
+                "ext-soap": "*",
+                "ext-sockets": "*"
+            },
+            "authors": [
+                {
+                    "name": "Sebastian"
+                }
+            ]
+        },
+        {
+            "name": "img/lib",
+            "require": {
+                "ext-imagick": "*",
+                "ext-gmp": "*"
+            }
+        }
+    ],
+    "dev": true,
+    "dev-package-names": [
+        "phpunit/phpunit"
+    ]
+}
+EOF
+printf '<?php\nnamespace App\\Enums;\nenum Locale: string { case EN = "en"; }\n$l = Locale::EN; $m = \\App\\Enums\\Locale::from("en");\n' > "$L2/app/Enums/Locale.php"
+printf '<?php\nnamespace App\\Support;\nclass Number { static function format($n) { return $n; } }\n$x = Number::format(1);\nuse Symfony\\Component\\Serializer\\Normalizer\\ObjectNormalizer;\n$o = ObjectNormalizer::class;\n' > "$L2/app/Support/Number.php"
+mk_vhost "$TMP/t-laravel2" laravel2 "$L2/public"
+out=$(effp PHP_BUILD_ROOT="$NOROOT" PHP_BUILD_NGINX="$TMP/t-laravel2") || true
+check "composer: packages listed in dev-package-names add nothing" csv_lacks_all "$out" soap sockets
+check "composer: ext-imagick stays opt-in; the package's other requirement (gmp) is kept" \
+  bash -c 'csv() { [[ ,$1, == *,"$2",* ]]; }; ! csv "$1" imagick && csv "$1" gmp' _ "$out"
+check "composer: an app's own Locale enum and Number class do not add intl" csv_lacks "$out" intl
+printf '<?php\nuse Illuminate\\Support\\Number as Num;\n$p = Num::currency ($x);\n' > "$L2/app/Support/Price.php"
+out=$(effp PHP_BUILD_ROOT="$NOROOT" PHP_BUILD_NGINX="$TMP/t-laravel2") || true
+check "composer: Laravel's Number under an import alias adds intl" csv_has "$out" intl
+check "composer: SETUP_PHP_INTL_SCAN=0 turns the scan off" \
+  csv_lacks "$(effp PHP_BUILD_ROOT="$NOROOT" PHP_BUILD_NGINX="$TMP/t-laravel2" SETUP_PHP_INTL_SCAN=0)" intl
+rm -f "$L2/app/Support/Price.php"
+printf '<?php\n$f = numfmt_create("en", 2);\n' > "$L2/app/Support/Fmt.php"
+check "composer: a procedural ext/intl call (numfmt_create) adds intl" \
+  csv_has "$(effp PHP_BUILD_ROOT="$NOROOT" PHP_BUILD_NGINX="$TMP/t-laravel2")" intl
+rm -f "$L2/app/Support/Fmt.php"
+printf '<?php\n$c = IntlGregorianCalendar::createInstance();\n' > "$L2/app/Support/Cal.php"
+check "composer: an ext/intl class outside the old list (IntlGregorianCalendar) adds intl" \
+  csv_has "$(effp PHP_BUILD_ROOT="$NOROOT" PHP_BUILD_NGINX="$TMP/t-laravel2")" intl
 out=$(effp PHP_BUILD_ROOT="$NOROOT" PHP_BUILD_NGINX="$TMP/t-none") || true
 check "a bare --php host gets the union of the three applications" csv_has_all "$out" sodium redis igbinary pdo_mysql mysqli zip xmlwriter
 check "the bare union adds no SQLite or intl" csv_lacks_all "$out" sqlite3 intl
