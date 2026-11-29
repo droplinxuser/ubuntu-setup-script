@@ -1294,10 +1294,16 @@ migrate_nginx_blockers() {
 }
 
 # References to Angie outside the tree that break after the purge (R83).
+# A path right after a colon belongs to another host (rsync/scp
+# `host:/etc/angie/`, e.g. a backup server that pulls every host's config):
+# this host's purge cannot break it, so it does not count (1.22.29).
+# MIGRATE_LEFTOVER_ROOTS replaces the places searched (tests).
 migrate_leftover_refs() {
   local -a roots=(/etc/cron.d /etc/crontab /var/spool/cron/crontabs /etc/logrotate.d /etc/fail2ban
                   /etc/letsencrypt/renewal /etc/letsencrypt/renewal-hooks /usr/local/bin /opt /root /home
                   "$MIGRATE_UNIT_DIR")
+  # shellcheck disable=SC2206  # a space-separated test override
+  [[ -n ${MIGRATE_LEFTOVER_ROOTS:-} ]] && roots=($MIGRATE_LEFTOVER_ROOTS)
   local r f
   # Only what can still run or be read by a service counts: logs, notes,
   # backups (the operator's pre-optimize copies) and checkouts of this
@@ -1307,9 +1313,9 @@ migrate_leftover_refs() {
     [[ -e $r ]] || continue
     timeout 30 grep -rIlsE --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=vendor \
       --exclude-dir='pre-optimize-*' --exclude-dir='*backup*' --exclude-dir='*.bak' \
-      --exclude='*.log' --exclude='*.log.[0-9]*' --exclude='*.md' --exclude='*.txt' --exclude='*.console' \
+      --exclude='*.log' --exclude='*.log.[0-9]*' --exclude='*.out' --exclude='*.md' --exclude='*.txt' --exclude='*.console' \
       --exclude='*.orig' --exclude='*.bak' --exclude='*.dpkg-*' --exclude='*~' \
-      '/etc/angie|angie\.service|/var/www/logs/angie|systemctl[[:space:]]+(reload|restart)[[:space:]]+angie' "$r" 2>/dev/null \
+      '(^|[^:])/etc/angie|angie\.service|(^|[^:])/var/www/logs/angie|systemctl[[:space:]]+(reload|restart)[[:space:]]+angie' "$r" 2>/dev/null \
       | grep -vE "^${MIGRATE_UNIT_DIR}/angie\.service(\.d/.*)?$|/logrotate\.d/angie$" \
       | while IFS= read -r f; do migrate_in_setup_checkout "$f" || printf '%s\n' "$f"; done | head -n 40 || true
   done

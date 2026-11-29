@@ -8,6 +8,17 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.29 (2026-11-29)
+
+- **The leftover-Angie check no longer flags other hosts' paths.**  After
+  the purge, the migration warns about files that still name
+  `/etc/angie`.  On a backup server whose root crontab pulls every fleet
+  host's configuration (`rsync root@HOST:/etc/angie/ ...`), it reported
+  that crontab twice, though this host's purge cannot break a path on
+  another host.  A path right after a colon (`host:/etc/angie`) no longer
+  counts; a local `/etc/angie` (also as an rsync source) still does.
+  Captured run output (`*.out`) is skipped like `*.log`.
+
 ## 1.22.28 (2026-11-29)
 
 - **Valkey runs socket-only, and --optimize moves the applications to the

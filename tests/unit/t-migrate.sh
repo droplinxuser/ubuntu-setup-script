@@ -572,6 +572,22 @@ for fn in php_build_buildable_exts php_build_ensure php_build_layout php_fpm_tes
   check "the migration's helper ${fn} is defined" declare -F "$fn"
 done
 
+# 1.22.29: the real leftover scan (stubbed below).  A backup server's crontab
+# names other hosts' /etc/angie over rsync (host:/etc/angie/): this host's
+# purge cannot break that, so it is not reported; a local path still is.
+LR=$TMP/leftover; mkdir -p "$LR/cron" "$LR/cron2"
+printf '0 7 * * * /usr/bin/rsync -avzh --delete root@192.0.2.10:/etc/angie/ /home/back_up/daily/x_conf/ >/dev/null 2>&1\n10 3 * * * rsync -a backup.example:/var/www/logs/angie/ /srv/logs/\n' > "$LR/cron/root"
+printf '2 1 * * * /etc/angie/scripts/cloudflare.sh >/dev/null 2>&1\n' > "$LR/cron2/root"
+out=$(MIGRATE_LEFTOVER_ROOTS="$LR/cron $LR/cron2" migrate_leftover_refs)
+check "leftover refs: rsync paths of other hosts (host:/etc/angie/) are not reported" lacks "$out" "$LR/cron/root"
+check "leftover refs: a local /etc/angie path still is" has "$out" "$LR/cron2/root"
+printf 'rsync -a /etc/angie/ root@192.0.2.10:/srv/angie-copy/\n' > "$LR/cron/root"
+out=$(MIGRATE_LEFTOVER_ROOTS="$LR/cron" migrate_leftover_refs)
+check "leftover refs: a local source pushed to another host still counts" has "$out" "$LR/cron/root"
+printf 'Migration: nginx replaces Angie (/etc/angie kept in backups)\n' > "$LR/cron2/uss-opt.out"
+out=$(MIGRATE_LEFTOVER_ROOTS="$LR/cron2" migrate_leftover_refs)
+check "leftover refs: a captured run output (*.out) is a log, not a reference" lacks "$out" "uss-opt.out"
+
 # Recorders for every helper that would reach a fixed host path (or run a
 # real build), defined after the integration checks above.
 migrate_clear_dsh_state() { rec "clear_dsh $*"; }
