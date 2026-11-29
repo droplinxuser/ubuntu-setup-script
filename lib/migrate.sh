@@ -517,7 +517,13 @@ migrate_apt_remove() {
   migrate_purge_sim "$action" "$@" || return 1
   local -a predicted=("${MIGRATE_SIM_REMOVED[@]}")
   before=$(migrate_dpkg_names | tr '\n' ' ')
-  apt-get "$action" "${opts[@]}" "$@" || rc=$?
+  # needrestart's APT hook stays out (1.22.27): setup.sh exports
+  # NEEDRESTART_MODE=a, and the build tools' own apt runs suspend the hook,
+  # so the services they left on replaced libraries were restarted by the
+  # first purge here.  On a live Lychee host the distro nginx purge
+  # restarted Sury php-fpm (a 0.21 s outage) 46 s before its cutover.  The
+  # migration replaces those services itself.
+  NEEDRESTART_SUSPEND=1 apt-get "$action" "${opts[@]}" "$@" || rc=$?
   after=$(migrate_dpkg_names | tr '\n' ' ')
   for p in $before; do
     [[ " $after " == *" $p "* ]] && continue

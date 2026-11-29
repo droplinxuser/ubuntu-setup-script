@@ -8,6 +8,18 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.27 (2026-11-29)
+
+- **The migration's package removals no longer restart services.**
+  setup.sh exports `NEEDRESTART_MODE=a`, and the build tools suspend
+  needrestart's APT hook for their own apt runs (1.22.24), so the services
+  left on replaced libraries were restarted by the next apt run that did
+  not: the migration's first purge.  On a live Lychee host the purge of
+  the distro nginx packages restarted Sury php-fpm (a 0.21 s outage) 46 s
+  before the PHP cutover that replaced it anyway.  The migration's purges
+  and removals and the LLVM toolchain purge after a build now run with
+  `NEEDRESTART_SUSPEND=1`.
+
 ## 1.22.26 (2026-11-29)
 
 - **A Composer project keeps the extensions it requires.**  The minimal

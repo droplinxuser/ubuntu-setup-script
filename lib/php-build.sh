@@ -1732,7 +1732,9 @@ _pb_llvm_packages_purge() {
     _pb_warn "LLVM: purging ${pkgs[*]} would also remove ${collateral[*]}; the LLVM packages stay installed (remove them by hand once nothing needs them)"
     return 0
   fi
-  apt-get -o DPkg::Lock::Timeout=900 purge -y "${pkgs[@]}" >/dev/null 2>&1 \
+  # No needrestart restarts (1.22.27): the serving php-fpm and nginx must
+  # not be restarted by a toolchain purge.
+  NEEDRESTART_SUSPEND=1 apt-get -o DPkg::Lock::Timeout=900 purge -y "${pkgs[@]}" >/dev/null 2>&1 \
     || _pb_warn "LLVM: apt-get purge ${pkgs[*]} failed; left installed"
   return 0
 }

@@ -158,6 +158,7 @@ pol=no
 if [ -n "${STUB_POLICY_RC:-}" ] && [ -f "$STUB_POLICY_RC" ] \
    && grep -q 'setup.sh-1.22 migrate policy-rc.d' "$STUB_POLICY_RC"; then pol=yes; fi
 printf 'apt-get %s\n' "$*" >> "$STUB_CALLS"
+printf 'apt-env suspend=%s %s\n' "${NEEDRESTART_SUSPEND:-}" "$*" >> "${STUB_CALLS}.env"
 sim=0; allow=0; action=""; skip=0
 pkgs=()
 for a in "$@"; do
@@ -2866,6 +2867,11 @@ out=$(rd_run 2>&1)
 check "redis: a fresh BGSAVE does not hide a failed save at the stop" has "$(st redis)" "failed:the Redis stop did not write"
 check "redis: the snapshot of Redis's data is not taken inside the window" \
   bash -c 'sed -n "/^migrate_redis_cutover()/,/^}/p" "$1" | awk "/systemctl stop redis-server/{s=NR} /systemctl start valkey-server/{v=NR} /migrate_copy_tree \"\\\$rdir\"/{c=NR} END{exit !(s && v && c > v)}"' _ "$ROOT/lib/migrate.sh"
+
+# 1.22.27: every real purge/remove the migration ran in this file had
+# needrestart's APT hook suspended (simulations and downloads aside).
+check "purges run with needrestart suspended (1.22.27: no ad hoc service restarts)" \
+  bash -c 'f=$1.env; grep -E "^apt-env suspend=1 " "$f" | grep -vqE " -s " && ! grep -E "^apt-env suspend= " "$f" | grep -vE " -s | download " | grep -qE "(^| )(purge|remove) "' _ "$TCALLS"
 
 printf '\n%s passed, %s failed, %s skipped\n' "$PASS" "$FAIL" "$SKIP"
 (( FAIL == 0 ))
