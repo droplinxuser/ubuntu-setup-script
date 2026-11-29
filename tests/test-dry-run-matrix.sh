@@ -141,9 +141,9 @@ run ok   --dry-run --basic --valkey ram=2g policy=allkeys-lfu
 # even one the old validator refused, is ignored with a warning, never fatal.
 run_warn 'Ignored (removed in 1.22.5; io-threads above 1' --dry-run --basic --valkey ram=2g policy=allkeys-lfu io_threads=2
 run_warn 'Ignored (removed in 1.22.5; io-threads above 1' --dry-run --basic --valkey io_threads=0
-# 1.22.5: noeviction was removed; tcp= takes auto or on (never off).
+# 1.22.5: noeviction was removed.  1.22.28: tcp= was removed (auto is ignored, anything else stops).
 run fail --dry-run --basic --valkey policy=noeviction
-run ok   --dry-run --basic --valkey tcp=on
+run fail --dry-run --basic --valkey tcp=on
 run ok   --dry-run --basic --valkey tcp=auto
 run fail --dry-run --basic --valkey tcp=off
 run ok   --dry-run --basic --valkey ram=auto

@@ -1484,10 +1484,6 @@ install_valkey() {
   if pkg_ok redis-server; then
     warn "redis-server is installed; leaving it untouched because setup.sh never removes packages."
     warn "Valkey was not installed. Run --optimize to tune the existing Redis server with the same cache profile."
-    # `--valkey tcp=on|auto` reaches the adopted Redis too (1.22.5 F18): the
-    # choice is recorded in its config, where --optimize's socket-only
-    # decision (valkey_tcp_decide) reads it.
-    valkey_redis_record_tcp "${OPT[valkey.tcp]:-}" /etc/redis/redis.conf
     # A pre-existing Redis is not a failed install: the requested service was
     # already covered by a compatible cache and --optimize handles it.
     return 0
@@ -1564,11 +1560,12 @@ install_valkey() {
   socket=$(valkey_conf_get "$conf" unixsocket)
   [[ -n $socket ]] || socket=/run/valkey/valkey.sock
 
-  # Socket only (port 0) unless an application, a live TCP client, an
-  # operator bind or --valkey tcp=on needs TCP (valkey_tcp_decide).
+  # Socket only (port 0; 1.22.28 removed --valkey tcp=on) unless an
+  # application, a live TCP client or an operator bind still needs TCP
+  # (valkey_tcp_decide).
   local tcp_mode tcp_note vk_active=0
   systemctl is-active --quiet valkey-server 2>/dev/null && vk_active=1
-  valkey_tcp_decide "$conf" valkey "$VALKEY_CLI_BIN" "$socket" "${OPT[valkey.tcp]:-}" "$vk_active"
+  valkey_tcp_decide "$conf" valkey "$VALKEY_CLI_BIN" "$socket" "" "$vk_active"
   tcp_mode=$VALKEY_TCP_MODE
   for tcp_note in "${VALKEY_TCP_NOTES[@]}"; do info "Valkey: ${tcp_note}"; done
 
@@ -1636,8 +1633,9 @@ install_valkey() {
 #
 # TCP (8th argument, 1.22.5, decided by valkey_tcp_decide): "socket" writes
 # `port 0` (socket only) and remembers the TCP port in a marker, "tcp"
-# writes that TCP port, "tcp-on" does the same and records the operator's
-# `--valkey tcp=on`.  Empty leaves any port line as it is.  A kept operator
+# writes that TCP port (the 1.22.5 "tcp-on" mode went with `--valkey
+# tcp=on` in 1.22.28; its marker is dropped).  Empty leaves any port line
+# as it is.  A kept operator
 # bind always keeps TCP.
 valkey_apply_config() {
   local conf=$1 kind=$2 max_mb=$3 policy=$4 socket=${5:-} adopt=${6:-} tcp=${7:-}
@@ -1673,7 +1671,6 @@ valkey_apply_config() {
     case $tcp in
       socket) printf '%s\n' "# setup.sh socket-only: tcp port ${port}" 'port 0' ;;
       tcp)    printf '%s\n' "port ${port}" ;;
-      tcp-on) printf '%s\n' '# setup.sh valkey tcp=on' "port ${port}" ;;
     esac
     if [[ -n $keep_bind ]]; then
       printf '%s\n' '# setup.sh kept operator bind' "$keep_bind"
@@ -1787,22 +1784,6 @@ valkey_live_persist_on() { # cli [--kind=valkey|redis] [endpoint args...]
     "$cli" "$@" CONFIG SET "$k" "$v" 2>/dev/null | grep -qx OK || return 1
   done < <(valkey_persist_runtime_settings "$kind")
   return 0
-}
-
-# --valkey tcp=on|auto on a host whose cache is an adopted redis-server
-# (install_valkey leaves the package alone): tcp=on writes the marker
-# valkey_tcp_decide honours, tcp=auto removes it (1.22.5 F18).
-valkey_redis_record_tcp() { # tcp-option conf
-  local opt=${1,,} conf=$2 port
-  [[ -n $opt && -f $conf ]] || return 0
-  port=$(valkey_conf_tcp_port "$conf")
-  if [[ $opt == on ]]; then
-    grep -qx '# setup.sh valkey tcp=on' "$conf" || printf '%s\n' '# setup.sh valkey tcp=on' >> "$conf"
-    info "Redis: \`--valkey tcp=on\` recorded in ${conf}; the next --optimize keeps TCP port ${port} open"
-  else
-    sed_in_place -E '/^# setup\.sh valkey tcp=on$/d' "$conf"
-    info "Redis: \`--valkey tcp=auto\` recorded in ${conf}; the next --optimize closes TCP port ${port} (socket only) unless an application or a client still uses it"
-  fi
 }
 
 # Load the RDB snapshot only after a clean stop (1.22.5 F4).  A snapshot

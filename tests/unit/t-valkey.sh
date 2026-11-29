@@ -225,8 +225,10 @@ check "C23: socket mode is idempotent" cmp -s "$vf" "$vf.1"
 valkey_apply_config "$vf" valkey 512 allkeys-lru /run/valkey/valkey.sock adopt tcp
 check "C23: tcp mode restores the remembered port" \
   bash -c 'grep -qx "port 6380" "$1" && ! grep -q "socket-only" "$1"' _ "$vf"
-valkey_apply_config "$vf" valkey 512 allkeys-lru /run/valkey/valkey.sock adopt tcp-on
-check "C23: tcp=on is persisted in the file" line_in "$vf" '# setup.sh valkey tcp=on'
+printf '# setup.sh valkey tcp=on\nport 6380\n' > "$vf"
+valkey_apply_config "$vf" valkey 512 allkeys-lru /run/valkey/valkey.sock adopt socket
+check "1.22.28: an old tcp=on marker is dropped and socket mode closes TCP" \
+  bash -c '! grep -q "tcp=on" "$1" && grep -qx "port 0" "$1"' _ "$vf"
 vf=$TMP/c23-bind.conf
 printf 'bind 10.0.0.5 127.0.0.1\nport 6379\n' > "$vf"
 valkey_apply_config "$vf" redis 512 allkeys-lru /run/redis/redis.sock adopt socket
@@ -273,11 +275,12 @@ decide() { # [tcp-option] -> mode
 printf 'port 6379\nunixsocket %s\n' "$SOCK" > "$dconf"
 check "C23: default with no app and no TCP client is socket only" test "$(decide)" = socket
 decide >/dev/null; valkey_tcp_decide "$dconf" valkey fake_cli "$SOCK" ""
-check "C23: the default says how to keep TCP" has "${VALKEY_TCP_NOTES[*]}" "--valkey tcp=on"
-check "C23(4): --valkey tcp=on keeps TCP" test "$(decide on)" = tcp-on
+check "1.22.28: the socket-only note no longer offers tcp=on" lacks "${VALKEY_TCP_NOTES[*]}" "tcp=on"
+check "1.22.28: a tcp=on argument is ignored (socket only)" test "$(decide on)" = socket
 printf '# setup.sh valkey tcp=on\nport 6379\n' > "$dconf"
-check "C23(4): a persisted tcp=on keeps TCP" test "$(decide)" = tcp-on
-check "C23(4): tcp=auto undoes the persisted tcp=on" test "$(decide auto)" = socket
+check "1.22.28: a persisted tcp=on no longer keeps TCP" test "$(decide)" = socket
+valkey_tcp_decide "$dconf" valkey fake_cli "$SOCK" ""
+check "1.22.28: ... and the report says it was dropped" has "${VALKEY_TCP_NOTES[*]}" "persisted \`--valkey tcp=on\` was dropped"
 printf 'bind 192.0.2.10\nport 6379\n' > "$dconf"
 check "C23(3): an operator bind keeps TCP" test "$(decide)" = tcp
 printf 'port 6379\n' > "$dconf"
@@ -411,10 +414,11 @@ check "V2: ... with a message that names the replacement guidance" \
   bash -c '[[ $1 == *"removed in 1.22.5"* && $1 == *"--valkey ram="* && $1 == *"volatile-*"* ]]' _ "$out"
 check "V2: other policies keep working" test "$(kv_probe policy allkeys-lfu 2>/dev/null)" = allkeys-lfu
 check "V2: volatile-lru is still accepted (not recommended)" test "$(kv_probe policy volatile-lru 2>/dev/null)" = volatile-lru
-check "tcp=: on and auto are accepted (lower-cased)" \
-  test "$(kv_probe tcp ON 2>/dev/null),$(kv_probe tcp auto 2>/dev/null)" = "on,auto"
+out=$(kv_probe tcp ON 2>&1) && rc=0 || rc=$?
+check "1.22.28: tcp=ON (any case) is refused" test "$rc" -ne 0
+check "1.22.28: tcp=auto stores nothing (socket only is the only mode)" test -z "$(kv_probe tcp AUTO 2>/dev/null)"
 out=$(kv_probe tcp off 2>&1) && rc=0 || rc=$?
-check "tcp=: anything else is refused (tcp=off was dropped)" test "$rc" -ne 0
+check "tcp=: anything else is refused" test "$rc" -ne 0
 check "V2: --optimize migrates a persisted noeviction to allkeys-lru with a report line" \
   bash -c 'b=$(sed -n "/^optimize_valkey_tune()/,/^}/p" "$1"); grep -q "\$policy == noeviction" <<<"$b" && grep -q "migrated to allkeys-lru" <<<"$b"' _ "$ALL_SRC_FILE"
 check "V2: --valkey on a host with noeviction moves it to allkeys-lru" \
@@ -754,22 +758,223 @@ fi
 check "an active server without a client binary keeps TCP" \
   test "$(valkey_live_tcp_clients /nonexistent/cli "$SOCK" 6379 1)" = UNKNOWN
 check "callers pass the unit's active state" \
-  bash -c 'sed -n "/^optimize_valkey_tune()/,/^}/p" "$1" | grep -q "valkey_tcp_decide \"\$conf\" \"\$kind\" \"\$cli\" \"\$socket_path\" \"\" \"\$active\"" && sed -n "/^install_valkey()/,/^}/p" "$1" | grep -q "\"\${OPT\[valkey.tcp\]:-}\" \"\$vk_active\""' _ "$ALL_SRC_FILE"
-# (f) an adopted redis-server: --valkey tcp=on|auto reaches it
-rc=$TMP/redis-tcp.conf; printf 'port 0\n# setup.sh socket-only: tcp port 6379\n' > "$rc"
-out=$(valkey_redis_record_tcp on "$rc" 2>&1)
-check "F18: --valkey tcp=on is recorded in redis.conf" line_in "$rc" '# setup.sh valkey tcp=on'
-check "F18: ... and says the next --optimize keeps TCP" has "$out" "next --optimize keeps TCP port 6379"
+  bash -c 'sed -n "/^optimize_valkey_tune()/,/^}/p" "$1" | grep -q "valkey_tcp_decide \"\$conf\" \"\$kind\" \"\$cli\" \"\$socket_path\" \"\" \"\$active\"" && sed -n "/^install_valkey()/,/^}/p" "$1" | grep -q "valkey_tcp_decide \"\$conf\" valkey \"\$VALKEY_CLI_BIN\" \"\$socket\" \"\" \"\$vk_active\""' _ "$ALL_SRC_FILE"
+# (f) 1.22.28: --valkey tcp= is gone, also for an adopted redis-server
+rc=$TMP/redis-tcp.conf; printf 'port 6379\n# setup.sh valkey tcp=on\n' > "$rc"
 VALKEY_TCP_MODE=""; valkey_tcp_decide "$rc" redis fake_cli "$SOCK" ""
-check "F18: the redis decision honours it" test "$VALKEY_TCP_MODE" = tcp-on
-valkey_redis_record_tcp on "$rc" >/dev/null 2>&1
-check "F18: recording twice writes one marker" test "$(grep -c 'tcp=on' "$rc")" = 1
-valkey_redis_record_tcp auto "$rc" >/dev/null 2>&1
-check "F18: tcp=auto removes it" no_line "$rc" '# setup.sh valkey tcp=on'
-VALKEY_TCP_MODE=""; valkey_tcp_decide "$rc" redis fake_cli "$SOCK" ""
-check "F18: the socket-only note for an adopted Redis says where tcp=on goes" has "${VALKEY_TCP_NOTES[*]}" "recorded in $rc for this adopted Redis"
-check "F18: install_valkey's redis-server branch records the option before returning" \
-  bash -c 'sed -n "/^install_valkey()/,/^}/p" "$1" | sed -n "/pkg_ok redis-server/,/return 0/p" | grep -q "valkey_redis_record_tcp \"\${OPT\[valkey.tcp\]:-}\" /etc/redis/redis.conf"' _ "$ALL_SRC_FILE"
+check "1.22.28: an adopted Redis's tcp=on marker no longer keeps TCP" test "$VALKEY_TCP_MODE" = socket
+check "1.22.28: the tcp option recorder is gone" not declare -F valkey_redis_record_tcp
+check "1.22.28: install_valkey no longer reads OPT[valkey.tcp]" \
+  bash -c '! grep -q "OPT\[valkey.tcp\]" "$1"' _ "$ALL_SRC_FILE"
+out=$( (kv_set valkey tcp on) 2>&1 ); rcode=$?
+check "1.22.28: --valkey tcp=on stops before a change" bash -c '[[ $1 != 0 && $2 == *"removed in 1.22.28"* && $2 == *"Nothing was changed"* ]]' _ "$rcode" "$out"
+RETIRED_VALKEY_TCP=""; kv_set valkey tcp auto
+check "1.22.28: --valkey tcp=auto is ignored with a note (it is the only behaviour now)" \
+  bash -c '[[ $1 == "--valkey tcp=auto" && -z $2 ]]' _ "$RETIRED_VALKEY_TCP" "${OPT[valkey.tcp]:-}"
+RETIRED_VALKEY_TCP=""
+
+# (f2) 1.22.28: the known applications move to the socket
+if [[ -S $SOCK ]]; then
+(
+  MS=$TMP/move; mkdir -p "$MS"; WWW=$MS/www; mkdir -p "$WWW"
+  export VALKEY_SOCKET_BACKUP_ROOT=$MS/backup
+  VALKEY_SOCKET_BACKUP_DIR=""
+  valkey_pong() { return 0; }
+  valkey_ensure_www_group() { return 1; }
+  POOLGRP=1
+  valkey_ensure_pool_groups() { return "$POOLGRP"; }
+  RELOADS=$MS/reloads; : > "$RELOADS"
+  restart_php_workers_for_group() { printf 'reload %s\n' "$1" >> "$RELOADS"; }
+  php_cli_path() { return 1; }              # no PHP CLI here: lint skipped
+  php_fpm_test() { return 0; }
+  OPT_REPORT=()
+  opt_report() { OPT_REPORT+=("$*"); }
+  mv_run() { VALKEY_SOCKET_BACKUP_DIR=""; OPT_REPORT=(); valkey_socket_migrate_apps valkey "$SOCK" fake_cli 6379; }
+  scan_t() { valkey_app_cache_scan 6379 | awk -F'\t' -v f="$1" '$2 == f { print $3 }' | head -n1; }
+
+  # WordPress, Redis Object Cache with HOST/PORT
+  w=$(mk_wp mw "define('DB_HOST', 'localhost');\ndefine( 'WP_REDIS_HOST', '127.0.0.1' );\ndefine('WP_REDIS_PORT', 6379);\ndefine('WP_REDIS_PREFIX', 'mw:');\n/* That's all, stop editing! Happy publishing. */\nrequire_once ABSPATH . 'wp-settings.php';" 'Redis Object Cache Drop-In')
+  chmod 640 "$w"; ino=$(ls -i "$w" | awk '{print $1}')
+  APP_WP=("$w"); APP_XF=(); APP_CHEV=()
+  mv_run
+  check "move: WordPress Redis Object Cache now reads socket" test "$(scan_t "$w")" = socket
+  check "move: ... WP_REDIS_HOST/PORT are gone, the socket pair is written before 'That's all'" \
+    bash -c '! grep -q "WP_REDIS_HOST\|WP_REDIS_PORT" "$1" && [[ $(grep -n "WP_REDIS_PATH" "$1" | cut -d: -f1) -lt $(grep -n "That.s all" "$1" | cut -d: -f1) ]] && grep -q "WP_REDIS_SCHEME., .unix" "$1" && grep -q "WP_REDIS_PREFIX" "$1"' _ "$w"
+  check "move: ... the file keeps its inode and mode" bash -c '[[ $(ls -i "$1" | awk "{print \$1}") == $2 && $(stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1") == 640 ]]' _ "$w" "$ino"
+  check "move: ... the original is backed up under its path" bash -c 'f=$(find "$1" -path "*$2" -type f | head -n1); [[ -n $f ]] && grep -q "WP_REDIS_HOST" "$f"' _ "$VALKEY_SOCKET_BACKUP_ROOT" "/mw/wp-config.php"
+  check "move: ... PHP-FPM reloaded once" test "$(grep -c reload "$RELOADS")" = 1
+  check "move: ... reported" has "${OPT_REPORT[*]}" "wordpress \`$w\` -> \`$SOCK\`"
+  check "move: ... and counted" test "$VALKEY_SOCKET_MOVED" = 1
+  : > "$RELOADS"; mv_run
+  check "move: a second run changes nothing (idempotent)" bash -c '[[ $1 == 0 && ! -s $2 ]]' _ "$VALKEY_SOCKET_MOVED" "$RELOADS"
+  # The plugin default (drop-in, no defines)
+  w2=$(mk_wp mw2 "define('DB_HOST', 'localhost');\nrequire_once ABSPATH . 'wp-settings.php';" 'Redis Object Cache Drop-In')
+  APP_WP=("$w2"); mv_run
+  check "move: a drop-in on the plugin default 127.0.0.1:6379 gets the socket pair" test "$(scan_t "$w2")" = socket
+  # Not moved: W3TC-style unknown drop-in, WP_REDIS_SERVERS, multi-line define, no anchor
+  w3=$(mk_wp mw3 "define('DB_HOST', 'localhost');\nrequire_once ABSPATH . 'wp-settings.php';" 'Some Object Cache drop-in')
+  w4=$(mk_wp mw4 "define('WP_REDIS_SERVERS', ['127.0.0.1:6379']);\nrequire_once ABSPATH . 'wp-settings.php';" 'Redis Object Cache Drop-In')
+  w5=$(mk_wp mw5 "define('WP_REDIS_HOST',\n  '127.0.0.1');\nrequire_once ABSPATH . 'wp-settings.php';" 'Redis Object Cache Drop-In')
+  w6=$(mk_wp mw6 "define('WP_REDIS_HOST', '127.0.0.1');" 'Redis Object Cache Drop-In')
+  for f in "$w3" "$w4" "$w5" "$w6"; do cp "$f" "$f.before"; done
+  APP_WP=("$w3" "$w4" "$w5" "$w6"); mv_run
+  check "move: an unknown drop-in, WP_REDIS_SERVERS, a multi-line define and a file without an anchor stay untouched" \
+    bash -c 'for f; do cmp -s "$f" "$f.before" || exit 1; done' _ "$w3" "$w4" "$w5" "$w6"
+  check "move: ... each with a warning naming the file and the reason" \
+    bash -c '[[ $1 == *"mw3/wp-config.php\` kept on TCP: its object cache is not the Redis Object Cache"* && $1 == *"mw4/wp-config.php\` kept on TCP: it defines WP_REDIS_SERVERS"* && $1 == *"mw5/wp-config.php\` kept on TCP: a WP_REDIS_ define spans"* && $1 == *"mw6/wp-config.php\` kept on TCP: it has no"* ]]' _ "${VALKEY_SOCKET_NOTES[*]}"
+  APP_WP=()
+  # A failed lint puts the original back
+  php_cli_path() { printf '%s' "$MS/badphp"; }
+  printf '#!/bin/sh\nexit 255\n' > "$MS/badphp"; chmod +x "$MS/badphp"
+  w7=$(mk_wp mw7 "define('WP_REDIS_HOST', '127.0.0.1');\nrequire_once ABSPATH . 'wp-settings.php';" 'Redis Object Cache Drop-In')
+  cp "$w7" "$w7.before"; APP_WP=("$w7"); mv_run
+  check "move: a rewrite that fails php -l is put back" bash -c 'cmp -s "$1" "$1.before" && [[ $2 == *"did not pass php -l"* ]]' _ "$w7" "${VALKEY_SOCKET_NOTES[*]}"
+  php_cli_path() { return 1; }
+  APP_WP=()
+
+  # XenForo: array form and the ['host'] form (+ SV/RedisCache 'server')
+  x1=$(mk_xf mx1 "\$config['cache']['enabled'] = true;\n\$config['cache']['provider'] = 'SV\\\\\\\\RedisCache\\\\\\\\Redis';\n\$config['cache']['config'] = [\n  'server' => '127.0.0.1',\n  'port' => 6379,\n  'database' => 1,\n];\n\$config['db']['host'] = 'localhost';\n\$config['db']['port'] = 3306;")
+  x2=$(mk_xf mx2 "\$config['cache']['enabled'] = true;\n\$config['cache']['provider'] = 'Redis';\n\$config['cache']['config']['host'] = 'localhost';\n\$config['cache']['config']['port'] = '6379';")
+  APP_XF=("$x1" "$x2"); mv_run
+  check "move: XenForo array form ('server' + port) reads socket" test "$(scan_t "$x1")" = socket
+  check "move: ... server is the socket, port 0, database kept" \
+    bash -c 'grep -qxF "$2" "$1" && grep -qxF "$3" "$1" && grep -qxF "$4" "$1"' _ "$x1" "  'server' => '$SOCK'," "  'port' => 0," "  'database' => 1,"
+  check "move: ... the DB host and port outside the cache block are untouched" \
+    bash -c 'grep -qxF "$2" "$1" && grep -qxF "$3" "$1"' _ "$x1" "\$config['db']['host'] = 'localhost';" "\$config['db']['port'] = 3306;"
+  check "move: XenForo ['host'] form reads socket with port 0" \
+    bash -c 'grep -qxF "$2" "$1" && grep -qxF "$3" "$1"' _ "$x2" "\$config['cache']['config']['host'] = '$SOCK';" "\$config['cache']['config']['port'] = 0;"
+  APP_XF=()
+
+  # Chevereto cache + sessions (query kept)
+  c1=$(mk_chev mc1 "  'CHEVERETO_CACHE_DRIVER' => 'redis', 'CHEVERETO_CACHE_HOST' => '127.0.0.1', 'CHEVERETO_CACHE_PORT' => '6379',\n  'CHEVERETO_SESSION_SAVE_HANDLER' => 'redis', 'CHEVERETO_SESSION_SAVE_PATH' => 'tcp://127.0.0.1:6379?database=2',")
+  APP_CHEV=("$c1"); mv_run
+  sc=$(valkey_app_cache_scan 6379)
+  check "move: Chevereto cache and sessions read socket" \
+    bash -c '[[ $1 == *"chevereto-cache	$2	socket"* && $1 == *"chevereto-sessions	$2	socket"* ]]' _ "$sc" "$c1/app/env.php"
+  check "move: ... session path keeps its query" has "$(cat "$c1/app/env.php")" "'unix://$SOCK?database=2'"
+  check "move: ... cache port is '0'" has "$(cat "$c1/app/env.php")" "'CHEVERETO_CACHE_PORT' => '0'"
+  APP_CHEV=()
+
+  # PHP sessions in an FPM pool and php.ini; a missing save_path stays
+  PH=$VALKEY_SCAN_PHP_ETC/8.4; mkdir -p "$PH/fpm/pool.d" "$PH/cli"
+  printf '[www]\nphp_admin_value[session.save_handler] = redis\nphp_admin_value[session.save_path] = "tcp://127.0.0.1:6379?persistent=1&database=3"\n' > "$PH/fpm/pool.d/www.conf"
+  printf '[Session]\nsession.save_handler = redis\n' > "$PH/cli/php.ini"; cp "$PH/cli/php.ini" "$MS/php.ini.before"
+  mv_run
+  check "move: an FPM pool's session.save_path becomes unix:// (query kept)" \
+    line_in "$PH/fpm/pool.d/www.conf" "php_admin_value[session.save_path] = \"unix://$SOCK?persistent=1&database=3\""
+  check "move: a redis handler without a save_path is left alone, with a warning" \
+    bash -c 'cmp -s "$1" "$2" && [[ $3 == *"cli/php.ini\` kept on TCP: the rewrite did not take"* ]]' _ "$PH/cli/php.ini" "$MS/php.ini.before" "${VALKEY_SOCKET_NOTES[*]}"
+  php_fpm_test() { return 1; }
+  printf '[www]\nphp_value[session.save_handler] = redis\nphp_value[session.save_path] = "127.0.0.1:6379"\n' > "$PH/fpm/pool.d/www.conf"; cp "$PH/fpm/pool.d/www.conf" "$MS/pool.before"
+  mv_run
+  check "move: a pool that fails php-fpm -t after the rewrite is put back" \
+    bash -c 'cmp -s "$1" "$2" && [[ $3 == *"php-fpm 8.4 -t failed"* ]]' _ "$PH/fpm/pool.d/www.conf" "$MS/pool.before" "${VALKEY_SOCKET_NOTES[*]}"
+  php_fpm_test() { return 0; }
+  rm -rf "${VALKEY_SCAN_PHP_ETC:?}"/*
+
+  # A pool user that had to join the socket group: PHP-FPM reloads BEFORE the edit
+  POOLGRP=0; : > "$RELOADS"
+  w9=$(mk_wp mw9 "define('WP_REDIS_HOST', '127.0.0.1');\nrequire_once ABSPATH . 'wp-settings.php';" 'Redis Object Cache Drop-In')
+  APP_WP=("$w9"); mv_run
+  rep=$(printf '%s\n' "${OPT_REPORT[@]}")
+  check "move: a new group member makes PHP-FPM reload before the edit, and once after" \
+    bash -c '[[ $(grep -c reload "$1") == 2 ]] && f=$(grep -n "reloaded first" <<<"$2" | cut -d: -f1) && m=$(grep -n "mw9/wp-config.php\` -> " <<<"$2" | cut -d: -f1) && [[ $f -lt $m ]]' _ "$RELOADS" "$rep"
+  POOLGRP=1; APP_WP=()
+  # Pingvin: with and without socket support; a backend that does not come back
+  PV=$MS/pv; mkdir -p "$PV/a/backend/dist/src/cache" "$PV/b/backend"
+  printf '{"name":"pingvin-share-backend"}\n' | tee "$PV/a/backend/package.json" > "$PV/b/backend/package.json"
+  : > "$PV/a/backend/dist/src/cache/redisOptions.util.js"
+  printf 'PORT=8080\nCACHE_REDIS_ENABLED=true\nCACHE_REDIS_URL=redis://:p%%40w@127.0.0.1:6379/2\n' > "$PV/a/backend/.env"; chmod 600 "$PV/a/backend/.env"
+  printf 'CACHE_REDIS_ENABLED=true\nCACHE_REDIS_URL="redis://127.0.0.1:6379"\n' > "$PV/b/backend/.env"; cp "$PV/b/backend/.env" "$MS/pvb.before"
+  export VALKEY_SCAN_PINGVIN_GLOB="$PV/*/backend/.env"
+  sc=$(valkey_app_cache_scan 6379)
+  check "scan: a Pingvin .env on 127.0.0.1 is a TCP user; one without socket support is flagged" \
+    bash -c 's=$3; [[ $s == *"pingvin	$1	tcp	"* && $s == *"pingvin	$2	tcp	nosocket"* ]]' _ "$PV/a/backend/.env" "$PV/b/backend/.env" "$sc"
+  plan=$(valkey_socket_plan Valkey)
+  check "dry run: the plan lists the Pingvin move and the one that stays on TCP" \
+    bash -c '[[ $1 == *"socket only (port 0)"* && $1 == *"$2: CACHE_REDIS_URL -> unix://"* && $1 == *"$3: stays on TCP (this Pingvin build has no Unix socket support"* ]]' _ "$plan" "$PV/a/backend/.env" "$PV/b/backend/.env"
+  RESTARTS=$MS/restarts; : > "$RESTARTS"
+  valkey_units_for_env() { [[ $1 == */a/backend/.env ]] && printf 'pingvin-back.service\n'; return 0; }
+  ON_SOCKET=1; : > "$RELOADS"
+  valkey_unit_on_socket() { [[ $ON_SOCKET == 1 ]]; }
+  systemctl() { [[ $1 == restart ]] && printf 'restart %s\n' "$2" >> "$RESTARTS"; return 0; }
+  mv_run
+  check "move: Pingvin with socket support gets unix:// (credentials and db kept)" \
+    line_in "$PV/a/backend/.env" "CACHE_REDIS_URL=unix://:p%40w@$SOCK?db=2"
+  check "move: ... its backend restarted and was seen on the socket" \
+    bash -c '[[ $(cat "$1") == "restart pingvin-back.service" && $2 == *"pingvin-back.service restarted: connected to"* ]]' _ "$RESTARTS" "${OPT_REPORT[*]}"
+  check "move: ... the .env keeps mode 600" bash -c '[[ $(stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1") == 600 ]]' _ "$PV/a/backend/.env"
+  check "move: ... no PHP-FPM reload for a Pingvin-only move" bash -c '! grep -q reload "$1"' _ "$RELOADS"
+  check "move: a Pingvin without socket support is left alone and named" \
+    bash -c 'cmp -s "$1" "$2" && [[ $3 == *"b/backend/.env\` kept on TCP: this Pingvin build cannot reach a Unix socket"* ]]' _ "$PV/b/backend/.env" "$MS/pvb.before" "${VALKEY_SOCKET_NOTES[*]}"
+  printf 'CACHE_REDIS_ENABLED=true\nCACHE_REDIS_URL=redis://127.0.0.1:6379\n' > "$PV/a/backend/.env"; cp "$PV/a/backend/.env" "$MS/pva.before"
+  ON_SOCKET=0; VALKEY_PINGVIN_WAIT=3; : > "$RESTARTS"
+  sleep() { :; }
+  mv_run
+  check "move: a backend that does not come back on the socket gets its .env back and restarts on it" \
+    bash -c 'cmp -s "$1" "$2" && [[ $(grep -c "restart pingvin-back.service" "$3") == 2 && $4 == *"did not connect to"* ]]' _ "$PV/a/backend/.env" "$MS/pva.before" "$RESTARTS" "${VALKEY_SOCKET_NOTES[*]}"
+  # A backend that fails to restart: the same unit is restarted again on the old .env
+  printf 'CACHE_REDIS_ENABLED=true\nCACHE_REDIS_URL=redis://127.0.0.1:6379\n' > "$PV/a/backend/.env"
+  : > "$RESTARTS"; FAILFIRST=1
+  systemctl() { if [[ $1 == restart ]]; then printf 'restart %s\n' "$2" >> "$RESTARTS"; if (( FAILFIRST )); then FAILFIRST=0; return 1; fi; fi; return 0; }
+  mv_run
+  check "move: a backend that fails to restart gets its .env back and the same unit restarted" \
+    bash -c 'cmp -s "$1" "$2" && [[ $(grep -c "restart pingvin-back.service" "$3") == 2 && $4 == *"pingvin-back.service failed to restart"* ]]' _ "$PV/a/backend/.env" "$MS/pva.before" "$RESTARTS" "${VALKEY_SOCKET_NOTES[*]}"
+  unset -f sleep systemctl
+  check "pingvin url: plain loopback -> unix://SOCKET" test "$(valkey_pingvin_socket_url redis://127.0.0.1:6379 /run/valkey/valkey.sock)" = "unix:///run/valkey/valkey.sock"
+  check "pingvin url: db 0 adds no query" test "$(valkey_pingvin_socket_url redis://localhost:6379/0 /s.sock)" = "unix:///s.sock"
+  unset VALKEY_SCAN_PINGVIN_GLOB
+
+  # Not live yet: nothing is touched
+  valkey_pong() { return 1; }
+  w8=$(mk_wp mw8 "define('WP_REDIS_HOST', '127.0.0.1');\nrequire_once ABSPATH . 'wp-settings.php';" 'Redis Object Cache Drop-In')
+  cp "$w8" "$w8.before"; APP_WP=("$w8"); mv_run
+  check "move: nothing moves while the socket does not answer" \
+    bash -c 'cmp -s "$1" "$1.before" && [[ $2 == *"does not answer yet"* ]]' _ "$w8" "${VALKEY_SOCKET_NOTES[*]}"
+  printf 'PASSCOUNT %d %d\n' "$PASS" "$FAIL" > "$MS/counts"
+)
+read -r _ PASS FAIL < "$TMP/move/counts"
+else
+  printf 'SKIP  1.22.28 move cases (no AF_UNIX helper)\n'
+fi
+# (f4) every PHP-FPM pool user joins the socket group
+(
+  PG=$TMP/poolgrp; mkdir -p "$PG/php/8.4/fpm/pool.d" "$PG/php/8.5/fpm/pool.d"
+  printf '[a]\nuser = site1\ngroup = site1\n' > "$PG/php/8.4/fpm/pool.d/a.conf"
+  printf '[b]\nuser = "www-data"\n' > "$PG/php/8.5/fpm/pool.d/b.conf"
+  printf '[c]\nuser = member\n' > "$PG/php/8.5/fpm/pool.d/c.conf"
+  export VALKEY_SCAN_PHP_ETC=$PG/php
+  getent() { return 0; }
+  id() { case "$1" in -u) return 0 ;; -nG) [[ $2 == member ]] && printf 'member valkey\n' || printf '%s\n' "$2" ;; esac; }
+  usermod() { printf '%s\n' "$*" >> "$PG/usermod"; }
+  OPT_REPORT=(); opt_report() { OPT_REPORT+=("$*"); }
+  valkey_ensure_pool_groups valkey; r=$?
+  printf '%s\n' "$r" > "$PG/rc"
+  usermod() { return 0; }; id() { case "$1" in -u) return 0 ;; -nG) printf 'x valkey\n' ;; esac; }
+  valkey_ensure_pool_groups valkey; printf '%s\n' "$?" >> "$PG/rc"
+)
+check "pool groups: www-data and each pool user outside the group join it (members are left alone)" \
+  bash -c '[[ $(sort "$1") == $'"'"'-aG valkey site1\n-aG valkey www-data'"'"' ]]' _ "$TMP/poolgrp/usermod"
+check "pool groups: 0 when someone joined, 1 when all were members" test "$(tr '\n' ' ' < "$TMP/poolgrp/rc")" = "0 1 "
+# (f3) valkey_unit_on_socket reads ss -Hx as a real host prints it
+(
+  US=$TMP/unitsock; mkdir -p "$US/cg/system.slice/pv.service" "$US/proc/4242/fd"
+  printf '4242\n' > "$US/cg/system.slice/pv.service/cgroup.procs"
+  ln -s 'socket:[85689438]' "$US/proc/4242/fd/3"; ln -s '/dev/null' "$US/proc/4242/fd/1"
+  export VALKEY_CGROUP_ROOT=$US/cg VALKEY_PROC_ROOT=$US/proc
+  systemctl() { [[ "$*" == "show -p ControlGroup --value pv.service" ]] && printf '/system.slice/pv.service\n'; return 0; }
+  SSX=$'u_str ESTAB 0      0      /run/valkey/valkey.sock 85690396 * 85689438\nu_str ESTAB 0      0      /run/other.sock 1 * 2'
+  ss() { [[ $1 == -Hx ]] && printf '%s\n' "$SSX"; return 0; }
+  r1=no; valkey_unit_on_socket pv.service /run/valkey/valkey.sock && r1=yes
+  SSX=$'u_str ESTAB 0      0      /run/valkey/valkey.sock 85690396 * 99999999\nu_str ESTAB 0      0      * 85689438 * 85690396'
+  r2=no; valkey_unit_on_socket pv.service /run/valkey/valkey.sock && r2=yes
+  printf '%s %s\n' "$r1" "$r2" > "$US/result"
+)
+read -r r1 r2 < "$TMP/unitsock/result"
+check "socket check: a unit process holding the peer of an accepted socket connection is on the socket" test "$r1" = yes
+check "socket check: ... a connection of another client (or the client's own line) does not count" test "$r2" = no
+check "move: optimize_valkey_tune moves the apps before deciding, and samples live connections after a move" \
+  bash -c 'b=$(sed -n "/^optimize_valkey_tune()/,/^}/p" "$1"); m=$(grep -n "valkey_socket_migrate_apps \"" <<<"$b" | head -n1 | cut -d: -f1); d=$(grep -n "valkey_tcp_decide \"\$conf" <<<"$b" | head -n1 | cut -d: -f1); [[ -n $m && $m -lt $d ]] && grep -q "VALKEY_TCP_ESTAB_ONLY=1" <<<"$b"' _ "$ALL_SRC_FILE"
 # (g) online port only on a live socket without a forced restart
 check "F22/F32: CONFIG SET port runs only over a live socket and without a forced restart" \
   bash -c 'sed -n "/^optimize_valkey_tune()/,/^}/p" "$1" | grep -B1 "valkey_online_port \"\$cli\" \"\$conf\"" | grep -q "if (( \${#live_ep\[@\]} )) && (( ! socket_changed && ! unit_changed )); then"' _ "$ALL_SRC_FILE"

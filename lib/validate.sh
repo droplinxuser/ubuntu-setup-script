@@ -684,6 +684,8 @@ validate_all() {
   # Valkey io_threads removed in 1.22.5 (kv_set records it; never fatal).
   [[ -n ${RETIRED_VALKEY_IO_THREADS:-} ]] \
     && warn "Ignored (removed in 1.22.5; io-threads above 1 measured no gain, Valkey always runs io-threads 1): ${RETIRED_VALKEY_IO_THREADS}"
+  [[ -n ${RETIRED_VALKEY_TCP:-} ]] \
+    && warn "Ignored (removed in 1.22.28; Valkey always runs socket-only, which tcp=auto already meant): ${RETIRED_VALKEY_TCP}"
   # SETUP_MEM_TOTAL_MB is a dry-run/test stand-in for the host's RAM only.
   if [[ -n ${SETUP_MEM_TOTAL_MB+x} ]] && ! mem_override_allowed; then
     warn "SETUP_MEM_TOTAL_MB is ignored outside --dry-run; the memory class comes from the host (${MEM_GATE_MIN_MB} MB = 4 GB class)"

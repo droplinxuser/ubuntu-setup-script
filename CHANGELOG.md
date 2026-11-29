@@ -8,6 +8,47 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.28 (2026-11-29)
+
+- **Valkey runs socket-only, and --optimize moves the applications to the
+  socket.**  Until now a cache that any application reached over loopback
+  TCP kept port 6379 open and the report told the operator which config to
+  change; `--valkey tcp=on` kept it open on purpose.  `--optimize` now
+  rewrites the configs it knows before it decides: WordPress with the
+  Redis Object Cache drop-in (its `WP_REDIS_HOST`/`PORT` defines become
+  `WP_REDIS_SCHEME` `unix` + `WP_REDIS_PATH`), XenForo `$config['cache']`
+  (a loopback `host`/`server` becomes the socket, the port 0), Chevereto
+  `CHEVERETO_CACHE_HOST`/`PORT` and `CHEVERETO_SESSION_SAVE_PATH`, PHP
+  `session.save_path` in php.ini, conf.d and FPM pools (the query stays),
+  and Pingvin Share `CACHE_REDIS_URL` (`unix://SOCKET`, keeping credentials
+  and the database).  It moves nothing while the server does not answer on
+  the socket.  Every file is copied first to
+  `/var/backups/setup-valkey-socket/<UTC time>/<its path>`, rewritten in
+  place (inode, owner and mode kept), checked (`php -l`, `php-fpm -t` for a
+  pool, then a re-scan that must read it as socket) and put back when a
+  check fails.  Before a PHP app is pointed at the socket, www-data and
+  every PHP-FPM pool user join the socket's group and PHP-FPM reloads
+  (running workers keep their old groups, and XenForo and WordPress read
+  their config on the next request); it reloads once more after the edits.
+  The dry run lists the users it would move.  A Pingvin backend
+  restarts and must hold a connection on the socket within 180 s (it runs
+  its Prisma migrations at start), else its `.env` goes back and it
+  restarts on TCP.  Right after a move the TCP decision counts only live
+  connections (the TIME-WAIT flows the moved clients left say nothing) and
+  samples 5 times.  What it cannot move (W3 Total Cache, LiteSpeed Cache,
+  `WP_REDIS_SERVERS`/`CONFIG` arrays, unknown drop-ins, a Pingvin without
+  socket support, a live TCP client, an operator bind) keeps TCP open for
+  that run, reported as a **WARNING** naming the file or client.
+- **`--valkey tcp=` was removed.**  `tcp=on` (and any value but `auto`)
+  stops before a change; `tcp=auto`, the old default, is ignored with a
+  note.  A persisted `# setup.sh valkey tcp=on` marker no longer keeps TCP
+  and is dropped by the next write; the adopted-Redis recorder is gone.
+- Found on a live Pingvin Share host whose backend reached Valkey over
+  `redis://127.0.0.1:6379`.  Pingvin's node-redis client parses
+  `redis://` only (a `unix://` URL throws "Invalid protocol"), so the
+  socket support went into Pingvin itself first; a build without it is
+  detected (no `dist/src/cache/redisOptions.util.js`) and left on TCP.
+
 ## 1.22.27 (2026-11-29)
 
 - **The migration's package removals no longer restart services.**

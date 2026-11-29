@@ -1440,7 +1440,8 @@ chevereto_session_check() { # nginx-target php-etc
 # ---------------------------------------------------------------------------
 # Application cache wiring (1.22.5): which WordPress, XenForo and Chevereto
 # configs use this cache, over the socket or TCP, and whether they share it
-# safely.  Read-only; application files are never edited.
+# safely.  The scan itself only reads; since 1.22.28
+# valkey_socket_migrate_apps moves the TCP users it finds to the socket.
 # ---------------------------------------------------------------------------
 # 0 when VALUE (host, host:port, [::1]:port, tcp://..., redis://...) names
 # this host's cache over TCP loopback: 127.0.0.1, localhost or ::1 on port
@@ -1696,6 +1697,424 @@ valkey_app_cache_scan() { # our_port
   while IFS=$'\t' read -r conf t; do
     [[ -n $conf ]] && printf 'php-sessions\t%s\t%s\t\n' "$conf" "$t"
   done < <(valkey_php_session_scan "$our")
+  # Pingvin Share (1.22.28): backend/.env CACHE_REDIS_URL with
+  # CACHE_REDIS_ENABLED=true.  FLAGS nosocket: this Pingvin build cannot
+  # reach a Unix socket (node-redis parses redis:// only; the socket support
+  # ships as dist/src/cache/redisOptions.util.js).
+  while IFS= read -r conf; do
+    [[ -n $conf ]] || continue
+    [[ $(valkey_env_value "$conf" CACHE_REDIS_ENABLED) == [Tt][Rr][Uu][Ee] ]] || continue
+    v=$(valkey_env_value "$conf" CACHE_REDIS_URL)
+    [[ -n $v ]] || continue
+    t=$(valkey_endpoint_transport "$v" "$our")
+    [[ $t == other ]] && t=remote
+    flags=""
+    [[ -f ${conf%/.env}/dist/src/cache/redisOptions.util.js ]] || flags=nosocket
+    printf 'pingvin\t%s\t%s\t%s\n' "$conf" "$t" "$flags"
+  done < <(valkey_pingvin_envs)
+  return 0
+}
+
+# Pingvin Share backend/.env files that set CACHE_REDIS_URL (the package.json
+# beside them names Pingvin).  VALKEY_SCAN_PINGVIN_GLOB overrides the places
+# looked at (tests).
+valkey_pingvin_envs() {
+  local f
+  # shellcheck disable=SC2086  # the glob list expands on purpose
+  for f in ${VALKEY_SCAN_PINGVIN_GLOB:-/var/www/*/backend/.env /var/www/*/*/backend/.env /opt/*/backend/.env /srv/*/backend/.env}; do
+    [[ -f $f ]] || continue
+    grep -qE '^[[:space:]]*CACHE_REDIS_URL=' "$f" 2>/dev/null || continue
+    grep -qi pingvin "${f%/.env}/package.json" 2>/dev/null || continue
+    printf '%s\n' "$f"
+  done
+}
+
+# Last KEY=value of a dotenv file, surrounding quotes and spaces stripped.
+valkey_env_value() { # file key
+  sed -nE "s/^[[:space:]]*(export[[:space:]]+)?$2[[:space:]]*=[[:space:]]*//p" "$1" 2>/dev/null | tail -n1 \
+    | sed -E "s/[[:space:]]+\$//; s/^\"(.*)\"\$/\\1/; s/^'(.*)'\$/\\1/" || true
+}
+
+# ---------------------------------------------------------------------------
+# Socket-only Valkey (1.22.28).  The applications this script knows that
+# reach the cache over loopback TCP are moved to its Unix socket before the
+# TCP decision, so the port can close:
+#   WordPress   Redis Object Cache: WP_REDIS_SCHEME 'unix' + WP_REDIS_PATH
+#   XenForo     $config['cache'] host/server -> the socket, port -> 0
+#   Chevereto   CHEVERETO_CACHE_HOST/PORT, CHEVERETO_SESSION_SAVE_PATH
+#   PHP         session.save_path (php.ini, conf.d, FPM pools) -> unix://
+#   Pingvin     CACHE_REDIS_URL -> unix://SOCKET (builds with socket support)
+# Each file is copied first to VALKEY_SOCKET_BACKUP_ROOT/<UTC time>/<path>
+# and rewritten in place (`cat >`, so inode, owner and mode stay).  PHP
+# files must pass `php -l` (FPM pools `php-fpm -t`), and a re-scan must read
+# the file as socket, else the copy goes back.  PHP-FPM reloads once after
+# PHP edits; a Pingvin backend restarts and must come back on the socket
+# (else its .env goes back and it restarts on TCP).  What is not moved (W3
+# Total Cache, LiteSpeed Cache, WP_REDIS_SERVERS/CONFIG arrays, unknown
+# drop-ins, a Pingvin without socket support, a missing save_path) keeps
+# TCP open for that run, with a warning naming the file (valkey_tcp_decide).
+# ---------------------------------------------------------------------------
+VALKEY_SOCKET_BACKUP_ROOT=${VALKEY_SOCKET_BACKUP_ROOT:-/var/backups/setup-valkey-socket}
+VALKEY_SOCKET_BACKUP_DIR=""
+VALKEY_SOCKET_MOVED=0
+VALKEY_SOCKET_NOTES=()
+
+valkey_socket_backup() { # file
+  local f=$1 d
+  [[ -n $VALKEY_SOCKET_BACKUP_DIR ]] || VALKEY_SOCKET_BACKUP_DIR="${VALKEY_SOCKET_BACKUP_ROOT}/$(date -u +%Y%m%d-%H%M%S)"
+  d=${VALKEY_SOCKET_BACKUP_DIR}${f%/*}
+  install -d -m 700 "$d" 2>/dev/null && cp -a -- "$f" "$d/"
+}
+
+valkey_socket_restore() { # file
+  local b=${VALKEY_SOCKET_BACKUP_DIR}$1
+  [[ -n $VALKEY_SOCKET_BACKUP_DIR && -f $b ]] && cat -- "$b" > "$1"
+}
+
+# Dry-run preview of valkey_socket_migrate_apps: socket only, and the TCP
+# users the run would move or leave (read-only; the real run's checks still
+# decide).
+valkey_socket_plan() { # label
+  local label=${1:-Valkey} conf=/etc/valkey/valkey.conf port app file t flags any=0
+  [[ $label == Redis ]] && conf=/etc/redis/redis.conf
+  port=$(valkey_conf_tcp_port "$conf" 2>/dev/null)
+  printf '  %s: socket only (port 0); loopback-TCP users this run moves to the socket first:\n' "$label"
+  while IFS=$'\t' read -r app file t flags; do
+    [[ $t == tcp ]] || continue
+    any=1
+    case $app in
+      pingvin)
+        if [[ " $flags " == *" nosocket "* ]]; then
+          printf '    %s %s: stays on TCP (this Pingvin build has no Unix socket support; update Pingvin)\n' "$app" "$file"
+        else
+          printf '    %s %s: CACHE_REDIS_URL -> unix:// and its backend restarts\n' "$app" "$file"
+        fi ;;
+      wordpress) printf '    %s %s: WP_REDIS_SCHEME unix + WP_REDIS_PATH when it uses the Redis Object Cache drop-in (else stays on TCP, named)\n' "$app" "$file" ;;
+      *) printf '    %s %s\n' "$app" "$file" ;;
+    esac
+  done < <(valkey_app_cache_scan "${port:-6379}")
+  (( any )) || printf '    none found in the application configs\n'
+}
+
+# www-data and every PHP-FPM pool user (`user =` in pool.d/*.conf of every
+# PHP under /etc/php) join GROUP, the socket's group.  0 when one was added
+# (running workers then need a reload to get it).
+valkey_ensure_pool_groups() { # group
+  local g=$1 etc=${VALKEY_SCAN_PHP_ETC:-${PHP_BUILD_ETC:-/etc/php}} u added=1
+  getent group "$g" >/dev/null 2>&1 || return 1
+  while IFS= read -r u; do
+    [[ -n $u && $u != root ]] || continue
+    id -u "$u" >/dev/null 2>&1 || continue
+    id -nG "$u" 2>/dev/null | tr ' ' '\n' | grep -qx "$g" && continue
+    if usermod -aG "$g" "$u" 2>/dev/null; then
+      added=0
+      opt_report "  - \`${u}\` joined the \`${g}\` group (socket access)"
+    else
+      VALKEY_SOCKET_NOTES+=("could not add ${u} to the ${g} group: its PHP workers cannot open the socket")
+    fi
+  done < <({ printf 'www-data\n'
+             sed -nE 's/^[[:space:]]*user[[:space:]]*=[[:space:]]*"?([A-Za-z0-9._-]+)"?.*/\1/p' "$etc"/*/fpm/pool.d/*.conf 2>/dev/null; } | sort -u)
+  return "$added"
+}
+
+# Write NEW over FILE in place when they differ; 1 when nothing changed.
+valkey_socket_put() { # file new
+  cmp -s -- "$1" "$2" && return 1
+  cat -- "$2" > "$1"
+}
+
+# 0 when a PHP file parses (no PHP CLI: nothing to check with, 0).
+valkey_php_lint() { # file
+  local php
+  php=$(php_cli_path 2>/dev/null) || return 0
+  "$php" -l "$1" >/dev/null 2>&1
+}
+
+# WordPress with the Redis Object Cache drop-in and single-line
+# WP_REDIS_HOST/PORT/SCHEME/PATH defines (or none: the plugin default
+# 127.0.0.1:6379).  The defines are replaced by the socket pair, written
+# before "That's all, stop editing" (or the wp-settings.php require).
+valkey_socket_fix_wp() { # conf socket our_port
+  local conf=$1 sock=$2 our=${3:-6379} root dropin tmp
+  root=${conf%/wp-config.php}; dropin=$root/wp-content/object-cache.php
+  if ! { [[ -f $dropin ]] && grep -q 'Redis Object Cache' "$dropin" 2>/dev/null; }; then
+    VALKEY_SOCKET_WHY="its object cache is not the Redis Object Cache drop-in (W3 Total Cache, LiteSpeed Cache or another plugin keeps its own endpoint)"
+    return 1
+  fi
+  if grep -qE "^[[:space:]]*define[[:space:]]*\([[:space:]]*['\"]WP_REDIS_(CONFIG|SERVERS|SHARDS|CLUSTER|SENTINEL)['\"]" "$conf" 2>/dev/null; then
+    VALKEY_SOCKET_WHY="it defines WP_REDIS_SERVERS/CONFIG/SHARDS/CLUSTER (an array this script does not rewrite)"
+    return 1
+  fi
+  if [[ $(valkey_w3tc_transport "$root" "$our") == tcp || $(valkey_litespeed_transport "$root") == tcp ]]; then
+    VALKEY_SOCKET_WHY="W3 Total Cache or LiteSpeed Cache also uses Redis over TCP (set its Redis host to the socket in the plugin)"
+    return 1
+  fi
+  if grep -E "define[[:space:]]*\([[:space:]]*['\"]WP_REDIS_(HOST|PORT|SCHEME|PATH)['\"]" "$conf" 2>/dev/null | grep -qvE '\)[[:space:]]*;'; then
+    VALKEY_SOCKET_WHY="a WP_REDIS_ define spans several lines"
+    return 1
+  fi
+  if ! grep -qE "That.s all, stop editing|require(_once)?[[:space:](]*ABSPATH[^;]*wp-settings\.php" "$conf" 2>/dev/null; then
+    VALKEY_SOCKET_WHY="it has no \"That's all, stop editing\" line or wp-settings.php require to write before"
+    return 1
+  fi
+  tmp=$(tmp_file) || return 1
+  SOCK=$sock awk '
+    /^[[:space:]]*define[[:space:]]*\([[:space:]]*[\047"]WP_REDIS_(HOST|PORT|SCHEME|PATH)[\047"]/ { next }
+    !done && (/That.s all, stop editing/ || /require(_once)?[[:space:](]*ABSPATH[^;]*wp-settings\.php/) {
+      print "define( \047WP_REDIS_SCHEME\047, \047unix\047 ); // setup.sh: Valkey runs socket-only"
+      print "define( \047WP_REDIS_PATH\047, \047" ENVIRON["SOCK"] "\047 );"
+      done = 1
+    }
+    { print }' "$conf" > "$tmp"
+  valkey_socket_put "$conf" "$tmp"
+  rm -f "$tmp"
+  if ! valkey_php_lint "$conf"; then
+    VALKEY_SOCKET_WHY="the rewritten file did not pass php -l"
+    return 2
+  fi
+  return 0
+}
+
+# XenForo src/config.php: inside the live $config['cache'] statements a
+# loopback 'host'/'server' becomes the socket and the cache port becomes 0.
+valkey_socket_fix_xf() { # conf socket our_port
+  local conf=$1 tmp
+  tmp=$(tmp_file) || return 1
+  SOCK=$2 OUR=${3:-6379} perl -ne '
+    my $s = $ENV{SOCK}; my $o = $ENV{OUR};
+    if (/^\s*(\/\/|#|\/\*|\*)/) { print; next }
+    $on = 1 if /\$config\[[\x27"]cache[\x27"]\]/;
+    if ($on) {
+      s/(([\x27"])(?:host|server)\2\s*(?:\]\s*=|=>)\s*)([\x27"])(?:tcp:\/\/)?(?:127\.0\.0\.1|localhost|\[?::1\]?)(?::(?:6379|$o))?\3/${1}\x27${s}\x27/g;
+      s/(([\x27"])port\2\s*(?:\]\s*=|=>)\s*)([\x27"]?)(?:6379|$o)\3(?![0-9])/${1}0/g;
+      $on = 0 if /;\s*((\/\/|#).*)?$/;
+    }
+    print;' "$conf" > "$tmp" || { rm -f "$tmp"; return 1; }
+  valkey_socket_put "$conf" "$tmp"
+  rm -f "$tmp"
+  if ! valkey_php_lint "$conf"; then
+    VALKEY_SOCKET_WHY="the rewritten file did not pass php -l"
+    return 2
+  fi
+  return 0
+}
+
+# Chevereto app/env.php: the cache host/port and the Redis session path.
+valkey_socket_fix_chev() { # env.php socket our_port
+  local conf=$1 tmp
+  tmp=$(tmp_file) || return 1
+  SOCK=$2 OUR=${3:-6379} perl -ne '
+    my $s = $ENV{SOCK}; my $o = $ENV{OUR};
+    if (/^\s*(\/\/|#|\/\*|\*)/) { print; next }
+    s/(([\x27"])CHEVERETO_CACHE_HOST\2\s*=>\s*)([\x27"])(?:tcp:\/\/)?(?:127\.0\.0\.1|localhost|\[?::1\]?)(?::(?:6379|$o))?\3/${1}\x27${s}\x27/g;
+    s/(([\x27"])CHEVERETO_CACHE_PORT\2\s*=>\s*)([\x27"]?)(?:6379|$o)\3(?![0-9])/${1}\x270\x27/g;
+    s/(([\x27"])CHEVERETO_SESSION_SAVE_PATH\2\s*=>\s*([\x27"]))(?:tcp:\/\/)?(?:127\.0\.0\.1|localhost|\[::1\])(?::(?:6379|$o))?(?=[?\x27"])/${1}unix:\/\/${s}/g;
+    print;' "$conf" > "$tmp" || { rm -f "$tmp"; return 1; }
+  valkey_socket_put "$conf" "$tmp"
+  rm -f "$tmp"
+  if ! valkey_php_lint "$conf"; then
+    VALKEY_SOCKET_WHY="the rewritten file did not pass php -l"
+    return 2
+  fi
+  return 0
+}
+
+# PHP session.save_path (php.ini, conf.d/*.ini, FPM pool php_value forms):
+# each loopback endpoint of this cache becomes unix://SOCKET (the query,
+# e.g. ?database=1&prefix=..., stays).  An FPM pool must pass php-fpm -t.
+valkey_socket_fix_phpsess() { # file socket our_port
+  local conf=$1 tmp v
+  tmp=$(tmp_file) || return 1
+  SOCK=$2 OUR=${3:-6379} perl -ne '
+    my $s = $ENV{SOCK}; my $o = $ENV{OUR};
+    if (/^(\s*(?:php_(?:admin_)?value\[)?session\.save_path\]?\s*=\s*"?)(.*)$/s) {
+      my ($h, $v) = ($1, $2);
+      $v =~ s/(^|,)\s*(?:tcp:\/\/)?(?:127\.0\.0\.1|localhost|\[::1\])(?::(?:6379|$o))?(?=[?,"\s;]|$)/${1}unix:\/\/${s}/g;
+      $_ = $h . $v;
+    }
+    print;' "$conf" > "$tmp" || { rm -f "$tmp"; return 1; }
+  valkey_socket_put "$conf" "$tmp"
+  rm -f "$tmp"
+  v=$(sed -nE 's#^.*/php/([0-9]+\.[0-9]+)/fpm/.*#\1#p' <<<"$conf")
+  if [[ -n $v ]] && declare -F php_fpm_test >/dev/null 2>&1 && ! php_fpm_test "$v" >/dev/null 2>&1; then
+    VALKEY_SOCKET_WHY="php-fpm ${v} -t failed on the rewritten file"
+    return 2
+  fi
+  return 0
+}
+
+# The CACHE_REDIS_URL a Pingvin with socket support gets for a loopback
+# redis://[user:pass@]host[:port][/db] value: unix://[user:pass@]SOCKET[?db=N].
+valkey_pingvin_socket_url() { # url socket
+  local v=${1#*://} auth="" db=""
+  if [[ $v == *@* ]]; then auth=${v%@*}@; v=${v##*@}; fi
+  if [[ $v == */* ]]; then db=${v#*/}; db=${db%%\?*}; fi
+  v="unix://${auth}$2"
+  [[ $db =~ ^[0-9]+$ && $db != 0 ]] && v+="?db=${db}"
+  printf '%s' "$v"
+}
+
+valkey_socket_fix_pingvin() { # .env socket
+  local conf=$1 url new tmp
+  if [[ ! -f ${conf%/.env}/dist/src/cache/redisOptions.util.js ]]; then
+    VALKEY_SOCKET_WHY="this Pingvin build cannot reach a Unix socket (node-redis parses redis:// only); update Pingvin to a build with Unix socket support (CACHE_REDIS_URL=unix://...)"
+    return 1
+  fi
+  url=$(valkey_env_value "$conf" CACHE_REDIS_URL)
+  new=$(valkey_pingvin_socket_url "$url" "$2")
+  tmp=$(tmp_file) || return 1
+  NEW=$new awk '/^[[:space:]]*(export[[:space:]]+)?CACHE_REDIS_URL[[:space:]]*=/ { print "CACHE_REDIS_URL=" ENVIRON["NEW"]; next } { print }' "$conf" > "$tmp"
+  valkey_socket_put "$conf" "$tmp"
+  rm -f "$tmp"
+  return 0
+}
+
+# systemd services that load ENV (EnvironmentFile=) or run in its directory
+# (Pingvin's backend also reads .env from its working directory).
+valkey_units_for_env() { # env-file
+  local f=$1 u ef wd
+  while read -r u _; do
+    [[ $u == *.service ]] || continue
+    ef=$(systemctl show -p EnvironmentFiles --value "$u" 2>/dev/null || true)
+    wd=$(systemctl show -p WorkingDirectory --value "$u" 2>/dev/null || true)
+    if [[ $ef == *"$f "* || $ef == *"$f" || $wd == "${f%/.env}" ]]; then printf '%s\n' "$u"; fi
+  done < <(systemctl list-units --type=service --state=active --no-legend --plain 2>/dev/null || true)
+}
+
+# 0 when a process of UNIT holds a connection to the server's Unix socket
+# SOCKET: `ss -Hx` lists the server side of each accepted connection as
+# "u_str ESTAB RECVQ SENDQ SOCKET INODE * PEER-INODE" (PEER-INODE = the
+# client's socket); the client inodes are matched
+# against the unit's processes' file descriptors.
+valkey_unit_on_socket() { # unit socket
+  local cg pid peers fd l cgr=${VALKEY_CGROUP_ROOT:-/sys/fs/cgroup} proc=${VALKEY_PROC_ROOT:-/proc}
+  cg=$(systemctl show -p ControlGroup --value "$1" 2>/dev/null || true)
+  [[ -n $cg && -r ${cgr}${cg}/cgroup.procs ]] || return 1
+  peers=" $(ss -Hx 2>/dev/null | awk -v s="$2" '$5 == s && $8 ~ /^[0-9]+$/ && $8 != "0" { printf "%s ", $8 }') "
+  [[ $peers == "  " ]] && return 1
+  while read -r pid; do
+    for fd in "$proc/$pid"/fd/*; do
+      l=$(readlink "$fd" 2>/dev/null) || continue
+      [[ $l == socket:\[*\] ]] || continue
+      l=${l#socket:[}; l=${l%]}
+      [[ $peers == *" $l "* ]] && return 0
+    done
+  done < "${cgr}${cg}/cgroup.procs"
+  return 1
+}
+
+# Restart the Pingvin backends that read ENV and wait (VALKEY_PINGVIN_WAIT,
+# 180 s: Pingvin runs its Prisma migrations at start) until each is active
+# with a connection on SOCKET.  1 when one does not come back on it.
+VALKEY_PINGVIN_UNITS=()
+valkey_pingvin_restart_on_socket() { # env socket
+  local u ok=0 i units
+  VALKEY_PINGVIN_UNITS=()
+  units=$(valkey_units_for_env "$1")
+  if [[ -z $units ]]; then
+    VALKEY_SOCKET_WHY="no running service loads ${1} (restart the Pingvin backend by hand)"
+    return 0
+  fi
+  while IFS= read -r u; do
+    [[ -n $u ]] || continue
+    VALKEY_PINGVIN_UNITS+=("$u")
+    systemctl restart "$u" 2>/dev/null || { VALKEY_SOCKET_WHY="${u} failed to restart"; return 1; }
+    ok=0
+    for (( i = 0; i < ${VALKEY_PINGVIN_WAIT:-180}; i += 3 )); do
+      if systemctl is-active --quiet "$u" 2>/dev/null && valkey_unit_on_socket "$u" "$2"; then ok=1; break; fi
+      sleep 3
+    done
+    (( ok )) || { VALKEY_SOCKET_WHY="${u} did not connect to ${2} within ${VALKEY_PINGVIN_WAIT:-180} s after its restart"; return 1; }
+    opt_report "  - ${u} restarted: connected to \`${2}\`"
+  done <<<"$units"
+  return 0
+}
+
+# Move every known loopback-TCP user of this cache to SOCKET (see the block
+# comment above).  Needs the server answering on SOCKET first: rewriting the
+# apps to a socket that is not live would cut them off.  Sets
+# VALKEY_SOCKET_MOVED (files moved) and VALKEY_SOCKET_NOTES (warnings).
+valkey_socket_migrate_apps() { # kind socket cli our_port
+  local kind=$1 sock=$2 cli=$3 our=${4:-6379} app file t flags rc php_edits=0 scan after
+  local -a moved=() moved_apps=()
+  VALKEY_SOCKET_MOVED=0
+  VALKEY_SOCKET_NOTES=()
+  if [[ ! -S $sock ]] || ! valkey_pong "$cli" -s "$sock"; then
+    VALKEY_SOCKET_NOTES+=("applications were not moved to the socket: \`${sock}\` does not answer yet (the next --optimize moves them)")
+    return 0
+  fi
+  scan=$(valkey_app_cache_scan "$our")
+  awk -F'\t' '$3 == "tcp" { f = 1 } END { exit !f }' <<<"$scan" || return 0
+  # PHP workers need the socket's group (unixsocketperm 770) BEFORE a
+  # config that takes effect on the next request (XenForo, WordPress)
+  # points them at it: www-data and every FPM pool user join the group, and
+  # PHP-FPM reloads first, since running workers keep their old groups.
+  if awk -F'\t' '$3 == "tcp" && $1 != "pingvin" { f = 1 } END { exit !f }' <<<"$scan" \
+     && valkey_ensure_pool_groups "$kind"; then
+    restart_php_workers_for_group "$kind"
+    opt_report "  - PHP-FPM reloaded first: its workers joined the \`${kind}\` group of the socket"
+  fi
+  opt_report "- Moving applications to the socket \`${sock}\` (backups in \`${VALKEY_SOCKET_BACKUP_ROOT}\`):"
+  local -A done_files=()
+  while IFS=$'\t' read -r app file t flags; do
+    [[ $t == tcp && -n $file && -f $file ]] || continue
+    [[ -n ${done_files[$file]:-} ]] && continue
+    done_files[$file]=1
+    VALKEY_SOCKET_WHY=""
+    if ! valkey_socket_backup "$file"; then
+      VALKEY_SOCKET_NOTES+=("${app} \`${file}\` kept on TCP: it could not be backed up first")
+      continue
+    fi
+    rc=0
+    case $app in
+      wordpress) valkey_socket_fix_wp "$file" "$sock" "$our" || rc=$? ;;
+      xenforo) valkey_socket_fix_xf "$file" "$sock" "$our" || rc=$? ;;
+      chevereto-cache|chevereto-sessions) valkey_socket_fix_chev "$file" "$sock" "$our" || rc=$? ;;
+      php-sessions) valkey_socket_fix_phpsess "$file" "$sock" "$our" || rc=$? ;;
+      pingvin) valkey_socket_fix_pingvin "$file" "$sock" || rc=$? ;;
+      *) rc=1; VALKEY_SOCKET_WHY="no rewrite is known for ${app}" ;;
+    esac
+    if (( rc == 2 )); then valkey_socket_restore "$file"; fi
+    if (( rc )); then
+      VALKEY_SOCKET_NOTES+=("${app} \`${file}\` kept on TCP: ${VALKEY_SOCKET_WHY:-it could not be rewritten}")
+      continue
+    fi
+    moved+=("$file"); moved_apps+=("$app")
+  done <<<"$scan"
+  (( ${#moved[@]} )) || return 0
+  # One re-scan proves every rewritten file now reads as socket.
+  after=$(valkey_app_cache_scan "$our")
+  local i
+  for i in "${!moved[@]}"; do
+    file=${moved[$i]}; app=${moved_apps[$i]}
+    if awk -F'\t' -v f="$file" '$2 == f && $3 == "tcp" { bad = 1 } END { exit !bad }' <<<"$after"; then
+      valkey_socket_restore "$file"
+      VALKEY_SOCKET_NOTES+=("${app} \`${file}\` kept on TCP: the rewrite did not take (its form is not one this script edits); the original is back")
+      unset 'moved[i]'
+      continue
+    fi
+    [[ $app == pingvin ]] || php_edits=1
+  done
+  if (( php_edits )); then
+    restart_php_workers_for_group "$kind"
+    opt_report "  - PHP-FPM reloaded: new workers read the socket settings (and OPcache drops the old config)"
+  fi
+  for i in "${!moved[@]}"; do
+    file=${moved[$i]}; app=${moved_apps[$i]}
+    if [[ $app == pingvin ]]; then
+      VALKEY_SOCKET_WHY=""
+      if ! valkey_pingvin_restart_on_socket "$file" "$sock"; then
+        valkey_socket_restore "$file"
+        # Exactly the units restarted above, also one that did not come back.
+        for t in "${VALKEY_PINGVIN_UNITS[@]}"; do systemctl restart "$t" 2>/dev/null || true; done
+        VALKEY_SOCKET_NOTES+=("pingvin \`${file}\` kept on TCP: ${VALKEY_SOCKET_WHY:-its backend did not come back on the socket}; the original .env is back and the backend restarted on it")
+        continue
+      fi
+      [[ -n $VALKEY_SOCKET_WHY ]] && VALKEY_SOCKET_NOTES+=("pingvin \`${file}\`: ${VALKEY_SOCKET_WHY}")
+    fi
+    VALKEY_SOCKET_MOVED=$(( VALKEY_SOCKET_MOVED + 1 ))
+    opt_report "  - ${app} \`${file}\` -> \`${sock}\`"
+  done
   return 0
 }
 
@@ -1714,8 +2133,17 @@ valkey_app_cache_scan() { # our_port
 # Prints "NOAUTH" when the server requires AUTH, "UNKNOWN" when ACTIVE (1)
 # and the list cannot be read (LOADING, a renamed CLIENT, no client
 # binary, no endpoint), nothing for a server that is not active.
+# VALKEY_TCP_ESTAB_ONLY=1 (set right after valkey_socket_migrate_apps moved
+# applications): only live connections count, since the TIME-WAIT flows the
+# moved clients left behind say nothing about who still uses TCP.
 valkey_ss_flows() { # port
   command -v ss >/dev/null 2>&1 || return 0
+  if [[ ${VALKEY_TCP_ESTAB_ONLY:-0} == 1 ]]; then
+    # A single-state filter drops ss's State column: Recv-Q Send-Q Local Peer.
+    ss -Htn state established "( sport = :$1 or dport = :$1 )" 2>/dev/null \
+      | awk 'NF >= 4 { print "tcp ESTAB " $3 " -> " $4 }' || true
+    return 0
+  fi
   ss -Htan state all "( sport = :$1 or dport = :$1 )" 2>/dev/null \
     | awk '$1 != "LISTEN" && NF >= 5 { print "tcp " $1 " " $4 " -> " $5 }' || true
 }
@@ -1775,11 +2203,13 @@ valkey_live_tcp_clients() { # cli socket [port] [active]
   return 0
 }
 
-# The socket-only decision (C23, 1.22.5).  Sets VALKEY_TCP_MODE (socket,
-# tcp or tcp-on, the 8th argument of valkey_apply_config) and
-# VALKEY_TCP_NOTES (report lines).  TCP stays open when the operator asked
-# for it (`--valkey tcp=on`, persisted in the file; on an adopted Redis
-# install_valkey records it), when an operator bind serves other hosts,
+# The socket-only decision (C23, 1.22.5; enforced in 1.22.28).  Sets
+# VALKEY_TCP_MODE (socket or tcp, the 8th argument of valkey_apply_config)
+# and VALKEY_TCP_NOTES (report lines).  Socket only is the rule: 1.22.28
+# removed `--valkey tcp=on` (a persisted marker is ignored and dropped) and
+# moves the known applications to the socket first
+# (valkey_socket_migrate_apps).  TCP stays open only as a safety net, with
+# a WARNING naming the cause, when an operator bind serves other hosts,
 # when an application config connects over loopback TCP (WordPress incl.
 # W3 Total Cache, LiteSpeed Cache and unknown object-cache drop-ins,
 # XenForo, Chevereto, PHP session handlers), when a connected client or a
@@ -1790,26 +2220,24 @@ VALKEY_TCP_MODE=socket
 VALKEY_TCP_NOTES=()
 VALKEY_APP_SCAN=""
 valkey_tcp_decide() { # conf kind cli socket [tcp-option] [active]
-  local conf=$1 kind=$2 cli=$3 socket=$4 opt=${5:-} active=${6:-0} port bind app file t line users=0 samples
+  local conf=$1 kind=$2 cli=$3 socket=$4 active=${6:-0} port bind app file t line users=0 samples
   VALKEY_TCP_MODE=socket
   VALKEY_TCP_NOTES=()
   port=$(valkey_conf_tcp_port "$conf")
   VALKEY_APP_SCAN=$(valkey_app_cache_scan "$port")
-  if [[ -z $opt ]] && grep -qx '# setup.sh valkey tcp=on' "$conf" 2>/dev/null; then opt=on; fi
-  if [[ ${opt,,} == on ]]; then
-    VALKEY_TCP_MODE="tcp-on"
-    VALKEY_TCP_NOTES+=("TCP port ${port} kept: \`--valkey tcp=on\` (persisted in ${conf}; \`setup.sh --valkey tcp=auto\` returns to socket-only)")
-    return 0
+  # The 5th argument (the removed tcp option) is ignored.
+  if grep -qx '# setup.sh valkey tcp=on' "$conf" 2>/dev/null; then
+    VALKEY_TCP_NOTES+=("the persisted \`--valkey tcp=on\` was dropped: 1.22.28 runs Valkey socket-only")
   fi
   bind=$(valkey_conf_operator_bind "$conf")
   if [[ -n $bind ]]; then
     VALKEY_TCP_MODE=tcp
-    VALKEY_TCP_NOTES+=("TCP port ${port} kept: the operator bind \`${bind}\` serves other hosts")
+    VALKEY_TCP_NOTES+=("**WARNING**: TCP port ${port} kept: the operator bind \`${bind}\` serves other hosts")
   fi
   while IFS=$'\t' read -r app file t _; do
     [[ $t == tcp ]] || continue
     VALKEY_TCP_MODE=tcp; users=$(( users + 1 ))
-    VALKEY_TCP_NOTES+=("TCP port ${port} kept: ${app} \`${file}\` connects over TCP")
+    VALKEY_TCP_NOTES+=("**WARNING**: TCP port ${port} kept: ${app} \`${file}\` connects over TCP")
   done <<<"$VALKEY_APP_SCAN"
   # TCP already stays: one live sample is enough for the report.
   samples=${VALKEY_TCP_SAMPLES:-3}
@@ -1818,19 +2246,19 @@ valkey_tcp_decide() { # conf kind cli socket [tcp-option] [active]
     [[ -n $line ]] || continue
     VALKEY_TCP_MODE=tcp; users=$(( users + 1 ))
     if [[ $line == NOAUTH ]]; then
-      VALKEY_TCP_NOTES+=("TCP port ${port} kept: the ${kind} server requires AUTH, so its connected clients cannot be checked for TCP use")
+      VALKEY_TCP_NOTES+=("**WARNING**: TCP port ${port} kept: the ${kind} server requires AUTH, so its connected clients cannot be checked for TCP use")
     elif [[ $line == UNKNOWN ]]; then
-      VALKEY_TCP_NOTES+=("TCP port ${port} kept: the ${kind} server's connected clients could not be listed (CLIENT LIST failed: loading, renamed or not answering); the next --optimize re-checks")
+      VALKEY_TCP_NOTES+=("**WARNING**: TCP port ${port} kept: the ${kind} server's connected clients could not be listed (CLIENT LIST failed: loading, renamed or not answering); the next --optimize re-checks")
     elif [[ $line == tcp\ * ]]; then
-      VALKEY_TCP_NOTES+=("TCP port ${port} kept: a recent TCP connection on the port (${line#tcp }); the next --optimize re-checks")
+      VALKEY_TCP_NOTES+=("**WARNING**: TCP port ${port} kept: a recent TCP connection on the port (${line#tcp }); the next --optimize re-checks")
     else
-      VALKEY_TCP_NOTES+=("TCP port ${port} kept: a connected TCP client (${line})")
+      VALKEY_TCP_NOTES+=("**WARNING**: TCP port ${port} kept: a connected TCP client (${line})")
     fi
   done < <(VALKEY_TCP_SAMPLES=$samples valkey_live_tcp_clients "$cli" "$socket" "$port" "$active" | head -n 10)
   if [[ $VALKEY_TCP_MODE == socket ]]; then
-    VALKEY_TCP_NOTES+=("Socket only (port 0): no application config, connected client or recent TCP connection uses TCP; \`setup.sh --valkey tcp=on\` keeps TCP port ${port} open$([[ $kind == redis ]] && printf ' (recorded in %s for this adopted Redis)' "$conf" || true)")
+    VALKEY_TCP_NOTES+=("Socket only (port 0): no application config, connected client or recent TCP connection uses TCP")
   elif (( users )); then
-    VALKEY_TCP_NOTES+=("Switch the configs/clients above to the socket \`${socket}\` (WordPress: WP_REDIS_SCHEME 'unix' + WP_REDIS_PATH, or the socket in W3 Total Cache/LiteSpeed Cache; XenForo: host '${socket}', port 0; Chevereto: CHEVERETO_CACHE_HOST '${socket}', CHEVERETO_CACHE_PORT 0, unix:// session path; PHP sessions: session.save_path = \"unix://${socket}\"); the next --optimize then closes TCP (port 0)")
+    VALKEY_TCP_NOTES+=("Move the configs/clients above to the socket \`${socket}\` by hand (WordPress: WP_REDIS_SCHEME 'unix' + WP_REDIS_PATH, or the socket in W3 Total Cache/LiteSpeed Cache; XenForo: host '${socket}', port 0; Chevereto: CHEVERETO_CACHE_HOST '${socket}', CHEVERETO_CACHE_PORT 0, unix:// session path; PHP sessions: session.save_path = \"unix://${socket}\"; Node clients: a unix:// URL where the client supports it); the next --optimize then closes TCP (port 0)")
   fi
   return 0
 }
@@ -2004,9 +2432,20 @@ optimize_valkey_tune() {
   if [[ -n $socket_before && $socket_before == /* ]]; then
     socket_path=$socket_before
   fi
-  # Socket only (port 0) unless something needs TCP (valkey_tcp_decide).
+  # Socket only (1.22.28): the known applications on loopback TCP move to
+  # the socket first (only while the server answers on it), then the port
+  # closes unless something still needs it (valkey_tcp_decide).  Right after
+  # a move only live connections count, sampled longer so clients that
+  # reconnect after the reload or restart are seen.
   local tcp_note
-  valkey_tcp_decide "$conf" "$kind" "$cli" "$socket_path" "" "$active"
+  (( active )) && valkey_socket_migrate_apps "$kind" "$socket_path" "$cli" "$(valkey_conf_tcp_port "$conf")"
+  for tcp_note in "${VALKEY_SOCKET_NOTES[@]}"; do opt_report "- **WARNING**: ${tcp_note}"; done
+  if (( VALKEY_SOCKET_MOVED > 0 )); then
+    VALKEY_TCP_ESTAB_ONLY=1 VALKEY_TCP_SAMPLES=${VALKEY_TCP_SAMPLES_AFTER_MOVE:-5} \
+      valkey_tcp_decide "$conf" "$kind" "$cli" "$socket_path" "" "$active"
+  else
+    valkey_tcp_decide "$conf" "$kind" "$cli" "$socket_path" "" "$active"
+  fi
   for tcp_note in "${VALKEY_TCP_NOTES[@]}"; do opt_report "- ${tcp_note}"; done
   # Same writer as the installer: base directives (RDB snapshots, local
   # bind, port, log path, socket) plus the tuning block.
@@ -2037,7 +2476,7 @@ optimize_valkey_tune() {
   fi
   valkey_ensure_www_group "$group" && group_changed=1
   opt_report "- Local socket: \`${socket_path}\` (unixsocketperm 770)"
-  opt_report "- Application config (not edited automatically):"
+  opt_report "- Application config (the known forms move to the socket automatically, see above; by hand for the rest):"
   opt_report "  XenForo: \`\$config['cache']['config']['host'] = '${socket_path}'; \$config['cache']['config']['port'] = 0;\`"
   opt_report "  XenForo note: with php-redis and this local socket the XF registry/session cache measured +7-9% authenticated throughput (1.21.23 audit); without php-redis the add-on's pure-PHP Credis client measured slower than local MariaDB (1.20.x audit). Keep it when \`redis\` is in \`php -m\`, disable it for Credis, and use it on multi-node or remote-DB setups."
   opt_report "  XenForo widgets: disabling Members online, Trending content and Featured content on the forum list measured +39% authenticated throughput and 13% smaller HTML; disable them in ACP > Widgets if they are not required."
@@ -2882,6 +3321,7 @@ optimize_plan() {
     local valkey_plan
     valkey_plan=$(valkey_build_plan)
     [[ -n $valkey_plan && $cache_label == Valkey ]] && printf '  Valkey: %s\n' "$valkey_plan"
+    valkey_socket_plan "$cache_label"
   fi
   if [[ " ${OPT_DETECTED[*]} " == *" elastic "* ]]; then
     heap_mb=$(service_mem_mb elastic)

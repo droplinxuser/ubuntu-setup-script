@@ -85,7 +85,7 @@ Services (optional; only the ones listed are installed):
                IPV4 auto-detects the server's public IPv4; on NAT it falls
                back to the local outbound IPv4
                e.g. bind=127.0.0.1,2.3.4.5  or  bind=127.0.0.1,IPV4
-  --valkey    [ram=2g] [policy=allkeys-lru] [tcp=auto]
+  --valkey    [ram=2g] [policy=allkeys-lru]
       ram        maxmemory (default: live working set +20%, 128 MB minimum,
                  from the shared memory plan); with sessions in Valkey, size
                  it to hold sessions plus cache
@@ -95,12 +95,11 @@ Services (optional; only the ones listed are installed):
                  loss starts the cache empty) and may be evicted under
                  memory pressure; never volatile-*, which
                  evicts the TTL-carrying session keys first
-      tcp        auto (default): Unix socket only (port 0) unless an app
-                 config (WordPress incl. W3TC/LiteSpeed, XenForo, Chevereto,
-                 PHP sessions), a client or a recent TCP connection uses TCP,
-                 or the clients cannot be listed; on: keep TCP 6379 open
-                 (persisted, also for an adopted redis-server; tcp=auto
-                 undoes it)
+      network    socket only (port 0; tcp= was removed in 1.22.28): --optimize
+                 moves WordPress (Redis Object Cache), XenForo, Chevereto,
+                 PHP sessions and Pingvin to /run/valkey/valkey.sock; TCP
+                 stays, with a warning, only while a client it cannot move
+                 still uses it
   --elastic   [ram=4g|auto] [host=localhost]
       ram        JVM heap (default: auto = index store / 4, clamped to
                  512 MB..25% of RAM (31 GB ceiling); the page cache serves
@@ -424,12 +423,14 @@ kv_set() {
     RETIRED_VALKEY_IO_THREADS="--valkey io_threads=${val}"
     return 0
   fi
-  # tcp=on keeps the TCP port open (persisted); auto (default) is socket
-  # only unless an application or a connected client needs TCP.
+  # 1.22.28: Valkey is socket-only and the known applications move to the
+  # socket on --optimize; tcp=on (keep TCP 6379 open) was removed.  tcp=auto
+  # was the default and is what every run does now, so it is ignored with a
+  # note; anything else stops before a change.
   if [[ $ctx:$key == valkey:tcp ]]; then
     case ${val,,} in
-      on|auto) val=${val,,} ;;
-      *) die "--valkey tcp='${val}' is invalid (use auto or on)" ;;
+      auto) RETIRED_VALKEY_TCP="--valkey tcp=auto"; return 0 ;;
+      *) die "--valkey tcp='${val}' was removed in 1.22.28: Valkey runs socket-only (port 0). --optimize moves WordPress (Redis Object Cache), XenForo, Chevereto, PHP sessions and Pingvin to the Unix socket itself; move any other client to /run/valkey/valkey.sock. Nothing was changed" ;;
     esac
   fi
   OPT["${ctx}.${key}"]=$val
@@ -443,6 +444,7 @@ kv_set() {
 KV_CONSUMED=0
 # Set by kv_set when the removed --valkey io_threads= is passed (1.22.5).
 RETIRED_VALKEY_IO_THREADS=""
+RETIRED_VALKEY_TCP=""
 kv_consume() {
   local ctx=$1 allow_cont=$2 last_key=""
   shift 2
