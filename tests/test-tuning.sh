@@ -7193,6 +7193,13 @@ check "SETUP_ANUBIS in the environment is rejected" \
   anubis_msg env SETUP_ANUBIS=1 bash "$ROOT/setup.sh" --dry-run --optimize
 check "the lib module is gone" test ! -e "$ROOT/lib/anubis.sh"
 check "the teardown tool parses" bash -n "$ROOT/tools/remove-anubis.sh"
+# 1.22.32: leftovers of a teardown without --purge go only with --purge, and
+# never while the unit runs or is enabled or a live config line names Anubis
+# (behaviour verified on a test host: report, dry run, enabled, config line,
+# comment only, nothing left).
+check "the teardown tool purges leftovers only when nothing can use them" \
+  bash -c 'f=$1; grep -q "is-active --quiet anubis.service" "$f" && grep -q "is-enabled --quiet anubis.service" "$f" \
+    && grep -qF "grep -rhsiE '\''^[^#]*anubis'\''" "$f" && grep -q "setup-anubis-leftover-" "$f"' _ "$ROOT/tools/remove-anubis.sh"
 check "the teardown tool refuses to run unprivileged" \
   grep -q 'EUID == 0' "$ROOT/tools/remove-anubis.sh"
 
@@ -7269,6 +7276,28 @@ mkdir -p "$SETUP_STATE_DIR/anubis"
 : > "$SETUP_STATE_DIR/anubis/enabled"
 check "anubis_host_present: a managed marker is detected" anubis_host_present
 rm -rf "$SETUP_STATE_DIR/anubis"
+# 1.22.32: the unit file alone counts only while the unit runs or is enabled.
+ANUBIS_UNIT_FILE_SAVED=$ANUBIS_UNIT_FILE
+ANUBIS_UNIT_FILE="$TMP/anubis.service"; : > "$ANUBIS_UNIT_FILE"
+anubis_unit_case() ( # active enabled -> host present / leftover
+  systemctl() {
+    case "$1" in
+      is-active) [[ $ANUBIS_T_ACTIVE == 1 ]] ;;
+      is-enabled) [[ $ANUBIS_T_ENABLED == 1 ]] ;;
+      *) return 0 ;;
+    esac
+  }
+  ANUBIS_T_ACTIVE=$1 ANUBIS_T_ENABLED=$2
+  anubis_host_present && printf 'present ' || printf 'absent '
+  anubis_leftover_present && printf 'leftover' || printf 'clean'
+)
+check "anubis: a disabled, inactive unit file left by remove-anubis.sh is a leftover, not a running filter" \
+  test "$(anubis_unit_case 0 0)" = "absent leftover"
+check "anubis: an enabled unit is still a filter host" test "$(anubis_unit_case 0 1)" = "present clean"
+check "anubis: a running unit is still a filter host" test "$(anubis_unit_case 1 0)" = "present clean"
+rm -f "$ANUBIS_UNIT_FILE"
+check "anubis: no unit file, nothing" test "$(anubis_unit_case 0 0)" = "absent clean"
+ANUBIS_UNIT_FILE=$ANUBIS_UNIT_FILE_SAVED
 check "--optimize refuses on an Anubis-managed host" \
   bash -c 'mkdir -p "$2/anubis" && : > "$2/anubis/enabled"; out=$(cd "$3" && env -u SETUP_TEST_SOURCE_ONLY SETUP_STATE_DIR="$2" bash "$1" --dry-run --optimize 2>&1 || true); rm -rf "$2/anubis"; grep -q "tools/remove-anubis.sh" <<<"$out"' _ "$ROOT/setup.sh" "$SETUP_STATE_DIR" "$TMP"
 check "--diagnostics still runs on an Anubis-managed host" \

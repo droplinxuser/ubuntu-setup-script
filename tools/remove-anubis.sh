@@ -110,8 +110,68 @@ managed=0
 for f in "${GENERATED[@]}"; do [[ -e $f ]] && managed=1; done
 
 if (( ! managed )); then
-  say "No managed Anubis integration found on this host; nothing to do."
-  say "A hand-installed Anubis was never managed by setup.sh and is left alone."
+  # What a teardown without --purge leaves behind (1.22.32): the unit,
+  # disabled and stopped, the binary, /etc/anubis and the anubis user.  With
+  # --purge they go too, but only when nothing can still be using them: the
+  # unit neither runs nor is enabled, and no live web-server line (comments
+  # aside) names Anubis.  Anything else is a hand-installed Anubis and stays.
+  leftover=()
+  for f in /etc/systemd/system/anubis.service /usr/local/bin/anubis /etc/anubis /var/lib/anubis /var/cache/anubis; do
+    [[ -e $f ]] && leftover+=("$f")
+  done
+  id anubis >/dev/null 2>&1 && leftover+=("user anubis")
+  getent group anubis >/dev/null 2>&1 && leftover+=("group anubis")
+  if (( ${#leftover[@]} == 0 )); then
+    say "No managed Anubis integration found on this host; nothing to do."
+    exit 0
+  fi
+  inuse=""
+  if systemctl is-active --quiet anubis.service 2>/dev/null; then inuse="anubis.service is running"
+  elif systemctl is-enabled --quiet anubis.service 2>/dev/null; then inuse="anubis.service is enabled"
+  elif grep -rhsiE '^[^#]*anubis' /etc/angie /etc/nginx 2>/dev/null | grep -q .; then
+    inuse="a web-server configuration line names Anubis"
+  fi
+  if [[ -n $inuse ]]; then
+    say "No managed Anubis integration found, but ${inuse}: it is a hand-installed Anubis and is left alone."
+    exit 0
+  fi
+  say "Anubis remains from an earlier teardown: ${leftover[*]}"
+  if (( ! PURGE )); then
+    say "Nothing uses them (the unit is disabled and stopped).  Re-run with --purge to remove them."
+    exit 0
+  fi
+  if (( DRY )); then
+    say "[dry-run] keep /etc/anubis and the unit in /var/backups/setup-anubis-leftover-<stamp>.tgz"
+    say "[dry-run] rm /etc/systemd/system/anubis.service /usr/local/bin/anubis; rm -rf /etc/anubis /var/lib/anubis /var/cache/anubis; userdel/groupdel anubis; drop ANUBIS pins"
+    say ""
+    say "Dry run: nothing was changed."
+    exit 0
+  fi
+  # The configuration (and its env file) is kept, root-only; the binary is
+  # a download and is not.
+  bk="/var/backups/setup-anubis-leftover-$(date +%Y%m%d%H%M%S).tgz"
+  bkl=()
+  for f in /etc/anubis /etc/systemd/system/anubis.service; do [[ -e $f ]] && bkl+=("${f#/}"); done
+  if (( ${#bkl[@]} )); then
+    (umask 077; tar -czf "$bk" -C / "${bkl[@]}") || die "could not back up the Anubis configuration to ${bk}; nothing was removed"
+    say "- kept /etc/anubis and the unit in ${bk}"
+  fi
+  rm -f /etc/systemd/system/anubis.service /usr/local/bin/anubis
+  rm -rf /etc/anubis /var/lib/anubis /var/cache/anubis
+  systemctl daemon-reload
+  systemctl reset-failed anubis.service >/dev/null 2>&1 || true
+  if id anubis >/dev/null 2>&1; then userdel anubis 2>/dev/null || warn "userdel anubis failed"; fi
+  if getent group anubis >/dev/null 2>&1; then groupdel anubis 2>/dev/null || warn "groupdel anubis failed"; fi
+  PIN=/etc/default/setup-tuning
+  if [[ -f $PIN ]] && grep -qE '^(ANUBIS|ANUBIS_STATIC_BYPASS)=' "$PIN"; then
+    cp -a "$PIN" "/tmp/setup-tuning.anubis.$(date +%Y%m%d%H%M%S)" 2>/dev/null || true
+    tmp=$(mktemp)
+    grep -vE '^(ANUBIS|ANUBIS_STATIC_BYPASS)=' "$PIN" >"$tmp" || true
+    if [[ -s $tmp ]]; then install -m 644 "$tmp" "$PIN"; else rm -f "$PIN"; fi
+    rm -f "$tmp"
+    say "- dropped the ANUBIS pins from ${PIN}"
+  fi
+  say "- purged the leftover unit, binary, /etc/anubis and the anubis user and group"
   exit 0
 fi
 

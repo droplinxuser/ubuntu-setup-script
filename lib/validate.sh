@@ -29,6 +29,11 @@ validate_timezone() {
 # migration).  A 1.21.x host that has not run the 1.22 migration keeps the
 # generated files in /etc/angie, so both trees are checked: the migration
 # copies operator files from /etc/angie and must never carry them over.
+# The unit file alone counts only while the unit runs or is enabled: a
+# filter taken off the vhosts without --purge (tools/remove-anubis.sh) leaves
+# it disabled and inactive next to its binary and user, and serves nothing
+# (1.22.32: such a leftover refused every run on a live host).
+ANUBIS_UNIT_FILE=${SETUP_ANUBIS_UNIT_FILE:-/etc/systemd/system/anubis.service}
 anubis_host_present() {
   local f
   for f in /etc/nginx/conf.d/00-anubis-terminators.conf \
@@ -37,11 +42,19 @@ anubis_host_present() {
            /etc/angie/conf.d/00-anubis-terminators.conf \
            /etc/angie/conf.d/00-anubis-common.conf \
            /etc/angie/snippets/anubis-location.conf \
-           /etc/systemd/system/anubis.service \
            "${STATE_DIR:-/var/lib/setup.sh}/anubis/enabled"; do
     [[ -e $f ]] && return 0
   done
+  if [[ -e $ANUBIS_UNIT_FILE ]]; then
+    systemctl is-active --quiet anubis.service 2>/dev/null && return 0
+    systemctl is-enabled --quiet anubis.service 2>/dev/null && return 0
+  fi
   return 1
+}
+# 0 when only the remains of a filter taken off the vhosts are left: the
+# unit file, disabled and inactive (anubis_host_present is false).
+anubis_leftover_present() {
+  [[ -e $ANUBIS_UNIT_FILE ]] && ! anubis_host_present
 }
 
 # 0 when the Anubis files sit in the Angie tree.  This checkout's
@@ -737,6 +750,9 @@ validate_all() {
   fi
   if (( ! PURGE && ! DIAGNOSTICS )) && anubis_host_present; then
     die "this host still runs the Anubis bot filter, which was removed in 1.21.62. Run 'sudo bash tools/remove-anubis.sh' first (it restores every vhost to direct TLS and removes the generated nginx files), then re-run setup.sh."
+  fi
+  if (( ! PURGE && ! DIAGNOSTICS )) && anubis_leftover_present; then
+    warn "Anubis remains from before 1.21.62: ${ANUBIS_UNIT_FILE} (disabled, inactive; no vhost uses the filter). 'sudo bash tools/remove-anubis.sh --purge' removes the unit, the binary, /etc/anubis and the anubis user."
   fi
 
   # --upgrade-php is a standalone mode like --optimize: it works on an

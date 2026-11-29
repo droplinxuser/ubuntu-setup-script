@@ -8,6 +8,26 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.32 (2026-11-29)
+
+- **A disabled Anubis leftover no longer blocks every run.**  A host whose
+  bot filter was taken off the vhosts by `tools/remove-anubis.sh` without
+  `--purge` keeps `/etc/systemd/system/anubis.service` (disabled, inactive)
+  next to the binary, `/etc/anubis` and the `anubis` user.  The check read
+  that unit file as "this host still runs the Anubis bot filter" and refused
+  `--optimize` on a live host whose vhosts no longer used it.  The unit file
+  now counts only while the unit runs or is enabled; a leftover gets a
+  warning that names `remove-anubis.sh --purge`.  The generated nginx/Angie
+  files and the state marker still refuse as before.
+- **`tools/remove-anubis.sh --purge` removes such leftovers.**  It used to
+  stop at "no managed integration found" and remove nothing.  Now, with
+  `--purge` and only when the unit neither runs nor is enabled and no live
+  web-server line (comments aside) names Anubis, it keeps `/etc/anubis` and
+  the unit in `/var/backups/setup-anubis-leftover-<stamp>.tgz` (root only),
+  then removes the unit, the binary, `/etc/anubis`, `/var/lib/anubis`,
+  `/var/cache/anubis`, the `anubis` user and group, and the ANUBIS pins.
+  Anything still in use is a hand-installed Anubis and is left alone.
+
 ## 1.22.31 (2026-11-29)
 
 - **The PHP switch of the migration has no gap any more.**  The Sury
