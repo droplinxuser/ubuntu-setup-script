@@ -535,7 +535,16 @@ ensure_packages() {
     say "apt-get update failed (status $rc, see above); installing from the package lists apt already has"
     break
   done
-  ${asroot[@]+"${asroot[@]}"} apt-get -o DPkg::Lock::Timeout=900 install -y --no-install-recommends "${missing[@]}" >/dev/null
+  # apt reports a failure as "E: ..." lines, which the setup.sh report never
+  # showed: it quotes the first "ERROR:" line of a build, so a mirror outage
+  # read "FAILED: nginx build ()" (1.22.30).  Name apt's first error.
+  local err
+  rc=0
+  err=$(${asroot[@]+"${asroot[@]}"} apt-get -o DPkg::Lock::Timeout=900 install -y --no-install-recommends "${missing[@]}" 2>&1 >/dev/null) || rc=$?
+  (( rc == 0 )) && return 0
+  [[ -n $err ]] && printf '%s\n' "$err" >&2
+  say "ERROR: installing the build packages failed (apt-get status $rc): $(grep -m1 '^E: ' <<<"$err" | sed 's/^E: //' || true)" >&2
+  return "$rc"
 }
 
 # ---------------------------------------------------------------- versions

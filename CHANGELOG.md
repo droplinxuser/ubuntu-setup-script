@@ -8,6 +8,17 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.30 (2026-11-29)
+
+- **A build that cannot install its packages now says why.**  The build
+  tools install their compilers with apt, which reports a failure only as
+  `E: ...` lines.  The report quotes the first `ERROR:` line of a build, so
+  when the Ubuntu archive was unreachable a migration read
+  "FAILED: nginx build ()" with no reason (Angie kept serving; nothing was
+  changed).  A failed install now ends with `ERROR: installing the build
+  packages failed (apt-get status N): <apt's first error>`, which the
+  nginx, PHP and Valkey build reports quote.
+
 ## 1.22.29 (2026-11-29)
 
 - **The leftover-Angie check no longer flags other hosts' paths.**  After

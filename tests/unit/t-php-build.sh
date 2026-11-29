@@ -967,11 +967,16 @@ ep_case() { # MODE -> the apt calls and the status
           other|other-noinst) echo 'E: Failed to fetch http://x/InRelease  File has unexpected size'; return 100 ;;
         esac
       fi
-      [[ $1 == other-noinst && \" \$* \" == *' install '* ]] && return 100
+      if [[ $1 == other-noinst && \" \$* \" == *' install '* ]]; then
+        echo 'E: Failed to fetch http://mirror/pool/main/c/cpp.deb  503  Service Unavailable' >&2
+        echo 'E: Unable to fetch some archives' >&2
+        return 100
+      fi
       return 0
     }
     BUILD_APT_LOCK_TRIES=4
-    if ensure_packages nasm; then echo rc=0; else echo rc=1; fi
+    if ensure_packages nasm 2>'$calls.err'; then echo rc=0; else echo rc=\$?; fi
+    grep '^ERROR:' '$calls.err' || true
   "
   cat "$calls" 2>/dev/null
 }
@@ -983,7 +988,9 @@ check "ensure_packages: one failing repository in the update still installs (1.2
   bash -c '[[ $1 == *rc=0* && $(grep -c "^apt-get .* update " <<<"$1") -eq 1 && $1 == *" install "* ]]' _ "$out"
 out=$(ep_case other-noinst) || true
 check "ensure_packages: an install that fails after a failed update fails the step" \
-  bash -c '[[ $1 == *rc=1* && $1 == *" install "* ]]' _ "$out"
+  bash -c '[[ $1 == *rc=100* && $1 == *" install "* ]]' _ "$out"
+check "ensure_packages: a failed install names apt's first error on an ERROR: line (1.22.30)" \
+  has "$out" "ERROR: installing the build packages failed (apt-get status 100): Failed to fetch http://mirror/pool/main/c/cpp.deb  503  Service Unavailable"
 out=$(ep_case lock-ever) || true
 check "ensure_packages: a lock that never clears gives up after the tries" \
   bash -c '[[ $1 == *rc=1* && $(grep -c "^apt-get .* update " <<<"$1") -eq 4 && $1 != *" install "* ]]' _ "$out"
