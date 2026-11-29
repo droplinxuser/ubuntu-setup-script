@@ -1038,6 +1038,9 @@ migrate_exit_hook() {
     migrate_inflight_rollback || true
   fi
   (( MIGRATE_POLICY_OURS )) && { migrate_policy_remove || true; }
+  # Interrupted during the Sury purge: the watcher stops and the real
+  # /var/lib/php goes back on its path (the next run resumes the purge).
+  migrate_php_varlib_unshield || true
   migrate_php_probe_cleanup
   migrate_nginx_test_shim_off
   migrate_lock_release
@@ -3976,6 +3979,120 @@ migrate_valkey_rollback() {
 # ---------------------------------------------------------------------------
 # Step 11: removals, then one re-lay / enable / assert / verify pass
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# /var/lib/php through the Sury purge (1.22.33)
+# ---------------------------------------------------------------------------
+# php-common's postrm runs `rm -rf /var/lib/php` on purge, which removed the
+# session files every running pool reads (the copy the purge step takes came
+# back seconds later; meanwhile session_start failed).  For the purge the
+# real directory is renamed to /var/lib/php.setup-keep and /var/lib/php
+# becomes a symlink to it: `rm -rf` on a symlink removes the link only, and a
+# watcher puts the link back within 20 ms while apt runs.  Afterwards the real
+# directory takes its path again.  Resumable: a run that died with the link
+# in place is put right by the unshield in the verify pass.
+MIGRATE_VARLIB_PHP=${SETUP_MIGRATE_VARLIB_PHP:-/var/lib/php}
+MIGRATE_VARLIB_KEEP_SUFFIX='.setup-keep'
+MIGRATE_VARLIB_WATCH_PID=""
+
+# Swap two paths in one step when the kernel can (renameat2 RENAME_EXCHANGE:
+# the path is never missing), else rename + symlink/unlink inside one
+# process (microseconds apart; two mv processes left 1-3 ms in which a
+# session read failed).  perl is Essential on Debian/Ubuntu (perl-base).
+# migrate_varlib_swap MODE DIR KEEP BASE:
+#   in:  a symlink named KEEP (to BASE) trades places with DIR, so DIR's path
+#        holds the link and KEEP the directory, in one exchange (the link
+#        resolves at every instant);
+#   out: the directory at KEEP trades places with the link at DIR, and the
+#        link (now at KEEP) goes.
+migrate_varlib_swap() {
+  perl -e '
+    use strict;
+    my ($mode, $d, $k, $base) = @ARGV;
+    # renameat2 syscall numbers; AT_FDCWD = -100, RENAME_EXCHANGE = 2.
+    my %nr = (x86_64 => 316, aarch64 => 276);
+    my $x = 0;
+    if (eval { require POSIX; 1 }) { my $m = (POSIX::uname())[4]; $x = $nr{$m} || 0; }
+    sub xchg { my ($a, $b) = @_; return 0 unless $x;
+               return syscall($x, -100, $a, -100, $b, 2) == 0 }
+    if ($mode eq "in") {
+      unlink($k) if -l $k;
+      symlink($base, $k) or exit 1;
+      exit 0 if xchg($k, $d);
+      unlink($k);
+      rename($d, $k) or exit 1;
+      symlink($base, $d) or do { rename($k, $d); exit 1 };
+      exit 0;
+    }
+    if (xchg($k, $d)) { unlink($k); exit 0 }      # the link is at KEEP now
+    unlink($d) or exit 1;
+    rename($k, $d) or exit 1;
+    exit 0;
+  ' "$@"
+}
+
+# 0 when the shield is up (a symlink to the kept directory and its watcher).
+migrate_php_varlib_shield() {
+  local d=$MIGRATE_VARLIB_PHP k="${MIGRATE_VARLIB_PHP}${MIGRATE_VARLIB_KEEP_SUFFIX}" base
+  # Only a real directory, and only once: a kept directory from an
+  # interrupted run is put back first (migrate_php_varlib_unshield).
+  [[ -d $d && ! -L $d && ! -d $k ]] || return 1
+  command -v perl >/dev/null 2>&1 || return 1
+  base=${k##*/}
+  migrate_varlib_swap in "$d" "$k" "$base" || return 1
+  # The watcher: one perl process, no fork per turn, the link back within
+  # about 1 ms of each `rm -rf`.  It closes every inherited descriptor (the
+  # run and build locks must not outlive this shell) and ends with its
+  # parent, so a killed run cannot leave it polling.  The parent's PID is
+  # passed in: read with getppid() at start-up it is already 1 when the
+  # parent died first, and the watcher would never see it go.  Taken before
+  # the fork ($BASHPID in the `&` command's own words would be the child's).
+  local me=$BASHPID
+  perl -e '
+    use POSIX ();
+    my ($d, $base, $pp) = @ARGV;
+    POSIX::close($_) for 3 .. 1023;
+    # Only the unshield (TERM) or its parent ending stops it: the run
+    # ignores HUP (a dropped SSH session must not stop the cutover), and a
+    # Ctrl-C reaching the process group must not take the shield away
+    # while apt goes on.
+    $SIG{HUP} = $SIG{INT} = $SIG{PIPE} = "IGNORE";
+    $SIG{TERM} = sub { exit 0 };
+    while (1) {
+      exit 0 if getppid() != $pp;
+      symlink($base, $d) unless -e $d || -l $d;
+      select(undef, undef, undef, 0.001);
+    }
+  ' "$d" "$base" "$me" </dev/null >/dev/null 2>&1 &
+  MIGRATE_VARLIB_WATCH_PID=$!
+  return 0
+}
+
+# Put the real directory back on its path (idempotent; nothing to do when
+# no kept directory exists).  The watcher stops first.
+migrate_php_varlib_unshield() {
+  local d=$MIGRATE_VARLIB_PHP k="${MIGRATE_VARLIB_PHP}${MIGRATE_VARLIB_KEEP_SUFFIX}" aside
+  if [[ -n $MIGRATE_VARLIB_WATCH_PID ]]; then
+    kill "$MIGRATE_VARLIB_WATCH_PID" 2>/dev/null || true
+    wait "$MIGRATE_VARLIB_WATCH_PID" 2>/dev/null || true
+    MIGRATE_VARLIB_WATCH_PID=""
+  fi
+  # A link left at the keep path by an interrupted swap is nothing to keep.
+  [[ -L $k ]] && rm -f -- "$k"
+  [[ -d $k ]] || return 0
+  if [[ -L $d ]]; then
+    migrate_varlib_swap out "$d" "$k" || return 1
+  elif [[ ! -e $d ]]; then
+    mv -T -- "$k" "$d" || return 1
+  else
+    # Something created a real directory meanwhile (a tmpfiles pass): what
+    # it has stays, the kept files join it, and the kept tree is stashed.
+    cp -an -- "$k/." "$d/" 2>/dev/null || true
+    aside=$(migrate_snapshot_dir varlib-php-kept 2>/dev/null) || aside=""
+    if [[ -n $aside ]]; then migrate_stash "$k" "$aside" || return 1; else return 1; fi
+  fi
+  return 0
+}
+
 migrate_removals() {
   local debs angie_ok=0 sury_ok=0 valkey_ok=0 redis_ok=0 v st resume=0
   local -a done_php=()
@@ -4097,11 +4214,32 @@ migrate_removals() {
         && migrate_state_set php-etc-prepurge "$allphp"
     fi
     migrate_state_set sury-purge started
+    # php-common's postrm runs `rm -rf /var/lib/php` on purge: the session
+    # files the running pools still use went with it until the copy above
+    # came back (1.22.33: 15 failed session_start calls on a live site).
+    # A resumed purge first puts back what an interrupted one left, so the
+    # shield comes up fresh (a leftover link alone would meet rm -rf
+    # unguarded).
+    local shielded=0
+    migrate_php_varlib_unshield || true
+    if migrate_php_varlib_shield; then
+      shielded=1
+    elif [[ -d ${MIGRATE_VARLIB_PHP}${MIGRATE_VARLIB_KEEP_SUFFIX} ]]; then
+      migrate_warn "${MIGRATE_VARLIB_PHP}${MIGRATE_VARLIB_KEEP_SUFFIX} is left from an interrupted run and could not be put back; the purge runs without the session shield"
+    fi
     if migrate_apt_remove purge "${sury_pkgs[@]}"; then
       migrate_state_set sury-purge purged
     else
       migrate_state_set sury-purge "failed:apt"
       migrate_warn "the Sury purge failed part-way; the verify pass below restores our files"
+    fi
+    if migrate_php_varlib_unshield; then
+      # The live session files went through the purge untouched: the copy
+      # taken before it must not come back over them (it would revive
+      # sessions logged out or regenerated since).
+      (( shielded )) && migrate_state_set php-sessions.shielded 1
+    else
+      migrate_warn "could not put ${MIGRATE_VARLIB_PHP} back from ${MIGRATE_VARLIB_PHP}${MIGRATE_VARLIB_KEEP_SUFFIX}; the verify pass retries"
     fi
   fi
   # Valkey: remove, never purge (its postrm purge can delete /var/lib/valkey
@@ -4852,6 +4990,9 @@ migrate_php_reload_checked() { # X.Y
 migrate_post_assert() {
   local -a vers=("$@")
   local v conv sess u why bad=0 primary msg rc
+  # A run that died during the Sury purge left /var/lib/php as a link to the
+  # kept directory: the real one goes back before anything writes there.
+  migrate_php_varlib_unshield || { warn "migrate: ${MIGRATE_VARLIB_PHP}${MIGRATE_VARLIB_KEEP_SUFFIX} could not be put back on ${MIGRATE_VARLIB_PHP}"; bad=1; }
   primary=$(migrate_primary_version)
   for v in "${vers[@]}"; do
     [[ -n $v ]] || continue
@@ -4872,8 +5013,13 @@ migrate_post_assert() {
     php_build_tmpfiles_apply || bad=1
   fi
   # Session files back, owned by the pool user, before any restart (R52).
+  # Not after a shielded purge (1.22.33): the live files never left, and the
+  # older copy would revive sessions destroyed since (logout, regenerated
+  # IDs, garbage collection).  An empty or missing directory still gets it.
   sess=$(migrate_state_get php-sessions)
-  if [[ -n $sess && -d $sess/sessions ]]; then
+  if [[ -n $sess && -d $sess/sessions ]] \
+     && { [[ $(migrate_state_get php-sessions.shielded) != 1 ]] \
+          || [[ -z $(ls -A /var/lib/php/sessions 2>/dev/null) ]]; }; then
     cp -an -- "$sess/sessions/." /var/lib/php/sessions/ 2>/dev/null || true
     chown -R www-data:www-data /var/lib/php/sessions 2>/dev/null || true
   fi

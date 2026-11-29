@@ -422,6 +422,7 @@ export SETUP_MIGRATE_UNIT_DIR="$TROOT/etc/systemd/system"
 export SETUP_MIGRATE_POLICY_RC="$TROOT/usr/sbin/policy-rc.d"
 export SETUP_MIGRATE_ANGIE_ETC="$TROOT/etc/angie"
 export SETUP_MIGRATE_PHP_ETC="$TROOT/etc/php"
+export SETUP_MIGRATE_VARLIB_PHP="$TROOT/var/lib/php"
 export SETUP_MIGRATE_VALKEY_ETC="$TROOT/etc/valkey"
 export SETUP_MIGRATE_VALKEY_DATA="$TROOT/var/lib/valkey"
 export SETUP_MIGRATE_REDIS_ETC="$TROOT/etc/redis"
@@ -472,7 +473,7 @@ for p in "$MIGRATE_STATE_FILE" "$MIGRATE_BACKUP_ROOT" "$MIGRATE_LOG" "$MIGRATE_U
          "$MIGRATE_LEGACY_TOOLS" "$MIGRATE_BUILD_LOCK" \
          "$MIGRATE_APT_PIN" "$MIGRATE_REPORT_FILE" "${MIGRATE_OLD_HOOKS[@]}" "$NGINX_BUILD_TOOL" \
          "$(migrate_nginx_root)" "$(migrate_php_root)" "$(migrate_valkey_root)" "$SETUP_TUNING_FILE" \
-         "$MIGRATE_USR_BIN" \
+         "$MIGRATE_USR_BIN" "$MIGRATE_VARLIB_PHP" \
          "$STATE_DIR"; do
   if [[ $p != "$TROOT"/* ]]; then
     printf 'ABORT  %s is outside the fixture root %s\n' "$p" "$TROOT"
@@ -2015,6 +2016,102 @@ fi
   check "handover end: a backup line that cannot be removed keeps every pool (status 1)" \
     bash -c '[[ $1 == 1 ]] && ! grep -q teardown "$2"' _ "$e" "$TCALLS"
 ) || FAIL=$((FAIL + 1))
+# ---------------------------------------------------------------------------
+# Step 9c: /var/lib/php through the Sury purge (1.22.33): php-common's
+# postrm `rm -rf /var/lib/php` meets a symlink, the sessions stay
+# ---------------------------------------------------------------------------
+VL=$TMP/varlib
+vl_fresh() {
+  [[ -n $MIGRATE_VARLIB_WATCH_PID ]] && { kill "$MIGRATE_VARLIB_WATCH_PID" 2>/dev/null; wait "$MIGRATE_VARLIB_WATCH_PID" 2>/dev/null; }
+  MIGRATE_VARLIB_WATCH_PID=""
+  rm -rf "$VL"; mkdir -p "$VL/php/sessions"
+  printf 'data' > "$VL/php/sessions/sess_a"
+  MIGRATE_VARLIB_PHP=$VL/php
+}
+vl_fresh
+migrate_php_varlib_shield && vs=0 || vs=1
+check "varlib shield: it goes up on a real directory" eqv "$vs" 0
+check "varlib shield: /var/lib/php is now a link to the kept directory" \
+  bash -c '[[ -L $1 && $(readlink "$1") == php.setup-keep && -d $1.setup-keep ]]' _ "$VL/php"
+check "varlib shield: sessions read through the link" eqv "$(cat "$VL/php/sessions/sess_a" 2>/dev/null)" data
+rm -rf "$VL/php"   # what php-common's postrm runs on purge
+check "varlib shield: rm -rf on the path removes the link only, the sessions stay" eqv "$(cat "$VL/php.setup-keep/sessions/sess_a" 2>/dev/null)" data
+command sleep 0.2   # the real one: this file stubs sleep() to a no-op
+check "varlib shield: the watcher puts the link back while apt runs" eqv "$(cat "$VL/php/sessions/sess_a" 2>/dev/null)" data
+migrate_php_varlib_unshield && vs=0 || vs=1
+check "varlib unshield: the real directory is back on its path" \
+  bash -c '[[ $2 == 0 && -d $1 && ! -L $1 && ! -e $1.setup-keep && $(cat "$1/sessions/sess_a") == data ]]' _ "$VL/php" "$vs"
+check "varlib unshield: the watcher is gone" eqv "$MIGRATE_VARLIB_WATCH_PID" ""
+migrate_php_varlib_unshield && vs=0 || vs=1
+check "varlib unshield: a second call changes nothing" bash -c '[[ $2 == 0 && -d $1 && ! -L $1 ]]' _ "$VL/php" "$vs"
+
+# A run killed during the purge: the link stays without its watcher; the
+# next run's verify pass puts the directory back.
+vl_fresh
+migrate_php_varlib_shield
+kill "$MIGRATE_VARLIB_WATCH_PID" 2>/dev/null; wait "$MIGRATE_VARLIB_WATCH_PID" 2>/dev/null; MIGRATE_VARLIB_WATCH_PID=""
+rm -rf "$VL/php"
+migrate_php_varlib_unshield && vs=0 || vs=1
+check "varlib resume: with the link already gone the kept directory moves back" \
+  bash -c '[[ $2 == 0 && -d $1 && ! -L $1 && $(cat "$1/sessions/sess_a") == data ]]' _ "$VL/php" "$vs"
+
+# A real directory recreated meanwhile (tmpfiles): both sets of files stay.
+vl_fresh
+migrate_php_varlib_shield
+kill "$MIGRATE_VARLIB_WATCH_PID" 2>/dev/null; wait "$MIGRATE_VARLIB_WATCH_PID" 2>/dev/null; MIGRATE_VARLIB_WATCH_PID=""
+rm -f "$VL/php"; mkdir -p "$VL/php/sessions"; printf 'new' > "$VL/php/sessions/sess_b"
+migrate_php_varlib_unshield && vs=0 || vs=1
+check "varlib merge: the new directory keeps its files and gains the kept ones" \
+  bash -c '[[ $2 == 0 && $(cat "$1/sessions/sess_a") == data && $(cat "$1/sessions/sess_b") == new && ! -e $1.setup-keep ]]' _ "$VL/php" "$vs"
+
+# Nothing to shield: a link already, or no directory.
+vl_fresh
+rm -rf "$VL/php"; mkdir -p "$VL/real"; ln -s real "$VL/php"
+migrate_php_varlib_shield && vs=0 || vs=1
+check "varlib shield: an operator symlink is left alone" bash -c '[[ $2 == 1 && $(readlink "$1") == real && -z $3 ]]' _ "$VL/php" "$vs" "$MIGRATE_VARLIB_WATCH_PID"
+rm -rf "$VL"; mkdir -p "$VL"
+migrate_php_varlib_shield && vs=0 || vs=1
+check "varlib shield: no directory, no shield" eqv "$vs" 1
+check "varlib unshield: no kept directory, nothing to do" migrate_php_varlib_unshield
+# The watcher ends with the shell that started it (a killed run must not
+# leave it polling or holding the run/build lock descriptors).
+vl_fresh
+( migrate_php_varlib_shield; printf '%s\n' "$MIGRATE_VARLIB_WATCH_PID" > "$VL/watch.pid"; command sleep 0.3 )
+wpid=$(cat "$VL/watch.pid" 2>/dev/null); command sleep 0.3
+check "varlib watcher: it exits when its parent shell is gone" bash -c '[[ -n $1 ]] && ! kill -0 "$1" 2>/dev/null' _ "$wpid"
+# ... also when the parent is gone before the watcher even starts.
+vl_fresh
+( migrate_php_varlib_shield; printf '%s\n' "$MIGRATE_VARLIB_WATCH_PID" > "$VL/watch.pid" )
+wpid=$(cat "$VL/watch.pid" 2>/dev/null); command sleep 0.3
+check "varlib watcher: it exits when its parent shell is gone" bash -c '[[ -n $1 ]] && ! kill -0 "$1" 2>/dev/null' _ "$wpid"
+migrate_php_varlib_unshield
+check "varlib watcher: the next run still puts the directory back" bash -c '[[ -d $1 && ! -L $1 && $(cat "$1/sessions/sess_a") == data ]]' _ "$VL/php"
+# A link left at the keep path by an interrupted swap does not block it.
+vl_fresh
+ln -s php.setup-keep "$VL/php.setup-keep"
+migrate_php_varlib_shield && vs=0 || vs=1
+check "varlib shield: a stale link at the keep path is replaced" bash -c '[[ $2 == 0 && -L $1 && -d $1.setup-keep && ! -L $1.setup-keep ]]' _ "$VL/php" "$vs"
+migrate_php_varlib_unshield
+check "varlib shield: the purge step puts a leftover back before raising it" \
+  bash -c 'sed -n "/^migrate_removals()/,/^}/p" "$1" | awk "/migrate_php_varlib_unshield \|\| true/{u=NR} /if migrate_php_varlib_shield; then/{s=NR} END{exit !(u && s && u < s)}"' _ "$ROOT/lib/migrate.sh"
+check "varlib shield: after a shielded purge the old session copy is not restored over live files" \
+  grep -q 'php-sessions.shielded) != 1' "$ROOT/lib/migrate.sh"
+# A dropped session (HUP) or a Ctrl-C (INT) to the process group must not
+# stop the watcher while apt runs; TERM (the unshield) does.
+vl_fresh
+migrate_php_varlib_shield
+command sleep 0.3   # perl has its handlers in place
+kill -HUP "$MIGRATE_VARLIB_WATCH_PID" 2>/dev/null; kill -INT "$MIGRATE_VARLIB_WATCH_PID" 2>/dev/null; command sleep 0.2
+check "varlib watcher: HUP and INT do not stop it" kill -0 "$MIGRATE_VARLIB_WATCH_PID"
+rm -rf "$VL/php"; command sleep 0.2
+check "varlib watcher: ... and it still puts the link back" eqv "$(cat "$VL/php/sessions/sess_a" 2>/dev/null)" data
+migrate_php_varlib_unshield
+check "varlib shield: the exit hook takes it down" \
+  bash -c 'sed -n "/^migrate_exit_hook()/,/^}/p" "$1" | grep -q migrate_php_varlib_unshield' _ "$ROOT/lib/migrate.sh"
+check "varlib shield: the purge step brackets the apt purge with it" \
+  bash -c 'sed -n "/^migrate_removals()/,/^}/p" "$1" | awk "/migrate_php_varlib_shield/{s=NR} /migrate_apt_remove purge \"\\\$\{sury_pkgs/{p=NR} /migrate_php_varlib_unshield/{u=NR} END{exit !(s && p && u && s < p && p < u)}"' _ "$ROOT/lib/migrate.sh"
+MIGRATE_VARLIB_PHP="$TROOT/var/lib/php"
+
 SETUP_MIGRATE_PHP_HANDOVER=0 migrate_handover_start 8.3 /nonexistent && ho_rc=0 || ho_rc=1
 check "handover: SETUP_MIGRATE_PHP_HANDOVER=0 turns it off" eqv "$ho_rc" 1
 

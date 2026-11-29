@@ -8,6 +8,25 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.33 (2026-11-29)
+
+- **The Sury purge no longer deletes the live PHP session files.**
+  php-common's postrm runs `rm -rf /var/lib/php` on purge.  The migration
+  copied `/var/lib/php/sessions` first and put the copy back afterwards,
+  but for the seconds in between the running pools found no session
+  directory: on a live host 15 `session_start()` calls failed, and sessions
+  written then were lost.  For the purge the real directory now moves to
+  `/var/lib/php.setup-keep` and `/var/lib/php` becomes a symlink to it, in
+  one atomic exchange (`renameat2`): `rm -rf` on a symlink removes the link
+  only, a watcher puts it back within about 1 ms, and afterwards the real
+  directory takes its path again.  A real purge with such a postrm under a
+  reader opening a session file every 5 ms: 0 or 1 failed reads in about
+  400 (230 without the shield, and the files gone).  The old copy is no
+  longer restored over the live files after a shielded purge (it revived
+  sessions logged out since).  An interrupted run is safe: the exit hook
+  and the next run put the directory back, a resumed purge raises the
+  shield fresh, and the watcher ends with the run that started it.
+
 ## 1.22.32 (2026-11-29)
 
 - **A disabled Anubis leftover no longer blocks every run.**  A host whose
