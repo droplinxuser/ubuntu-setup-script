@@ -82,7 +82,6 @@
 [*][B]8 Angie workers on 12 CPUs.[/B] [ICODE]worker_processes auto[/ICODE] (12) spent cores on TLS contention: 348–352k cached req/s. Two workers per three CPUs (8) gives [B]389–390k[/B], with member/thread tiers unchanged (764–767 / 840–843 req/s).
 [*][B]OPcache huge pages.[/B] [ICODE]vm.nr_hugepages[/ICODE] sized from RAM plus [ICODE]opcache.huge_code_pages=1[/ICODE]: +3.5 % on member/thread (808 → 835, 645 → 670 req/s).
 [*][B]The rest of the Ubuntu profile[/B] (already present): tracing JIT, [ICODE]pm=static[/ICODE] one worker per CPU, gzip stored in the FastCGI cache, [ICODE]aio off[/ICODE] + [ICODE]brotli off[/ICODE] on cache hits, Unix sockets end to end, MariaDB pool-of-threads, XF data cache in Valkey.
-[*][B]Sweeps ruled out the usual suspects:[/B] 24/32 PHP workers were slower than 12 (536/534 vs 548 req/s), JIT 128 MB and altered hotness thresholds were noise, [ICODE]validate_timestamps=0[/ICODE] was noise.
 [/LIST]
 
 [HEADING=2]Why CentMinMod was competitive[/HEADING]

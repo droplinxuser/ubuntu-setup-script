@@ -2571,12 +2571,11 @@ optimize_valkey_tune() {
     fi
   fi
   # io-threads is always 1 (valkey_tuning_lines).  1.22.5 removed the
-  # `--valkey io_threads=N` opt-in (io-threads 1 -> 4 measured no gain, 8
-  # threads cost 430% CPU for lower throughput); a file an earlier run wrote
-  # with more threads moves back here, reported once (the next run reads 1).
+  # `--valkey io_threads=N` opt-in; a file an earlier run wrote with more
+  # threads moves back here, reported once (the next run reads 1).
   file_io=$(valkey_conf_get "$conf" io-threads)
   if [[ -n $file_io && $file_io != 1 ]]; then
-    opt_report "- io-threads ${file_io} reset to 1: the \`--valkey io_threads=\` option was removed in 1.22.5 (more I/O threads measured no gain)"
+    opt_report "- io-threads ${file_io} reset to 1: the \`--valkey io_threads=\` option was removed in 1.22.5"
   fi
   conf_before=$(file_md5 "$conf")
 
@@ -2638,7 +2637,7 @@ optimize_valkey_tune() {
   opt_report "- Local socket: \`${socket_path}\` (unixsocketperm 770)"
   opt_report "- Application config (the known forms move to the socket automatically, see above; by hand for the rest):"
   opt_report "  XenForo: \`\$config['cache']['config']['host'] = '${socket_path}'; \$config['cache']['config']['port'] = 0;\`"
-  opt_report "  XenForo note: with php-redis and this local socket the XF registry/session cache measured +7-9% authenticated throughput (1.21.23 audit); without php-redis the add-on's pure-PHP Credis client measured slower than local MariaDB (1.20.x audit). Keep it when \`redis\` is in \`php -m\`, disable it for Credis, and use it on multi-node or remote-DB setups."
+  opt_report "  XenForo note: with php-redis and this local socket the XF registry/session cache measured +7-9% authenticated throughput (1.21.23 audit). Keep it when \`redis\` is in \`php -m\`, and use it on multi-node or remote-DB setups."
   opt_report "  XenForo widgets: disabling Members online, Trending content and Featured content on the forum list measured +39% authenticated throughput and 13% smaller HTML; disable them in ACP > Widgets if they are not required."
   opt_report "  WordPress: \`define('WP_REDIS_SCHEME', 'unix'); define('WP_REDIS_PATH', '${socket_path}');\`"
   # Chevereto's default is file sessions in /tmp: PHP's session GC never

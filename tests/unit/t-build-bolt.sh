@@ -8,8 +8,8 @@
 #   - bolt_retry_due and the --optimize gates: nolbr / noperf are not retried
 #     until the next build;
 #   - info_put;
-#   - 1.22.5 removal of BOLT_NOLBR (the plain-cycles perf2bolt -nl profile,
-#     1-3 % slower than no BOLT): nginx warns about a conf or env that still
+#   - 1.22.5 removal of BOLT_NOLBR (the plain-cycles perf2bolt -nl profile):
+#     nginx warns about a conf or env that still
 #     sets it, PHP no longer reads it, the gates ignore it, and a build
 #     BOLTed that way is stale.
 # No root, no network, no perf: perf is a fake script driven by FAKE_PERF.

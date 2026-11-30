@@ -897,11 +897,9 @@ tnb_tls_bad() ( # TLS_LIB -> "<lib> | CONF_INVALID | check rc"
 )
 check "TLS: an unknown TLS library falls back to aws-lc, is recorded and refused by check" \
   bash -c '[[ $1 == "aws-lc | TLS_LIB=wolfssl: expected aws-lc;"*" | check=1" ]]' _ "$(tnb_tls_bad wolfssl)"
-# 1.22.5: TLS_LIB=openssl (2-5 % slower on cached XenForo pages, more
-# memory) and TLS_LIB=boringssl (below aws-lc on the cached tier, no OCSP
-# stapling) were removed.  A conf or env that still names one warns once and
-# builds aws-lc with its unchanged key; such a build is stale; a CPU rebuild
-# of one builds aws-lc.
+# 1.22.5: TLS_LIB=openssl and TLS_LIB=boringssl were removed.  A conf or env
+# that still names one warns once and builds aws-lc with its unchanged key;
+# such a build is stale; a CPU rebuild of one builds aws-lc.
 tnb_tls_removed() ( # lib env|conf -> "lib=.. comps=.. invalid=[..] warn=N key=.."
   tnb_env "$TMP/tnb-tls"
   if [[ $2 == env ]]; then export NGINX_BUILD_TLS_LIB=$1
@@ -923,8 +921,8 @@ for TNB_LIB in openssl boringssl; do
   done
 done
 TNB_OUT=$(tnb_tls_removed openssl conf)
-check "TLS removed: the openssl warning gives the measured reason" \
-  grep -q "TLS_LIB=openssl was removed in 1.22.5 (measured 2-5 % slower on cached XenForo pages and more nginx memory than aws-lc); using the default (aws-lc)" "$TMP/tnb-tls.err"
+check "TLS removed: the openssl warning gives the reason" \
+  grep -q "TLS_LIB=openssl was removed in 1.22.5 (AWS-LC is the only TLS library built); using the default (aws-lc)" "$TMP/tnb-tls.err"
 tnb_tls_stale() ( # build.info-text conf-text -> cmd_check output
   tnb_env "$TMP/tnb-tls"
   unset NGINX_BUILD_TLS_LIB
@@ -977,9 +975,8 @@ check "TLS removed: BoringSSL has no lookup, download or verify left" \
   bash -c '! grep -niE "boringssl" "$1/tools/build-common.sh" && ! grep -n "BoringSSL" "$1/tools/nginx-build.sh" | grep -v "^ *[0-9]*: *#"' _ "$TNB_REPO"
 check "TLS removed: nginx-build.conf sets TLS_LIB=aws-lc and has no OPENSSL_VERSION or BORINGSSL_VERSION" \
   bash -c 'grep -qx "TLS_LIB=aws-lc" "$1/nginx-build.conf" && grep -qx "AWS_LC_VERSION=latest" "$1/nginx-build.conf" && ! grep -q "^BORINGSSL_VERSION=" "$1/nginx-build.conf" && ! grep -q "^OPENSSL_VERSION=" "$1/nginx-build.conf"' _ "$TNB_REPO"
-# 1.22.5: OPENSSL_VERSION=lts (the newest 3.5.x) was removed: measured not
-# faster than the newest OpenSSL.  build-common keeps it for the PHP build's
-# OpenSSL: it warns and resolves like "latest".
+# 1.22.5: OPENSSL_VERSION=lts (the newest 3.5.x) was removed.  build-common
+# keeps it for the PHP build's OpenSSL: it warns and resolves like "latest".
 tnb_lts() ( # -> resolve openssl output
   tnb_env "$TMP/tnb-tls"
   unset NGINX_BUILD_TLS_LIB

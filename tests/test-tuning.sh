@@ -1402,8 +1402,7 @@ check "WordPress and Chevereto roots behind an encoding-aware cache compress in 
   test "$(php_jit_path_sections "$TMP/jit-nginx" | grep -c '^zlib\.output_compression = On$')" -eq 2
 check "each document root gets exactly one [PATH=] section" \
   test "$(php_jit_path_sections "$TMP/jit-nginx" | grep -c '^\[PATH=')" -eq 2
-# The stored page is compressed once per MISS and sent on every hit: level 6
-# (5 % smaller than 4, 9 adds 0.5 %).
+# The stored page is compressed once per MISS and sent on every hit: level 6.
 check "PHP page gzip for the guest cache uses level 6" \
   test "$(php_jit_path_sections "$TMP/jit-nginx" | grep -c '^zlib\.output_compression_level = 6$')" -eq 2
 # --domain app=wordpress|chevereto creates the vhost before the files exist:
@@ -4270,7 +4269,7 @@ check "php_ini_profile falls back to the 1 GB profile on garbage" \
   test "$PHP_PROFILE_OPCACHE_MB" -eq 128 -a "$PHP_PROFILE_MEMORY_MB" -eq 128 -a "$PHP_PROFILE_REALPATH_KB" -eq 4096
 
 # gzip level: 4, or 3 on a 1-2 CPU host.  SETUP_GZIP_LEVEL was removed in
-# 1.22.5 (no level measured faster) and no longer pins it.
+# 1.22.5 and no longer pins it.
 check "nginx_gzip_level ignores a SETUP_GZIP_LEVEL pin (removed in 1.22.5)" \
   test "$(effective_cpus() { printf 8; }; SETUP_GZIP_LEVEL=7 nginx_gzip_level)" = 4
 check "nginx_gzip_level drops to 3 on 2 CPUs" \
@@ -5124,7 +5123,7 @@ check "pool split: a share never drops below two workers" test "$(php_split_chil
 check "pool split: the FPM writer splits only when several versions run" \
   bash -c 'sed -n "/^tune_php_fpm_version()/,/^}/p" "$1" | grep -q "php_split_children \"\$max_children\" \"\$active_versions\""' _ "$ALL_SRC"
 # 1.21.66: the nginx worker table and the shared listen backlog had no
-# value checks; a change to the measured 2/3 ratio or the per-core constants
+# value checks; a change to the 2/3 ratio or the per-core constants
 # passed the suite.
 saved_wl_fns=$(declare -f host_is_vps sysctl_target_somaxconn)
 nginx_wl() { stub_vps=$2; nginx_worker_limits "$1"; printf '%s/%s/%s' "$NGINX_WORKER_PROCESSES" "$NGINX_WORKER_RLIMIT" "$NGINX_WORKER_CONNECTIONS"; }

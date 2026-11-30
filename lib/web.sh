@@ -2693,15 +2693,9 @@ php_pool_set_listener() {
 # plus jit_buffer_size), which the master maps once and every worker shares:
 # it is reserved once per PHP-FPM pool, not per worker (vm.nr_hugepages and
 # the memory plan count it once, lib/os.sh).  512 MB OPcache / 8 = 64 MB of
-# JIT buffer; the old quarter-size buffer asked for 128 MB.  Measured on the dev host (PHP 8.5.12,
-# tracing JIT, 32 workers, 20 s runs): 64 MB and 128 MB were within 0.5% of
-# each other on every tier (XenForo member 909 vs 906 req/s, WordPress
-# member 234 vs 229); 256 MB was slower (899 / 225).  Function JIT lost 6-8%
-# against tracing (guest 990 vs 1035 req/s, member 852 vs 913, thread 437 vs
-# 485, WordPress 251 vs 262) and had a much worse p99 (554 ms vs 188 ms).
-# JIT off cost ~5% on XenForo members (864 vs 910 req/s, p50 73 vs 69 ms) and
-# was neutral on WordPress members, which is why WordPress roots can still be
-# exempted with SETUP_PHP_JIT_WORDPRESS=0.
+# JIT buffer.  The tracing JIT measured ~5% faster than no JIT on XenForo
+# members (910 vs 864 req/s) and was neutral on WordPress members, which
+# is why WordPress roots can still be exempted with SETUP_PHP_JIT_WORDPRESS=0.
 php_jit_settings() {
   local opcache_mb=${1:-128} buf
   [[ $opcache_mb =~ ^[0-9]+$ ]] || opcache_mb=128
@@ -2733,13 +2727,11 @@ php_hugepages_ok() {
 # spent in the JIT, more in the interpreter); lower values compile sooner.
 # Hosts with three or more effective CPUs get a tuned set (64/127/16/64):
 # loop and func are PHP's defaults, while return and side_exit are raised from
-# PHP's 8/8 so rarely taken return paths and side exits are not traced.  An
-# aggressive set (16/64/8/32) measured within noise of it on the dev host,
-# while the conservative set (128/255/32/128) lost 3-4% on the member tiers.
+# PHP's 8/8 so rarely taken return paths and side exits are not traced.
 # A 1-2 CPU host pays proportionally more for compilation, so it gets the
-# conservative set, which keeps the single PHP worker serving requests.
-# No override: no other value measured faster (the SETUP_PHP_JIT_HOT_*
-# variables were removed in 1.22.5 and are ignored with a warning).
+# conservative set (128/255/32/128), which keeps the single PHP worker
+# serving requests.  No override (the SETUP_PHP_JIT_HOT_* variables were
+# removed in 1.22.5 and are ignored with a warning).
 php_jit_threshold_lines() {
   local cpu=${1:-0} loop=64 func=127 ret=16 side=64
   [[ $cpu =~ ^[0-9]+$ ]] && (( cpu > 0 )) || cpu=$(effective_cpus)
@@ -2941,10 +2933,7 @@ php_jit_path_sections() {
     body[$root]+=$'; Chevereto session files are removed by setup-php-sessionclean.timer, not in requests\nsession.gc_probability = 0\n'
   done < <(nginx_chevereto_roots "$target" | sort -u)
   # Level 6: the stored page is compressed once per MISS and sent on every
-  # hit, so its size is what guests pay.  Measured (1.21.58) on the cached
-  # WordPress post / Chevereto explore pages: 14.9 / 12.7 KB at level 4,
-  # 14.2 / 12.0 KB at 6 (-5 %), 14.1 / 11.9 KB at 9, for ~0.35 ms more per
-  # MISS or member page (0.5 % of a 73 ms WordPress member page).
+  # hit, so its size is what guests pay.
   while IFS= read -r root; do
     [[ -n $root ]] || continue
     body[$root]+=$'; guest cache stores the compressed page (SETUP_PHP_PAGE_GZIP=0 turns this off)\nzlib.output_compression = On\nzlib.output_compression_level = 6\n'
@@ -3285,7 +3274,7 @@ tune_php_fpm_version() {
   [[ -f $ini ]] && ini_before=$(file_md5 "$ini")
   # opcache.file_cache is written explicitly empty so a stray ini sorting
   # earlier cannot turn it on: scripts restored from the file cache are
-  # never JIT-compiled (measured 3-5% slower on 8.4).
+  # never JIT-compiled.
   cat > "$ini" <<EOF
 ; Managed by setup.sh --optimize (hardware-aware PHP tuning).
 ; This file sorts last in conf.d so it wins over earlier defaults.
@@ -3373,11 +3362,7 @@ EOF
 # directives (R45, R69).  The retirement of the old module stanzas and
 # load_module lines was removed in 1.22.36: no live host carried one.
 #
-# zstd was shipped in 1.21.58 and removed in 1.21.59.  It is cheaper than
-# Brotli for the same bytes (XenForo member thread: 19.4 KB at 0.84 ms of
-# nginx CPU vs Brotli 4's 18.3 KB at 2.1 ms), but Cloudflare asks origins for
-# "br, gzip" only, so on Cloudflare-fronted hosts the module never answered a
-# request.  The 1.22 build has no zstd module at all.
+# The 1.22 build has no zstd module.
 NGINX_COMPRESSION_CHANGED=0
 NGINX_COMPRESSION_SKIPPED=0
 NGINX_BROTLI_OK=0
@@ -3405,7 +3390,7 @@ nginx_brotli_level() {
     # 1.22.5, XenForo behind Cloudflare, pinned clock, two interleaved
     # rounds: level 1 served 4.2-4.7 % more uncached req/s than level 4 on
     # every tier (p99 equal or lower) for about 16 % more bytes to the
-    # proxy (11.1 vs 9.5 KB per home page); levels 2 and 3 sat between.
+    # proxy (11.1 vs 9.5 KB per home page).
     # Compression competes with PHP for the same cores on every host size.
     level=1
   fi

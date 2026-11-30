@@ -176,27 +176,23 @@ tls_setup() { # lib
   TLS_LIB=${1:-aws-lc}
   case $TLS_LIB in
     aws-lc) ;;
-    # XenForo on the test host (1.22.5): cached pages 2-5 % slower than
-    # aws-lc (uncached within noise), and more nginx memory under load.
-    openssl) CONF_REMOVED+="TLS_LIB=openssl|measured 2-5 % slower on cached XenForo pages and more nginx memory than aws-lc|aws-lc;"; TLS_LIB=aws-lc ;;
-    # Measured below aws-lc on the cached tier, no OCSP stapling, one
-    # certificate per server block.
-    boringssl) CONF_REMOVED+="TLS_LIB=boringssl|measured slower than aws-lc, no OCSP stapling|aws-lc;"; TLS_LIB=aws-lc ;;
+    openssl) CONF_REMOVED+="TLS_LIB=openssl|AWS-LC is the only TLS library built|aws-lc;"; TLS_LIB=aws-lc ;;
+    # No OCSP stapling, one certificate per server block.
+    boringssl) CONF_REMOVED+="TLS_LIB=boringssl|AWS-LC is the only TLS library built|aws-lc;"; TLS_LIB=aws-lc ;;
     *) CONF_INVALID+="TLS_LIB=$TLS_LIB: expected aws-lc; "; TLS_LIB=aws-lc ;;
   esac
 }
 tls_setup "${NGINX_BUILD_TLS_LIB:-$(conf_value TLS_LIB aws-lc)}"
 
-# nginx always links glibc's malloc: MALLOC=mimalloc|jemalloc measured
-# within noise of it on every tier and was removed in 1.22.5 (a build that
-# recorded another malloc= is stale).  BOLT_NOLBR=1 (a plain-cycles BOLT
-# profile where perf has no branch samples) measured 3-4 % slower than no
-# BOLT and was removed too.  A conf or environment that still sets either
-# only draws the warning.
+# nginx always links glibc's malloc: MALLOC=mimalloc|jemalloc was removed in
+# 1.22.5 (a build that recorded another malloc= is stale), and so was
+# BOLT_NOLBR=1 (a plain-cycles BOLT profile where perf has no branch
+# samples).  A conf or environment that still sets either only draws the
+# warning.
 CONF_MALLOC=${NGINX_BUILD_MALLOC:-$(conf_value MALLOC glibc)}
-[[ $CONF_MALLOC == glibc ]] || CONF_REMOVED+="MALLOC=$CONF_MALLOC|measured within noise of glibc|glibc;"
+[[ $CONF_MALLOC == glibc ]] || CONF_REMOVED+="MALLOC=$CONF_MALLOC|nginx links glibc malloc|glibc;"
 CONF_NOLBR=${NGINX_BUILD_BOLT_NOLBR:-$(conf_value BOLT_NOLBR 0)}
-[[ $CONF_NOLBR == 0 ]] || CONF_REMOVED+="BOLT_NOLBR=$CONF_NOLBR|plain-cycles BOLT measured slower than no BOLT|no BOLT without branch samples;"
+[[ $CONF_NOLBR == 0 ]] || CONF_REMOVED+="BOLT_NOLBR=$CONF_NOLBR|BOLT uses branch samples only|no BOLT without branch samples;"
 unset CONF_MALLOC CONF_NOLBR
 # One warning per option per run (say: stderr and the journal).
 conf_removed_warn() {

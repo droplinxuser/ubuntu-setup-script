@@ -296,9 +296,7 @@ perf_branch_unsupported() { perf_unsupported "${1:-}" "${2:-perf}" -e cycles:u -
 #      bolt=noperf
 #   1  any other failure (transient: the caller dies with perf's reason and
 #      the next refresh retries)
-# The plain-cycles profile (BOLT_NOLBR=1, perf2bolt -nl) was removed in
-# 1.22.5: it measured 1-3 % slower than no BOLT at all on every uncached
-# XenForo tier, so a host without branch records keeps its ThinLTO build.
+# A host without branch records keeps its ThinLTO build (no BOLT).
 bolt_record() { # perf data log secs
   local perf=$1 data=$2 log=$3 secs=$4
   "$perf" record -q -e cycles:u -j any,u -o "$data" -a -- sleep "$secs" > "$log" 2>&1 && return 0
@@ -342,10 +340,7 @@ info_put() { # file key value
 # The PHP build's allocator: mimalloc, the only one since 1.22.5
 # (microsoft/mimalloc built statically with the same flags and linked so it
 # replaces malloc in php-fpm and php; also a component name, so its version
-# is resolved, fetched, recorded and checked like any other).  glibc's
-# malloc (3-4 % slower on uncached XenForo pages, twice the PHP-FPM
-# memory), jemalloc (PHP and nginx) and nginx's MALLOC option were
-# removed in 1.22.5: measured below mimalloc, or within noise of glibc.
+# is resolved, fetched, recorded and checked like any other).
 
 # microsoft/mimalloc as one relocatable object, DEST (the static override:
 # an object file, unlike an archive member, is always linked whole, so its
@@ -549,10 +544,9 @@ conf_get() {
       END { print last }' "$CONF")
   fi
   v=${v:-latest}
-  # OPENSSL_VERSION=lts (the newest 3.5.x) was removed in 1.22.5: OpenSSL
-  # 4.1 measured faster on handshakes and tied on bulk transfers.
+  # OPENSSL_VERSION=lts (the newest 3.5.x) was removed in 1.22.5.
   if [[ $v == lts && $1 == openssl ]]; then
-    opt_removed "$key=lts in $CONF" "the newest OpenSSL measured faster on handshakes" latest
+    opt_removed "$key=lts in $CONF" "only the newest OpenSSL release is built" latest
     v=latest
   fi
   [[ $v == latest || $v =~ ^[0-9][0-9A-Za-z._+-]*$ || $v =~ ^[0-9a-f]{7,40}$ ]] || die "$key='$v' in $CONF is neither latest nor a version"

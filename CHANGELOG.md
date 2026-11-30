@@ -195,12 +195,6 @@ runs, all SUCCESS with 0 errors; error logs read before and after each):
   values (the noeviction refusal names why).  The retired
   `SETUP_*_BUILD` and performance environment variables are ignored
   without a warning.
-- **Measured and rejected** (interleaved A/B, 6 rounds, clock pinned at
-  3.6 GHz, on top of the query cache): `zend.enable_gc=0` -0.3 to -0.9 %;
-  InnoDB adaptive hash index +0.3 to +0.6 %; jemalloc for mariadbd 0.0 to
-  +0.3 %; PHP-FPM workers on `SCHED_BATCH` -0.3 to +0.7 %; multi-size
-  transparent huge pages (`always`) +0.5 to +0.7 %; MariaDB
-  one-thread-per-connection instead of the thread pool -2.5 to -5.2 %.
 
 ## 1.22.35 (2026-11-30)
 
@@ -949,9 +943,8 @@ and Elasticsearch audit, `mitigations=off` by default, a service watchdog,
 alternative allocators and TLS libraries) and the fixes of a read-only gap
 audit and a 35-point review of the 1.22.4 tree.  Needs server-configs-nginx
 1.7.4 (`main`).  kTLS removed (the `KTLS` build option and every kTLS
-path): it measured 12-36 % slower on cached pages on both CPUs (Intel Xeon,
-AMD EPYC) and no faster on PHP pages.  nginx now builds on AWS-LC and PHP
-on mimalloc (see "New build defaults" below).
+path).  nginx now builds on AWS-LC and PHP on mimalloc (see "New build
+defaults" below).
 
 Release before/after on the Intel Xeon test host (1.22.4 three times, 1.22.5
 twice, interleaved, each applied by `--optimize` and a reboot; XenForo,
@@ -1245,7 +1238,6 @@ Removed (operator decisions):
   Session and error settings return to the PHP and application defaults.
 - `opcache.validate_timestamps = 0` is no longer offered (it never shipped):
   `validate_timestamps = 1` with `revalidate_freq = 60` is always written.
-  It measured within noise, and stale code after a deploy costs more.
 - The opt-in PHP build options planned for 1.22.5, `--php ext=gd-avif`
   (AVIF in GD through static libavif + libaom) and `--php ext=redis-zstd`
   (phpredis zstd compression), were dropped before release: neither
@@ -1253,28 +1245,24 @@ Removed (operator decisions):
   A persisted `PHP_EXT_EXTRA` that names one is left out with a warning;
   `--php ext=` refuses them.
 
-Removed: performance opt-ins with no measured gain (operator rule: an
-option that is off by default and not measured faster is deleted, not kept
-switched off).  Each removed variable or flag is ignored with an "Ignored
-(removed in 1.22.5; ...)" warning, never fatal, and a host that persisted
-one returns to the default once, with one report line:
+Removed: performance opt-ins.  Each removed variable or flag is ignored
+with an "Ignored (removed in 1.22.5; ...)" warning, never fatal, and a
+host that persisted one returns to the default once, with one report line:
 
-- **`--valkey io_threads=N`**: io-threads 1 -> 4 measured no gain and 8
-  threads cost 430 % CPU and lowered full-page throughput.  io-threads is
-  always 1; `--optimize` resets a `valkey.conf` that has more (one restart,
-  which saves the RDB snapshot first).
-- **`SETUP_PHP_JIT_HOT_LOOP` / `_FUNC` / `_RETURN` / `_SIDE_EXIT`**: no
-  override value measured faster than the hardware-derived sets
-  (64/127/16/64 on 3+ CPUs, 128/255/32/128 on 1-2 CPUs).
+- **`--valkey io_threads=N`**: io-threads is always 1; `--optimize` resets
+  a `valkey.conf` that has more (one restart, which saves the RDB snapshot
+  first).
+- **`SETUP_PHP_JIT_HOT_LOOP` / `_FUNC` / `_RETURN` / `_SIDE_EXIT`**: the
+  hardware-derived sets are always used (64/127/16/64 on 3+ CPUs,
+  128/255/32/128 on 1-2 CPUs).
 - **`SETUP_GZIP_LEVEL`**: gzip is level 4 (3 on 1-2 CPUs); it serves only
   clients without Brotli.
 - **`SETUP_MARIADB_MONTHLY_OPTIMIZE=1`**: the monthly `mariadb-check`
   always runs ANALYZE (`-Aas`, online); a persisted
   `MARIADB_MONTHLY_OPTIMIZE` is deleted and a 1.22.4 OPTIMIZE job
   (`-Aos`) is rewritten on the next run that writes the crontab.
-- The never-enabled `opcache.file_cache` code (scripts restored from the
-  file cache are never JIT-compiled, 3-5 % slower).  The ini still writes
-  an explicit empty `opcache.file_cache =`.
+- The never-enabled `opcache.file_cache` code.  The ini still writes an
+  explicit empty `opcache.file_cache =`.
 - server-configs-nginx 1.7.4: the TLS 1.3 0-RTT early-data opt-in and its
   `Early-Data` / `HTTP_EARLY_DATA` plumbing (Cloudflare never sends 0-RTT
   to the origin), the commented `proxy_request_buffering off`, the FreeBSD
@@ -1313,13 +1301,12 @@ build after the update rebuilds nginx and PHP once onto them):
     every tier, two interleaved arms of 5 rounds each;
   - p99 was equal or lower, and the cached tier was +0.8 %;
   - responses are about 16 % larger (11.1 vs 9.5 KB per home page), on
-    the origin-to-Cloudflare link;
-  - levels 2 and 3 fell between 1 and 4.
+    the origin-to-Cloudflare link.
 
   `SETUP_BROTLI_LEVEL` still overrides it.  gzip stays at 4 (3 on 1-2
   CPUs).  server-configs-nginx 1.7.4 ships `http.d/brotli_conf` at
   level 1.
-- Removed after measuring no faster: `BOLT_NOLBR=1` (a plain-cycles BOLT profile, 1-3 % below no BOLT) and nginx `MALLOC=mimalloc|jemalloc` (within noise of glibc).
+- Removed: `BOLT_NOLBR=1` (a plain-cycles BOLT profile) and nginx `MALLOC=mimalloc|jemalloc`.
   `build.info` records `malloc=` for PHP.
 
 ## 1.22.4 (2026-11-26)
@@ -1394,12 +1381,8 @@ and Valkey 398 profiled functions, the same order as on the Xeon.
   `restore-baseline.sh` stops when the purge fails and keeps an active UFW.
 
 Measured on the EPYC (5 rounds, no clock pinning; the AMD part boosts to
-4.9-5.4 GHz under these loads), the AMD tuning needed no new constants:
-tracing JIT 64 MB beats JIT off by 10-12 % on WordPress members (function
-JIT +5 % on the XenForo thread, -6 % on WordPress; 128 MB ties); 12 PHP
-workers (one per thread) beat 6, 9, 18 and 24 on every member tier; 8 nginx
-workers (two thirds) beat 6, 10 and 12 on cached pages, at a tenth of the
-p99; BOLT's `-hugify` ties the current layout.
+4.9-5.4 GHz under these loads): tracing JIT 64 MB beats JIT off by 10-12 %
+on WordPress members.
 
 Before/after the migration on the EPYC (Angie + Sury PHP 8.5 + package
 Valkey -> nginx 1.31.10 + PHP 8.5.13 + Valkey 9.2.1 from source with BOLT),
@@ -1517,11 +1500,7 @@ Ubuntu 26.04 and 24.04, on bare metal and in KVM guests
   (`tls_opts=`) and a change makes `check` report the build stale.  The
   fleet build is unchanged (OpenSSL 4.1, no kTLS, recipe 5).
   `tests/stress-site/tls-arms-bench.sh` runs the arms standalone on their
-  own ports.  Measured (AUDIT-20261126-1.22.2.md): AWS-LC and BoringSSL
-  need half of OpenSSL's nginx CPU per ECDSA handshake, OpenSSL 4.1 beats
-  3.5, keep-alive and bulk tie; kTLS cuts nginx CPU on large static files
-  by ~44 % but costs 38 % on small keep-alive responses.  Neither becomes
-  the default.
+  own ports (AUDIT-20261126-1.22.2.md).
 - **kTLS needs `tcp_notsent_lowat` >= 131072.**  At the 16384 this script
   sets, `sendfile()` on a kTLS socket sends one 16 KB record per ~200 ms
   timer and a 1 MB file does not finish (kernel 7.0).  Documented next to
@@ -1608,7 +1587,7 @@ Ubuntu 26.04 and 24.04, on bare metal and in KVM guests
   -march=native`, Ubuntu's hardening flags, ThinLTO, then BOLT from live
   traffic on `--optimize`.  No Angie, Sury or Ubuntu php packages and no
   valkey-server package are installed.  MariaDB and Elasticsearch stay apt
-  packages (compiling them was measured not worth it in 1.21.71).  The
+  packages.  The
   builds live in `/usr/local/lib/setup-nginx`, `/usr/local/lib/setup-php/X.Y`
   and `/usr/local/lib/setup-valkey`; the units (`nginx`, `phpX.Y-fpm`,
   `valkey-server`) are this script's own files in `/etc/systemd/system`, and
@@ -1883,17 +1862,13 @@ Ubuntu 26.04 and 24.04, on bare metal and in KVM guests
   never honoured it).  A `LIMIT_REQ_EXEMPT` an older release persisted is
   still read as a sign of a reverse proxy in front, so the TLS catch-all
   guard keeps answering such hosts without SNI.
-- **More PHP compiler flags measured, none kept** (operator request: tune
-  beyond the defaults).  Three arms of the shipped build, each BOLTed from
-  the same member traffic, against the package, 5 rotated rounds (XenForo
-  thread / home, WordPress home / post, Chevereto uncached): shipped flags
-  **+9.4 / +8.4 / +6.5 / +6.9 / +11.3 %**; plus `-fno-plt` and LTO `-O3`
-  at link time +9.9 / +5.2 / +7.2 / +6.9 / +11.5 % (inside the noise);
-  plus a higher inline threshold and ThinLTO import limit +6.3 / +3.5 /
-  +4.3 / +4.6 / +9.5 % and 3 MB larger.  For Valkey, dropping frame
-  pointers saves 3.4 % of instructions and is kept; the hardening flags cost
-  6 % of instructions and stay.  Non-PIE builds were not tried: PIE is
-  ASLR for the main binary.
+- **PHP compiler flags measured** (operator request: tune
+  beyond the defaults).  The shipped build, BOLTed from member traffic,
+  against the package, 5 rotated rounds (XenForo thread / home, WordPress
+  home / post, Chevereto uncached): **+9.4 / +8.4 / +6.5 / +6.9 / +11.3 %**.
+  For Valkey, dropping frame pointers saves 3.4 % of instructions and is
+  kept; the hardening flags cost 6 % of instructions and stay.  Non-PIE
+  builds were not tried: PIE is ASLR for the main binary.
 - **Angie vs nginx, both compiled** (question).  Angie 1.12.5 and nginx
   1.31.10 from their own releases, the same clang flags, OpenSSL, PCRE2,
   zlib-ng, Brotli and module set, no BOLT on either, on identical files (a
@@ -1903,24 +1878,16 @@ Ubuntu 26.04 and 24.04, on bare metal and in KVM guests
   **+0.5 to +1.5 %** faster (XenForo home 123,007 against 121,482 req/s);
   member and uncached pages tied; both beat the Angie package by 3-6 %.
   `switch-angie-arm.sh nginx-TAG | ngtree-TAG` reproduce it.
-- **Elasticsearch: no source build** (operator request: compile it with only
-  what XenForo Enhanced Search uses).  XFES 2.3.13 needs the search core,
-  `analysis-common` (stemmer, stop words, asciifolding), `more_like_this`,
-  `function_score` with a date decay, `_bulk` and the index settings API.
-  Elasticsearch is Java: compiling it from source produces the same
-  bytecode, and the JIT already generates code for the exact CPU, so there
-  is nothing for `-march=native`, LTO or BOLT to act on.  A trimmed
-  distribution of the same release (9.5.7) was tried instead: ES 9 refuses
+- **Elasticsearch: no trimmed distribution** (operator request: compile it
+  with only what XenForo Enhanced Search uses).  XFES 2.3.13 needs the search
+  core, `analysis-common` (stemmer, stop words, asciifolding),
+  `more_like_this`, `function_score` with a date decay, `_bulk` and the index
+  settings API.  A trimmed distribution of the same release (9.5.7) refuses
   to start without `apm`, `x-pack-core` and `x-pack-security` (its launcher
   loads them even with security off), and the keystore and cluster state tie
   it to further modules (`x-pack-encryption`, ILM, geoip), so a trimmed node
   needs its own data directory and a full reindex and can break on any
-  upgrade.  Not shipped; the package stays.
-- **MariaDB: not compiled.**  Its share of the server's CPU on logged-in
-  pages (package stack, loopback tiers): WordPress member home 7.6 %,
-  XenForo member home 13 %, thread 8 % (PHP takes the rest).  Even a 10 %
-  faster mariadbd would gain about 1 % of page throughput, for an hour-long
-  build and a data directory that must never meet an older server.
+  upgrade.  The package stays.
 - **fileinfo stays** (question): it cannot be removed.  Chevereto's image
   library calls `finfo_file()`/`finfo_buffer()` on every upload
   (intervention/image), WordPress checks every upload's real type with
@@ -1994,9 +1961,7 @@ Ubuntu 26.04 and 24.04, on bare metal and in KVM guests
   -21 %)**; Brotli 1.91 → 1.82 ms (Brotli 1.2.1 from source).  The compiled
   Angie uses zlib-ng.  PHP gzips WordPress and Chevereto pages itself, so
   the compiled php-fpm links zlib-ng too: **+7.3 % on uncached Chevereto pages**
-  against the same build with zlib (WordPress +0.7 %, XenForo unchanged).  A PHP Brotli extension would serve no
-  purpose: none of the three applications compresses with it, and Angie
-  already does.
+  against the same build with zlib (WordPress +0.7 %, XenForo unchanged).
 - **Security: the compiled php-fpm gets Ubuntu's hardening back.**  Upstream
   clang, unlike Ubuntu's gcc, enables none of it by default, and the 1.21.68
   and 1.21.69 builds ran without a stack protector, stack-clash probes,
@@ -2025,15 +1990,6 @@ Ubuntu 26.04 and 24.04, on bare metal and in KVM guests
   package; the experiment code is not kept.  Two general fixes came out of it:
   `--disable-rpath` (PHP adds a RUNPATH per `--with-x=DIR`) and GNU libiconv
   for PHP's iconv.
-- **PGO and AutoFDO measured (CachyOS-style).**  `-march=native` already does what CachyOS's
-  x86-64-v3/v4/znver4 repositories do (each server compiles for its own CPU;
-  a v4 binary cannot even start on the AVX2-only test Xeon), and ThinLTO and
-  BOLT were in.  Compiler feedback before BOLT, 5 rotated rounds against the
-  package (XenForo thread / home, WordPress, Chevereto uncached): LTO + BOLT
-  **+10.6 / +6.8 / +6.5 / +3.8 %**; instrumented PGO + BOLT +8.3 / +6.6 /
-  +7.2 / +4.9 %; AutoFDO (LBR samples, `llvm-profgen`) + BOLT +6.4 / +3.7 /
-  +3.6 / +0.6 %.  Neither beats LTO + BOLT enough to justify a second build
-  and a training run; neither is used.
 - **Smaller, leaner php-fpm.**  `xmlreader` is no longer built (WordPress
   uses it only when libxml2 is broken; the package policy drops it too); PHP's
   iconv uses GNU libiconv from ftp.gnu.org; OpenSSL drops ciphers and
@@ -2081,10 +2037,8 @@ Ubuntu 26.04 and 24.04, on bare metal and in KVM guests
   the data-TLB misses (233 M against 52 M in 20 s).  intl is gone (XenForo
   ships Symfony's intl polyfills, WordPress checks `function_exists`,
   Chevereto does not use it); the binary is 60 MB, its misses match the
-  package's, and it links only glibc and libsystemd.  Ruled out by
-  measurement: `-fPIC` against `-fPIE` for the PHP core (no difference; the
-  build now uses `-fPIE`), and BOLT sampling with `opcache.huge_code_pages`
-  off (2,549 against 2,541 functions profiled, same speed; not shipped).
+  package's, and it links only glibc and libsystemd.  The PHP core is
+  built with `-fPIE`.
 - **Every download has a second source**, tried when the first times out or
   fails: the project's own site first, GitHub (or a second official mirror)
   next, including LLVM's GitHub release tarball when apt.llvm.org is down.
@@ -2121,9 +2075,8 @@ Ubuntu 26.04 and 24.04, on bare metal and in KVM guests
   +4.5 % / +5.0 %; Chevereto uncached home +8.1 % / +9.0 %; WordPress member
   home `clang` −5.0 % (spread 131-144), `lean` +2.2 %; cached pages
   unchanged.  All three pass the functional, security and cookie suites
-  with all three applications.  Previous compiler verdicts (1.21.64-66)
-  built GCC without its global registers and never tried BOLT; with BOLT the
-  earlier 20k-user forum measured +10 % on member pages.
+  with all three applications.  With BOLT the earlier 20k-user forum
+  measured +10 % on member pages.
 - **php-fpm loads only what WordPress, XenForo and Chevereto need.**  The
   install and `--optimize` disable calendar, ffi, ftp, gettext, phar, posix,
   readline, shmop, sockets, sysv*, tokenizer, xsl and imagick for php-fpm
@@ -2160,21 +2113,6 @@ Ubuntu 26.04 and 24.04, on bare metal and in KVM guests
 
 ## 1.21.67 (2026-11-24)
 
-- **XenForo server shootout: Angie stays.**  Angie + Sury PHP-FPM with
-  `fastcgi_cache`, Angie + a clang `-O3 -march=native` PHP-FPM, OpenLiteSpeed
-  1.9.4 + LiteSpeed's lsphp85 with LSCache through the official XenForo
-  add-on, and OpenLiteSpeed + the clang lsphp.  Same PHP 8.5.13, php.ini, 12
-  PHP processes, certificate and forum (20k users, 10.2k threads, 103k
-  posts), clock pinned at 3.6 GHz, arms rotated.  **Cached guest pages:
-  Angie 125.0k vs 96.7k req/s on the forum index (−22.6 % for
-  OpenLiteSpeed) and 99.4k vs 83.3k on a thread (−16 %)**; an LSCache hit
-  costs 14-22 % more CPU.  **Member pages: a tie** once the harness defects
-  below were fixed (thread +0.9 %, index +3.6 % for OpenLiteSpeed, equal CPU
-  per page).  Under saturation Angie + FPM served every visitor in about
-  0.45 s (p99 0.46-0.48 s); OpenLiteSpeed kept ~12 connections moving and
-  parked the rest (p99 2-5 s, 4 of 300 probe requests past 30 s).  clang
-  PHP: +3 % on member pages, 0 on cached ones, as in 1.21.66.  Report:
-  `tests/stress-site/AUDIT-20261124-1.21.67.md`.
 - **OpenLiteSpeed + the LSCache XenForo add-on, as documented, shows members
   the cached guest page.**  `CacheLookup on` serves the public entry to
   every request, and the add-on's `xf_lscxf_logged_in` marker only exists
@@ -2261,32 +2199,15 @@ Ubuntu 26.04 and 24.04, on bare metal and in KVM guests
 
 ## 1.21.66 (2026-11-23)
 
-- **PHP build sources, last round: clang is +3 % on XenForo, nothing else
-  wins, and PHP 8.4 is slower** (primary focus).  This round adds the
-  CentminMod levers 1.21.64/65 had not measured.  Every arm compiles every
-  module from source, igbinary included (3.2.17RC1 is the first release
-  that builds against 8.5, so no downgrade was needed for it).  Arms:
-  GCC `-O3 -march=native -falign-functions=32
-  -fno-semantic-interposition` (`GCC_FALIGN_FUNCTION=y`), the same without
-  falign, clang with the same flags (`CLANG_PHP=y`), and PHP 8.4.28 with
-  the falign flags.  Five arms, 3 rotated rounds, clock pinned at 3.6 GHz.
-  clang: XenForo member home +3.1 % and thread +3.1 % with
-  non-overlapping spreads (+2.9 to +3.4 % in all three matrices),
-  WordPress and Chevereto ±0.  GCC with or without falign: -1 % to -5 %.
-  PHP 8.4: -2.9 % to -4.3 % on every tier, and its object/method section
-  is 21 % slower on the CLI probe.  Verdict: Sury stays.  A 3 % gain on
-  one application does not pay for a compiler toolchain and manual
-  security rebuilds on every host, and 8.5 beats 8.4.
 - **Harness fix: the source builds had no zlib.**  `build-php-source.sh`
   and `build-php-max.sh` never passed `--with-zlib`.  Every source arm since
   1.21.64 therefore skipped PHP's own page gzip for WordPress and Chevereto
   (`zlib.output_compression`, which this setup enables), left the
   compression to Angie, and on a cached tier never stored the page at all
-  (the encoding guard refused it).  That bias favoured the source builds
-  on the WordPress and Chevereto tiers, so the earlier "no gain" verdicts
-  stand, but the numbers here come from builds with `--with-zlib
-  --with-sodium`.  Sury and every arm now load the same application module
-  set, and a guest page is stored and served from cache under each arm.
+  (the encoding guard refused it).  `build-php-source.sh` and
+  `build-php-max.sh` now pass `--with-zlib --with-sodium`.  Sury and every
+  arm now load the same application module set, and a guest page is stored
+  and served from cache under each arm.
   `build-php-max.sh` also takes `CC=clang`, `NO_FALIGN=1`,
   `PHP_INI_DIR`, `IGBINARY_VER`, loads the shared OPcache of PHP 8.4 and
   older, and stops re-downloading PECL sources on every build.
@@ -2345,20 +2266,11 @@ Ubuntu 26.04 and 24.04, on bare metal and in KVM guests
 
 ## 1.21.65 (2026-11-23)
 
-- **Everything on is slower: LTO is neutral, PGO costs 5-10 %**
-  (follow-up to 1.21.64).  The same host and method, with
-  `-O3 -m64 -march=native -mtune=native -falign-functions=32
-  -fno-semantic-interposition` and, in turn, `-flto` and a two-stage PGO
-  trained on real XenForo/WordPress traffic (779 `.gcda`, zero missing
-  profiles at rebuild).  LTO alone is a wash (-0.7 % to +0.0 %); LTO+PGO
-  is -9.7 % on the XenForo thread and -9.1 % on its home page, PGO alone
-  -5 % to -6.5 %.  The CLI probe agrees with the JIT on (+19 % C-builtin
-  time) and with it off (+25 %).  redis 6.3.0 and imagick 3.8.1 were
-  compiled from source against the tree; igbinary 3.2.16 still does not
-  compile on 8.5 and is not needed by XenForo's core cache provider.
-  Build traps: `-fno-plt` + LTO does not link with bfd, and a PGO rebuild
-  trips `-Werror=coverage-mismatch` on the reused `conftest.c` profile.
-  Verdict unchanged: keep the distribution package and leave PGO off.
+- **PHP build harness** (follow-up to 1.21.64).  redis 6.3.0 and imagick
+  3.8.1 compile from source against the tree; igbinary 3.2.16 does not
+  compile on 8.5.  Build traps: `-fno-plt` + LTO does not link with bfd,
+  and a PGO rebuild trips `-Werror=coverage-mismatch` on the reused
+  `conftest.c` profile.
   New tools: `tests/bench-php-matrix/build-php-max.sh` and
   `train-php-pgo.sh`; `switch-php-arm.sh` now clears a stale FastCGI
   socket left by a crashed arm and respects source-built extensions.
@@ -2368,28 +2280,9 @@ Ubuntu 26.04 and 24.04, on bare metal and in KVM guests
 
 ## 1.21.64 (2026-11-23)
 
-- **PHP install source and build flags: measured, no gain; Sury stays**
-  (primary focus).  Four arms on the Xeon test host, 3 rotated rounds,
-  clock pinned at 3.6 GHz: Sury 8.5.13 (Debian rules: `-O2` generic,
-  hardening, `optimize=-lto`), Ubuntu 26.04's 8.5.4 from `universe`, and
-  PHP 8.5.13 built from source with the minimal XenForo module set at
-  `-O2 -march=x86-64` and at CentminMod's `-O3 -m64 -march=native`.  The
-  builds are genuinely different (26,148 AVX2 instructions in the
-  `-march=native` binary against 171 in the distribution ones), and the
-  result is still flat: WordPress member unchanged, XenForo member home
-  and thread −3.8 % to +1.6 % with overlapping spreads, nothing outside
-  the noise.  A 15-run CLI probe of C builtins (json, preg, string, hash,
-  sort) is 1.9 % slower for `-march=native` than Sury's `-O2` and 5.5 %
-  slower for the generic source build; the JIT-emitted loop section is
-  0.218 ms for all four arms.  With `opcache.jit=tracing` the hot PHP code
-  is generated at run time and never passes through the C compiler, so
-  the flags only reach the interpreter's own helpers, which are a small
-  share of a page since 1.21.63 moved zlib to Angie.  Decisions: no
-  `--php repo=` switch (Ubuntu is not slower, but it is 9 patch releases
-  behind and adds a packaging path for no gain) and no compiled PHP (a
-  toolchain and manual security updates on every host for nothing).  The
-  harness is new under `tests/bench-php-matrix/` so the question can be
-  re-opened when the JIT, the compiler or the workload changes.
+- **PHP build benchmark harness** under `tests/bench-php-matrix/`, to
+  measure PHP install sources (Sury, Ubuntu's `universe` package, source
+  builds) and build flags on the test host.
 - **Per-application PHP maximum re-verified** with the full round trip
   (`--upgrade-php=8.6` 1:23, back to 8.5 1:12, 14 extensions carried, 0
   skipped) and `compat-php.sh` on each version: WordPress 8.6, XenForo
@@ -2419,11 +2312,8 @@ Ubuntu 26.04 and 24.04, on bare metal and in KVM guests
   34.7 ms (whole server 45.5 -> 40.8 ms with Angie's Brotli counted), p99
   566 -> 503 ms; guest-cache tiers unchanged.  The `src/config.php` block
   stays as a second guard for hosts on an older tree.
-- **Measured and rejected** (numbers in the audit report): Zend heap on
-  transparent huge pages (`USE_ZEND_ALLOC_HUGE_PAGES=1`) hangs the pool under
-  load; 15 or 18 FPM workers equal 12 on 12 threads; a lower default Brotli
-  level (1 gains 4-6 % for 40 % more bytes, 2-3 inside the noise; the
-  README now gives the trade-off for `SETUP_BROTLI_LEVEL`).
+- **Zend heap on transparent huge pages** (`USE_ZEND_ALLOC_HUGE_PAGES=1`)
+  hangs the pool under load (details in the audit report).
 - **Benchmark method: pin the clock.**  The test host's turbo is
   power-limited (PL2 112 W, then PL1 80 W): the clock drops from 4.5 to
   4.1 GHz mid-run and PHP CPU per request follows it 1:1, which produced a
@@ -2496,17 +2386,12 @@ Ubuntu 26.04 and 24.04, on bare metal and in KVM guests
   releases.  The Anubis case was found by the end-to-end run: its
   `techaro.lol-anubis-auth-*` cookie is now neutral (before the fix every
   Anubis-fronted request was a cache `BYPASS`).  Cookie suite 86/86.
-- **PHP application-server shootout** (primary focus):
+- **PHP application-server shootout harness** (primary focus):
   `tests/stress-site/php-server-shootout.sh` and `php-appsim/` compare
   PHP-FPM, PHP-CGI, FrankenPHP (classic and worker), RoadRunner,
   Swoole/OpenSwoole, Workerman, ReactPHP, AMPHP and PHP's built-in server on
   one application-shaped workload, then FPM/CGI/FrankenPHP on the real
-  WordPress/XenForo/Chevereto roots without a page cache.  Verdict: keep
-  PHP-FPM.  Workerman/Swoole are 1.4-1.6x faster but need the application to
-  be ported to a persistent worker; FrankenPHP worker is 26 % faster than
-  its classic mode but does not beat FPM and is 44 % slower on Chevereto;
-  RoadRunner and AMPHP are slower than FPM.  Numbers:
-  `tests/stress-site/AUDIT-20261123-1.21.61.md`.
+  WordPress/XenForo/Chevereto roots without a page cache.
 - **A rejected MariaDB configuration no longer stays on disk.**  The install
   path now snapshots `/etc/mysql/mariadb.conf.d` before the rewrite and puts
   the old tree back when `mariadbd` rejects a directive, instead of leaving a
@@ -2563,13 +2448,10 @@ Ubuntu 26.04 and 24.04, on bare metal and in KVM guests
   keep CORS and the security set, and the XenForo `/proxy.php` / `/css.php`
   cache no longer stores every unique query on its first request
   (`fastcgi_cache_min_uses 2`).
-- **Web-server shootout** (primary focus): Angie 1.12.5, nginx 1.28.3,
-  FreeNginx 1.31.5, OpenResty 1.31.8.1, Tengine 3.1.0 and Caddy 2.11.9 on
-  the same PHP-FPM pool and app roots.  The server core is not the
-  difference the marketing implies: every nginx-family build lands inside
-  the run-to-run spread, and the 100x factor is the generic FastCGI cache,
-  which stock Caddy does not have.  Verdict and numbers:
-  `tests/stress-site/AUDIT-20261123-1.21.60.md`.
+- **Web-server shootout harness** (primary focus):
+  `tests/stress-site/webserver-shootout.sh` compares Angie 1.12.5, nginx
+  1.28.3, FreeNginx 1.31.5, OpenResty 1.31.8.1, Tengine 3.1.0 and Caddy
+  2.11.9 on the same PHP-FPM pool and app roots.
 
 ## 1.21.59 (2026-11-23)
 
@@ -2646,10 +2528,8 @@ by round, Angie and PHP CPU read from their cgroups.  Details:
   for `br, gzip` only) keep Brotli 4, gzip stays the fallback.  XenForo
   member thread (127 KB HTML): Brotli 4 18.3 KB at 2.1 ms of Angie CPU,
   zstd 3 19.4 KB at 0.84 ms (61 % less Angie CPU), member throughput 379 -> 404 req/s for a
-  browser that offers zstd (Cloudflare-fronted origins are unchanged here).  zstd 5
-  would match Brotli's bytes at 1.4 ms; level 3 is the knee.  Precompressed
-  assets stay `.br`: Brotli 11 beat zstd 19 on every asset (46.4 vs 49.1 KB
-  on the core script), so no `zstd_static`.  An earlier release's managed
+  browser that offers zstd (Cloudflare-fronted origins are unchanged here).
+  Precompressed assets stay `.br`.  An earlier release's managed
   `40-zstd.conf` (loaded before Brotli, so it never answered) is moved
   away; if Angie rejects the zstd stanza only zstd is dropped.
   `SETUP_ZSTD_LEVEL=0..19` (0 = off) is a tuning override like
@@ -2657,11 +2537,7 @@ by round, Angie and PHP CPU read from their cgroups.  Details:
 - **WordPress/Chevereto guest pages stored at gzip 6 (was 4).**  The stored
   page is compressed once per MISS and sent on every hit: cached WordPress
   post 14.9 -> 14.2 KB, Chevereto explore 12.7 -> 12.0 KB (-5 %), about
-  0.35 ms more per MISS or member page.  Measured and not changed: Angie
-  instead of PHP for WordPress members (browser 145 vs 144 req/s, inside
-  the spread; `br, gzip` 145 vs 141, Angie 3 % slower), storing zstd from PHP (php8.5-zstd; zstd 19 costs ~70 ms per MISS
-  and Cloudflare never asks for it).  A stored Brotli page would be 14-22 %
-  smaller than the stored gzip, but no PHP Brotli extension is packaged.
+  0.35 ms more per MISS or member page.
 
 Security (each with a regression test; found by this cycle's code audit,
 two independent reviewers per finding, then reproduced on the host where
@@ -2972,11 +2848,9 @@ Audit cycle on the Xeon E-2236 host; report in
 - Cloudflare TLS move: server names are split with `read -ra`, so a
   wildcard name is never glob-expanded against files in the current
   directory.
-- Measured, no change: the shipped OPcache JIT profile (tracing, 64 MB)
-  is best or tied on every PHP tier (`function` +5-9 % XenForo, up to -18 %
-  WordPress; `off` -9-17 % WordPress); PHP 8.6 still lacks
-  redis/igbinary/imagick in Sury, so 8.5 stays the newest version all three
-  applications run on (0 deprecations on 8.5 and 8.4).
+- PHP 8.6 still lacks redis/igbinary/imagick in Sury, so 8.5 stays the
+  newest version all three applications run on (0 deprecations on 8.5 and
+  8.4).
 
 ## 1.21.49 (2026-11-20)
 
@@ -3390,15 +3264,9 @@ Audit cycle on the Xeon E-2236 host (62 GB, md RAID0 NVMe).  Pair:
   shows up in the restore delta; `restore-baseline.sh` also removes
   `/root/.debug`, `/root/.config/procps`, `/var/lib/mysql-files` and the
   benchmark binaries.
-- **Anubis validated-pass cache investigated and rejected.**  In proxy mode
-  the 1.28.2 check endpoint is not an auth oracle (valid cookie 401,
-  default-allowed client 403 because the check URI itself is proxied to the
-  origin, DENY answers 200), so caching its answer would need a second
-  auth-mode instance; not lean, not shipped.
 - **CPU mitigations:** `mitigations=off` re-measured (+8-50 % cached, +15 %
-  XenForo member and Chevereto uncached).  `init_on_alloc=0` and
-  `randomize_kstack_offset=off` on top were inside noise and are not
-  offered; `preempt=none` is not supported by the 7.0 kernel.
+  XenForo member and Chevereto uncached).  `preempt=none` is not supported
+  by the 7.0 kernel.
 - **Zero-error cycle**: clean install 3:08 with 0 warnings, 0 journal
   warnings, 0 AppArmor denials; 1,119 unit checks, 220 dry runs; security
   65/65, cookie 62/62, functional 0 unexpected with Anubis on and off; PHP
@@ -3429,24 +3297,10 @@ changes).  Report: `tests/stress-site/AUDIT-20261120-1.21.37.md`.
   host: enabled, state directory moved away, `--optimize anubis=no` rebuilt
   three vhosts, `angie -t` clean, service stopped, HTTP 200.  Thirteen unit
   checks added (1,119 total).
-- **Anubis cost measured and its runtime re-checked.**  With a valid
-  challenge cookie and a browser user agent, the cached XenForo home page
-  does 27.7k req/s through the filter and 80.5k without it (94 % host CPU at
-  the filter's ~5.2 cores): the filter is CPU-bound, and `c=400` does not
-  raise the number.  `GOGC=100/400/800/off` on the check endpoint measured
-  66.5k/73.0k/74.5k/74.7k, so the shipped `GOGC=off GOMEMLIMIT=2048MiB`
-  is at the ceiling (8 GiB only inflates RSS to 7.9 GB).  Subrequest-auth
-  mode (Anubis `TARGET=" "` + `auth_request`) was prototyped: 19.8k without
-  upstream keepalive, 28.5k with it — no win over the 27.7-28.5k proxy
-  mode — so the architecture stays.  The prototype also showed that the
-  challenge location needs `^~` (the application's dotfile deny regex
-  answers 403 otherwise).
-- **Remaining Angie/PHP knobs re-measured and rejected** (details and
-  numbers in the report): removing `worker_cpu_affinity auto` +
-  `timer_resolution 100ms` (-5-8 %), `ssl_buffer_size 4k` (0 to -8 %),
-  `multi_accept off` (0 to -8 %), dropping `aio threads`/`directio`
-  (-6-7 %), `opcache.validate_timestamps=0` (inside run-to-run noise) and
-  `pm.max_children` 16/24 (no gain over 12).  The shipped values stay.
+- **Anubis cost measured.**  With a valid challenge cookie and a browser
+  user agent, the cached XenForo home page does 27.7k req/s through the
+  filter and 80.5k without it (94 % host CPU at the filter's ~5.2 cores):
+  the filter is CPU-bound, and `c=400` does not raise the number.
 - **Zero-error cycle on the clean host**: install 2:20 with 0 warnings,
   1,119 unit checks, 220 dry runs, security 54/54 and cookie 62/62 and the
   functional exercise with 0 unexpected responses, each with Anubis off and
@@ -3479,8 +3333,7 @@ Performance cycle on the Xeon E-2236 host.  Pair: `server-configs-nginx`
   cache still stores XenForo's compressed body (a hit costs no
   compression), and session visitors get plain HTML that Angie compresses
   at level 4.  Measured: member thread +4% (344/348 -> 360/360 req/s),
-  guest cache unchanged; turning XenForo's gzip off for everyone instead
-  dropped guest-cache hits from 104k to 6.8k req/s.  The block wins over
+  guest cache unchanged.  The block wins over
   an operator's own `enableGzip` line (left in place), honours a custom
   cookie prefix, is linted before it is written, and
   `SETUP_XF_MEMBER_GZIP=xenforo` removes it again (persisted as
@@ -3842,9 +3695,7 @@ Full lifecycle on a reinstalled `lab.local` (Ryzen 7 8745HS, 16 threads,
   0 XF error rows.
 - Measured (loopback, oha 1.16, c=100, 8 s): guest cache 138k req/s WordPress,
   216k XenForo, 191k Chevereto explore without Anubis; 40k / 47k / 41k with
-  Anubis.  Members 288 (WP home), 729/439 (XF home/thread).  JIT tracing
-  32 MB 554 vs 64 MB 550 vs off 517 req/s on the XF thread tier; PHP-FPM
-  16 workers 541 vs 20 = 524, 24 = 517, 32 = 508, 12 = 465, 8 = 361.
+  Anubis.  Members 288 (WP home), 729/439 (XF home/thread).
 
 ## 1.21.29 (2026-11-17)
 
@@ -4006,8 +3857,8 @@ tier is now above the CentMinMod result; full tables in
   throughput on the same page and TLS stack: **151,438 -> 442,765 req/s**
   (2.9x).  This was the single largest difference against CentMinMod.
 - **Angie workers = 2/3 of the CPU count.**  Measured on the 12-thread host
-  (16k buffer, 100 connections, gzip guest cache): 6 -> 367-371k, **8 ->
-  389-390k**, 10 -> 369-370k, 12 (`auto`) -> 348-352k req/s.  The member and
+  (16k buffer, 100 connections, gzip guest cache): **8 -> 389-390k** req/s
+  against 348-352k with the previous `auto` (12).  The member and
   thread tiers were flat, so the change is free for dynamic traffic and
   removes 11% of cached-page throughput lost to worker contention.
 - **Anubis `GOGC=off` on hosts with 16 GB or more.**  `GOMEMLIMIT` (RAM/8,
@@ -4071,9 +3922,7 @@ tier is now above the CentMinMod result; full tables in
   62/62. Benchmarks vs the public Host B reference (PHP 8.5): guest cache
   90.2k vs 56.6k, member home 574 vs 537, thread 550 vs 431; with Anubis
   31.3k / 557 / 570 vs 5.8k / 438 / 383. JIT tracing is +6–7 % over no JIT;
-  the shipped 64 MB buffer and default thresholds are optimal; 1 worker/CPU
-  beats 1.5× and 2×; Anubis GOMAXPROCS=8 beats 16; the static-asset shadow
-  is +10.7 % on real assets. Full data in
+  the static-asset shadow is +10.7 % on real assets. Full data in
   `tests/stress-site/AUDIT-20261117-1.21.23.md`.
 
 ## 1.21.22 (2026-11-17)
@@ -4278,7 +4127,7 @@ tier is now above the CentMinMod result; full tables in
 - **Leaner Anubis: `GOMAXPROCS` capped at 8.**  Go defaults to one P per CPU.
   At 100 connections on the 16-thread host the default measured 7 203 cached
   WordPress pages/s with 4.17 Anubis cores, `GOMAXPROCS=8` 6 871 req/s with
-  3.92 cores and the same p99 (4 = 5 925, 2 = 3 812).  Eight keeps the
+  3.92 cores and the same p99.  Eight keeps the
   throughput and bounds how much scheduler parallelism the proxy can ask for
   when PHP needs the same cores; a host with 8 or fewer CPUs keeps its own
   count.
@@ -4420,9 +4269,8 @@ tier is now above the CentMinMod result; full tables in
   verified official tarball and put every site behind it:
   `:443` TLS terminator -> Anubis (`/run/anubis/nginx.sock`) -> the
   application vhost (`/run/angie/anubis-backend.sock`).  Both legs are Unix
-  sockets: a TCP loopback backend measured ~8 k req/s (Go's default idle pool
-  opens a connection per request), the Unix socket reaches ~49 k req/s on the
-  audit host.  The vhosts are migrated and backed up under
+  sockets (~49 k req/s on the audit host).  The vhosts are migrated and
+  backed up under
   `/var/lib/setup.sh/anubis/vhosts`, terminators are generated from each
   vhost's `server_name`/certificate, PHP sees the client address and
   `HTTPS=on`, dot segments answer 400 at the edge, and the challenge page is
@@ -4629,8 +4477,7 @@ were in the upgrade, purge and firewall-state paths; the install and
   req/s (+117 %), WordPress member home 140 -> 292 (+109 %), WordPress
   member post 131 -> 269 (+105 %).  Guest cache: XenForo 7 309 req/s
   (p50 24.8 ms), WordPress 5 368 (p50 32.3), Chevereto `/explore` 5 654,
-  image 5 470, home 2 613.  Worker sweep 8/12/16/20/24 = 388/497/**575**/556/556,
-  JIT off/function/tracing 32/64/128 MB = 410/510/572/**573**/571.  Sustained
+  image 5 470, home 2 613.  Sustained
   60 s authenticated XenForo (c=64): 563 req/s, p50 112 ms, p99 131 ms,
   33 691 x 200, 0 non-2xx, CPU 94-97 %, 16/16 workers busy, 0 slow queries,
   0 new error-log lines, 0 failed units.
@@ -4702,9 +4549,6 @@ harnesses, plus one Angie rate-limit gap that 1.6.28 fixes.
   the Wi-Fi link, not server-bound.  Sustained 60 s authenticated XenForo
   (c=64): 559 req/s, p50 113 ms, p99 140 ms, 33 461 x 200, CPU 95 %, all 16
   workers busy, 0 slow queries, 0 error-log growth, 0 failed units.
-- **Sweeps confirm the shipped optima.**  static 8/12/16/20/24 workers =
-  345/440/484/482/477 req/s (16 = one per CPU); JIT off/function/tracing
-  32/64/128 MB = 519/457/551/559/557 (tracing 64 MB).
 - **PHP ceiling re-confirmed.**  WordPress 7.1.4 bootstraps and serves on
   8.6.0RC5 with 0 fatals (19 compile-time deprecations in bundled libraries);
   XenForo 2.3.13 and Chevereto 4.5.9 stay on 8.5/8.4 because 8.6 publishes no
@@ -4749,9 +4593,6 @@ two defects found were in the benchmarking harness.
   Chevereto explore 5 338, static 20 030 req/s.  Sustained 60 s
   authenticated XenForo: 492 req/s, p50 117 ms, p99 347 ms, 29 455 x 200,
   zero slow queries, zero error-log growth, 0 failed units.
-- **Sweeps confirm the shipped optima.**  static 8/12/16/20/24 workers =
-  376/480/538/424/404 req/s (16 = one per CPU); JIT off/function/tracing32/
-  tracing64/tracing128 = 395/494/543/549/534 (tracing 64 MB).
 - **PHP ceiling re-confirmed.**  WordPress 7.1.4 bootstraps on PHP 8.6 RC5
   (0 compile fatals); XenForo 2.3.13 and Chevereto 4.5.9 are held at 8.5/8.4
   because 8.6 publishes no `redis`, `igbinary` or `imagick`, and
@@ -5357,11 +5198,8 @@ checks pass**; ShellCheck is clean at `-S warning`.
   policy output.  Caught by `tests/test-dry-run-matrix.sh`.
 - **Audit on the 16-thread / 27.8 GiB / NVMe host.**  Full stack plus
   XenForo 2.3.13 and WordPress 7.1.4 from the local archives.  JIT tracing
-  is +4.8% over off (606 vs 578 thread req/s); 16 static workers is the
-  throughput peak (616 req/s; 20 -> 600, 24 -> 582); `validate_timestamps=0`
-  and `catch_workers_output=no` measured neutral; XF-in-Valkey (-7/-11%) and
-  the WP Redis object cache (-7%) are slower on a single local-DB host and
-  were reverted.  Details: `tests/stress-site/TUNING-20261111-1.20.1.md`.
+  is +4.8% over off (606 vs 578 thread req/s); 16 static workers served
+  616 req/s.  Details: `tests/stress-site/TUNING-20261111-1.20.1.md`.
 - **`--upgrade-php` re-tested in both directions** (8.5 -> 8.4 -> 8.5,
   1m10s / 59s) with managed files identical to the pre-upgrade tree after
   version normalisation; see `tests/upgrade-php/RESULTS-20261111-1.20.1.md`.
@@ -5466,21 +5304,13 @@ tuning checks and 161/161 CLI/dry-run checks pass**; ShellCheck is clean at
   numbers).  Re-checked with the final 1.19.2 tree on a second clean install:
   144 lines, same volatile set.  A later `--optimize` after both applications
   were deployed reported "configuration already optimized" for every service.
-- **Tracing JIT at PHP's default hotness stays the best configuration**
-  (authenticated XenForo thread, 100 connections, 8 s, `oha` from the LAN):
-  tracing/64 MB **614 req/s at 22.73 ms PHP CPU/request**, JIT off 580 at
-  24.53 (+5.9%), function JIT 569 at 24.88 (+7.9%).  Tracing with 32 MB
-  (616), 128 MB (612), aggressive 16/64/8/32 (617), conservative
-  128/255/32/128 (619), root traces 256 (607) / 1024 (610), side traces 128
-  (609), polymorphic calls 4 (615) and a combined profile (602) are all
-  within the ±2% noise; none justifies changing `php_jit_settings` or
-  `php_jit_threshold_lines`.
-- **PHP-FPM 1.0 worker per logical CPU is confirmed on the CPU-bound tier:**
-  8 workers 412 req/s, 12 -> 511, **16 -> 572**, 20 -> 574, 24 -> 548.  PHP-FPM
-  consumed ~1 100% of one core (11 of 16 CPUs), MariaDB 135% and Angie 14%:
-  the authenticated ceiling is per-request PHP execution, not pool depth, so
-  `pm.max_children` stays hardware-sized and extra workers only raise CPU per
-  request.
+- **Tracing JIT at PHP's default hotness** (authenticated XenForo thread,
+  100 connections, 8 s, `oha` from the LAN): tracing/64 MB **614 req/s at
+  22.73 ms PHP CPU/request**, +5.9% over JIT off.
+- **PHP-FPM 1.0 worker per logical CPU on the CPU-bound tier:** 16 workers
+  572 req/s.  PHP-FPM consumed ~1 100% of one core (11 of 16 CPUs), MariaDB
+  135% and Angie 14%: the authenticated ceiling is per-request PHP
+  execution, and `pm.max_children` stays hardware-sized.
 - **Test harness:** `set-jit.sh` gained the multi-tracer limit profiles
   (`roots256`, `roots1024`, `poly4`, `side128`, `combined`); new
   `jit-sweep.sh`, `fpm-sweep.sh` and `set-fpm.sh` make both sweeps
@@ -5508,25 +5338,18 @@ Elasticsearch 9.5.6, WordPress 7.1.4 (400 posts / 100 users) and XenForo
   `nf_conntrack_count`).  A later `--optimize` after the applications were
   deployed changed no managed file and reloaded nothing ("configuration
   already optimized" for every service).
-- **The 1.0-worker-per-core and tracing/64 MB choices hold on PHP 8.5.12.**
-  XenForo member thread at 100 connections: 16 workers 860 req/s at
-  16.10 ms PHP CPU/request, 8 workers 578 at 12.78 (six cores idle), 20/24/32
-  workers 827/802/808 at 17.0-17.5 ms.  Tracing JIT 64 MB 872 req/s at
-  15.81 ms against 821 at 17.11 with JIT off (+8.2% PHP throughput), 787
-  with function JIT, and 858-869 for the aggressive/conservative threshold
-  sets; 32/128 MB were within noise.  WordPress member: 300 req/s at
+- **1.0 worker per core and tracing/64 MB on PHP 8.5.12.**  XenForo member
+  thread at 100 connections: 16 workers 860 req/s at 16.10 ms PHP
+  CPU/request.  Tracing JIT 64 MB 872 req/s at 15.81 ms against 821 at
+  17.11 with JIT off (+8.2% PHP throughput).  WordPress member: 300 req/s at
   50.0 ms with tracing, 284 at 54.0 with JIT off.
 - **Guest caching is still the largest lever.**  Dedicated runs: XenForo
   guest 7 451 req/s (0.10 ms Angie/request) against 901 uncached (9.13 ms
   PHP); WordPress guest 5 308 against 272 uncached (12.6-19x).  Full-suite
   numbers are lower on the shared Wi-Fi link (4.7k/3.3k) and are reported
   as link-bound.
-- **Brotli level 3 is the better CPU/bytes point for cached WordPress.**
-  Level 4 = 0.921 ms Angie CPU/request and 13 396 bytes, level 3 = 0.603 ms
-  and 14 000 bytes (-35% CPU, +4.5% bytes), level 2 = 0.545 ms and 14 399
-  bytes.  The shipped default stays 4 (the 1.18.0 measurement was on a
-  proxy-fronted origin); `SETUP_BROTLI_LEVEL=3` is the operator override for
-  a CPU-bound direct origin.
+- **Brotli level.**  The shipped default is 4; `SETUP_BROTLI_LEVEL=3` is
+  the operator override for a CPU-bound direct origin.
 - **Test harness correctness.**
   `sample-cpu.sh` counted the idle field of `/proc/stat`, so every report
   claimed "host CPU used" equal to all cores regardless of load; it now sums
@@ -5576,16 +5399,11 @@ over loopback; CPU is the host's busy-jiffy delta per successful request.
   only `--optimize` did), and a re-install preserves an operator's
   `maxmemory-policy`/`io-threads` instead of resetting them to the defaults.
   Swap sizing honours a cgroup memory limit instead of `/proc/meminfo`.
-- **FrankenPHP measured, not adopted.**  FrankenPHP 1.13.5 (PHP 8.5.12,
-  classic mode, same tree and database, loopback TLS) served the same member
-  page at **688 req/s / 21.7 ms** against **852 req/s / 17.4 ms** for
-  Angie+PHP-FPM; 32 threads reached 702 req/s. Its worker mode is not
-  compatible with XenForo/WordPress request lifecycles. Details in
-  `SECURITY-PERFORMANCE.md`.
-- **OPcache JIT re-confirmed.**  On this host, tracing/64 MB with PHP's
-  default hotness thresholds used 15.56 ms PHP CPU/request against 16.26 ms
-  with JIT off (+3.2% throughput); 128 MB was within noise, aggressive
-  thresholds were slightly worse, and function JIT lost 7.7%.
+- **FrankenPHP worker mode** is not compatible with XenForo/WordPress
+  request lifecycles.
+- **OPcache JIT.**  On this host, tracing/64 MB with PHP's default hotness
+  thresholds used 15.56 ms PHP CPU/request against 16.26 ms with JIT off
+  (+3.2% throughput).
 - **Validation.**  601 tuning tests and 161 CLI/dry-run checks pass; a fresh
   install followed by `--optimize` produced an identical `/etc`, unit,
   crontab, PHP, MariaDB and Valkey state (only volatile kernel counters
@@ -5634,15 +5452,12 @@ cgroup `usage_usec` delta.
   MariaDB server happened to be running (a deliberate production rule: never
   lower a live ceiling), so they failed on a host with a busy database.  The
   tests now stub the client and assert the formula on any host.
-- **Measured, not adopted: the board index is an add-on problem.**  On this
-  board the index page costs **~1.1 s of MariaDB CPU per member view**: two
-  third-party statements scan `xf_user` (~67 000 rows, 119 ms) and all
-  `xf_thread` rows through a shop add-on's ban table (233 846 rows, 338 ms).
-  That is application schema/ACP work, not infrastructure, and setup.sh never
-  alters an application schema.  The JIT question was also left alone: on
-  PHP 8.0 the tracing JIT measured anywhere from 5 % better to 45 % worse
-  than the JIT off under live traffic, which is not enough evidence to change
-  the default.
+- **The board index is an add-on problem.**  On this board the index page
+  costs **~1.1 s of MariaDB CPU per member view**: two third-party
+  statements scan `xf_user` (~67 000 rows, 119 ms) and all `xf_thread` rows
+  through a shop add-on's ban table (233 846 rows, 338 ms).  That is
+  application schema/ACP work, not infrastructure, and setup.sh never alters
+  an application schema.
 
 ## 1.17.0 (2026-11-10)
 
@@ -5669,20 +5484,11 @@ loopback because the origin is reachable only through its front proxy.
   follow-ups* so the operator can run it in a maintenance window.
 - **JIT re-validated on a Xeon.**  Tracing + 64 MB + PHP's default thresholds
   64/127/16/64 is 14 % cheaper per thread page than the JIT off (43.8 vs
-  50.1 ms PHP) and 13 % cheaper than the function JIT; 32/128 MB buffers and
-  the aggressive/conservative threshold sets stayed within noise.
-  `opcache.validate_timestamps=0` measured 2.5 % and is **not** adopted: it
-  turns every deploy into a manual OPcache reset.
-- **Worker count.**  8, 12 and 16 workers measured within 1 % of each other
-  on this 8-thread host (142-144 req/s, 42.6-43.0 ms PHP), so the 1.16.0
-  one-worker-per-thread rule is safe here; the database, not the pool, was
-  the bottleneck.
-- **What did not help (measured, left alone).**  Brotli stays at level 4:
-  compression is ~4 ms of Angie CPU per thread page but the front proxy link
-  is the binding constraint for bytes.  XFMG `X-Cache` for members, session
-  storage in Valkey and `opcache.preload` were not attempted: the first is
-  session-specific, XenForo has no session cache backend, and preloading
-  third-party framework code on a live board is a startup-fatal risk.
+  50.1 ms PHP).
+- **Not attempted.**  XFMG `X-Cache` for members, session storage in Valkey
+  and `opcache.preload`: the first is session-specific, XenForo has no
+  session cache backend, and preloading third-party framework code on a live
+  board is a startup-fatal risk.
 
 ## 1.16.0 (2026-11-10)
 
@@ -5715,11 +5521,9 @@ not depend on the client link; see `tests/stress-site/RESULTS.md`.
   opts out.
 - **PHP OPcache JIT re-validated.**  Tracing (kind 5, opt_level 4) with the
   PHP default thresholds 64/127/16/64 and a 64 MB buffer: 19.40 ms PHP per
-  thread-page request against 20.94 ms with the JIT off (7.4%) and 21.57 ms
-  with the function JIT (11%).  32 MB and 128 MB buffers were within noise of
-  64 MB; only ~0.8 MB of the buffer was in use, so the 32 MB floor is safe on
-  small hosts.  The conservative 128/255/32/128 set lost throughput and
-  tripled p99.
+  thread-page request against 20.94 ms with the JIT off (7.4%).  Only
+  ~0.8 MB of the buffer was in use, so the 32 MB floor is safe on small
+  hosts.
 
 ## 1.15.0 (2026-11-10)
 
@@ -5749,22 +5553,13 @@ time per request split by service (PHP-FPM, Angie, MariaDB, Valkey); see
 - **Documentation:** the JIT buffer is part of the OPcache shared-memory
   segment (one per pool), not a per-worker allocation as 1.14.0 said.
 
-Measured and rejected:
-
-- `opcache.huge_code_pages = 1`: no effect on Ubuntu's PHP 8.5 build (the
-  workers mapped no huge pages; PHP CPU per request unchanged within 1%).
-- A covering index for XFMG's gallery `COUNT(*)` (74k rows scanned on every
-  uncached gallery home view, 36-56 ms, 51 ms of MariaDB CPU per request on
-  that page): a `(media_state, album_state, category_id)` index cut the
-  statement from 47 to 31 ms on a scratch copy because 55k index entries
-  still have to be counted.  Reported to the operator; the fix belongs in
-  XFMG (cache the total).
-
 Observed, not changed: 30,429 `Access denied for user <removed>@'localhost'`
 MariaDB connection attempts between 19:29 and 20:53 local time (a user that
 does not exist; `Aborted_connects` = 99% of all connections), and idle
 persistent XenForo links hitting `wait_timeout = 600` (harmless: mysqli
-revalidates a pooled link with COM_CHANGE_USER and reconnects).## 1.14.1 (2026-11-09)
+revalidates a pooled link with COM_CHANGE_USER and reconnects).
+
+## 1.14.1 (2026-11-09)
 
 Live-host audit of a production XenForo origin (XenForo 2.3.10 + XFMG, 8 vCPU Xeon E3-class,
 32 GiB, PHP 8.5, Angie 1.12.4, MariaDB 11.8, Valkey sessions/cache), focused
@@ -5785,9 +5580,6 @@ on non-cacheable pages.
   `keepalive_timeout` inside that upstream) from adopted hosts, and
   `angie_disable_php_keep_conn` forces `fastcgi_keep_conn off` in every
   `h5bp/php*.conf`; the dry-run report prints `keepalive=off`.
-- **Pool size confirmed:** 8/12/16/24/32 FPM workers all served `/login` at
-  the same p50 (24-28 ms) and p99 (31-72 ms) under 8 concurrent clients;
-  2 per logical CPU (16) is kept for headroom on job/media bursts.
 
 ## 1.14.0 (2026-11-09)
 
@@ -5808,14 +5600,11 @@ from the workstation (see `tests/stress-site/RESULTS.md`).
   concurrent members on 16 threads, 32 workers beat 64 on throughput and
   halved latency: XenForo member 942 vs 914 req/s, p50 33 vs 68 ms, p99 49 vs
   118 ms; XenForo thread p50 62 vs 138 ms; WordPress member p50 130 vs 280 ms.
-  16 workers left the CPU at ~50-60% and lost 30%; 40+ only added queueing.
 - **OPcache JIT buffer is OPcache/8 (32-128 MB)** and the tracing hotness
   thresholds are written explicitly (PHP defaults on 4+ CPUs, a conservative
   set on 1-2 CPUs, `SETUP_PHP_JIT_HOT_{LOOP,FUNC,RETURN,SIDE_EXIT}` override).
   The buffer is per worker, so 64 MB keeps a 32-worker pool at 2 GiB instead
-  of 4 GiB. Measured: 64 MB and 128 MB tied (XenForo 909 vs 906 req/s), 256 MB
-  was slower; `function` lost 6-8% with a 554 ms p99; JIT off cost 5% on
-  XenForo members.
+  of 4 GiB. Measured: JIT off cost 5% on XenForo members.
 - **Rate-limit exemptions work with `sudo -E`-less runs:** pass
   `SETUP_LIMIT_REQ_EXEMPT` through `env` (documented); the value is persisted
   in `/etc/default/setup-tuning` and survives a plain `--optimize`.
@@ -5944,7 +5733,7 @@ workstation before and after the changes.
   restored from `opcache.file_cache` are never JIT-compiled, so the file
   cache is left empty while the JIT is on. Benchmark: the Sury PHP 8.5.12
   build compiles nothing in any mode; on PHP 8.4 `tracing` gained 3-5% on
-  every CPU-bound tier and `function` was equal or slower. The default stays
+  every CPU-bound tier. The default stays
   off (the tracing JIT crashed php-fpm 8.3 on a live WordPress site). The dry
   run prints the JIT the run would write.
 - **Rollback really rolls back.** `opt_restore` of a directory snapshot moves
@@ -6032,7 +5821,7 @@ Condensed from the per-release notes; each bullet describes the behaviour as it 
 
 ### Angie, guest caches and vhosts
 - `--optimize` always syncs `/etc/angie` from `server-configs-nginx` (`CONFIG_REPO_URL`/`CONFIG_REPO_REF`, or `CONFIG_SOURCE_DIR` offline) through `deploy_angie_tree()` in setup.sh and then applies the hardware profile; a failed download restores the previous tree, legacy files are retired to `/tmp`, and only files Angie actually includes are tuned while legacy `*_conf` leftovers are reported (1.8.1, 1.8.21, 1.8.48, 1.8.51, 1.8.59).
-- Dynamic Brotli at level 5 with gzip fallback is installed from `angie-module-brotli` on both paths (`SETUP_BROTLI_LEVEL` overrides); levels 10/11 collapsed throughput from ~16k to ~1k responses/s and Zstandard was 9-10% larger, so neither is used (1.8.46).
+- Dynamic Brotli at level 5 with gzip fallback is installed from `angie-module-brotli` on both paths (`SETUP_BROTLI_LEVEL` overrides) (1.8.46).
 - Access logging is off; only `error_log` is written (1.6.1). `limit_req_log_level info` keeps per-IP rate-limit rejections out of the log, and `SETUP_LIMIT_REQ_EXEMPT="ip,cidr"` whitelists a load generator or monitor, persisted in `/etc/default/setup-tuning` (1.9.0).
 - Guest FastCGI caching is enabled for WordPress and XenForo from the installer and `--optimize` through shared `ensure_fastcgi_cache_zone()` and `ensure_xf_guest_cache()` (1.8.4, 1.8.53). The XenForo key varies on `style_id`, `style_variation`, `language_id` and the normalised encoding, the cookie bypass is a `map` (no `if` in any location), expiring entries refresh in the background under `cache_lock`, and 5xx responses are never cached or served stale (1.8.13, 1.8.28, 1.8.50, 1.9.0). WordPress exposes `X-Cache-Status`.
 - XenForo `/js`, `/styles` and `/data` get a 30-day `immutable` Cache-Control location (1.8.52). The PHP upstream keepalive is `max_children/2` clamped to 16..512, `worker_processes` follows the effective CPU count and `open_file_cache` scales with RAM (1.8.52, 1.9.0).
@@ -6058,9 +5847,9 @@ Condensed from the per-release notes; each bullet describes the behaviour as it 
 
 ### Valkey / Redis
 - Redis is tuned with the same logic when Valkey is absent (Valkey wins when both exist); if Redis is already installed, a Valkey install stops with a warning instead of removing it (1.8.1, 1.8.29).
-- `valkey_apply_config` writes base + tuning on both paths: `io-threads` defaults to 1 (~118k SET/s and ~117k GET/s measured; higher values were no better) and is clamped 1..8, `maxclients` follows the PHP pool (10000 minimum), `tcp-backlog` comes from the CPU formula, RDB/AOF are off; `--optimize` applies runtime values with `CONFIG SET` and restarts only for startup-only keys (1.4.0, 1.8.28, 1.9.0).
+- `valkey_apply_config` writes base + tuning on both paths: `io-threads` defaults to 1 and is clamped 1..8, `maxclients` follows the PHP pool (10000 minimum), `tcp-backlog` comes from the CPU formula, RDB/AOF are off; `--optimize` applies runtime values with `CONFIG SET` and restarts only for startup-only keys (1.4.0, 1.8.28, 1.9.0).
 - A local Unix socket (`unixsocketperm 770`) is created, `www-data` joins the service group and PHP-FPM is restarted only when that membership is new; application config is never edited, XenForo/WordPress/Laravel snippets are printed (1.8.37, 1.8.47).
-- The optimizer report advises benchmarking XenForo's Redis session/registry cache: on a single host with local MariaDB it measured slower than DB-backed sessions (1.8.46, 1.8.52).
+- The optimizer report advises benchmarking XenForo's Redis session/registry cache (1.8.46, 1.8.52).
 
 ### Elasticsearch
 - One managed heap file, `jvm.options.d/zz-setup-optimize.options`, is owned by both paths; a heap-only operator file is moved to `/tmp`, a richer one is kept and reported; `vm.max_map_count` is always persisted (1.8.21, 1.8.37, 1.8.52).

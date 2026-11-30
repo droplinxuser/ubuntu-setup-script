@@ -114,7 +114,6 @@ On CentMinMod, **8.2 is marginally fastest**; on Ubuntu, **8.5**. All four versi
 - **Fastest cached guest stack:** CentMinMod Stack 3, **157,957 req/s**, +14.2 % over Ubuntu Stack 3.
 - **Best plain dynamic/guest-bypass:** Ubuntu Stack 1, 783/691 vs CentMinMod 596/530. Ubuntu’s tuned PHP-FPM/JIT/MariaDB profile is doing real work here.
 - **Member thread:** CentMinMod is ~28 % faster, likely because its stock ondemand pool allows 30 workers versus Ubuntu’s 12 static workers.
-- **Valkey/Redis alone:** no gain on either platform; page cache is the only order-of-magnitude win.
 
 **Overall:** CentMinMod is the better [I]cached guest[/I] stack on this host. Ubuntu is better for [I]guest-bypass[/I] and [I]member-home[/I]. For a guest-heavy forum, CentMinMod Stack 3 wins; for logged-in home traffic, Ubuntu Stack 1 wins. CentMinMod’s stock configuration is not a drop-in performance upgrade over a tuned Ubuntu/Angie stack.
 

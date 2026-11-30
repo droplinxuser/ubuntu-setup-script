@@ -25,8 +25,7 @@
 # is installed as ROOT/X.Y/lib/opcache.so and loaded with its full path from
 # /etc/php/X.Y/{fpm,cli}/conf.d/00-setup-opcache.ini.  No other shared
 # module exists, so no extension= line is ever needed.
-# No intl/ICU unless asked for: measured 1.21.69, ICU made php-fpm 102 MB
-# instead of 60 MB and cost 4.5x the data-TLB misses on XenForo pages.
+# No intl/ICU unless asked for (--php ext=intl).
 # No imagick/ImageMagick unless asked for (--php ext=imagick, 1.22.11): it
 # compiles ImageMagick 7 from source on the recipe's image libraries.
 #
@@ -99,8 +98,7 @@ ZLIB_IMPL=${PHP_BUILD_ZLIB:-zlib-ng}
 # php-fpm and php as a static object that replaces malloc; Zend MM still
 # serves request memory, so libxml2, GD, curl, OpenSSL and the like move to
 # it).  Recorded as build.info malloc=; a build without it, or on another
-# allocator, is reported stale by `check` and rebuilt on mimalloc.  glibc
-# and jemalloc measured slower (1.22.5).
+# allocator, is reported stale by `check` and rebuilt on mimalloc.
 MALLOC_IMPL=mimalloc
 # Bump LIB_RECIPE when a library's configure options change: it is part of
 # the library cache key.  6: 1.22 (SQLite, ICU; the CPU fingerprint joined
@@ -675,7 +673,7 @@ build_libs() { # deps work jobs log libs...
             "$deps" "$v" > "$deps/lib/pkgconfig/sqlite3.pc" ;;
         icu)
           # Static ICU with its data compiled in (only for an explicit
-          # ext=intl; see the header for the measured cost).
+          # ext=intl).
           cd source
           CFLAGS=$cold CXXFLAGS=$cold LDFLAGS=$ld_cold ./configure --prefix="$deps" \
             --disable-shared --enable-static --with-data-packaging=static \
@@ -798,8 +796,7 @@ cmd_build() { # X.Y [exact]
   [[ $n =~ ^[0-9]+$ ]] || die "LLVM_VERSION must be a major version (e.g. 23), not $n"
   if (( exact )); then llvm_use_recorded "$n" "clang-$n" "lld-$n" "llvm-$n"; else llvm_install "$n" "clang-$n" "lld-$n" "llvm-$n"; fi
   export CC=$LLVM_BIN/clang CXX=$LLVM_BIN/clang++ AR=$LLVM_BIN/llvm-ar RANLIB=$LLVM_BIN/llvm-ranlib NM=$LLVM_BIN/llvm-nm
-  # -fPIE, not -fPIC: everything ends up in one executable.  -fPIC (1.21.68)
-  # reached PHP's executor globals through the GOT on every access.
+  # -fPIE: everything ends up in one executable.
   # (libtool still compiles opcache.so's objects -fPIC.)
   BASE_FLAGS="-O3 -march=native -mtune=native -pipe -fPIE -fno-semantic-interposition"
   # Ubuntu's own hardening, always (its gcc enables these by default;
@@ -1175,8 +1172,7 @@ cmd_bolt() {
   WORK_DIR=$work
   [[ ${PHP_BUILD_KEEP_WORK:-0} == 1 ]] || trap 'rm -rf "${WORK_DIR:-}"' EXIT
   # opcache.huge_code_pages stays on while sampling: the samples keep the
-  # binary's addresses, and sampling with it off profiled the same functions
-  # (2,549 vs 2,541) for the same speed (1.21.69).
+  # binary's addresses.
   say "PHP $ver: sampling php-fpm for ${secs}s for BOLT"
   # Branch records (LBR) unless this host has none (bolt_record, 1.22.5):
   # bolt=nolbr / noperf then stop the refresh and the --optimize retry until

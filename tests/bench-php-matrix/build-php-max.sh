@@ -99,7 +99,7 @@ case $STAGE in
       find "$PGO_DIR" -name "*conftest*" -delete 2>/dev/null || true
       # -fprofile-partial-training: code the training never ran keeps its
       # normal optimisation.  Without it GCC optimises every unexecuted
-      # function for size, which is how 1.21.65's PGO arms lost 5-10 %.
+      # function for size.
       CFLAGS="$BASE_FLAGS -fprofile-use=$PGO_DIR -fprofile-partial-training -fprofile-correction -Wno-error=coverage-mismatch -Wno-missing-profile"
     fi
     ;;
@@ -114,12 +114,11 @@ fi
 # 1.21.65/66 harness passed --disable-gcc-global-regs to every GCC arm (it was
 # added with LTO), which costs GCC builds their fastest dispatch and biased
 # those comparisons against GCC.  Sury builds with global registers; so does
-# this harness now, unless NO_GLOBAL_REGS=1.  clang never uses them: PHP 8.5
-# picks the TAILCALL VM for clang >= 19 instead.
+# this harness now, unless NO_GLOBAL_REGS=1.
+# clang never uses them: PHP 8.5 picks the TAILCALL VM for clang >= 19 instead.
 # GCC cannot have both: with -flto the JIT helpers fail to link ("global
 # register variable follows a function definition", zend_jit_vm_helpers.c),
-# which is why the old harness disabled the registers.  LTO was neutral in
-# 1.21.65, so a GCC arm picks one explicitly.
+# so a GCC arm picks one explicitly.
 GLOBAL_REGS_OPT=()
 [[ ${NO_GLOBAL_REGS:-0} == 1 ]] && GLOBAL_REGS_OPT=(--disable-gcc-global-regs)
 if [[ $CC != clang* && ${NO_LTO:-0} != 1 && ${NO_GLOBAL_REGS:-0} != 1 ]]; then

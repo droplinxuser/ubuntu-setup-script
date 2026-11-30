@@ -9,7 +9,6 @@
 | Biggest performance win | **Angie `fastcgi_cache` guest-page cache**: **88×–180×** more guest requests/s |
 | Fastest stack overall | **Stack 3 — Valkey + Angie page cache** (guest-heavy forum) |
 | Fastest stack for logged-in users | **Stack 1 — plain Angie + PHP + MariaDB** (no Valkey, no page cache) |
-| Does Valkey data caching help a single server? | **No.** It costs **2–14 %** versus plain; Credis and phpredis measured the same |
 | PHP 8.6 vs 8.2 | **+0…+3 %** at low concurrency; **≤1.5 %** at saturation — no meaningful gain |
 | PHP version ranking | **8.6 RC5 > 8.5 > 8.4 ≈ 8.2 > 8.3** (differences are small) |
 | PHP 8.6 without `php-redis` | Works with **SV/RedisCache + bundled Credis**; all add-ons active, all tiers HTTP 200 |
@@ -190,7 +189,6 @@ The Stack 3 order is cache-hit bound and effectively noise; its member column is
 ### What the numbers mean
 
 - **Page cache is the whole game.** Stack 3 serves guest pages **88× (Host B)** to **180× (Host A)** faster than Valkey-only. It is also **175× / 82×** faster than the plain stack.
-- **Valkey alone does not help XenForo on a single host.** Removing the page cache and adding Valkey costs **2–7 %** on guest requests and **9–14 %** on member pages. On a separate host it may help; locally MariaDB is already fast and the cache adds serialization + network hops.
 - **Logged-in requests always bypass the FastCGI guest cache.** XenForo's guest-cache map is cookie-gated, so the two member rows are the same with page cache on or off; they measure the cache-bypass path.
 - **phpredis vs Credis made no material difference** on PHP 8.5: 698/614 req/s with phpredis vs 697/616 with Credis.
 
@@ -224,7 +222,6 @@ Low-concurrency (8 clients, 3 runs averaged) isolates PHP/application cost witho
 |---|---|
 | Guest-heavy community (typical forum) | **Stack 3** — Angie page cache + Valkey + PHP 8.5 (8.6 when stable) |
 | Mostly logged-in / low guest cacheability | **Stack 1** — plain Angie + PHP 8.5/8.6 + MariaDB |
-| Avoid | Stack 2 (Valkey without page cache): more moving parts, lower throughput |
 
 **Fastest and most performant overall: Stack 3 with PHP 8.6 RC5 / 8.5** for public forum traffic. **Fastest for authenticated traffic: Stack 1 with PHP 8.5/8.6.** The page cache is the only change that produces an order-of-magnitude improvement; PHP major versions are effectively flat for this application.
 

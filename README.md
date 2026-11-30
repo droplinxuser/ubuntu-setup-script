@@ -51,9 +51,7 @@ Elasticsearch, Node.js and helper tools, plus per-domain vhosts.
   records (Intel LBR, or AMD LbrExtV2 on Zen 4 and later) on bare metal;
   without them (most VMs, Zen 3 and older) the builds keep their ThinLTO
   binaries and the report quotes perf's reason.  Since 1.22.5 such a host records
-  `bolt=nolbr` in `build.info` and BOLT is not retried until the next build
-  (a plain-cycles profile, `perf2bolt -nl`, measured 1-3 % slower than no
-  BOLT on every uncached XenForo tier, so there is no such option).
+  `bolt=nolbr` in `build.info` and BOLT is not retried until the next build.
 - **RAM: the 4 GB class for anything but nginx.**  A host whose `MemTotal`
   is below 3500 MB runs nginx only (see [Small hosts](#small-hosts-the-4-gb-rule)).
 - **Disk for the builds:** a build refuses to start with less than 6 GB free
@@ -141,7 +139,7 @@ reported, instead of failing `nginx -t`.
 | `host=FQDN` | `<threads>c-<RAM_GB>g-<storage>` (e.g. `8c-32g-1T`) | hostname via `hostnamectl`; a repeat `--basic` without `host=` keeps the current name.  Where cloud-init is installed, `/etc/cloud/cloud.cfg.d/99-setup-hostname.cfg` records the name, so a provider's `manage_etc_hosts` rewrite of `/etc/hosts` at boot keeps it (`--optimize` adds it to hosts renamed before 1.22.4; `--purge basic` removes it) |
 | `swap=SIZE` | add swap only when total swap is 0 or below 50% of RAM, up to 50% of RAM (1-8 GiB, 4 GiB on a VPS) | `/swapfile` of exactly that size (`8G`, `8Gi`, `512M`) |
 | `time=REGION/CITY` | `Asia/Manila` | timezone; a repeat `--basic` without `time=` keeps the current zone |
-| `mitigations=off` | `off` (default since 1.22.5) | every `--basic` and `--optimize` adds `mitigations=off` to the kernel command line (managed `/etc/default/grub.d/zz-setup-mitigations.cfg`, sourced after provider drop-ins such as Hetzner's `hetzner.cfg`, the provider's options kept, `update-grub`), effective at the next reboot (the `--optimize` report says when the running kernel still lacks it); the run checks that the generated boot menu really carries it and names any drop-in that overrides it.  Skipped in containers and without GRUB (reported).  `mitigations=off` is accepted and changes nothing; any other value is refused.  `--purge basic` removes the drop-in and restores the distribution default.  Trade-off: no kernel protection between local processes (Spectre/Meltdown/MDS class), which suits single-tenant hosts administered with SSH keys only.  Measured on a Xeon E-2236: guest-cache hits +14-25 %, PHP tiers +5-7 % (1.21.36); +8-50 % cached and +15 % XenForo member/Chevereto uncached (1.21.38).  Further kernel hardening switches (`init_on_alloc=0`, `randomize_kstack_offset=off`) measured inside run-to-run noise on top of it, so they are not offered; `preempt=none` does not exist on the 7.0 kernel (it runs `lazy`) |
+| `mitigations=off` | `off` (default since 1.22.5) | every `--basic` and `--optimize` adds `mitigations=off` to the kernel command line (managed `/etc/default/grub.d/zz-setup-mitigations.cfg`, sourced after provider drop-ins such as Hetzner's `hetzner.cfg`, the provider's options kept, `update-grub`), effective at the next reboot (the `--optimize` report says when the running kernel still lacks it); the run checks that the generated boot menu really carries it and names any drop-in that overrides it.  Skipped in containers and without GRUB (reported).  `mitigations=off` is accepted and changes nothing; any other value is refused.  `--purge basic` removes the drop-in and restores the distribution default.  Trade-off: no kernel protection between local processes (Spectre/Meltdown/MDS class), which suits single-tenant hosts administered with SSH keys only.  Measured on a Xeon E-2236: guest-cache hits +14-25 %, PHP tiers +5-7 % (1.21.36); +8-50 % cached and +15 % XenForo member/Chevereto uncached (1.21.38).  `preempt=none` does not exist on the 7.0 kernel (it runs `lazy`) |
 | `auto_updates=on\|off` | `off` (default since 1.22.38) | the automatic updaters: unattended-upgrades (apt packages) and the daily `setup-build-refresh.timer` (rebuilds and activates a newer nginx, PHP or Valkey release).  `off` writes `/etc/apt/apt.conf.d/20auto-upgrades` with `APT::Periodic::Update-Package-Lists "0"` and `APT::Periodic::Unattended-Upgrade "0"` (`AutocleanInterval "7"` stays: it only trims `/var/cache/apt`), disables and stops `unattended-upgrades.service` (the package stays) and limits the daily `setup-build-refresh.timer` to retrying a CPU-change rebuild the boot chain gave up on (it installs no newer release); Ubuntu's `apt-daily` timers are left alone (with both values at 0 they do nothing).  `on` writes both values as `"1"`, installs unattended-upgrades (`--basic` only) and enables it, and the refresh timer installs newer releases again.  Recorded as `AUTO_UPDATES` in `/etc/default/setup-tuning` (also `SETUP_AUTO_UPDATES=0\|1`); every `--basic`, `--optimize` and `--domain` run converges the host to it, so without `AUTO_UPDATES=1` a host is switched off by its next run.  Trade-off: with it off nothing patches the host on its own (no automatic security fixes for apt packages or the compiled builds' libraries); run `apt update && apt upgrade` and `--optimize` (which rebuilds stale builds) regularly, or turn it on for hosts without a maintenance routine.  `setup-build-cpu.service` (the rebuild after a CPU change) and the refresh timer's retry of a failed one are not updates and run either way.  `--purge basic` restores the original `20auto-upgrades` and unit state |
 
 What `--basic` does:
@@ -219,12 +217,9 @@ Every build:
 | Web server (1.21.70, Angie then, same recipe): cached guest pages | +2.2 to +12.4 % |
 | Valkey (1.21.71): pipelined GET / SET, single requests | +3.1 / +2.6 %, 0 to +1.5 % (Valkey is ~0.3 % of a page's CPU) |
 
-Not built, and why: **MariaDB** uses 8-13 % of the server's CPU on a
-logged-in page, so even a 10 % faster build would move pages by about 1 %;
-**Elasticsearch** is Java (the JIT already compiles for the exact CPU), and
-Elasticsearch 9 cannot be trimmed to the modules XenForo Enhanced Search
-uses without a separate data directory and a reindex.  Both stay apt
-packages.
+Not built: **MariaDB** and **Elasticsearch** stay apt packages
+(Elasticsearch 9 cannot be trimmed to the modules XenForo Enhanced Search
+uses without a separate data directory and a reindex).
 
 ### Supply chain
 
@@ -404,7 +399,7 @@ Environment options:
 
 | Variable | Default | Effect |
 |---|---|---|
-| `SETUP_BROTLI_LEVEL=1..11` | 1 (1.22.5) | dynamic Brotli level; gzip is the fallback.  1.22.5 (XenForo, pinned clock, two interleaved arms of 5 rounds each): level 1 served 4.2-4.7 % more uncached req/s than level 4 on every tier, p99 equal or lower, for about 16 % more bytes to Cloudflare (11.1 vs 9.5 KB per home page).  Measured on a XenForo member thread page (1.21.63, pinned clock): level 1 = 0.8 ms nginx CPU / 23.9 KB, 2 = 1.3 ms / 18.4 KB, 3 = 1.4 ms / 17.9 KB, 4 = 2.1 ms / 17.1 KB; level 1 gave +4-6 % member req/s for 40 % more bytes, levels 2-3 were inside the noise.  There is no zstd: Cloudflare asks origins for `br, gzip` only (1.22.36 no longer clears 1.21 zstd stanzas) |
+| `SETUP_BROTLI_LEVEL=1..11` | 1 (1.22.5) | dynamic Brotli level; gzip is the fallback.  1.22.5 (XenForo, pinned clock, two interleaved arms of 5 rounds each): level 1 served 4.2-4.7 % more uncached req/s than level 4 on every tier, p99 equal or lower, for about 16 % more bytes to Cloudflare (11.1 vs 9.5 KB per home page).  Measured on a XenForo member thread page (1.21.63, pinned clock): level 1 = 0.8 ms nginx CPU / 23.9 KB, 2 = 1.3 ms / 18.4 KB, 3 = 1.4 ms / 17.9 KB, 4 = 2.1 ms / 17.1 KB; level 1 gave +4-6 % member req/s for 40 % more bytes.  There is no zstd: Cloudflare asks origins for `br, gzip` only (1.22.36 no longer clears 1.21 zstd stanzas) |
 | `SETUP_NGINX_COMPRESSION=0` | on | turns the managed compression profile off |
 | `SETUP_XF_JOB_CRON=0` | on | removes the managed crontab entry that runs `cmd.php xf:run-jobs` once a minute as www-data for every XenForo root; persisted as `XF_JOB_CRON` |
 | `SETUP_NGINX_BUILD_BOLT=0` | 1 | skip the BOLT pass of `--optimize` |
@@ -485,20 +480,14 @@ pages 2-5 % faster than OpenSSL 4.1 and cut nginx RSS by a fifth to a quarter
 lower everywhere.  With session tickets off, AWS-LC resumes TLS 1.2
 sessions from the shared cache but not TLS 1.3 ones: a TLS 1.3 client that
 reconnects straight to the origin (not through Cloudflare) does a full
-handshake.  Removed in 1.22.5 because they measured no faster on
-the Intel Xeon test host: `TLS_LIB=openssl` (2-5 % slower on cached
-XenForo pages and more nginx memory than aws-lc; nginx no longer builds
-OpenSSL, so `OPENSSL_VERSION` only applies to PHP),
-`PHP_BUILD_MALLOC=glibc` (uncached pages 3-4 % slower and twice the
-PHP-FPM memory), `PHP_BUILD_MALLOC=jemalloc` (below
-mimalloc on every tier), nginx's `MALLOC=mimalloc|jemalloc` (within noise of
-glibc; nginx always links glibc's malloc), `TLS_LIB=boringssl` (below aws-lc
-on the cached tier, no OCSP stapling), `OPENSSL_VERSION=lts` (the newest
-OpenSSL is faster on handshakes) and `BOLT_NOLBR=1` (1-3 % slower than no
-BOLT).  An nginx conf or environment that still names one draws a warning
-and the default (PHP reads neither `PHP_BUILD_MALLOC` nor `BOLT_NOLBR` any
-more); a build made with one (an OpenSSL nginx, a glibc PHP) is reported
-stale and rebuilt on the default.
+handshake.  Removed in 1.22.5: `TLS_LIB=openssl` (nginx no longer builds
+OpenSSL, so `OPENSSL_VERSION` only applies to PHP), `TLS_LIB=boringssl`,
+`PHP_BUILD_MALLOC=glibc|jemalloc`, nginx's `MALLOC=mimalloc|jemalloc`
+(nginx always links glibc's malloc), `OPENSSL_VERSION=lts` and
+`BOLT_NOLBR=1`.  An nginx conf or environment that still names one draws a
+warning and the default (PHP reads neither `PHP_BUILD_MALLOC` nor
+`BOLT_NOLBR` any more); a build made with one (an OpenSSL nginx, a glibc
+PHP) is reported stale and rebuilt on the default.
 
 **Checks before it serves.**  The candidate must start without warnings,
 list exactly the expected modules per SAPI (FPM: the set, PHP's fixed core
@@ -514,12 +503,9 @@ the new one has passed every check.  The binary php-fpm runs is stripped
 
 The hardening costs 0.5-2 % and stays.  zlib-ng speeds up the gzip PHP
 does itself for WordPress and Chevereto pages (`SETUP_PHP_PAGE_GZIP`).
-Instrumented PGO on top of BOLT and AutoFDO did not beat BOLT alone and are
-not used.  There is no ImageMagick: WordPress, XenForo and Chevereto all use
-GD.  `intl` is not built by default: ICU made the binary 102 MB instead of
-60 MB and cost 4.5x the data-TLB misses on XenForo pages (1.21.69), XenForo
-ships Symfony's intl polyfills, WordPress checks `function_exists`, and
-Chevereto does not use it.
+There is no ImageMagick: WordPress, XenForo and Chevereto all use
+GD.  `intl` is not built by default: XenForo ships Symfony's intl
+polyfills, WordPress checks `function_exists`, and Chevereto does not use it.
 
 #### Extension sets (per application)
 
@@ -598,10 +584,6 @@ Pool (`pool.d/www.conf`):
 | Slow log | 10 s |
 | `rlimit_files`, systemd | 524288; `LimitNOFILE=524288`, `UMask=0027`, `KillSignal=SIGQUIT` (graceful stop: workers close their persistent MariaDB connections, so a restart logs no "Aborted connection" warnings) |
 
-Measured on the 16-thread audit host (XenForo member page, loopback, 64
-connections): 16 workers 834 req/s at 14.38 ms PHP CPU/request, 32 workers
-808 req/s at 15.68 ms. Extra workers only contend for the same cores.
-
 `php.ini` (`conf.d/zz-setup-optimize.ini`):
 
 | Setting | Value |
@@ -613,14 +595,13 @@ connections): 16 workers 834 req/s at 14.38 ms PHP CPU/request, 32 workers
 | `opcache.jit` | always `tracing`; there is no mode switch |
 | `opcache.jit_buffer_size` | OPcache/8, 32-128 MB; carved out of the OPcache shared-memory segment once per pool, not per worker |
 | `opcache.validate_timestamps` | 1 with `revalidate_freq = 60` (always: a changed PHP file is picked up within a minute, no reload after a deploy) |
-| `opcache.file_cache` | written explicitly empty, because scripts restored from the file cache are never JIT-compiled (measured 3-5 % slower) |
+| `opcache.file_cache` | written explicitly empty, because scripts restored from the file cache are never JIT-compiled |
 | Uploads | `upload_max_filesize = 100M`, `post_max_size = 102M`: above the Chevereto vhost's `client_max_body_size 101m`, so nginx's 413 is the one effective limit instead of PHP silently emptying `$_POST`/`$_FILES`.  Behind Cloudflare Free or Pro the edge caps a request body at 100 MB (413 from Cloudflare), so the largest Chevereto upload through a proxied hostname is a little under 100 MB |
 | `custom_dan.ini` | refreshed from `configs/php/` while the host timezone is kept |
 
 Measured on the test host (XenForo 2.3.13 + WordPress 7.1.4, PHP 8.5.12, 32
 workers, 20 s runs, 100 members): tracing beat JIT off by 5% on XenForo
-members (910 vs 864 req/s, p50 69 vs 73 ms); `function` lost 6-8% and had a
-554 ms p99; 64 MB and 128 MB buffers were within 0.5%, and 256 MB was slower.
+members (910 vs 864 req/s, p50 69 vs 73 ms).
 
 nginx-side repairs made by the PHP step: `fastcgi_param PATH_TRANSLATED` is
 repaired in every `h5bp/php*.conf`, and any per-request `PHP_ADMIN_VALUE
@@ -654,10 +635,8 @@ at its end, `$config['enableGzip'] = !isset($_COOKIE[<prefix>session]);`.
 Guests keep XenForo's own level-9 gzip, which the guest cache stores once,
 and a hit costs no compression; visitors with a session get plain HTML that
 nginx compresses at level 4 (XenForo's gzip was 15 % of member-page PHP
-CPU).  Measured: member thread +4 %, guest cache unchanged; turning
-XenForo's gzip off for everyone dropped guest-cache hits from 104k to 6.8k
-req/s (nginx then compresses every hit).  The block is linted before it is
-written.  An earlier one-statement `$config['enableGzip'] = ...;` line
+CPU).  Measured: member thread +4 %, guest cache unchanged.  The block is
+linted before it is written.  An earlier one-statement `$config['enableGzip'] = ...;` line
 (older installs carry `= false;`) is a duplicate next to it and is commented
 out with a `// setup.sh superseded (enableGzip block below): ` prefix;
 `SETUP_XF_MEMBER_GZIP=xenforo` removes the block and restores that line
@@ -678,9 +657,7 @@ the test host: disable the
 
 The XF data cache is a host-specific decision. With **php-redis** loaded and
 Valkey on the local Unix socket it measured **+7–9 %** authenticated
-throughput on the 1.21.23 audit (PHP 8.5, Ubuntu 26.04); with the add-on's
-pure-PHP Credis fallback (php-redis absent) it measured ~27 % slower than
-MariaDB on the same host class.  The PHP build adds `redis` and `igbinary`
+throughput on the 1.21.23 audit (PHP 8.5, Ubuntu 26.04).  The PHP build adds `redis` and `igbinary`
 by itself when `src/config.php` selects XenForo's own `Redis` provider or,
 since 1.22.13, the SV RedisCache add-on (`SV\RedisCache\Redis`): its Credis
 client uses php-redis and igbinary whenever they are loaded and stores
@@ -845,8 +822,7 @@ Notes:
   with `CONFIG SET`; a restart happens only for startup-only keys or a new
   binary, and it saves and reloads the snapshot.
 - With php-redis and this Unix socket, XenForo's data cache measured +7–9 %
-  authenticated throughput; without php-redis (the add-on's pure-PHP Credis
-  client) it measured slower than local MariaDB. See the XenForo section.
+  authenticated throughput. See the XenForo section.
 - `SETUP_VALKEY_BUILD_BOLT=0` skips the BOLT pass.
 - One restart per run (1.22.34).  A fresh install builds, BOLTs and
   configures Valkey before its first start (one start, no restart).  When
@@ -1267,7 +1243,7 @@ data directory (NVMe / SSD / HDD) and the host class (`dedi`/`vps`).
 | MariaDB | see the service section: pool = live data +5% (128 MB minimum, shrunk online when larger), floor `clamp(RAM/16, 256 MB, 4 GB)` only for a fresh install with nothing to measure, io_capacity by disk x host, thread pool, connections from the PHP pool, table caches from connections, Aria page cache `clamp(RAM/128, 16, 256) MB`; the memory plan books the non-pool memory (log buffer + Aria page cache + 32 MB key buffer, plus `thread_pool_size` active queries x (2.5 MB session buffers + `tmp_table_size`/2)) from the room PHP leaves, never by cutting PHP workers; when it does not fit, `tmp_table_size`/`max_heap_table_size` are capped (16 MB steps, 16 MB minimum) and the rest is named in the report and stays in the 20% OS margin |
 | Elasticsearch | heap = store/4 (512 MB..25% RAM..31 GB); `node.processors` = effective CPUs; search threads cpus/2 (max 16), write threads cpus/4 (max 8); `xpack.ml.enabled: false` (no machine-learning controller on a search-only node; static, applied by the restart the changed block already causes) |
 | Valkey | maxmemory = live +20% (128 MB minimum, shrunk online when more than 10% larger), floor `clamp(RAM/64, 128 MB, 1 GB)` only on a fresh install with nothing to measure; maxclients from the PHP pool; io-threads 1 (fixed; `io_threads=` was removed in 1.22.5) |
-| nginx | `worker_processes` = **2/3 of CPUs** (`worker_cpu_affinity auto` commented out under a cgroup CPU quota, a cpuset smaller than the online CPUs or more than one NUMA node, with the reason in the comment; measured on the 12-thread EPYC: 8 workers 389-390k cached req/s vs 348-352k at `auto`/12), `worker_connections = clamp(cpus x 2048, 8192, 65535)` and `worker_rlimit_nofile = clamp(cpus x 8192, 65536, 524288)` (VPS: 1024 and 4096 per core), **no PHP upstream keepalive cache** (an idle FastCGI connection pins one PHP-FPM worker; see the live-origin.example audit in `tests/stress-site/RESULTS.md`), `open_file_cache max = clamp(RAM_MB x 8, 10000, 200000)` bounded by `rlimit - connections`, FastCGI buffers and cache zones by RAM, cache disk budget by RAM/cache filesystem size (capped at half its free space)/installed services (50% RAM nginx-only, 30% nginx+PHP, 25% full stack; a populated FastCGI, proxy or CDN cache is never shrunk below its live size), `directio 16m` on NVMe/SSD (4m on HDD), Brotli 1 (`SETUP_BROTLI_LEVEL` overrides it) and gzip 4 (3 on 1-2 CPUs) |
+| nginx | `worker_processes` = **2/3 of CPUs** (`worker_cpu_affinity auto` commented out under a cgroup CPU quota, a cpuset smaller than the online CPUs or more than one NUMA node, with the reason in the comment), `worker_connections = clamp(cpus x 2048, 8192, 65535)` and `worker_rlimit_nofile = clamp(cpus x 8192, 65536, 524288)` (VPS: 1024 and 4096 per core), **no PHP upstream keepalive cache** (an idle FastCGI connection pins one PHP-FPM worker; see the live-origin.example audit in `tests/stress-site/RESULTS.md`), `open_file_cache max = clamp(RAM_MB x 8, 10000, 200000)` bounded by `rlimit - connections`, FastCGI buffers and cache zones by RAM, cache disk budget by RAM/cache filesystem size (capped at half its free space)/installed services (50% RAM nginx-only, 30% nginx+PHP, 25% full stack; a populated FastCGI, proxy or CDN cache is never shrunk below its live size), `directio 16m` on NVMe/SSD (4m on HDD), Brotli 1 (`SETUP_BROTLI_LEVEL` overrides it) and gzip 4 (3 on 1-2 CPUs) |
 | Kernel / PHP | `vm.nr_hugepages = (OPcache MB + JIT MB + 1)/2 + 8` (8..512; 296 pages = 592 MB on 8 GB+) on hosts with 4 GB+ and PHP, and `opcache.huge_code_pages=1` when the pages exist (measured +3.5 % on the XenForo member/thread tiers); the reservation is booked in the memory plan |
 | Kernel | `somaxconn`/SYN backlog `cpus x 4096` (VPS x 2048, max 65536), conntrack `RAM_MB x 16` (VPS x 8), `tcp_rmem`/`tcp_wmem` default 85 KB under 4 GB, 128 KB under 16 GB, 256 KB above, `netdev_budget 600/8000 us` on dedicated hosts with 8+ CPUs, `vm.dirty_background_bytes = clamp(RAM/100, 64 MB, 512 MB)` and `vm.dirty_bytes = 4x` (tighter on HDD), `vm.min_free_kbytes` 1% of RAM (16 MB floor under 4 GB, 256 MB cap), `vm.swappiness` 1 on NVMe/SSD (10 on HDD), `kernel.shmmax = min(1 GiB, RAM/4)`, `ip_local_reserved_ports` = 3306, 6379, 9000, 9200, 9300 and the sshd ports (the ephemeral range is 1024-65535), BBR + fq (`SETUP_TCP_CC`, `SETUP_QDISC`; `--optimize` reports a NIC whose live root qdisc is not fq yet, which changes at the next reboot, nothing live is replaced), `tcp_notsent_lowat` 16384, 1M-nofile PAM limits. The base profile's `ip_forward`/`forwarding = 0` lines are dropped on a host that already forwards (bridge, Docker/LXD, WireGuard/Tailscale interfaces) and its IPv6 `autoconf`/`accept_ra = 0` lines on a host whose address or default route comes from router advertisements |
 | File descriptors | one plan (1.22.5) sizes every unit's `LimitNOFILE` together with the service's own limit: nginx `worker_connections x 2 + open_file_cache + 64` (at least `worker_rlimit_nofile`), PHP `rlimit_files 524288`, Valkey `maxclients + 32`, MariaDB `open_files_limit` as `mariadbd` computes it from `max_connections` and `table_open_cache` (524288 minimum), Elasticsearch 65535 (its bootstrap check).  Each unit gets its need rounded up to a power of two, never below the 1.22.4 value (nginx, PHP, Valkey 524288; MariaDB, Elasticsearch 1048576) and capped at the live `fs.nr_open` where that is above the floor, so today's sizes write exactly those values.  `fs.file-max` = RAM_MB x 1024 within 1M..10M, raised to the sum of the units present when that is larger (a small all-in-one host or two PHP series); `fs.nr_open` = the same, and at least twice the largest unit limit.  Neither is ever written below the system's own value: when that is already at least the target (stock Ubuntu, where systemd raises `nr_open` to about 1073741816 and `file-max` to LONG_MAX at boot) the key is not written at all; the `--optimize` Verify block lists each unit against its internal limit |

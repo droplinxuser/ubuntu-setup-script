@@ -4,10 +4,8 @@
 #   - malloc_linked: a binary running on mimalloc is told apart from a glibc
 #     one (stub binaries); mimalloc is the PHP build's only allocator;
 #   - 1.22.5 removals (operator rule: an option that is not the fastest is
-#     deleted): PHP_BUILD_MALLOC=glibc (3-4 % slower on uncached XenForo
-#     pages, twice the PHP-FPM memory), PHP_BUILD_MALLOC=jemalloc
-#     (below mimalloc on every tier) and nginx's MALLOC option (within noise
-#     of glibc; nginx always links glibc's malloc).  An nginx conf or env
+#     deleted): PHP_BUILD_MALLOC=glibc, PHP_BUILD_MALLOC=jemalloc and nginx's
+#     MALLOC option (nginx always links glibc's malloc).  An nginx conf or env
 #     value naming one warns once and the default is used; PHP reads no
 #     PHP_BUILD_MALLOC or BOLT_NOLBR any more (always mimalloc, never a die,
 #     so the daily refresh cannot loop on it); a build made with another

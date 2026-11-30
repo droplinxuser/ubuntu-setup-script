@@ -1436,9 +1436,7 @@ install_mariadb() {
 # The live-tuning keys are shared so a fresh install and --optimize cannot
 # disagree about maxmemory, backlog, lazy-free or I/O settings.
 #
-# io-threads is pinned to 1 (1.22.5): the io_threads opt-in was removed after
-# io-threads 1 -> 4 measured no gain and 8 threads cost 430% CPU for lower
-# full-page throughput.
+# io-threads is pinned to 1 (1.22.5: the io_threads opt-in was removed).
 valkey_tuning_lines() {
   local max_mb=$1 policy=$2
   cat <<EOF
@@ -1588,7 +1586,7 @@ install_valkey() {
   local vk_io
   vk_io=$(valkey_conf_get "$conf" io-threads)
   if valkey_conf_managed "$conf" && [[ -n $vk_io && $vk_io != 1 ]]; then
-    info "Valkey: io-threads ${vk_io} reset to 1 (the io_threads option was removed in 1.22.5: more I/O threads measured no gain)"
+    info "Valkey: io-threads ${vk_io} reset to 1 (the io_threads option was removed in 1.22.5)"
   fi
 
   # Keep a socket path an operator already uses: application configs and
@@ -2561,7 +2559,7 @@ create_domains() {
     if [[ -n $xf_php && $(printf '%s\n8.6\n' "$xf_php" | sort -V | head -n 1) == 8.6 ]]; then
       warn "XenForo ${d}: PHP ${xf_php} runs XenForo 2.3.13's production pages, but debug mode answers 500 on every page and the bundled Braintree (payment profiles) and laminas-mail null transport do not compile; use --upgrade-php=8.5 for a forum until XenForo ships a fix"
     fi
-    info "XenForo ${d}: dynamic Brotli compression is enabled; with php-redis + local Valkey keep the XF data cache on (measured +7-9% authenticated throughput; without php-redis the Credis fallback measured slower), and disable the Members online / Trending / Featured widgets if you do not need them (measured +39% authenticated throughput)."
+    info "XenForo ${d}: dynamic Brotli compression is enabled; with php-redis + local Valkey keep the XF data cache on (measured +7-9% authenticated throughput), and disable the Members online / Trending / Featured widgets if you do not need them (measured +39% authenticated throughput)."
   done
   # The closing --optimize pass for the new vhost(s) runs from main()
   # (run_post_domain_optimize), not here: this function runs in

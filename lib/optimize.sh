@@ -1374,19 +1374,11 @@ plan_memory_budget() {
 # never used to size the pool) and an explicit --php children= value.
 #
 #   * target: working threads per logical CPU, in tenths, follows the
-#     blocking profile of the host (php_workers_per_cpu_tenths).  A static
-#     pool one deep per core is the measured optimum when PHP and a local
-#     MariaDB share a flash-backed bare-metal host: the page is CPU-bound,
-#     so extra workers only contend for the same cores.  On the 16-thread
-#     audit host (XenForo member page, loopback load, c=64):
-#       16 workers  834 req/s, 14.38 ms PHP CPU/request, p50 76 ms
-#       20 workers  825 req/s, 14.97 ms
-#       24 workers  819 req/s, 15.29 ms
-#       32 workers  808 req/s, 15.68 ms, p50 79 ms
-#     The same direction held on the XenForo thread page (470 vs 446 req/s)
-#     and the WordPress member page (298 vs 282 req/s).  A host that can
+#     blocking profile of the host (php_workers_per_cpu_tenths).  When PHP
+#     and a local MariaDB share a flash-backed bare-metal host the pool is
+#     one worker per core (the page is CPU-bound).  A host that can
 #     block instead of compute (spinning disk, remote database, shared
-#     virtual CPU) keeps headroom at 1.5-2.0 workers per core.
+#     virtual CPU) gets 1.5-2.0 workers per core.
 #   * explicit value: `--php children=` wins, clamped to floor..max(512,
 #     2 x CPUs) so a typo cannot create a 10 000-process pool.
 #   * RAM: at the 96 MB reservation divisor the target still wins, so a
@@ -1500,17 +1492,13 @@ php_plan_max_children() {
 
 # nginx worker limits shared by tune_nginx_configs and the dry run.
 # worker_processes is two thirds of the effective CPU count (nginx's "auto"
-# counts the affinity mask, not a cgroup quota; see the measurements below).
+# counts the affinity mask, not a cgroup quota).
 nginx_worker_limits() {
   local nproc=$1 per_core_conn=2048 per_core_fds=8192
   # Two workers per three CPUs, floor 2.  A worker's only job on a cached
   # guest hit is TLS termination, and every extra worker competes with PHP
-  # and MariaDB for the same cores.  Measured on the 12-thread EPYC audit
-  # host (16k TLS buffer, 100 connections, gzip guest cache):
-  #   6 -> 367-371k, 8 -> 389-390k, 10 -> 369-370k, 12 -> 348-352k req/s,
-  # with the member/thread tiers flat (764-767 / 840-843 req/s).  Eight
-  # workers on twelve CPUs is the optimum; `auto` (= nproc) cost ~11% of
-  # cached throughput.
+  # and MariaDB for the same cores.  On the 12-thread EPYC audit host this
+  # served ~11% more cached req/s than `auto` (= nproc).
   NGINX_WORKER_PROCESSES=$(( nproc * 2 / 3 ))
   (( NGINX_WORKER_PROCESSES < 2 )) && NGINX_WORKER_PROCESSES=2
   # A VPS shares its NIC queue and hypervisor with neighbours; the kernel
@@ -1540,12 +1528,10 @@ nginx_worker_limits() {
 PHP_WRITTEN_CHILDREN=0
 
 # gzip level 4, 3 on 1-2 CPUs (Brotli is 1 since 1.22.5).  There is
-# no pin: no other level measured faster (SETUP_GZIP_LEVEL was removed in
-# 1.22.5 and is ignored with a warning).
+# no pin (SETUP_GZIP_LEVEL was removed in 1.22.5 and is ignored with a
+# warning).
 nginx_gzip_level() {
-  # gzip is the fallback for the few clients without Brotli; measured on
-  # the same 8 vCPU origin: level 5 = 3.1 ms, level 3 = 1.9 ms per 130 KB
-  # page (25 vs 29 KB).  Level 4 matches the Brotli choice.
+  # gzip is the fallback for the few clients without Brotli.
   local level=4
   (( $(effective_cpus) <= 2 )) && level=3
   printf '%s' "$level"

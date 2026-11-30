@@ -9,7 +9,7 @@ per-option details are in `README.md`.
 no longer packages: each is compiled from upstream source on the host, with
 hardening flags, and then optimised by LLVM BOLT from live traffic. nginx
 (latest mainline) replaces Angie. MariaDB and Elasticsearch stay apt
-packages; compiling them was measured in 1.21.71 and was not worth it.
+packages.
 Existing hosts move to the compiled services once, through `--optimize`
 (section 3).
 
@@ -229,9 +229,7 @@ workload after every step; do not copy numbers from another host.
 2. nginx FastCGI/proxy microcaching for guest pages and API GETs (bypass on
    session/auth cookies, correct `Cache-Control`/`Vary`). Caching is the
    largest lever measured: the same page went from ~7k to ~180k req/s.
-3. Object cache (Valkey over the Unix socket) where it beats the database;
-   on a single host with local MariaDB, XenForo's registry/session cache in
-   MariaDB was 37% faster than Redis.
+3. Object cache (Valkey over the Unix socket) where it beats the database.
 4. MariaDB indexes, thread pool and read replicas; ProxySQL or a pool if
    connection churn remains; analytics on a replica.
 5. Elasticsearch on its own node/cluster with shard sizing, replicas, ILM and
@@ -249,25 +247,14 @@ modules and files, 5 rotated rounds on the Xeon E-2236 test host: cached
 pages +0.5 to +1.5 % for nginx (XenForo home 123,007 against 121,482 req/s);
 PHP pages tie.
 
-### Alternative PHP application servers (evaluated, not adopted)
+### Alternative PHP application servers
 
-FrankenPHP, Swoole and RoadRunner were assessed against the XenForo and
-WordPress profiles this repository deploys. These measurements predate 1.22
-(packaged PHP-FPM 8.4).
+FrankenPHP worker mode, Swoole and RoadRunner keep the application in a
+long-lived process. XenForo and WordPress keep per-request state in
+superglobals and bootstrap their container on every request, so a
+long-lived worker leaks state between visitors unless the application is
+rewritten.
 
-- **FrankenPHP 1.13.5** (PHP 8.5.12, classic mode, same document root and
-  database, loopback TLS, 16 threads) served the XenForo member page at
-  **688 req/s with 21.7 ms of host CPU per request**, against **852 req/s and
-  17.4 ms** for the web server + PHP-FPM 8.4 with 16 static workers on the
-  same host. 32 FrankenPHP threads reached 702 req/s at 22.7 ms. It is a
-  single static binary with the required extensions (mysqli, pdo_mysql,
-  redis, OPcache, gd, intl), so the test is reproducible, but it is 17-19%
-  slower here and it replaces the FastCGI cache, Brotli/gzip, rate limiting
-  and HTTP/3 setup nginx already provides. Its worker mode is not usable for
-  these applications: XenForo and WordPress keep per-request state in
-  superglobals and bootstrap their container on every request, so a
-  long-lived worker leaks state between visitors unless the application is
-  rewritten.
 - **Swoole** requires coroutine-aware database/cache clients and a rewritten
   request lifecycle; neither XenForo nor WordPress core is coroutine-safe, and
   their plugin ecosystems assume one request per process. It would only apply
@@ -277,11 +264,8 @@ WordPress profiles this repository deploys. These measurements predate 1.22
   `$_SERVER`/`$_SESSION` or register shutdown functions; XenForo has no
   maintained bridge.
 
-The measured bottleneck on the audit host is CPU in PHP userland plus MariaDB
-(15-16 ms + 3 ms per member request), not the FastCGI hop (0.3 ms). Changing
-the SAPI does not remove that work; the levers that do are the guest cache
-(5-10x on anonymous traffic), the tracing JIT (~3-5%), the native build with
-BOLT, and the pool depth and MariaDB profile documented above.
+`tests/stress-site/php-server-shootout.sh` measures PHP-FPM against these
+servers (including FrankenPHP classic mode) on the stress site.
 
 ## 6. Reproduce the measurements
 
