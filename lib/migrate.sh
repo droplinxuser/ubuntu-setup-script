@@ -5225,17 +5225,36 @@ migrate_mark_complete() {
   migrate_complete_set 1
 }
 
+# One queued BOLT command: TOOL bolt [ARGS] only while INFO still records a
+# BOLT pass to make.  1.22.35: the --optimize run that follows a migration
+# BOLTs nginx, PHP and Valkey itself, and the queued pass used to BOLT them
+# again five minutes later: a second profile and swap for nginx and PHP and
+# one more live restart for Valkey (a live forum served a 500 in it).  The
+# state is read when the pass runs, not when it is queued; bolt=1, nolbr and
+# noperf skip it, anything else (0, skipped, a failed pass) still retries.
+# The read happens under the build lock: a pass that wakes while the run
+# still BOLTs that component waits for it and then sees bolt=1 (read
+# outside, it saw bolt=0, queued on the lock and BOLTed again).  The tool
+# runs inside the lock (SETUP_BUILD_LOCK_HELD=1), as for the CPU chain.
+migrate_bolt_cmd() { # tool info [args...]
+  local tool=$1 info=$2 a=""
+  shift 2
+  (( $# )) && a=" $(printf '%q ' "$@")"
+  printf "( flock -w 21600 9 || exit 0; export SETUP_BUILD_LOCK_HELD=1; case \$(sed -n 's/^bolt=//p' %q 2>/dev/null) in 1|nolbr|noperf) ;; *) %q bolt%s || true ;; esac ) 9>>%q; " \
+    "$info" "$tool" "${a% }" "$MIGRATE_BUILD_LOCK"
+}
+
 # BOLT after the migration, outside it (R14): non-blocking, rc-tolerant.
 migrate_start_bolt() {
   local cmd="" v r
   r=$(migrate_nginx_root)
-  [[ $(migrate_state_get nginx) == "done" && -x $r/nginx-build.sh ]] && cmd+="'$r/nginx-build.sh' bolt || true; "
+  [[ $(migrate_state_get nginx) == "done" && -x $r/nginx-build.sh ]] && cmd+=$(migrate_bolt_cmd "$r/nginx-build.sh" "$r/build/build.info")
   r=$(migrate_php_root)
   for v in "$@"; do
-    [[ -x $r/php-build.sh ]] && cmd+="'$r/php-build.sh' bolt $v || true; "
+    [[ -x $r/php-build.sh ]] && cmd+=$(migrate_bolt_cmd "$r/php-build.sh" "$r/$v/build.info" "$v")
   done
   r=$(migrate_valkey_root)
-  [[ ( $(migrate_state_get valkey) == "done" || $(migrate_state_get redis) == "done" ) && -x $r/valkey-build.sh ]] && cmd+="'$r/valkey-build.sh' bolt || true; "
+  [[ ( $(migrate_state_get valkey) == "done" || $(migrate_state_get redis) == "done" ) && -x $r/valkey-build.sh ]] && cmd+=$(migrate_bolt_cmd "$r/valkey-build.sh" "$r/build.info")
   [[ -n $cmd ]] || return 0
   command -v systemd-run >/dev/null 2>&1 || return 0
   systemd-run --no-block --collect --quiet --unit=setup-migrate-bolt-1.22 -p Nice=10 -p IOSchedulingClass=idle \

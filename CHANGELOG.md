@@ -8,6 +8,24 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.35 (2026-11-30)
+
+- **The BOLT pass queued by the 1.22 migration no longer BOLTs twice.**
+  The migration queues `setup-migrate-bolt-1.22` to BOLT nginx, PHP and
+  Valkey five minutes after the cutover, and the `--optimize` run that
+  continues after the migration BOLTs them itself.  The queued pass then
+  profiled and swapped them a second time: two more nginx/PHP swaps and
+  one more live Valkey restart.  On a live XenForo origin whose sessions
+  live in Valkey that restart served a 500 (a probe of 1,815 uncached
+  requests saw 2 at the cutover, 1 at the run's BOLT and 1 at the
+  redundant queued pass).  Each queued step now reads the component's `build.info` when
+  it runs and skips a binary already BOLTed (`bolt=1`) or that the host
+  cannot BOLT (`nolbr`, `noperf`); a pass the run skipped or failed is
+  still retried.  The check is made under the build lock, so a pass that
+  wakes while the run is still BOLTing waits and then sees the result
+  (outside the lock it read `bolt=0`, waited for the lock in the tool and
+  BOLTed again).
+
 ## 1.22.34 (2026-11-30)
 
 - **`--optimize` restarts Valkey once, not two or three times.**  A run

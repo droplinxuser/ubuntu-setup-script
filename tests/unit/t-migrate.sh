@@ -3182,5 +3182,51 @@ check "redis: the snapshot of Redis's data is not taken inside the window" \
 check "purges run with needrestart suspended (1.22.27: no ad hoc service restarts)" \
   bash -c 'f=$1.env; grep -E "^apt-env suspend=1 " "$f" | grep -vqE " -s " && ! grep -E "^apt-env suspend= " "$f" | grep -vE " -s | download " | grep -qE "(^| )(purge|remove) "' _ "$TCALLS"
 
+# 1.22.35: the queued post-migration BOLT pass skips a binary the
+# --optimize run after the migration already BOLTed (bolt=1) or that this
+# host cannot BOLT (nolbr/noperf); it used to BOLT it again, one more live
+# Valkey restart.  The queued script is captured from systemd-run and run
+# (without its 5-minute sleep) against fake tools that log their calls and
+# the lock flag they inherited.
+BQ="$TMP/boltq"; rm -rf "$BQ"; mkdir -p "$BQ/ng/build" "$BQ/php/8.5" "$BQ/php/8.4" "$BQ/vk"
+for t in ng/nginx-build.sh php/php-build.sh vk/valkey-build.sh; do
+  printf '#!/bin/bash\necho "%s $* held=${SETUP_BUILD_LOCK_HELD:-0}" >> "%s/calls"\n' "${t##*/}" "$BQ" > "$BQ/$t"; chmod +x "$BQ/$t"
+done
+bq_info() { # nginx php85 php84 valkey ("-" removes the file)
+  local f v i=0
+  for f in ng/build/build.info php/8.5/build.info php/8.4/build.info vk/build.info; do
+    i=$((i + 1)); v=${!i}
+    if [[ $v == - ]]; then rm -f "$BQ/$f"; else printf 'bolt=%s\n' "$v" > "$BQ/$f"; fi
+  done
+}
+bq_queue() {
+  rm -f "$BQ/queued"
+  (
+    NGINX_BUILD_ROOT=$BQ/ng PHP_BUILD_ROOT=$BQ/php VALKEY_BUILD_ROOT=$BQ/vk MIGRATE_BUILD_LOCK=$BQ/lock
+    migrate_state_get() { case $1 in nginx|valkey) echo "done" ;; *) echo "" ;; esac; }
+    migrate_note() { :; }
+    systemd-run() { printf '%s' "${@: -1}" > "$BQ/queued"; }
+    migrate_start_bolt 8.5 8.4
+  )
+}
+bq_exec() { : > "$BQ/calls"; bash -c "$(sed 's/^sleep 300; //' "$BQ/queued")"; sort "$BQ/calls"; }
+bq_run() { bq_info "$@"; bq_queue; [[ -s $BQ/queued ]] && bq_exec; }
+check "bolt queue: all already BOLTed (the --optimize run did it) -> no tool runs" eqv "$(bq_run 1 1 1 1)" ""
+check "bolt queue: nothing BOLTed yet -> every tool runs, PHP per version, inside the lock" eqv "$(bq_run 0 0 0 0)" \
+  "$(printf '%s\n' 'nginx-build.sh bolt held=1' 'php-build.sh bolt 8.4 held=1' 'php-build.sh bolt 8.5 held=1' 'valkey-build.sh bolt held=1')"
+check "bolt queue: only what is still due runs (skipped/0); nolbr and noperf are skipped" eqv "$(bq_run nolbr skipped noperf 0)" \
+  "$(printf '%s\n' 'php-build.sh bolt 8.5 held=1' 'valkey-build.sh bolt held=1')"
+check "bolt queue: a build.info that is gone still retries (as before)" eqv "$(bq_run 1 1 1 -)" 'valkey-build.sh bolt held=1'
+# The race the review found: the pass wakes while the --optimize run still
+# holds the build lock for Valkey's BOLT (bolt=0 then).  It must wait for the
+# lock and read bolt=1 afterwards, not read 0 first and BOLT again.
+bq_info 1 1 1 0; bq_queue; : > "$BQ/calls"
+( exec 9>>"$BQ/lock"; flock 9; sleep 2; printf 'bolt=1\n' > "$BQ/vk/build.info" ) &
+bq_holder=$!; sleep 0.5
+bash -c "$(sed 's/^sleep 300; //' "$BQ/queued")"; wait "$bq_holder"
+check "bolt queue: a pass that wakes during the run's own BOLT waits for the lock and skips" eqv "$(cat "$BQ/calls")" ""
+check "bolt queue: a root path with a quote or a space still yields a valid script" \
+  bash -c 'source "$1/lib/migrate.sh" >/dev/null 2>&1 || true; s=$(MIGRATE_BUILD_LOCK=/run/x migrate_bolt_cmd "/opt/it'"'"'s dir/t.sh" "/opt/a b/build.info" 8.5); bash -n <<<"$s"' _ "$ROOT"
+
 printf '\n%s passed, %s failed, %s skipped\n' "$PASS" "$FAIL" "$SKIP"
 (( FAIL == 0 ))

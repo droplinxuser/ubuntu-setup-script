@@ -9,6 +9,20 @@ is still in git history, for example
 `git show 84b0db5:tests/stress-site/AUDIT-20261117-1.21.30.md`.  The current
 cycle report is `AUDIT-20261130-1.22.34.md`.
 
+## 1.22.35 — live migration follow-up (2026-11-30)
+
+- A 1.22 migration of a live XenForo origin (Angie, Sury PHP 8.5 and a
+  `valkey-server` package without persistence, sessions in Valkey) with
+  1.22.34: nginx and PHP switched with no gap and 117k Valkey keys were
+  carried, but a 20 ms PING probe saw three Valkey restarts (cutover 1.1 s,
+  the run's BOLT 0.1 s, the queued post-migration BOLT pass 0.1 s) and an
+  uncached probe through the front proxy saw one 500 at each of the last
+  two (2 at the cutover).  The third restart was redundant: the queued pass
+  BOLTed binaries the run had just BOLTed.  1.22.35 reads `bolt=` under the
+  build lock when the pass runs and skips them (unit tests in
+  `tests/unit/t-migrate.sh`, including the pass waking during the run's
+  own BOLT).
+
 ## 1.22.34 — Xeon E-2236 (2026-11-30)
 
 Full report: `AUDIT-20261130-1.22.34.md`.  XenForo only (seeded: 20k
