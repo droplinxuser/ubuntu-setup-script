@@ -1045,20 +1045,32 @@ optimize_mariadb() {
   # at once; on XenForo that produced a thousand-request lock convoy on the
   # same registry row.  Only fall back to a restart when the pool is not the
   # only change (or the resize fails).
-  local online_mb=""
+  local online_mb="" pool_set=1 live_mb=""
   if [[ -n $cnf_old ]] && (( active )) && [[ $cnf_before != "$cnf_after" ]] \
      && (( base_changed == 0 )) && cnf_only_pool_changed "$cnf_old" "$cnf"; then
-    if mariadb -e "SET GLOBAL innodb_buffer_pool_size = $(( size_mb * 1024 * 1024 ))" 2>/dev/null \
+    # 1.22.39: when only other online keys changed (the query cache, say),
+    # the pool in the drop-in is the same and the live pool already has it:
+    # no pool SET and no "Applied buffer pool" line (it read as a resize).
+    if [[ "$(cnf_key_bytes "$cnf_old" innodb_buffer_pool_size)" == "$(cnf_key_bytes "$cnf" innodb_buffer_pool_size)" ]]; then
+      live_mb=$(mariadb -N -B -e 'SELECT @@innodb_buffer_pool_size' 2>/dev/null \
+        | awk '{printf "%d", $1 / 1024 / 1024}' || true)
+      if [[ $live_mb =~ ^[0-9]+$ ]] && (( live_mb + 128 >= size_mb && live_mb <= size_mb + 128 )); then
+        pool_set=0
+      fi
+    fi
+    if { (( pool_set == 0 )) || mariadb -e "SET GLOBAL innodb_buffer_pool_size = $(( size_mb * 1024 * 1024 ))" 2>/dev/null; } \
        && mariadb_apply_online_keys "$cnf_old" "$cnf"; then
       online_mb=$(mariadb -N -B -e 'SELECT @@innodb_buffer_pool_size' 2>/dev/null \
         | awk '{printf "%d", $1 / 1024 / 1024}' || true)
       # MariaDB 11.8 accepts a SET above @@innodb_buffer_pool_size_max with
       # exit status 0 and silently clamps it (warning 1292), so the statement
       # succeeding proves nothing: compare the pool that is actually live.
-      if mariadb_pool_resize_short "$online_mb" "$size_mb"; then
+      if (( pool_set )) && mariadb_pool_resize_short "$online_mb" "$size_mb"; then
         opt_report "- Online buffer-pool resize was clamped at ${online_mb}MB (target ${size_mb}MB; the running server cannot grow past its startup maximum); falling back to a restart"
       else
-        opt_report "- Applied buffer pool online: ${online_mb:-$size_mb}MB (no restart)"
+        if (( pool_set )); then
+          opt_report "- Applied buffer pool online: ${online_mb:-$size_mb}MB (no restart)"
+        fi
         if (( unit_changed == 0 )); then
           mariadb_query_cache_live_check "$cnf"
           return 0

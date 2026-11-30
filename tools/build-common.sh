@@ -274,7 +274,7 @@ perf_record_die() {
 # record bolt=nolbr and the daily refresh and the --optimize retry skip BOLT
 # until the next build (which writes bolt=0).  A wrong match only delays
 # BOLT until that build.
-PERF_NOLBR_RE="branch stack|branch sampl|doesn't support sampling|does not support sampling|not supported|Operation not supported|returned with 95|returned with 2 \\(No such file or directory\\) for event"
+PERF_NOLBR_RE="branch stack|[Ff]ailure to open any events|branch sampl|doesn't support sampling|does not support sampling|not supported|Operation not supported|returned with 95|returned with 2 \\(No such file or directory\\) for event"
 perf_unsupported() { # perf-log perf [probe perf-record options...]
   local log=${1:-} perf=${2:-perf} probe rc=0
   shift 2 || true

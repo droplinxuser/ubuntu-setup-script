@@ -9,6 +9,24 @@ is still in git history, for example
 `git show 84b0db5:tests/stress-site/AUDIT-20261117-1.21.30.md`.  The current
 cycle report is `AUDIT-20261130-1.22.36.md`.
 
+## 1.22.39 (2026-11-30)
+
+Live rollout of 1.22.38 `--optimize` to all 20 managed hosts (four batches
+of 4-6 hosts, lowest risk first): 20 SUCCESS, 0 errors, 0 warnings in the
+run logs; the query cache now on every MariaDB (10.11 and 11.8, all applied
+online) and automatic updates off everywhere; every site 200 through its
+front proxy.  Only one host restarted anything: its buffer-pool target
+needed more than the startup maximum of a server started before
+`innodb_buffer_pool_size_max` was written (one-time; about 6 s with the
+web tier paused).  The same host retried BOLT on every run (perf "Failure
+to open any events"), fixed here, as is the misleading "Applied buffer
+pool online" line.
+
+Suites (normal user, test host): test-tuning 3,944 pass, 0 fail, 1 skip;
+dry-run matrix 296 pass, 0 fail; t-build-bolt 62 pass.  Live check: the
+query cache switched off and on again by `--optimize` (only online keys
+changed) reported no "Applied buffer pool" line, same MariaDB MainPID.
+
 ## 1.22.38 (2026-11-30)
 
 Behaviour change, no benchmark: automatic updates are off by default

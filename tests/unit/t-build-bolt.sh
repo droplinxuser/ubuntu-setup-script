@@ -56,6 +56,8 @@ case $FAKE_PERF in
   noperf) echo "Error: The cycles:u event is not supported." >&2; exit 1 ;;
   busy) if (( a )); then echo "Error: failed to mmap with 12 (Cannot allocate memory)" >&2; exit 1; fi; exit 0 ;;
   liar) if (( a )); then echo "event not supported right now" >&2; exit 1; fi; exit 0 ;;
+  noevents) echo "Failure to open any events for recording." >&2; exit 1 ;;
+  noevents-once) if (( a )); then echo "Failure to open any events for recording." >&2; exit 1; fi; exit 0 ;;
 esac
 exit 1
 EOS
@@ -91,6 +93,10 @@ br busy; out=$BR_OUT
 check "bolt_record: a transient failure returns 1 (die, retried by the refresh)" test "$out" = 1
 br liar; out=$BR_OUT
 check "bolt_record: perf's words alone are not enough (the probe records): transient" test "$out" = 1
+br noevents; out=$BR_OUT
+check "bolt_record: perf's \"Failure to open any events\" with failing probes returns 5 (bolt=noperf, not retried every run)" test "$out" = 5
+br noevents-once; out=$BR_OUT
+check "bolt_record: \"Failure to open any events\" while the probe records stays transient (1)" test "$out" = 1
 check "bolt_record: a fifth argument (the removed BOLT_NOLBR=1) changes nothing" \
   test "$(FAKE_PERF=nolbr FAKE_PERF_LOG=$TMP/calls-x bash -c '. "$1/tools/build-common.sh"; set +eE; trap - ERR; say() { :; }
     rc=0; bolt_record "$2" "$3/d" "$3/l" 1 1 nolbr || rc=$?; echo "$rc"' _ "$ROOT" "$TMP/perf" "$TMP")" = 4

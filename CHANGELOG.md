@@ -8,6 +8,27 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.39 (2026-11-30)
+
+Two fixes from the 1.22.38 rollout to every live host (20 `--optimize`
+runs, all SUCCESS with 0 errors; error logs read before and after each):
+
+- **A host where `perf` cannot open any event stops retrying BOLT.**  On a
+  live EPYC VM perf answers "Failure to open any events for recording".
+  That wording was not among the "this host cannot sample" patterns, so
+  each run treated it as transient: every `--optimize` sampled nginx, PHP
+  and Valkey for BOLT again (a 303 s run instead of about 40 s) and the
+  builds stayed at `bolt=0` / `skipped`.  It is now recognised; the
+  existing one-shot probe still decides, so the host records
+  `bolt=noperf` (or `nolbr`) and BOLT waits for the next build.
+- **"Applied buffer pool online" only when the pool changed.**  When only
+  other online keys changed in the MariaDB drop-in (the query cache, on
+  every host this release), `--optimize` set `innodb_buffer_pool_size` to
+  the value it already had and reported "Applied buffer pool online",
+  which read as a resize.  An unchanged pool that the live server already
+  has is no longer SET or reported; a real resize, its clamp check and the
+  restart fallback are unchanged.
+
 ## 1.22.38 (2026-11-30)
 
 - **Automatic updates are off by default (behaviour change).**  Until

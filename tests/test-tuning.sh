@@ -4790,6 +4790,14 @@ check "an unreadable pool size is not treated as clamped" not mariadb_pool_resiz
 maria_opt_body=$(sed -n '/^optimize_mariadb()/,/^}/p' "$ALL_SRC")
 check "optimize_mariadb reads the pool back before reporting an online resize" \
   grep -q 'mariadb_pool_resize_short "\$online_mb" "\$size_mb"' <<<"$maria_opt_body"
+check "1.22.39: an unchanged pool (only other online keys changed) is not SET again" \
+  grep -q '(( pool_set == 0 )) || mariadb -e "SET GLOBAL innodb_buffer_pool_size' <<<"$maria_opt_body"
+check "1.22.39: the skip needs the same pool in both drop-ins and the live pool at it" \
+  bash -c 'grep -q "cnf_key_bytes \"\$cnf_old\" innodb_buffer_pool_size" <<<"$1" && grep -q "live_mb + 128 >= size_mb" <<<"$1"' _ "$maria_opt_body"
+check "1.22.39: \"Applied buffer pool online\" is reported only for a pool SET" \
+  bash -c 'grep -B1 "Applied buffer pool online" <<<"$1" | grep -q "if (( pool_set )); then"' _ "$maria_opt_body"
+check "1.22.39: the clamp fallback still applies to a real pool SET" \
+  grep -q '(( pool_set )) && mariadb_pool_resize_short' <<<"$maria_opt_body"
 check "the tuning drop-in never sets innodb_buffer_pool_size_max" \
   bash -c '! grep -qE "^[[:space:]]*innodb_buffer_pool_size_max[[:space:]]*=" "$1"' _ "$ALL_SRC"
 
