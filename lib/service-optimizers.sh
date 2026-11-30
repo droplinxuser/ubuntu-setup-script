@@ -630,9 +630,9 @@ mariadb_live_numeric() {
 # GLOBAL; the buffer pool first (it bounds tmp_table_size), then the rest.
 # Every non-pool key is read back after the SET, and the first rejection or
 # mismatch returns 1 so the caller falls back to a restart.  The query cache
-# keys are the exception: performance-only, and the live enable is measured
-# on 11.8 only, so a refused SET there must not restart a busy server with
-# the web tier paused.  The first one that does not take is reported, the
+# keys are the exception: performance-only (the live enable was verified on
+# 10.11.14 and 11.8, but a refusal must still never restart a busy server
+# with the web tier paused).  The first one that does not take is reported, the
 # rest of the query cache keys are skipped, and the drop-in applies at the
 # next restart.
 mariadb_apply_online_keys() {

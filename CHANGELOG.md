@@ -28,8 +28,11 @@ filter were deleted from the tree on 2026-11-23 for the same reason;
   MariaDB restart") instead of being shown as on.
   `SETUP_MARIADB_QUERY_CACHE=0` (or `off`/`no`/`false`; `1`/`on`/`yes`/
   `true` or empty mean on, anything else is refused) turns it off
-  (persisted as `MARIADB_QUERY_CACHE`).  Measured on one Intel host
-  (Xeon E-2236) only.
+  (persisted as `MARIADB_QUERY_CACHE`).  Throughput measured on one
+  Intel host (Xeon E-2236, MariaDB 11.8) only.  The live enable also
+  works on MariaDB 10.11 (Ubuntu 24.04): verified after the release on a
+  live 10.11.14 server started with the cache off (OFF -> ON, 56 MB, no
+  MariaDB restart).
 - **The 1.21 -> 1.22 migration is removed.**  Every managed host now runs
   1.22, so the code that moved Angie to nginx, Sury PHP packages to the
   source build and `valkey-server`/`redis-server` packages to the Valkey

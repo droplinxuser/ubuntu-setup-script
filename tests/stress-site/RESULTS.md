@@ -28,6 +28,9 @@ MariaDB 11.8.
   | member home | 329 | 364 (+10.6 %) | 410 -> 380 ms |
   | member thread | 298 | 325 (+9.1 %) | 471 -> 400 ms |
 
+- Live enable verified on MariaDB 10.11.14 too (the first live
+  `--optimize` with 1.22.36: OFF -> ON, 56 MB, same MainPID, no service
+  restarted); the throughput numbers are from 11.8.
 - Rejected (under 2 % or slower): `zend.enable_gc=0`, InnoDB adaptive
   hash index, jemalloc for mariadbd, `SCHED_BATCH` PHP-FPM workers,
   multi-size THP, one-thread-per-connection (-2.5 to -5.2 %).
