@@ -542,25 +542,20 @@ plus the set of every application found on the host, plus `PHP_EXT_EXTRA`.
   the union of the WordPress, XenForo and Chevereto sets, so a site dropped
   in later does not answer 500.
 
-**Migration leftovers (1.22.15).**  Hosts migrated before 1.22.13 still
-list in `PHP_EXT_EXTRA` every module Sury loaded.  On a host that serves
-only XenForo (and whose vhost roots all exist), the next `--optimize`
-removes, once, the ones XenForo never uses, as far as the migration log
-shows the migration itself wrote them (a name the operator added stays): calendar, ftp, gettext, pdo,
-pdo_mysql, shmop, sockets, sysvmsg, sysvsem, sysvshm and xmlreader (a code
-scan of three live XenForo 2.2/2.3 installs with their add-ons found them
-unused or only in library code XenForo does not load).  They leave
-`PHP_EXT_EXTRA` and join `PHP_EXT_DROP`, which only stops the current
-build from carrying them over: a name XenForo or an add-on requires (ftp
-with an FTP adapter in `config.php`, calendar for an add-on that declares
-it) or a later `ext=NAME` is still built, and the rest of the current
-build is still carried over; `PHP_EXT_DROP` clears itself once the active
-build no longer has any of its names.  `PHP_EXT_PRUNED=1` records the run.  A host
-with WordPress or another application next to XenForo keeps them
-(WordPress may use ftp or sockets for `FS_METHOD`, a plugin XMLReader):
-review and trim with `--optimize ext=minimal` or `ext=-NAME`.  xmlwriter
-is not on the list (XenForo's Braintree payment provider).  The dry run
-shows the list and the resulting build set.
+**`PHP_EXT_EXTRA` is operator state and stays.**  It holds the names
+added with `--php ext=` or `--optimize ext=` (and, on a host migrated from
+1.21, the modules Sury loaded then); the profile reset of `--optimize`
+keeps it, and removing it from `/etc/default/setup-tuning` by hand would
+let the next build drop an extension a site uses.  Trim it with
+`--optimize ext=-NAME` or `ext=minimal` instead.  A host that serves only
+XenForo and still lists 1.21 leftovers there can drop the ones XenForo
+never uses (calendar, ftp, gettext, pdo, pdo_mysql, shmop, sockets,
+sysvmsg, sysvsem, sysvshm, xmlreader) with `ext=-NAME`; a name XenForo or
+an add-on requires (ftp with an FTP adapter in `config.php`, calendar for
+an add-on that declares it) is still built.  The one-time automatic
+removal of those leftovers (1.22.15-1.22.36) is gone; its stale markers in
+`/etc/default/setup-tuning` are not read and the next `--optimize` profile
+reset clears them with the other retired pins.
 
 
 * The daily refresh reruns the detection.  When the set grew (for example a

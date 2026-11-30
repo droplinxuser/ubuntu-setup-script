@@ -9,6 +9,18 @@ is still in git history, for example
 `git show 84b0db5:tests/stress-site/AUDIT-20261117-1.21.30.md`.  The current
 cycle report is `AUDIT-20261130-1.22.36.md`.
 
+## 1.22.37 (2026-11-30)
+
+Code removal only, no benchmark: the one-time 1.21 PHP extension leftover
+removal (`php_ext_prune_leftovers`, `php_ext_drop_settle`, the
+`PHP_EXT_DROP` carry-over filter) is gone; no build input changes on any
+live host (none had `PHP_EXT_DROP`).  Stale `PHP_EXT_PRUNED`/`PHP_EXT_DROP`
+lines are cleared by the next `--optimize` profile reset.
+
+Suites on the test host (normal user, bare host): test-tuning 3,794 pass,
+0 fail, 4 skip (no PHP installed); dry-run matrix 282 pass, 0 fail; unit
+suites 0 failures (t-php-build 407).
+
 ## 1.22.36 — Xeon E-2236 (2026-11-30)
 
 Full report: `AUDIT-20261130-1.22.36.md`.  XenForo only (seeded: 20k

@@ -27,11 +27,13 @@ RESET_ACTIONS=()
 # override: a reset must not silently flip them.
 # PHP_EXT_EXTRA is the operator's --php ext= list (plus the modules the 1.22
 # migration found loaded under Sury): clearing it would let the next build
-# drop an extension a site needs.
+# drop an extension a site needs.  The markers of the one-time 1.21
+# leftover-module removal (1.22.15-1.22.36) are no longer kept: a stale line
+# is never read and the next reset clears it like any other pin.
 RESET_KEEP_PINS=(
   XF_JOB_CRON NODE_MAJOR NODE_ALLOW_MAJOR_UPGRADE
   CPU_MITIGATIONS XF_MEMBER_GZIP CF_SELF_SIGNED SSL_REJECT_UNKNOWN_SNI
-  PHP_EXT_EXTRA PHP_EXT_PRUNED PHP_EXT_DROP
+  PHP_EXT_EXTRA
   PHP_OPCACHE_FILE_OVERRIDE MARIADB_QUERY_CACHE
   SERVICE_WATCHDOG SERVICE_WATCHDOG_HANG
 )

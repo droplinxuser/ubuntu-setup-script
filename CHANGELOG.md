@@ -8,6 +8,35 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.37 (2026-11-30)
+
+- **The one-time removal of 1.21 PHP extension leftovers is gone.**  Since
+  1.22.15 `--optimize` removed, once, the modules a 1.21 migration had
+  copied from Sury into `PHP_EXT_EXTRA` that XenForo never uses (calendar,
+  ftp, gettext, pdo, pdo_mysql, shmop, sockets, sysvmsg, sysvsem, sysvshm,
+  xmlreader): `php_ext_prune_leftovers` read the removed migration's log
+  line in `/var/log/setup-migrate-1.22.log`, moved the names to
+  `PHP_EXT_DROP` (which kept the current build from carrying them over
+  until `php_ext_drop_settle` cleared it) and recorded `PHP_EXT_PRUNED=1`.
+  A read-only check of all 22 live hosts (2026-11-30) found no
+  `PHP_EXT_DROP` anywhere; `PHP_EXT_PRUNED=1` is on the 4 hosts where it
+  ran, and on the other 7 PHP hosts it returned early by design (an
+  application other than XenForo, or no migration log line): it only ever
+  acted on a XenForo-only host that came from 1.21.  Removed: `php_ext_prune_leftovers`,
+  `php_ext_drop_settle`, `PHP_EXT_LEFTOVERS`, `PHP_EXT_PRUNE_LIST`, the
+  `PHP_EXT_DROP` filter of the carried-over build, the `run_optimize` step
+  and report line, the dry-run plan line, and their tests.  The dry run
+  still previews an `ext=` request and the resulting build set.
+- **Stale `PHP_EXT_PRUNED=` / `PHP_EXT_DROP=` lines are harmless.**  Nothing
+  reads them; they are no longer in `RESET_KEEP_PINS`, so the next
+  `--optimize` profile reset clears them like any other retired pin (the
+  original file goes to `/tmp`, the report lists them under "cleared
+  pins"), with no warning and no failure.
+- `PHP_EXT_EXTRA` stays, with all its behaviour: it is the operator's
+  `--php ext=` / `--optimize ext=` list (plus a migrated host's carried
+  set), and a hand-made removal would let the next build drop a module a
+  site uses; trim it with `--optimize ext=-NAME` or `ext=minimal`.
+
 ## 1.22.36 (2026-11-30)
 
 - **The MariaDB query cache is on by default.**  `query_cache_type = 1`,
