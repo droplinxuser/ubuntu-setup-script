@@ -1336,8 +1336,9 @@ chain_php_versions() {
 # only starts this unit, which rebuilds serially under the build lock: nginx
 # first (proxy-only sites come back first), then the active PHP version, then
 # Valkey, each from the exact versions in its build.info with cached sources
-# and the recorded LLVM (the tools' rebuild-cpu mode), no BOLT (the refresh
-# timer applies it later).  At most two attempts per boot.
+# and the recorded LLVM (the tools' rebuild-cpu mode), no BOLT (the next
+# --optimize applies it, or the refresh with AUTO_UPDATES=1).  At most two
+# attempts per boot; after that the daily refresh retries (R13).
 build_chain_cpu() {
   local n=0 rc=0 v
   n=$(cat "$BUILD_CPU_ATTEMPTS" 2>/dev/null || echo 0)
@@ -1375,9 +1376,93 @@ setup_run_active() {
   ! ( exec 8<"$BUILD_RUN_LOCK" && flock -n -s 8 ) 2>/dev/null
 }
 
-# setup-build-refresh.service (daily timer): each tool's `refresh` checks for
-# newer upstream releases, rebuilds in the background and swaps the binary
-# only after the new one passed verify; it never takes a service down.  Runs
+# setup.sh's host file: AUTO_UPDATES (1.22.38, off by default) decides what
+# the daily refresh may do.
+BUILD_TUNING_FILE=${SETUP_BUILD_TUNING_FILE:-/etc/default/setup-tuning}
+
+# The word an AUTO_UPDATES line of the host file assigns, read the way bash
+# reads a plain assignment (1.22.38): an optional blank indent and
+# `export `, then a bare word or one "..." / '...' string, then only blanks
+# and an optional `# comment`.  Anything else bash would expand, join or run
+# ($, `, \, ;, a quote glued to more text, a command after the value, a CR
+# from a file saved on Windows) prints an empty word: off, never on.
+# Status 1 when the line assigns no AUTO_UPDATES.  lib/security.sh auto_updates_line_word is the same parser,
+# and setup.sh rewrites the line whenever this reading differs from the
+# value it sourced and applied, so the two always agree after a run.
+build_auto_updates_line_word() { # line
+  local l=$1
+  local re_l='^[[:blank:]]*(export[[:blank:]]+)?AUTO_UPDATES=(.*)$'
+  local re_dq='^"([^"$`\\]*)"([[:blank:]]+(#.*)?)?$'
+  local re_sq="^'([^']*)'([[:blank:]]+(#.*)?)?\$"
+  local re_w=$'^([^[:space:]"\'`$\\\\;&|<>()]*)([[:blank:]]+(#.*)?)?$'
+  [[ $l =~ $re_l ]] || return 1
+  l=${BASH_REMATCH[2]}
+  if [[ $l =~ $re_dq || $l =~ $re_sq || $l =~ $re_w ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  fi
+  return 0
+}
+
+# 1 when the host file's last AUTO_UPDATES line says 1 (or on/yes/true, the
+# words setup.sh accepts), else 0.  Read, never sourced.
+build_auto_updates() {
+  local line w v=""
+  if [[ -r $BUILD_TUNING_FILE ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      if w=$(build_auto_updates_line_word "$line"); then v=$w; fi
+    done < "$BUILD_TUNING_FILE"
+  fi
+  case ${v,,} in
+    1|on|yes|true) printf '1' ;;
+    *) printf '0' ;;
+  esac
+}
+
+# A tool's `check` output names a CPU mismatch ("stale: ..., cpu OLD -> NEW").
+chain_cpu_stale() { # check-output
+  local re='(^stale: |, )cpu '
+  [[ $1 =~ $re ]]
+}
+
+# The refresh with AUTO_UPDATES off (1.22.38): no newer upstream release, no
+# extension-set change and no BOLT pass; only the recovery the refresh owes
+# a host the CPU chain gave up on (R13: two failed attempts left a unit
+# down).  A component whose build still names another CPU is rebuilt from
+# its recorded versions (the tools' rebuild-cpu mode, as the chain does) and
+# its enabled unit is started.  A host whose builds match the CPU does
+# nothing.
+build_chain_recover() {
+  local out v rc=0
+  if [[ -f $BUILD_TOOL_NGINX ]]; then
+    out=$(bash "$BUILD_TOOL_NGINX" check 2>/dev/null || true)
+    if chain_cpu_stale "$out"; then
+      chain_stage nginx "$BUILD_CHAIN_T_NGINX" nginx.service "$BUILD_TOOL_NGINX" rebuild-cpu || rc=1
+    fi
+  fi
+  if [[ -f $BUILD_TOOL_PHP ]]; then
+    while IFS= read -r v; do
+      [[ -n $v ]] || continue
+      out=$(bash "$BUILD_TOOL_PHP" check "$v" 2>/dev/null || true)
+      if chain_cpu_stale "$out"; then
+        chain_stage "PHP $v" "$BUILD_CHAIN_T_PHP" "php$v-fpm.service" "$BUILD_TOOL_PHP" rebuild-cpu "$v" || rc=1
+      fi
+    done < <(chain_php_versions)
+  fi
+  if [[ -f $BUILD_TOOL_VALKEY ]]; then
+    out=$(bash "$BUILD_TOOL_VALKEY" check 2>/dev/null || true)
+    if chain_cpu_stale "$out"; then
+      chain_stage Valkey "$BUILD_CHAIN_T_VALKEY" valkey-server.service "$BUILD_TOOL_VALKEY" rebuild-cpu || rc=1
+    fi
+  fi
+  return "$rc"
+}
+
+# setup-build-refresh.service (daily timer, always enabled while a compiled
+# build exists).  With AUTO_UPDATES=1 in the host file each tool's `refresh`
+# checks for newer upstream releases, rebuilds in the background and swaps
+# the binary only after the new one passed verify; it never takes a service
+# down.  Otherwise (the default since 1.22.38) it installs no update and
+# only retries a failed CPU-change rebuild (build_chain_recover).  Runs
 # under build_lock_try (skips while another build or the CPU chain holds the
 # lock).  Under high load only one component (rotating by day) is refreshed.
 build_chain_refresh() {
@@ -1388,6 +1473,11 @@ build_chain_refresh() {
   # would race the handover (R65 c/e).  The timer is Persistent: the next
   # day's run picks the refresh up.
   if setup_run_active; then say "refresh skipped: a setup.sh run is in progress ($BUILD_RUN_LOCK)"; return 0; fi
+  if [[ $(build_auto_updates) != 1 ]]; then
+    say "refresh: automatic updates are off (AUTO_UPDATES in $BUILD_TUNING_FILE); only a failed CPU-change rebuild is retried"
+    build_chain_recover || say "refresh: a CPU-change rebuild failed again; the next daily run retries"
+    return 0
+  fi
   [[ -f $BUILD_TOOL_NGINX ]] && tools+=("$BUILD_TOOL_NGINX")
   [[ -f $BUILD_TOOL_PHP ]] && tools+=("$BUILD_TOOL_PHP")
   [[ -f $BUILD_TOOL_VALKEY ]] && tools+=("$BUILD_TOOL_VALKEY")

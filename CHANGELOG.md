@@ -8,6 +8,60 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.38 (2026-11-30)
+
+- **Automatic updates are off by default (behaviour change).**  Until
+  1.22.37 every `--basic` and `--optimize` enabled two updaters that act
+  without an operator: unattended-upgrades (apt packages, via
+  `/etc/apt/apt.conf.d/20auto-upgrades` with `Update-Package-Lists "1"` and
+  `Unattended-Upgrade "1"`) and `setup-build-refresh.timer` (daily: rebuilds
+  nginx, PHP or Valkey when upstream publishes a newer release and swaps
+  it in).  Both now follow one knob, `AUTO_UPDATES` (0 by default):
+  - off: `20auto-upgrades` is written with `Update-Package-Lists "0"` and
+    `Unattended-Upgrade "0"` (`AutocleanInterval "7"` stays: it only trims
+    `/var/cache/apt`) and `unattended-upgrades.service` is disabled and
+    stopped (the package stays).  `setup-build-refresh.timer` stays
+    enabled but installs no newer release: `tools/build-common.sh` reads
+    `AUTO_UPDATES` from `/etc/default/setup-tuning` at every run and,
+    with it off, only retries a CPU-change rebuild the boot chain gave up
+    on (two failed attempts left a unit down, R13): the recorded versions
+    are rebuilt (`rebuild-cpu`) and the enabled unit started; no upstream
+    lookup leads to a build, no extension-set change, no BOLT pass (the
+    next `--optimize` BOLTs).  Ubuntu's `apt-daily` timers are left
+    alone (with both Periodic values at 0 they neither refresh lists nor
+    upgrade).
+    `setup-build-cpu.service` (the boot rebuild after a CPU change) is not
+    an update and is unchanged, as is `--optimize`'s own rebuild of a
+    stale build.
+  - on: the previous behaviour (`--basic` installs unattended-upgrades
+    and enables it; the refresh installs newer releases).  When the
+    package is missing the report says the updates are on for the
+    compiled builds only.
+  - The report line reads "OS updates: automatic updates off (...)" or
+    "on (...)"; the dry-run plans of `--basic` and `--optimize` show it.
+- **Existing hosts are switched off by their next `--optimize`** (or
+  `--basic` / `--domain` run): every run converges the host to the
+  setting, rewriting the file or touching a unit only when it differs.  A
+  host keeps its updaters only with `AUTO_UPDATES=1` in
+  `/etc/default/setup-tuning`; the managed profile reset keeps that line
+  (`AUTO_UPDATES` is in `RESET_KEEP_PINS`).  The build refresh stops
+  installing releases as soon as that `--optimize` has installed the new
+  `build-common.sh` copies.
+- **Enable** with `--basic auto_updates=on`, `--optimize auto_updates=on`,
+  `SETUP_AUTO_UPDATES=1`, or `AUTO_UPDATES=1` in
+  `/etc/default/setup-tuning`; `auto_updates=off` / `SETUP_AUTO_UPDATES=0`
+  record the opt-out.  The option wins over the environment, which wins
+  over the host file; an explicit option or environment value is recorded
+  in the host file.  `0/off/no/false` and `1/on/yes/true` are accepted;
+  any other value (empty included) is refused before anything changes.
+- **Trade-off:** with updates off nothing patches the host on its own.
+  Run `apt update && apt upgrade` and `--optimize` (which rebuilds stale
+  compiled builds) regularly, or opt in on hosts without a maintenance
+  routine.
+- `--purge basic` still restores the original `20auto-upgrades`; it now
+  also re-enables `unattended-upgrades` when it was enabled before
+  setup.sh and the default switched it off.
+
 ## 1.22.37 (2026-11-30)
 
 - **The one-time removal of 1.21 PHP extension leftovers is gone.**  Since

@@ -3280,6 +3280,10 @@ optimize_plan() {
     "$governor_desc" "$nproc" "$ram_mb"
   printf '  Legacy repair: nightly cron chown and /var/www/logs ownership\n'
   printf '  Security: wp-config 640, scoped DB users, malware quarantine, OS/SSH/firewall audit\n'
+  printf '  OS updates: %s\n' "$(auto_updates_plan_text)"
+  if (( ${AUTO_UPDATES_PERSIST:-0} )); then
+    printf '  OS updates: AUTO_UPDATES=%s would be recorded in /etc/default/setup-tuning\n' "${AUTO_UPDATES:-0}"
+  fi
   # What the run would record and build for ext=, computed in a subshell
   # without persisting (1.22.15: the plan used to show only the old list).
   if [[ -n ${OPT[php.ext]:-} ]] && declare -F php_build_ext_option >/dev/null 2>&1; then

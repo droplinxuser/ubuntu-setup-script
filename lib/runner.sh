@@ -96,10 +96,11 @@ print_plan() {
           "${OPT[basic.time]:-Asia/Manila}" "${OPT[basic.swap]:-auto (50% of RAM)}"
         # The host-wide side effects the real run performs, so the preview is
         # not only the tunables.
-        # unattended-upgrades covers apt packages only: the compiled nginx,
-        # PHP and Valkey (and their static OpenSSL/PCRE2/zlib-ng) are kept
-        # current by the daily setup-build-refresh.timer instead.
-        printf '  %-10s apt update/upgrade, cron/logrotate installed, automatic security updates enabled (apt packages; compiled builds refresh daily)\n' ""
+        # Automatic updates (apt periodic upgrades and the daily compiled-build
+        # refresh) follow AUTO_UPDATES, off by default since 1.22.38.  The word
+        # "unattended" stays out of this line: the dry-run matrix asserts that
+        # --others all never lists the removed unattended-upgrades package.
+        printf '  %-10s apt update/upgrade, cron/logrotate installed, %s\n' "" "$(auto_updates_plan_text)"
         if [[ -n ${CPU_MITIGATIONS:-} ]]; then
           printf '  %-10s CPU mitigations: %s\n' "" "$(cpu_mitigations_plan_text)"
         fi

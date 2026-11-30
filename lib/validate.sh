@@ -728,6 +728,17 @@ validate_all() {
     die "SETUP_MARIADB_QUERY_CACHE='${MARIADB_QUERY_CACHE_INVALID}' is invalid (use 0/off/no/false or 1/on/yes/true)"
   fi
 
+  # Automatic updates (1.22.38): SETUP_AUTO_UPDATES was read while setup.sh
+  # was sourced (auto_updates_opts_load); auto_updates= belongs to --basic
+  # and --optimize and wins over the environment.
+  if [[ -n ${AUTO_UPDATES_INVALID:-} ]]; then
+    die "SETUP_AUTO_UPDATES='${AUTO_UPDATES_INVALID}' is invalid (use 0/off/no/false or 1/on/yes/true)"
+  fi
+  if (( ${AUTO_UPDATES_LOOSE:-0} )) && (( ! OPTIMIZE )) && (( ${ENABLED[basic]:-0} != 1 )); then
+    die "auto_updates= is only valid with --basic or --optimize"
+  fi
+  auto_updates_cli_apply
+
   # SETUP_MEM_TOTAL_MB is a dry-run/test stand-in for the host's RAM only.
   if [[ -n ${SETUP_MEM_TOTAL_MB+x} ]] && ! mem_override_allowed; then
     warn "SETUP_MEM_TOTAL_MB is ignored outside --dry-run; the memory class comes from the host (${MEM_GATE_MIN_MB} MB = 4 GB class)"

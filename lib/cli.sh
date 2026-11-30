@@ -39,12 +39,13 @@ declare -A SVC_SECONDS=()
 usage() {
   cat <<'EOF'
 Usage:
-  setup.sh --basic [server=dedi|vps] [host=FQDN] [swap=SIZE] [time=REGION/CITY] [SERVICES]
+  setup.sh --basic [server=dedi|vps] [host=FQDN] [swap=SIZE] [time=REGION/CITY]
+                  [mitigations=off] [auto_updates=on|off] [SERVICES]
   setup.sh --domain DOMAIN [DOMAIN...]
 
 Basic (always required for an install; all values are optional):
   --basic [server=dedi|vps] [host=custom.host] [swap=8G] [time=Asia/Manila]
-          [mitigations=off]
+          [mitigations=off] [auto_updates=on|off]
     server   auto-detected when omitted (systemd-detect-virt/DMI/cgroup)
     host     auto-generated when omitted: <threads>c-<RAM>g-<storage>
              e.g. 8c-32g-1T (8 threads, 32 GB RAM, 1 TB storage)
@@ -57,6 +58,17 @@ Basic (always required for an install; all values are optional):
              protection between local processes; for single-tenant,
              key-only hosts).  GRUB only, applied at the next reboot;
              --purge basic removes it.
+    auto_updates  off by default (1.22.38).  on enables unattended-upgrades
+             (apt security upgrades) and the daily setup-build-refresh.timer
+             rebuild and activation of a newer nginx/PHP/Valkey release;
+             off writes APT::Periodic Update-Package-Lists/Unattended-Upgrade
+             "0", disables unattended-upgrades (the package stays) and
+             limits the refresh timer to retrying a CPU-change rebuild that
+             failed (no newer release).  Recorded as AUTO_UPDATES in
+             /etc/default/setup-tuning;
+             SETUP_AUTO_UPDATES=0|1 does the same.  With it off nothing
+             patches the host on its own: run apt upgrade and --optimize
+             regularly.
 
 Services (optional; only the ones listed are installed):
   --nginx
@@ -116,11 +128,14 @@ Source builds (always; there are no package modes):
       with only the modules the host's applications need.  Downloads are
       verified (nginx PGP signatures, php.net and valkey-hashes SHA-256).
       A build failure stops the install and names the build log; nothing
-      is half-installed.  A daily timer rebuilds in the background when a
-      new release or a changed extension set needs it; the running binary
-      serves until the new one passes its checks.  After a CPU change the
-      services stay down until setup-build-cpu.service has rebuilt them for
-      the new CPU (no generic fallback binary).  Use --php ext= to add PHP
+      is half-installed.  With AUTO_UPDATES=1 (off by default since
+      1.22.38) a daily timer rebuilds in the background when a new release
+      or a changed extension set needs it; otherwise the next --optimize
+      does.  The running binary serves until the new one passes its checks.
+      After a CPU change the services stay down until
+      setup-build-cpu.service has rebuilt them for the new CPU (no generic
+      fallback binary; the daily timer retries a failed rebuild whatever
+      AUTO_UPDATES says).  Use --php ext= to add PHP
       extensions.
 
 Small hosts (below the 4 GB class, MemTotal under 3500 MB):
@@ -160,7 +175,10 @@ Domain setup (standalone; nginx + MariaDB must already be installed/running):
       no --purge for domains; remove the files/database manually.
 
 Optimize-only mode (Ubuntu 22.04, 24.04 or 26.04):
-  --optimize [mitigations=off] [ext=LIST] [--dry-run]
+  --optimize [mitigations=off] [ext=LIST] [auto_updates=on|off] [--dry-run]
+      auto_updates=on|off records AUTO_UPDATES like --basic auto_updates=.
+      Without it every --optimize switches the automatic updates off unless
+      /etc/default/setup-tuning holds AUTO_UPDATES=1.
       ext=LIST changes the PHP extension set like --php ext= (NAME adds,
       -NAME drops one, none clears the list, minimal keeps only imagick of
       the extras) on 22.04, 24.04 and 26.04;
@@ -212,7 +230,7 @@ Optimize-only mode (Ubuntu 22.04, 24.04 or 26.04):
       (never deleted) before the tuners run:
         - /etc/default/setup-tuning keeps only host facts/feature choices
           (XF_JOB_CRON, NODE_MAJOR, NODE_ALLOW_MAJOR_UPGRADE,
-          PHP_EXT_EXTRA ...).  TCP_CC,
+          PHP_EXT_EXTRA, AUTO_UPDATES ...).  TCP_CC,
           QDISC, STORAGE_CLASS and the
           PHP and compression pins are cleared and go back to the
           current defaults (bbr/fq, etc.);
@@ -273,8 +291,10 @@ Security hardening (runs automatically):
         account limited to its own database (SETUP_WP_DB_SPLIT=0 disables)
       - quarantine known webshells/malware and report risky plugins,
         world-writable files and oversized backup archives
-      - enable unattended-upgrades when installed (--basic installs it;
-        --optimize never installs packages)
+      - set the automatic updates to AUTO_UPDATES (off by default):
+        unattended-upgrades is disabled and the build refresh installs no
+        newer release, or both update with AUTO_UPDATES=1 (--basic then
+        installs unattended-upgrades; --optimize never installs packages)
       - report SSH, firewall and Elasticsearch exposure
 
 Purge (stop/restore) mode:
@@ -367,7 +387,7 @@ EOF
 kv_set() {
   local ctx=$1 key=$2 val=$3
   case "${ctx}:${key}" in
-    basic:server|basic:host|basic:time|basic:swap|basic:mitigations) ;;
+    basic:server|basic:host|basic:time|basic:swap|basic:mitigations|basic:auto_updates) ;;
     php:ver|php:ext|php:children|php:max_requests) ;;
     mariadb:user|mariadb:pass|mariadb:size|mariadb:bind) ;;
     valkey:ram|valkey:policy) ;;
@@ -445,6 +465,9 @@ parse_args() {
         shift "$KV_CONSUMED"
         if [[ -n ${OPT[basic.mitigations]+x} ]]; then
           mitigations_set "${OPT[basic.mitigations]}"
+        fi
+        if [[ -n ${OPT[basic.auto_updates]+x} ]]; then
+          AUTO_UPDATES_CLI=${OPT[basic.auto_updates]:-(empty)}
         fi
         ;;
       --php)
@@ -537,11 +560,13 @@ parse_args() {
         ;;
       --optimize)
         OPTIMIZE=1; shift
-        while (( $# )) && [[ $1 == mitigations=* || $1 == ext=* ]]; do
+        while (( $# )) && [[ $1 == mitigations=* || $1 == ext=* || $1 == auto_updates=* ]]; do
           case $1 in
             # 1.22.13: the PHP extension set on any supported release
             # (--php needs 26.04): same NAME, -NAME and none as --php ext=.
             ext=*)    OPT[php.ext]=${1#*=} ;;
+            # 1.22.38: unattended-upgrades and the build refresh timer.
+            auto_updates=*) AUTO_UPDATES_CLI=${1#*=}; AUTO_UPDATES_CLI=${AUTO_UPDATES_CLI:-(empty)} ;;
             *)        mitigations_set "${1#*=}" ;;
           esac
           shift
@@ -582,6 +607,12 @@ parse_args() {
         # that --basic or --optimize is present.
         mitigations_set "${1#*=}"
         CPU_MITIGATIONS_LOOSE=1
+        shift ;;
+      auto_updates=*)
+        # The same any-order rule as mitigations=: validate_all checks that
+        # --basic or --optimize is present.
+        AUTO_UPDATES_CLI=${1#*=}; AUTO_UPDATES_CLI=${AUTO_UPDATES_CLI:-(empty)}
+        AUTO_UPDATES_LOOSE=1
         shift ;;
       --version) printf '%s %s\n' "$SCRIPT_NAME" "$SCRIPT_VERSION"; exit 0 ;;
       --help|-h) usage; exit 0 ;;

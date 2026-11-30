@@ -455,6 +455,21 @@ run fail --optimize --dry-run mitigations=sometimes
 run fail --dry-run --php mitigations=off
 run fail --dry-run mitigations=off
 run_env ok   SETUP_CPU_MITIGATIONS=off --dry-run --optimize
+# 1.22.38: automatic updates are off by default; auto_updates=on|off on
+# --basic and --optimize, SETUP_AUTO_UPDATES=0|1.
+run_warn "automatic updates off" --dry-run --basic
+run_warn "automatic updates on" --dry-run --basic auto_updates=on
+run_warn "OS updates: automatic updates off" --dry-run --optimize
+run_warn "OS updates: automatic updates on" --dry-run --optimize auto_updates=on
+run_warn "AUTO_UPDATES=0 would be recorded" --dry-run --optimize auto_updates=off
+run ok   --optimize --dry-run auto_updates=yes
+run_msg "accepts on or off" --dry-run --basic auto_updates=maybe
+run_msg "accepts on or off" --dry-run --optimize auto_updates=
+run_msg "only valid with --basic or --optimize" --dry-run auto_updates=on
+run fail --dry-run --php auto_updates=on
+run_env ok   SETUP_AUTO_UPDATES=1 --dry-run --optimize
+run_env_msg ok   SETUP_AUTO_UPDATES=on "automatic updates on" --dry-run --basic
+run_env_msg fail SETUP_AUTO_UPDATES=sometimes "SETUP_AUTO_UPDATES='sometimes' is invalid" --dry-run --optimize
 run_env fail SETUP_CPU_MITIGATIONS=sometimes --dry-run --optimize
 run_env_msg fail SETUP_CPU_MITIGATIONS=on "accepts only off" --dry-run --optimize
 run_env_msg fail SETUP_CPU_MITIGATIONS=1 "accepts only off" --dry-run --basic

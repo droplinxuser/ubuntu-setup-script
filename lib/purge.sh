@@ -270,12 +270,9 @@ purge_basic() {
     fi
   fi
   purge_cpu_mitigations_pin
-  # unattended-upgrades: put the APT periodic file back and disable the unit
-  # only when it was not enabled before setup.sh enabled it.
-  restore_original /etc/apt/apt.conf.d/20auto-upgrades apt-20auto-upgrades
-  if [[ -f "${STATE_DIR}/unattended-upgrades-enabled" ]]; then
-    systemctl disable --now unattended-upgrades 2>/dev/null || true
-  fi
+  # unattended-upgrades: the APT periodic file and the unit state as they
+  # were before setup.sh (lib/security.sh).
+  auto_updates_purge_restore
   if [[ -f "${STATE_DIR}/fstrim-timer-enabled" ]]; then
     systemctl disable --now fstrim.timer 2>/dev/null || true
   fi

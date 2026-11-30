@@ -9,6 +9,28 @@ is still in git history, for example
 `git show 84b0db5:tests/stress-site/AUDIT-20261117-1.21.30.md`.  The current
 cycle report is `AUDIT-20261130-1.22.36.md`.
 
+## 1.22.38 (2026-11-30)
+
+Behaviour change, no benchmark: automatic updates are off by default
+(`AUTO_UPDATES=0`).  unattended-upgrades is disabled by `--basic`,
+`--optimize` and `--domain`, and `setup-build-refresh.timer` installs no
+newer release (it only retries a failed CPU-change rebuild), unless
+`/etc/default/setup-tuning` holds `AUTO_UPDATES=1`; no request path,
+build or tuning value changes.
+
+Upgrade test on the Xeon E-2236 (fresh 1.22.37 full stack, then 1.22.38
+`--optimize`): unattended-upgrades enabled -> disabled, Periodic values
+1 -> 0, the refresh timer stays enabled; nginx, PHP, MariaDB, Valkey and
+Elasticsearch MainPIDs unchanged and the compiled binaries byte-identical
+(no rebuild, no restart); a second run changes nothing; the refresh run by
+hand logs that only a failed CPU-change rebuild is retried and touches
+nothing; `auto_updates=on` enables both and a plain `--optimize` keeps it;
+`auto_updates=off` disables them again.
+
+Suites (normal user, test host): test-tuning 3,938 pass, 0 fail, 1 skip;
+dry-run matrix 296 pass, 0 fail; unit suites 0 failures (t-auto-updates
+122).
+
 ## 1.22.37 (2026-11-30)
 
 Code removal only, no benchmark: the one-time 1.21 PHP extension leftover

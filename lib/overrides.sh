@@ -25,6 +25,9 @@
 RESET_ACTIONS=()
 # Pins that describe a host fact or a feature choice, not a performance
 # override: a reset must not silently flip them.
+# AUTO_UPDATES (1.22.38) is the operator's automatic-updates choice: an
+# explicit AUTO_UPDATES=1 must survive the reset, or --optimize would switch
+# the updaters off on a host that opted in.
 # PHP_EXT_EXTRA is the operator's --php ext= list (plus the modules the 1.22
 # migration found loaded under Sury): clearing it would let the next build
 # drop an extension a site needs.  The markers of the one-time 1.21
@@ -36,6 +39,7 @@ RESET_KEEP_PINS=(
   PHP_EXT_EXTRA
   PHP_OPCACHE_FILE_OVERRIDE MARIADB_QUERY_CACHE
   SERVICE_WATCHDOG SERVICE_WATCHDOG_HANG
+  AUTO_UPDATES
 )
 
 # Every sysctl key this host's managed profile actually defines.  A key this
@@ -316,6 +320,9 @@ reset_operator_overrides() {
         ''|'#'*) continue ;;
         *=*)
           key=${line%%=*}
+          # An operator's `export KEY=` or indented line names KEY too.
+          key=${key#"${key%%[![:space:]]*}"}
+          [[ $key =~ ^export[[:space:]]+(.*)$ ]] && key=${BASH_REMATCH[1]}
           if printf '%s\n' "${RESET_KEEP_PINS[@]}" | grep -qxF -- "$key"; then
             kept+=("$line")
           else

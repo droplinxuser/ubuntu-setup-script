@@ -164,7 +164,7 @@ setup_build_refresh_unit_text() {
   cat <<EOF
 # Managed by setup.sh (lib/nginx-build.sh).
 [Unit]
-Description=Rebuild the compiled nginx, PHP and Valkey when upstream publishes newer releases (setup.sh)
+Description=Daily refresh of the compiled nginx, PHP and Valkey: newer upstream releases with AUTO_UPDATES=1, else only a failed CPU-change rebuild (setup.sh)
 After=network-online.target
 Wants=network-online.target
 
@@ -179,7 +179,7 @@ setup_build_refresh_timer_text() {
   cat <<'EOF'
 # Managed by setup.sh (lib/nginx-build.sh).
 [Unit]
-Description=Daily upstream release check for the compiled nginx, PHP and Valkey (setup.sh)
+Description=Daily refresh of the compiled nginx, PHP and Valkey (setup.sh)
 
 [Timer]
 OnCalendar=daily
@@ -200,7 +200,10 @@ setup_build_write() {
 }
 
 # The CPU chain and the refresh timer, shared by every compiled component.
-# Status 0; NGINX_BUILD_UNITS_CHANGED=1 when a file changed.
+# Status 0; NGINX_BUILD_UNITS_CHANGED=1 when a file changed.  The refresh
+# timer is always enabled: with AUTO_UPDATES=1 (1.22.38: off by default) it
+# installs newer upstream releases, otherwise it only retries a failed
+# CPU-change rebuild (build-common.sh build_chain_refresh).
 setup_build_install_shared_units() {
   local changed=0
   setup_build_write "$SETUP_BUILD_CPU_UNIT" "$(setup_build_cpu_unit_text)" && changed=1
@@ -326,9 +329,9 @@ _nginx_build_report_disabled() { # out
     grep -qxF -- "$l" "$NGINX_DISABLED_SEEN" 2>/dev/null && continue
     d=${l##* }; where=${l% *}
     if [[ $d == limit_conn* ]]; then
-      "$out" "- **nginx: commented out $d in $where: security control removed (operator rule 1.21.71: limit_conn is not compiled in); done by nginx's start check or the daily refresh**"
+      "$out" "- **nginx: commented out $d in $where: security control removed (operator rule 1.21.71: limit_conn is not compiled in); done by nginx's start check, the CPU-change rebuild or the daily refresh**"
     else
-      "$out" "- nginx: commented out $d in $where (module not compiled in; done by nginx's start check or the daily refresh; \`${NGINX_BUILD_TOOL} restore\` puts it back)"
+      "$out" "- nginx: commented out $d in $where (module not compiled in; done by nginx's start check, the CPU-change rebuild or the daily refresh; \`${NGINX_BUILD_TOOL} restore\` puts it back)"
     fi
   done < "$NGINX_DISABLED_LIST"
   _nginx_build_disabled_seen
@@ -545,7 +548,7 @@ _nginx_build_bolt() { # out
     3) if grep -q 'BOLT skipped until the next build' <<<"$NGINX_BUILD_LAST_OUT"; then
          "$out" "- nginx: BOLT not possible on this host ($(grep -m1 -E 'no branch samples|cannot sample' <<<"$NGINX_BUILD_LAST_OUT" | sed 's/^nginx: //')); not retried until the next build"
        else
-         "$out" "- nginx: BOLT skipped ($(grep -m1 -E 'skipped|too little' <<<"$NGINX_BUILD_LAST_OUT" | sed 's/^nginx: //')); the refresh timer retries under load"
+         "$out" "- nginx: BOLT skipped ($(grep -m1 -E 'skipped|too little' <<<"$NGINX_BUILD_LAST_OUT" | sed 's/^nginx: //')); the next --optimize (or the refresh timer with AUTO_UPDATES=1) retries under load"
        fi ;;
     *) "$out" "- nginx: BOLT not applied ($(grep -m1 'ERROR:' <<<"$NGINX_BUILD_LAST_OUT" | sed 's/^ERROR: //')); the ThinLTO build keeps serving" ;;
   esac

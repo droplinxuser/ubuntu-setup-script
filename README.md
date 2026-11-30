@@ -108,7 +108,7 @@ took 10 min 15 s, including building nginx 1.31.10, PHP 8.5.13 and Valkey
 
 | Command | Purpose | Details |
 |---|---|---|
-| `--basic [server=] [host=] [swap=] [time=] [mitigations=]` | OS baseline; required for every install | [`--basic`](#--basic) |
+| `--basic [server=] [host=] [swap=] [time=] [mitigations=] [auto_updates=]` | OS baseline; required for every install | [`--basic`](#--basic) |
 | `--nginx` | nginx built from source and its configuration tree | [nginx](#nginx---nginx) |
 | `--php [ver=] [ext=] [children=] [max_requests=]` | PHP-FPM and the PHP CLI, built from source | [PHP](#php---php) |
 | `--mariadb user= pass= [size=] [bind=]` | MariaDB | [MariaDB](#mariadb---mariadb) |
@@ -116,7 +116,7 @@ took 10 min 15 s, including building nginx 1.31.10, PHP 8.5.13 and Valkey
 | `--elastic [host=] [ram=]` | Elasticsearch | [Elasticsearch](#elasticsearch---elastic) |
 | `--others ITEM... \| all` | helper packages | [Other packages](#other-packages---others) |
 | `--domain DOMAIN [app=] [db=] [user=] [pass=] [sql=]` | vhost, certificate and optional database | [Domains](#domains---domain) |
-| `--optimize [mitigations=] [ext=]` | tune the OS and every installed service in place, rebuild stale source builds. Recorded tuning overrides are always ignored; a host still in a 1.21 state is refused | [`--optimize`](#--optimize), [Upgrading from 1.21.x](#upgrading-from-121x) |
+| `--optimize [mitigations=] [ext=] [auto_updates=]` | tune the OS and every installed service in place, rebuild stale source builds. Recorded tuning overrides are always ignored; a host still in a 1.21 state is refused | [`--optimize`](#--optimize), [Upgrading from 1.21.x](#upgrading-from-121x) |
 | `--upgrade-php=X.Y` | switch PHP to another series in place | [`--upgrade-php`](#--upgrade-phpxy) |
 | `--diagnostics` | write a redacted `diagnostics.log`; read-only | [Maintenance](#--diagnostics---restart-all---purge) |
 | `--restart-all` | ordered restart of every active service | [Maintenance](#--diagnostics---restart-all---purge) |
@@ -142,13 +142,14 @@ reported, instead of failing `nginx -t`.
 | `swap=SIZE` | add swap only when total swap is 0 or below 50% of RAM, up to 50% of RAM (1-8 GiB, 4 GiB on a VPS) | `/swapfile` of exactly that size (`8G`, `8Gi`, `512M`) |
 | `time=REGION/CITY` | `Asia/Manila` | timezone; a repeat `--basic` without `time=` keeps the current zone |
 | `mitigations=off` | `off` (default since 1.22.5) | every `--basic` and `--optimize` adds `mitigations=off` to the kernel command line (managed `/etc/default/grub.d/zz-setup-mitigations.cfg`, sourced after provider drop-ins such as Hetzner's `hetzner.cfg`, the provider's options kept, `update-grub`), effective at the next reboot (the `--optimize` report says when the running kernel still lacks it); the run checks that the generated boot menu really carries it and names any drop-in that overrides it.  Skipped in containers and without GRUB (reported).  `mitigations=off` is accepted and changes nothing; any other value is refused.  `--purge basic` removes the drop-in and restores the distribution default.  Trade-off: no kernel protection between local processes (Spectre/Meltdown/MDS class), which suits single-tenant hosts administered with SSH keys only.  Measured on a Xeon E-2236: guest-cache hits +14-25 %, PHP tiers +5-7 % (1.21.36); +8-50 % cached and +15 % XenForo member/Chevereto uncached (1.21.38).  Further kernel hardening switches (`init_on_alloc=0`, `randomize_kstack_offset=off`) measured inside run-to-run noise on top of it, so they are not offered; `preempt=none` does not exist on the 7.0 kernel (it runs `lazy`) |
+| `auto_updates=on\|off` | `off` (default since 1.22.38) | the automatic updaters: unattended-upgrades (apt packages) and the daily `setup-build-refresh.timer` (rebuilds and activates a newer nginx, PHP or Valkey release).  `off` writes `/etc/apt/apt.conf.d/20auto-upgrades` with `APT::Periodic::Update-Package-Lists "0"` and `APT::Periodic::Unattended-Upgrade "0"` (`AutocleanInterval "7"` stays: it only trims `/var/cache/apt`), disables and stops `unattended-upgrades.service` (the package stays) and limits the daily `setup-build-refresh.timer` to retrying a CPU-change rebuild the boot chain gave up on (it installs no newer release); Ubuntu's `apt-daily` timers are left alone (with both values at 0 they do nothing).  `on` writes both values as `"1"`, installs unattended-upgrades (`--basic` only) and enables it, and the refresh timer installs newer releases again.  Recorded as `AUTO_UPDATES` in `/etc/default/setup-tuning` (also `SETUP_AUTO_UPDATES=0\|1`); every `--basic`, `--optimize` and `--domain` run converges the host to it, so without `AUTO_UPDATES=1` a host is switched off by its next run.  Trade-off: with it off nothing patches the host on its own (no automatic security fixes for apt packages or the compiled builds' libraries); run `apt update && apt upgrade` and `--optimize` (which rebuilds stale builds) regularly, or turn it on for hosts without a maintenance routine.  `setup-build-cpu.service` (the rebuild after a CPU change) and the refresh timer's retry of a failed one are not updates and run either way.  `--purge basic` restores the original `20auto-upgrades` and unit state |
 
 What `--basic` does:
 
 | Step | Detail |
 |---|---|
 | DNS | drop-in with `8.8.8.8`, `1.1.1.1` and `Domains=~.`, so they are the default route rather than only a fallback |
-| Packages | upgrades packages; installs the basic tools, `cron`, `logrotate` and `unattended-upgrades` |
+| Packages | upgrades packages; installs the basic tools, `cron` and `logrotate` (`unattended-upgrades` only with `auto_updates=on`) |
 | OS profile | sysctl, PAM limits, governor, THP `madvise`, udev I/O rules (see [Hardware profile](#hardware-profile)) |
 | Root crontab | ownership repair of `/var/www` that skips logs and `wp-config.php`; Cloudflare IP refresh; MariaDB backup at 03:03 and a monthly `mariadb-check -a` (ANALYZE, online; logged to `/var/www/logs/mariadb/check.log`); `wp-cron.php` every 5 minutes |
 | Firewall (UFW) | deny in, allow out, `ufw limit` on every effective SSH port, 80/443 open |
@@ -161,14 +162,16 @@ What `--basic` does:
 | WordPress | `wp-config.php` `root:www-data 640`; `DISALLOW_FILE_EDIT`, `DISALLOW_FILE_MODS` (`SETUP_WP_ALLOW_FILE_MODS=1` keeps plugin installs), `DISABLE_WP_CRON` (+ managed cron entry), `WP_DEBUG_DISPLAY=false`, `FORCE_SSL_ADMIN`; placeholder salts replaced; a `DB_USER` with global privileges is moved to `wp_<db>` scoped to its database (`SETUP_WP_DB_SPLIT=0` disables) |
 | Malware | known webshells quarantined under `/var/lib/setup-quarantine/` (`SETUP_PURGE_MALWARE=1` deletes); suspicious admins, risky plugins, world-writable files and oversized archives reported |
 | APT | every third-party repository pinned to its own `signed-by` keyring |
+| Updates | automatic updates follow `AUTO_UPDATES` (off by default since 1.22.38): unattended-upgrades disabled and the build refresh limited to CPU-change recovery, or both updating with `AUTO_UPDATES=1`; see `auto_updates=` under [`--basic`](#--basic).  Report line: "OS updates: automatic updates off (...)" |
 | Audit | reports SSH password authentication, public 80/443 and a non-loopback Elasticsearch |
 
 The apt pin `/etc/apt/preferences.d/setup-source-builds` (priority -1) is
 not part of the security pass.  The `--nginx` install writes it for the
 nginx packages, the `--valkey` install for `valkey-server` and
 `valkey-tools`; a host migrated from 1.21 also has the packages the
-migration replaced in it.  An unattended upgrade then cannot put a package
-binary under the source builds' units.  A fresh `--php` install adds no PHP
+migration replaced in it.  An apt upgrade (manual, or unattended-upgrades
+with `AUTO_UPDATES=1`) then cannot put a package binary under the source
+builds' units.  A fresh `--php` install adds no PHP
 pin.
 
 SSH hardening, brute-force protection and origin-only firewalling are left to
@@ -247,8 +250,8 @@ file.
 | Event | What happens |
 |---|---|
 | Install (`--nginx`, `--php`, `--valkey`) | builds, verifies, then activates.  Order: nginx, PHP, Valkey.  A build failure stops the install with the build log's path; nothing is half-installed, and nothing serves on that host until a re-run succeeds |
-| `--optimize` | rebuilds a component whose release, recipe, CPU or extension set is stale, then BOLTs it from live traffic.  The running binary serves until the new one passed its checks.  On an idle server BOLT reports "too little traffic, BOLT skipped" (or "build lock held" when another build ran) and the next `--optimize` or the daily `setup-build-refresh.timer` retries it (PHP since 1.22.4, nginx before) |
-| Daily `setup-build-refresh.timer` | one timer for all builds (daily, randomised by up to 4 h): rebuilds in the background when a component publishes a newer release or PHP's detected extension set grew.  The running binary serves until the new one passed every check, so library security fixes arrive within a day.  It never takes a service down |
+| `--optimize` | rebuilds a component whose release, recipe, CPU or extension set is stale, then BOLTs it from live traffic.  The running binary serves until the new one passed its checks.  On an idle server BOLT reports "too little traffic, BOLT skipped" (or "build lock held" when another build ran) and the next `--optimize` (or the daily `setup-build-refresh.timer` with `AUTO_UPDATES=1`) retries it (PHP since 1.22.4, nginx before) |
+| Daily `setup-build-refresh.timer` | one timer for all builds (daily, randomised by up to 4 h).  With `AUTO_UPDATES=1` it rebuilds in the background when a component publishes a newer release or PHP's detected extension set grew.  The running binary serves until the new one passed every check, so library security fixes arrive within a day.  It never takes a service down.  With the default `AUTO_UPDATES=0` (1.22.38) it installs no newer release (the next `--optimize` builds it) and only retries a CPU-change rebuild the boot chain gave up on (see CPU change) |
 | CPU change | see below |
 | Version file edited | `sudo ./setup.sh --optimize` rebuilds what changed; `<tool> check` shows what a rebuild would change |
 
@@ -276,7 +279,11 @@ service as soon as its own rebuild passes.  A failing stage is reported and
 the chain goes on, so a PHP failure never keeps nginx down.  The PHP CLI is
 rebuilt with the FPM; until the chain finishes, a cron job that runs `php`
 can fail with SIGILL (accepted: the operator rule is that hosts do not
-change CPUs).  Follow it with `journalctl -u setup-build-cpu -f`.
+change CPUs).  Follow it with `journalctl -u setup-build-cpu -f`.  After two
+failed attempts in one boot the chain gives up; the daily
+`setup-build-refresh.timer` then retries the rebuild of the recorded
+versions and starts the unit (whatever `AUTO_UPDATES` says), and
+`--optimize` rebuilds it at once.
 
 **Resources.**  One lock (`/run/setup-build.lock`) serialises every build,
 activation and CPU chain.  Parallel jobs = min(CPUs, (MemAvailable - 1 GB) /
@@ -361,8 +368,8 @@ sent to clients; WordPress uses it to detect nginx).  Every patch is counted.  W
 a new mainline moved one of the patched lines, an install or rebuild
 builds the newest known-good version instead (`NGINX_FALLBACK` in
 `nginx-build.conf`, currently 1.31.10, or this host's last patched build)
-and reports the skipped version; the daily refresh keeps the running binary
-and retries the next day.  The verify step starts the candidate on
+and reports the skipped version; the daily refresh (with `AUTO_UPDATES=1`)
+or the next `--optimize` keeps the running binary and retries.  The verify step starts the candidate on
 127.0.0.1 with `server_tokens on` and checks that neither headers nor body
 of a 404/502 contain "nginx".  Measured on a fresh 1.22.0 install: no
 `Server` or `X-Powered-By` header, and the 404 page has no "nginx".
@@ -558,9 +565,10 @@ removal of those leftovers (1.22.15-1.22.36) is gone; its stale markers in
 reset clears them with the other retired pins.
 
 
-* The daily refresh reruns the detection.  When the set grew (for example a
-  XenForo `config.php` switched its cache to Redis), the active version is
-  rebuilt in the background; until then the `--optimize` report says so.
+* `--optimize` and the daily refresh (with `AUTO_UPDATES=1`) rerun the
+  detection.  When the set grew (for example a XenForo `config.php` switched
+  its cache to Redis), the active version is rebuilt; until then the
+  `--optimize` report says so.
 * A build refuses to serve unless its set covers every hard requirement of
   every detected application.  The effective set is recorded in
   `build.info` as `exts=`, and `php-build.sh status` prints it.
@@ -937,6 +945,7 @@ a non-zero exit and the optimize report, exactly like `--optimize`.
 |---|---|
 | `--optimize` | tune the OS and every installed service in place (Ubuntu 22.04, 24.04, 26.04) |
 | `--optimize mitigations=off` | the same (`mitigations=off` is the default and changes nothing, see `--basic`) |
+| `--optimize auto_updates=on\|off` | the same, after recording `AUTO_UPDATES` (see `auto_updates=` under `--basic`).  Without it every `--optimize` switches unattended-upgrades off (and the build refresh to CPU-change recovery only) unless `/etc/default/setup-tuning` holds `AUTO_UPDATES=1` (kept by the profile reset) |
 | `--optimize ext=LIST` | the same, after changing the PHP extension set exactly like `--php ext=` (`NAME` adds, `-NAME` drops one added earlier, `none` clears the list, `minimal` (1.22.15) keeps only imagick of the extras so the build carries just what the detected applications need; persisted as `PHP_EXT_EXTRA`); the source build is rebuilt when the set changed.  Works on 22.04 and 24.04, where `--php` is refused.  An extension a detected application needs stays (1.22.13) |
 | `--optimize --dry-run` | print the planned OS and service values and the build plan; runs as a normal user |
 
@@ -1115,7 +1124,7 @@ What the reset does on every `--optimize`:
 
 | Moved/ignored | Detail |
 |---|---|
-| `/etc/default/setup-tuning` | rewritten with only host facts/feature choices: `XF_JOB_CRON`, `NODE_MAJOR`, `NODE_ALLOW_MAJOR_UPGRADE`, `PHP_EXT_EXTRA`, ... Old `TCP_CC`, `QDISC`, `STORAGE_CLASS`, compression/JIT/page-cache and rate-limit pins no longer survive |
+| `/etc/default/setup-tuning` | rewritten with only host facts/feature choices: `XF_JOB_CRON`, `NODE_MAJOR`, `NODE_ALLOW_MAJOR_UPGRADE`, `PHP_EXT_EXTRA`, `AUTO_UPDATES`, ... Old `TCP_CC`, `QDISC`, `STORAGE_CLASS`, compression/JIT/page-cache and rate-limit pins no longer survive |
 | `/var/lib/setup.sh/explicit-options.conf` | moved to `/tmp`; recorded `php_children`/`max_requests`, MariaDB/Valkey/ES sizes and the dedi/vps pin are dropped and the shared memory plan recomputes them |
 | tuning environment | `SETUP_TCP_CC`, `SETUP_QDISC`, `SETUP_STORAGE_CLASS`, `SETUP_PHP_WORKERS_PER_CPU`, `SETUP_BROTLI_LEVEL`, `SETUP_NGINX_COMPRESSION`, `SETUP_MARIADB_IO_CAPACITY`, `SETUP_PHP_PAGE_GZIP`, `SETUP_PHP_JIT_WORDPRESS` are unset for the run and listed in the report/warning |
 
@@ -1275,7 +1284,7 @@ hardware (with a warning), see
 The `SETUP_*` names below are environment inputs for the run that applies
 them.  `SETUP_XF_JOB_CRON`, `SETUP_CF_SELF_SIGNED`, `SETUP_PHP_JIT_WORDPRESS`,
 `SETUP_PHP_PAGE_GZIP`, `SETUP_PHP_OPCACHE_FILE_OVERRIDE`,
-`SETUP_MARIADB_QUERY_CACHE`,
+`SETUP_MARIADB_QUERY_CACHE`, `SETUP_AUTO_UPDATES`,
 `--php ext=` (`PHP_EXT_EXTRA`) and the
 XenForo gzip choice are written to
 `/etc/default/setup-tuning` and therefore survive a later `--optimize`.  The
@@ -1297,6 +1306,7 @@ Feature choices (honoured by `--optimize`):
 | `SETUP_UFW_SSH_LIMIT` | `0\|1` | 1 (default) rate-limits the SSH port with `ufw limit` (6 new connections per 30 s per address); 0 writes a plain `ufw allow` rule for automation hosts (see troubleshooting) |
 | `SETUP_PHP_OPCACHE_FILE_OVERRIDE` | `0\|1` | default `1` writes `opcache.enable_file_override = 1`, `0` leaves it out; persisted as `PHP_OPCACHE_FILE_OVERRIDE` |
 | `SETUP_MARIADB_QUERY_CACHE` | `0\|off\|no\|false`, `1\|on\|yes\|true` (any case; empty = `1`; anything else is refused) | default `1` turns the MariaDB query cache on (1.22.36), `0` writes `query_cache_size = 0` / `query_cache_type = 0`; persisted as `MARIADB_QUERY_CACHE` |
+| `SETUP_AUTO_UPDATES` | `0\|off\|no\|false`, `1\|on\|yes\|true` (any case; empty or anything else is refused) | default `0` (1.22.38) disables unattended-upgrades and limits `setup-build-refresh.timer` to CPU-change recovery; `1` enables both updaters; persisted as `AUTO_UPDATES`; `--basic`/`--optimize auto_updates=` wins over it |
 | `SETUP_WP_DB_SPLIT` | `0` | keeps a WordPress `DB_USER` with global privileges as it is |
 | `SETUP_WP_ALLOW_FILE_MODS` | `1` | keeps WordPress plugin installs enabled |
 | `SETUP_WP_GUEST_CACHE` | `0` | keeps the WordPress guest-cache include off |
@@ -1348,7 +1358,7 @@ everything):
 | Target | Effect |
 |---|---|
 | `all` or no target | every target below |
-| `basic` | restores the recorded hostname (only the `127.0.1.1` line of `/etc/hosts`), timezone, DNS, every sysctl key the profile wrote (the base template's keys included), limits, the CPU governor that was active before the install, the `unattended-upgrades` APT file and unit state, and the UFW state. SSH rules are never removed; `/swapfile` stays enabled |
+| `basic` | restores the recorded hostname (only the `127.0.1.1` line of `/etc/hosts`), timezone, DNS, every sysctl key the profile wrote (the base template's keys included), limits, the CPU governor that was active before the install, the `unattended-upgrades` APT file and unit state (re-enabled when it was enabled before setup.sh), and the UFW state. SSH rules are never removed; `/swapfile` stays enabled |
 | `nginx` | stops and disables nginx and removes its unit, the build root, the cached sources in `/var/cache/setup-nginx-build`, the `/usr/local/sbin/nginx` link, tmpfiles, build units and the build's `*_temp` directories under `/var/cache/nginx` (cache directories a vhost keeps there stay).  Directives the build had commented out are put back in `/etc/nginx` (`nginx-build.sh restore`), so they are active again in the kept tree.  `/etc/nginx`, the logs and `/var/backups/setup-1.22` stay |
 | `php [ver=X]` | stops and disables PHP-FPM and removes its unit, build and links (with `--php ver=X`, one version only); the cached sources in `/var/cache/setup-php-build` go with the last PHP version; `/etc/php`, the logs and session data stay |
 | `mariadb` | stops and disables MariaDB |
@@ -1502,7 +1512,7 @@ downloaded.
 | `/usr/local/lib/setup-valkey/` | Valkey build: `bin/`, `lto/`, `build.info`, `prev/`, `logs/`, `valkey-build.sh`, `valkey-build.conf` |
 | `/var/cache/setup-nginx-build`, `setup-php-build`, `setup-valkey-build` | downloaded sources (the CPU-change rebuild uses them offline; keep them) |
 | `/etc/systemd/system/nginx.service`, `phpX.Y-fpm.service`, `valkey-server.service` | the services' own units |
-| `setup-build-refresh.timer`, `setup-build-cpu.service`, `setup-nginx-build.service`, `setup-php-build@X.Y.service`, `setup-valkey-build.service` | build units in `/etc/systemd/system`; `/run/setup-build.lock` serialises them |
+| `setup-build-refresh.timer`, `setup-build-cpu.service`, `setup-nginx-build.service`, `setup-php-build@X.Y.service`, `setup-valkey-build.service` | build units in `/etc/systemd/system` (the refresh timer installs newer releases only with `AUTO_UPDATES=1`); `/run/setup-build.lock` serialises them |
 | `/etc/tmpfiles.d/setup-nginx.conf`, `setup-php.conf` | nginx temp/log directories; `/run/php` and the session directories |
 | `/etc/apt/preferences.d/setup-source-builds` | keeps the packaged nginx and Valkey out of apt (written by `--nginx` and `--valkey`), and on a migrated 1.21 host the replaced packages, PHP included |
 | `/etc/nginx/` | nginx tree (`conf.d/<domain>.conf`, `ssl/<domain>/`, `http.d/zz-setup-*.conf` managed maps/zones) |
