@@ -1233,6 +1233,150 @@ configure_mariadb() {
   mariadb_strip_install_block "$size_mb" "${MARIADB_PROFILE_MAX_CONN:-0}" "$cnf"
 }
 
+# MariaDB backup utility.  It is downloaded from MYSQLBACKUP_REPO_URL
+# (droplinxuser/mysqlbackup, branch MYSQLBACKUP_REPO_REF) on every install,
+# never embedded, so a fix pushed to that repository reaches the next
+# `--mariadb` run.  A failed download is not fatal: MariaDB itself is already
+# installed by then, an existing /usr/local/bin/mysqlbkup.sh is left as it is,
+# and the run warns that backups were not installed or updated.
+install_mysqlbackup() {
+  local user=$1 pass=$2
+  ensure_state
+  if ! dpkg-query -W -f='${Status}' lz4 2>/dev/null | grep -q 'ok installed'; then
+    touch "${STATE_DIR}/lz4-installed"
+  fi
+  apt_install lz4
+  if ! fetch_mysqlbackup; then
+    if [[ -x /usr/local/bin/mysqlbkup.sh ]]; then
+      warn "MariaDB backup utility NOT updated (download failed); the installed /usr/local/bin/mysqlbkup.sh is kept. Re-run --mariadb when ${MYSQLBACKUP_REPO_URL} is reachable"
+    else
+      warn "MariaDB backup utility NOT installed (download failed): there will be no nightly database dumps. Re-run --mariadb when ${MYSQLBACKUP_REPO_URL} is reachable"
+    fi
+    return 0
+  fi
+  # /root/tools/mysqlbackup-master holds the copy that was installed, for
+  # reference; replace it as a whole so no file of an older copy lingers.
+  rm -rf /root/tools/mysqlbackup-master
+  mkdir -p /root/tools/mysqlbackup-master /var/www
+  tar -C "$MYSQLBACKUP_SOURCE_DIR" --exclude=.git -cf - . \
+    | tar -xf - -C /root/tools/mysqlbackup-master \
+    || die "Could not copy the MariaDB backup utility to /root/tools/mysqlbackup-master"
+  chmod +x /root/tools/mysqlbackup-master/install /root/tools/mysqlbackup-master/mysqlbkup.sh
+  chmod +x /root/tools/mysqlbackup-master/install /root/tools/mysqlbackup-master/mysqlbkup.sh
+  # The upstream installer uses "mkdir" without -p; make it idempotent.
+  sed_in_place 's|^mkdir "\$BACKUP_DIR"|mkdir -p "$BACKUP_DIR"|' \
+    /root/tools/mysqlbackup-master/install
+
+  # The credentials reach the file through the environment, never through a
+  # sed command line that every local user could read in `ps`.
+  write_mysqlbkup_credentials /root/tools/mysqlbackup-master/mysqlbkup.cnf.sample \
+    "$user" "$pass" || die "Could not write the MariaDB backup credentials"
+
+  # The upstream installer unconditionally overwrites /etc/mysqlbkup.config
+  # with its sample.  Keep an operator's existing settings (BACKUP_DIR,
+  # MAX_BACKUPS, compression) across a re-run; a fresh install still gets the
+  # repository defaults.  The credentials file is regenerated from the current
+  # admin password either way.
+  local bkup_config_backup="" bkup_config_existed=0 bkup_install_output bkup_dir=""
+  if [[ -f /etc/mysqlbkup.config ]]; then
+    bkup_config_existed=1
+    bkup_config_backup=$(tmp_file) || bkup_config_backup=""
+    if [[ -n $bkup_config_backup ]]; then
+      cp -a /etc/mysqlbkup.config "$bkup_config_backup" || bkup_config_backup=""
+    fi
+  fi
+  bkup_install_output=$( cd /root/tools/mysqlbackup-master && ./install 2>&1 ) \
+    || warn "mysqlbkup installer reported an issue"
+  # The upstream installer prints a suggested cron line that differs from the
+  # managed one and would invite a duplicate 03:03 backup job.  Drop just that
+  # suggestion; keep the rest of the installer output in the run log.
+  if [[ -n $bkup_install_output ]]; then
+    printf '%s\n' "$bkup_install_output" \
+      | grep -vE '^(Setup cron to run once a day|3 3 \* \* \* /usr/local/bin/mysqlbkup\.sh)' \
+      || true
+  fi
+  if (( bkup_config_existed )); then
+    if [[ -n $bkup_config_backup ]] \
+       && cat -- "$bkup_config_backup" > /etc/mysqlbkup.config; then
+      info "Preserved the existing /etc/mysqlbkup.config"
+    else
+      warn "Could not preserve /etc/mysqlbkup.config; keeping the installer default"
+    fi
+  elif [[ -f /etc/mysqlbkup.config ]] && grep -q '^MAX_BACKUPS=' /etc/mysqlbkup.config; then
+    # Fresh install: keep 7 dumps, a week of nightly backups (1.22.40; it was
+    # 30).  mysqlbkup.sh prunes the older ones after each verified dump.
+    sed_in_place "s/^MAX_BACKUPS=.*/MAX_BACKUPS=${MYSQLBKUP_KEEP}/" /etc/mysqlbkup.config \
+      || warn "Could not set MAX_BACKUPS=${MYSQLBKUP_KEEP} in /etc/mysqlbkup.config"
+  fi
+  # The upstream installer created only its sample BACKUP_DIR.  If an existing
+  # config was preserved, make sure the directory it names exists too.
+  if [[ -f /etc/mysqlbkup.config ]]; then
+    bkup_dir=$(awk -F= '/^[[:space:]]*BACKUP_DIR[[:space:]]*=/{sub(/^[^=]*=/, ""); print; exit}' /etc/mysqlbkup.config) || bkup_dir=""
+    bkup_dir=${bkup_dir%$'\r'}
+    bkup_dir=${bkup_dir#\"}; bkup_dir=${bkup_dir%\"}
+    bkup_dir=${bkup_dir#\'}; bkup_dir=${bkup_dir%\'}
+    if [[ -n $bkup_dir ]]; then
+      mkdir -p "$bkup_dir" 2>/dev/null || true
+    fi
+  fi
+  if [[ -f /etc/mysqlbkup.cnf ]]; then
+    chown root:root /etc/mysqlbkup.cnf 2>/dev/null || true
+    chmod 600 /etc/mysqlbkup.cnf 2>/dev/null || true
+  fi
+  mkdir -p /var/www/mysql_database
+  chmod 700 /var/www/mysql_database
+  info "MariaDB Backup Installed"
+}
+
+# --optimize: bring an installed /usr/local/bin/mysqlbkup.sh up to date with
+# MYSQLBACKUP_REPO_URL (1.22.40).  Only the script is replaced: the
+# credentials in /etc/mysqlbkup.cnf and the settings in /etc/mysqlbkup.config
+# are never touched (harden_system moves an old-default MAX_BACKUPS to 7, as
+# before), and the installer is not run.  A host without the utility is left
+# alone; so is one where a dump is running, and an unchanged script is not
+# rewritten.  The previous script is kept in /var/backups.
+optimize_mysqlbackup() {
+  # _MBK_* exist only so the tests can run this without root.
+  local bin=${_MBK_BIN:-/usr/local/bin/mysqlbkup.sh} tools=${_MBK_TOOLS:-/root/tools/mysqlbackup-master}
+  local prev_dir=${_MBK_PREV_DIR:-/var/backups} new
+  if [[ ! -f $bin ]]; then
+    return 0
+  fi
+  opt_report "## MariaDB backup"
+  if pgrep -f '[m]ysqlbkup\.sh|[m]ysqldump|[m]ariadb-dump' >/dev/null 2>&1; then
+    opt_report "- Backup script: a dump is running; not updated this run"
+    return 0
+  fi
+  if ! fetch_mysqlbackup; then
+    opt_report "- Backup script: download failed; the installed script is kept"
+    warn "MariaDB backup script not updated (download from ${MYSQLBACKUP_REPO_URL} failed); the installed one is kept"
+    return 0
+  fi
+  new="${MYSQLBACKUP_SOURCE_DIR}/mysqlbkup.sh"
+  if cmp -s "$new" "$bin"; then
+    opt_report "- Backup script: up to date (${MYSQLBACKUP_REPO_REF})"
+    return 0
+  fi
+  mkdir -p "$prev_dir"
+  cp -p "$bin" "$prev_dir/setup-mysqlbkup.sh.prev" 2>/dev/null \
+    || warn "Could not keep the previous backup script in $prev_dir"
+  # Write next to the target and rename, so a cron job starting at this very
+  # moment runs either the old or the new script, never half of one.
+  if ! { cp "$new" "${bin}.setup-new" && chmod 755 "${bin}.setup-new" \
+         && mv -f "${bin}.setup-new" "$bin"; }; then
+    rm -f "${bin}.setup-new"
+    warn "Could not update ${bin}; the installed script is kept"
+    return 1
+  fi
+  # Keep the reference copy in step (its samples hold credentials: only the
+  # script is replaced there too).
+  if [[ -d $tools ]]; then
+    cp "$new" "$tools/mysqlbkup.sh" 2>/dev/null && chmod 755 "$tools/mysqlbkup.sh" 2>/dev/null || true
+  fi
+  opt_report "- Backup script: updated from ${MYSQLBACKUP_REPO_URL} (${MYSQLBACKUP_REPO_REF}); previous copy in \`${prev_dir}/setup-mysqlbkup.sh.prev\`; credentials and settings untouched"
+  info "Updated ${bin} from ${MYSQLBACKUP_REPO_URL} (${MYSQLBACKUP_REPO_REF})"
+}
+
 install_mariadb() {
   local user=${OPT[mariadb.user]}
   local pass=${OPT[mariadb.pass]}
@@ -1347,80 +1491,7 @@ install_mariadb() {
   blob_mysqltuner > /root/mysqltuner.pl
   chmod +x /root/mysqltuner.pl
 
-  # MariaDB backup utility (embedded repository snapshot)
-  ensure_state
-  if ! dpkg-query -W -f='${Status}' lz4 2>/dev/null | grep -q 'ok installed'; then
-    touch "${STATE_DIR}/lz4-installed"
-  fi
-  apt_install lz4
-  mkdir -p /root/tools/mysqlbackup-master /var/www
-  # blob_mysqlbackup already gunzips: it emits a plain tar (like every other
-  # embedded payload), so extract without -z.  The payload used to be gzipped
-  # twice, which is why the old pipeline passed -z here.
-  blob_mysqlbackup | tar -xf - -C /root/tools/mysqlbackup-master
-  chmod +x /root/tools/mysqlbackup-master/install /root/tools/mysqlbackup-master/mysqlbkup.sh
-  # The upstream installer uses "mkdir" without -p; make it idempotent.
-  sed_in_place 's|^mkdir "\$BACKUP_DIR"|mkdir -p "$BACKUP_DIR"|' \
-    /root/tools/mysqlbackup-master/install
-
-  # The credentials reach the file through the environment, never through a
-  # sed command line that every local user could read in `ps`.
-  write_mysqlbkup_credentials /root/tools/mysqlbackup-master/mysqlbkup.cnf.sample \
-    "$user" "$pass" || die "Could not write the MariaDB backup credentials"
-
-  # The upstream installer unconditionally overwrites /etc/mysqlbkup.config
-  # with its sample.  Keep an operator's existing settings (BACKUP_DIR,
-  # MAX_BACKUPS, compression) across a re-run; a fresh install still gets the
-  # repository defaults.  The credentials file is regenerated from the current
-  # admin password either way.
-  local bkup_config_backup="" bkup_config_existed=0 bkup_install_output bkup_dir=""
-  if [[ -f /etc/mysqlbkup.config ]]; then
-    bkup_config_existed=1
-    bkup_config_backup=$(tmp_file) || bkup_config_backup=""
-    if [[ -n $bkup_config_backup ]]; then
-      cp -a /etc/mysqlbkup.config "$bkup_config_backup" || bkup_config_backup=""
-    fi
-  fi
-  bkup_install_output=$( cd /root/tools/mysqlbackup-master && ./install 2>&1 ) \
-    || warn "mysqlbkup installer reported an issue"
-  # The upstream installer prints a suggested cron line that differs from the
-  # managed one and would invite a duplicate 03:03 backup job.  Drop just that
-  # suggestion; keep the rest of the installer output in the run log.
-  if [[ -n $bkup_install_output ]]; then
-    printf '%s\n' "$bkup_install_output" \
-      | grep -vE '^(Setup cron to run once a day|3 3 \* \* \* /usr/local/bin/mysqlbkup\.sh)' \
-      || true
-  fi
-  if (( bkup_config_existed )); then
-    if [[ -n $bkup_config_backup ]] \
-       && cat -- "$bkup_config_backup" > /etc/mysqlbkup.config; then
-      info "Preserved the existing /etc/mysqlbkup.config"
-    else
-      warn "Could not preserve /etc/mysqlbkup.config; keeping the installer default"
-    fi
-  elif [[ -f /etc/mysqlbkup.config ]] && grep -q '^MAX_BACKUPS=' /etc/mysqlbkup.config; then
-    # Fresh install: keep 30 days of dumps (the upstream default is 5).
-    sed_in_place 's/^MAX_BACKUPS=.*/MAX_BACKUPS=30/' /etc/mysqlbkup.config \
-      || warn "Could not set MAX_BACKUPS=30 in /etc/mysqlbkup.config"
-  fi
-  # The upstream installer created only its sample BACKUP_DIR.  If an existing
-  # config was preserved, make sure the directory it names exists too.
-  if [[ -f /etc/mysqlbkup.config ]]; then
-    bkup_dir=$(awk -F= '/^[[:space:]]*BACKUP_DIR[[:space:]]*=/{sub(/^[^=]*=/, ""); print; exit}' /etc/mysqlbkup.config) || bkup_dir=""
-    bkup_dir=${bkup_dir%$'\r'}
-    bkup_dir=${bkup_dir#\"}; bkup_dir=${bkup_dir%\"}
-    bkup_dir=${bkup_dir#\'}; bkup_dir=${bkup_dir%\'}
-    if [[ -n $bkup_dir ]]; then
-      mkdir -p "$bkup_dir" 2>/dev/null || true
-    fi
-  fi
-  if [[ -f /etc/mysqlbkup.cnf ]]; then
-    chown root:root /etc/mysqlbkup.cnf 2>/dev/null || true
-    chmod 600 /etc/mysqlbkup.cnf 2>/dev/null || true
-  fi
-  mkdir -p /var/www/mysql_database
-  chmod 700 /var/www/mysql_database
-  info "MariaDB Backup Installed"
+  install_mysqlbackup "$user" "$pass"
 
   command -v mysqldump >/dev/null || die "mysqldump is missing; backups would fail"
   command -v mariadb-check >/dev/null || warn "mariadb-check is missing; the check cron will fail"

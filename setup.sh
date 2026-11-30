@@ -42,7 +42,7 @@ umask 022
 export LC_ALL=C.UTF-8
 
 readonly SCRIPT_NAME="${0##*/}"
-readonly SCRIPT_VERSION="1.22.39"
+readonly SCRIPT_VERSION="1.22.40"
 # Congestion control and qdisc for the OS profile.  BBR is a good default on
 # lossy long-haul links, but it can regress a busy reverse proxy badly (a
 # 40% throughput drop was measured on one host).  Operators can pin a host
@@ -194,6 +194,16 @@ readonly CONFIG_REPO_URL="${CONFIG_REPO_URL:-https://github.com/droplinxuser/ser
 readonly CONFIG_REPO_REF="${CONFIG_REPO_REF:-main}"
 CONFIG_SOURCE_DIR="${CONFIG_SOURCE_DIR:-}"
 CONFIG_TEMP_DIR=""
+# The MariaDB backup utility (mysqlbkup.sh) is downloaded the same way, from
+# its own repository, when MariaDB is installed; it is not embedded.  Pin
+# MYSQLBACKUP_REPO_REF to a tag or commit for change control, or point
+# MYSQLBACKUP_SOURCE_DIR at a local checkout (testing/offline).
+readonly MYSQLBACKUP_REPO_URL="${MYSQLBACKUP_REPO_URL:-https://github.com/droplinxuser/mysqlbackup}"
+readonly MYSQLBACKUP_REPO_REF="${MYSQLBACKUP_REPO_REF:-master}"
+MYSQLBACKUP_SOURCE_DIR="${MYSQLBACKUP_SOURCE_DIR:-}"
+# Dumps kept per database (one a night): a week.  Older dumps are deleted by
+# mysqlbkup.sh after each verified new dump.
+readonly MYSQLBKUP_KEEP=7
 readonly CRON_BEGIN="# BEGIN setup.sh managed cron"
 readonly CRON_END="# END setup.sh managed cron"
 # Keep web content owned by www-data without touching the shared log tree.

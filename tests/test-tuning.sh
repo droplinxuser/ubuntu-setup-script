@@ -237,18 +237,120 @@ bkup_missing_fails() { ! write_mysqlbkup_credentials "$1" u p; }
 check "mysqlbkup credentials: missing file is an error" \
   bkup_missing_fails "$TMP/no-such-sample"
 
-# The embedded backup payload decodes to a plain tar (the installer extracts
-# it without -z) that carries the upstream files and no macOS AppleDouble
-# entries.
-blob_listing=$(blob_mysqlbackup 2>/dev/null | tar -tf - 2>/dev/null || true)
-check "mysqlbackup payload decodes to a plain tar with mysqlbkup.sh" \
-  grep -qx './mysqlbkup.sh' <<<"$blob_listing"
-check "mysqlbackup payload carries the installer and both samples" \
-  test "$(grep -cE '^\./(install|mysqlbkup\.cnf\.sample|mysqlbkup\.config\.sample)$' <<<"$blob_listing")" -eq 3
-check "mysqlbackup payload has no AppleDouble entries" \
-  bash -c '! grep -q "/\\._" <<<"$1"' _ "$blob_listing"
-check "mysqlbackup installer extracts the payload without -z" \
-  grep -qF 'blob_mysqlbackup | tar -xf - -C' "$ALL_SRC"
+# 1.22.40: the backup utility is downloaded from droplinxuser/mysqlbackup when
+# MariaDB is installed; there is no embedded archive any more.  The fetch
+# accepts only a complete tree whose script parses (MYSQLBACKUP_SOURCE_DIR
+# exercises it offline), and a failed download never aborts the install.
+mbk_tree() {  # mbk_tree DIR [file-to-drop] [broken]
+  mkdir -p "$1"
+  printf '#!/bin/bash\necho install\n' > "$1/install"
+  printf '#!/bin/bash\nset -o pipefail\necho ok\n' > "$1/mysqlbkup.sh"
+  printf '[mysql]\n' > "$1/mysqlbkup.cnf.sample"
+  printf 'MAX_BACKUPS=5\n' > "$1/mysqlbkup.config.sample"
+  if [[ -n ${2:-} ]]; then rm -f "$1/$2"; fi
+  if [[ ${3:-} == broken ]]; then printf 'if then fi (\n' > "$1/mysqlbkup.sh"; fi
+  return 0
+}
+mbk_fetch() { ( MYSQLBACKUP_SOURCE_DIR=$1; fetch_mysqlbackup >/dev/null 2>&1 && [[ $MYSQLBACKUP_SOURCE_DIR == "$1" ]] ); }
+mbk_fetch_fails() { ! mbk_fetch "$1"; }
+mbk_tree "$TMP/mbk-ok"
+mbk_tree "$TMP/mbk-noinst" install
+mbk_tree "$TMP/mbk-nosample" mysqlbkup.config.sample
+mbk_tree "$TMP/mbk-broken" "" broken
+check "mysqlbackup fetch: a complete local tree is accepted" mbk_fetch "$TMP/mbk-ok"
+check "mysqlbackup fetch: a tree without the installer is refused" mbk_fetch_fails "$TMP/mbk-noinst"
+check "mysqlbackup fetch: a tree without the config sample is refused" mbk_fetch_fails "$TMP/mbk-nosample"
+check "mysqlbackup fetch: a mysqlbkup.sh that does not parse is refused" mbk_fetch_fails "$TMP/mbk-broken"
+check "mysqlbackup fetch: a missing directory is refused" mbk_fetch_fails "$TMP/no-such-mbk"
+mbk_fetch_src=$(sed -n '/^fetch_mysqlbackup()/,/^}/p' "$ALL_SRC")
+check "mysqlbackup fetch: downloads the configured ref's archive" \
+  grep -qF '${MYSQLBACKUP_REPO_URL}/archive/${MYSQLBACKUP_REPO_REF}.tar.gz' <<<"$mbk_fetch_src"
+check "mysqlbackup fetch: HTTPS only, curl first, then wget, then git" \
+  bash -c 'a=$(grep -n "curl -fsSL --proto .=https." <<<"$1" | cut -d: -f1); b=$(grep -n "wget -q --https-only" <<<"$1" | cut -d: -f1); c=$(grep -n "git clone --depth 1" <<<"$1" | cut -d: -f1); [[ -n $a && -n $b && -n $c && $a -lt $b && $b -lt $c ]]' _ "$mbk_fetch_src"
+check "mysqlbackup defaults: droplinxuser/mysqlbackup, branch master" \
+  bash -c 'grep -qF "MYSQLBACKUP_REPO_URL=\"\${MYSQLBACKUP_REPO_URL:-https://github.com/droplinxuser/mysqlbackup}\"" "$1" && grep -qF "MYSQLBACKUP_REPO_REF=\"\${MYSQLBACKUP_REPO_REF:-master}\"" "$1"' _ "$ROOT/setup.sh"
+mbk_install_src=$(sed -n '/^install_mysqlbackup()/,/^}/p' "$ALL_SRC")
+check "mysqlbackup install: uses the downloaded tree, no embedded payload" \
+  bash -c 'grep -q "fetch_mysqlbackup" <<<"$1" && grep -qF "\$MYSQLBACKUP_SOURCE_DIR" <<<"$1" && ! grep -q "blob_mysqlbackup" <<<"$1"' _ "$mbk_install_src"
+check "mysqlbackup install: a failed download returns before the installer runs" \
+  bash -c 'r=$(grep -n "return 0" <<<"$1" | head -n1 | cut -d: -f1); i=$(grep -n "\./install" <<<"$1" | head -n1 | cut -d: -f1); [[ -n $r && -n $i && $r -lt $i ]]' _ "$mbk_install_src"
+mbk_install_offline() {
+  local out
+  out=$( ensure_state() { :; }; apt_install() { :; }; dpkg-query() { return 0; }
+         fetch_mysqlbackup() { return 1; }
+         install_mysqlbackup u p 2>&1 ) || return 1
+  grep -q "MariaDB backup utility NOT" <<<"$out"
+}
+check "mysqlbackup install: a failed download warns and does not abort" mbk_install_offline
+check "mysqlbackup install: install_mariadb calls it" \
+  grep -q '^  install_mysqlbackup "\$user" "\$pass"$' "$ALL_SRC"
+# 1.22.40: a week of dumps (7) is the default; old defaults move to 7 and an
+# operator's own count is kept.
+check "mysqlbackup retention: MYSQLBKUP_KEEP is 7" test "$MYSQLBKUP_KEEP" -eq 7
+check "mysqlbackup retention: a fresh install writes MYSQLBKUP_KEEP" \
+  grep -qF 's/^MAX_BACKUPS=.*/MAX_BACKUPS=${MYSQLBKUP_KEEP}/" /etc/mysqlbkup.config' <<<"$mbk_install_src"
+mbk_harden_src=$(sed -n '/^harden_system()/,/^}/p' "$ALL_SRC")
+check "mysqlbackup retention: hardening no longer raises the count to 30" \
+  bash -c '! grep -q "MAX_BACKUPS=30" <<<"$1"' _ "$mbk_harden_src"
+mbk_keep_after() {  # mbk_keep_after VALUE -> MAX_BACKUPS after the hardening rule
+  local cfgf="$TMP/mbk-keep.config" keep
+  printf 'BACKUP_DIR=/x\nMAX_BACKUPS=%s\n' "$1" > "$cfgf"
+  eval "$(sed -n '/^  for cfgf in \/etc\/mysqlbkup.config/,/^  done/p' "$ALL_SRC" \
+           | sed '1s|.*|  for cfgf in "$cfgf"; do|')"
+  grep '^MAX_BACKUPS=' "$cfgf" | cut -d= -f2
+}
+check "mysqlbackup retention: the old setup default 30 moves to 7" test "$(mbk_keep_after 30)" = 7
+check "mysqlbackup retention: the upstream default 5 moves to 7" test "$(mbk_keep_after 5)" = 7
+check "mysqlbackup retention: an operator's own count (14) is kept" test "$(mbk_keep_after 14)" = 14
+check "mysqlbackup retention: 7 stays 7" test "$(mbk_keep_after 7)" = 7
+# 1.22.40: --optimize refreshes an installed mysqlbkup.sh from the
+# repository; credentials (/etc/mysqlbkup.cnf) and settings
+# (/etc/mysqlbkup.config) are never written, and the installer never runs.
+mbk_opt_src=$(sed -n '/^optimize_mysqlbackup()/,/^}/p' "$ALL_SRC")
+check "mysqlbackup optimize: run_optimize calls it" \
+  bash -c 'sed -n "/^run_optimize()/,/^}/p" "$1" | grep -q "^  optimize_mysqlbackup"' _ "$ALL_SRC"
+check "mysqlbackup optimize: never writes the credentials or settings, never runs the installer" \
+  bash -c '! grep -vE "^[[:space:]]*#" <<<"$1" | grep -qE "mysqlbkup\.(cnf|config)|\./install|write_mysqlbkup_credentials"' _ "$mbk_opt_src"
+mbk_opt() {  # mbk_opt CASE -> runs optimize_mysqlbackup in a scratch layout
+  local d="$TMP/mbk-opt-$1"
+  rm -rf "$d"; mkdir -p "$d/bin" "$d/tools" "$d/prev"
+  mbk_tree "$d/src"
+  printf '#!/bin/bash\necho old\n' > "$d/bin/mysqlbkup.sh"
+  case $1 in same) cp "$d/src/mysqlbkup.sh" "$d/bin/mysqlbkup.sh" ;; absent) rm -f "$d/bin/mysqlbkup.sh" ;; esac
+  (
+    opt_report() { :; }
+    pgrep() { return 1; }
+    if [[ $1 == busy ]]; then pgrep() { return 0; }; fi
+    if [[ $1 == nofetch ]]; then fetch_mysqlbackup() { return 1; }; fi
+    _MBK_BIN="$d/bin/mysqlbkup.sh" _MBK_TOOLS="$d/tools" _MBK_PREV_DIR="$d/prev" \
+      MYSQLBACKUP_SOURCE_DIR="$d/src" optimize_mysqlbackup >/dev/null 2>&1
+  )
+}
+mbk_opt_updates() {
+  mbk_opt diff || return 1
+  local d="$TMP/mbk-opt-diff"
+  cmp -s "$d/src/mysqlbkup.sh" "$d/bin/mysqlbkup.sh" && [[ -x $d/bin/mysqlbkup.sh ]] \
+    && grep -q '^echo old$' "$d/prev/setup-mysqlbkup.sh.prev" \
+    && cmp -s "$d/src/mysqlbkup.sh" "$d/tools/mysqlbkup.sh" \
+    && [[ ! -e $d/bin/mysqlbkup.sh.setup-new ]]
+}
+mbk_opt_same_untouched() {
+  mbk_opt same || return 1
+  [[ ! -e $TMP/mbk-opt-same/prev/setup-mysqlbkup.sh.prev ]]
+}
+mbk_opt_keeps_old() {  # CASE: the script stays the old one, nothing saved
+  mbk_opt "$1" || return 1
+  grep -q '^echo old$' "$TMP/mbk-opt-$1/bin/mysqlbkup.sh" && [[ ! -e $TMP/mbk-opt-$1/prev/setup-mysqlbkup.sh.prev ]]
+}
+mbk_opt_absent_noop() {
+  mbk_opt absent || return 1
+  [[ ! -e $TMP/mbk-opt-absent/bin/mysqlbkup.sh ]]
+}
+check "mysqlbackup optimize: a changed script is replaced, the old one saved" mbk_opt_updates
+check "mysqlbackup optimize: an up-to-date script is not rewritten" mbk_opt_same_untouched
+check "mysqlbackup optimize: a failed download keeps the installed script" mbk_opt_keeps_old nofetch
+check "mysqlbackup optimize: a running dump defers the update" mbk_opt_keeps_old busy
+check "mysqlbackup optimize: a host without the utility gets nothing" mbk_opt_absent_noop
 
 # Third-party APT keys must be scoped to their repository, not globally
 # trusted.  1.22 has no nginx or PHP repository at all: both are compiled.
@@ -3251,11 +3353,14 @@ check "restart-all waits for MariaDB before resuming the web tiers" \
 # ---------------------------------------------------------------------------
 # Embedded payload integrity
 # ---------------------------------------------------------------------------
-for blob in blob_sysctl blob_mysqltuner blob_mysqlbackup \
+for blob in blob_sysctl blob_mysqltuner \
             blob_elastic_key blob_nodesource_key; do
   check "embedded ${blob} decodes" \
     bash -c 'source "$1"; "$2" >/dev/null' _ "$ROOT/setup.sh" "$blob"
 done
+# 1.22.40: the backup utility is downloaded, never embedded.
+check "the mysqlbackup payload is gone" \
+  bash -c '! grep -q "^blob_mysqlbackup()" "$1"' _ "$ROOT/lib/payloads.sh"
 # 1.22 compiles nginx and PHP: no Angie key and no Sury keyring package.
 check "the Angie key and the Sury keyring payloads are gone" \
   bash -c '! grep -qE "^blob_(nginx_key|angie_key|sury_deb)\(\)" "$1"' _ "$ROOT/lib/payloads.sh"

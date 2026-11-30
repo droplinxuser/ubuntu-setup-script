@@ -57,7 +57,7 @@ Elasticsearch, Node.js and helper tools, plus per-domain vhosts.
 - **Disk for the builds:** a build refuses to start with less than 6 GB free
   on the build cache filesystem (`/var/cache`) or less than 2 GB free on `/`.
 - Network access to the Ubuntu archive, apt.llvm.org, nginx.org, php.net,
-  GitHub (component releases, server-configs-nginx, the
+  GitHub (component releases, server-configs-nginx, mysqlbackup, the
   [setup-build-sources](https://github.com/droplinxuser/setup-build-sources)
   mirror), the library projects' own sites, and the Elastic and NodeSource
   repositories when those services are selected.
@@ -405,6 +405,8 @@ Environment options:
 | `SETUP_NGINX_BUILD_BOLT=0` | 1 | skip the BOLT pass of `--optimize` |
 | `CONFIG_REPO_URL`, `CONFIG_REPO_REF` | `droplinxuser/server-configs-nginx`, `main` | select a fork, branch or tag of the configuration tree |
 | `CONFIG_SOURCE_DIR=/path` | unset | use a local checkout instead of downloading |
+| `MYSQLBACKUP_REPO_URL`, `MYSQLBACKUP_REPO_REF` | `droplinxuser/mysqlbackup`, `master` | select a fork, branch, tag or commit of the MariaDB backup utility (pin a tag for change control) |
+| `MYSQLBACKUP_SOURCE_DIR=/path` | unset | install the backup utility from a local checkout instead of downloading |
 
 **server-configs-nginx branch.**  The nginx tree is the repository's only
 branch, `main`, and setup.sh downloads it (`CONFIG_REPO_REF=main`).  Two
@@ -732,7 +734,7 @@ Installed:
 |---|---|
 | Packages | `mariadb-server`, `mariadb-client` |
 | Service files | systemd `LimitNOFILE` drop-in; the AppArmor capability override Ubuntu 26.04 needs for `mariadb-install-db` |
-| Tools | embedded `mysqltuner.pl` and the `mysqlbackup` utility (`/etc/mysqlbkup.cnf`, 30 dumps kept; a re-run keeps an existing `/etc/mysqlbkup.config`) |
+| Tools | embedded `mysqltuner.pl`; the `mysqlbackup` utility, downloaded from [droplinxuser/mysqlbackup](https://github.com/droplinxuser/mysqlbackup) (`MYSQLBACKUP_REPO_REF`, default `master`) on every install (`/etc/mysqlbkup.cnf`; 7 dumps kept per database, a week of nightly backups, older ones deleted after each verified dump; a re-run keeps an existing `/etc/mysqlbkup.config`, and `--basic`/`--optimize` move a count left at an old default (3, 5 or 30) to 7; a dump that fails or is cut short never replaces the good ones; a failed download warns and keeps an installed script; every `--optimize` replaces `/usr/local/bin/mysqlbkup.sh` with the repository version when it differs, never touching `/etc/mysqlbkup.cnf` or `/etc/mysqlbkup.config`) |
 | Validation | the generated files are checked with `mariadbd --help --verbose` before any restart |
 
 Base block (`50-server.cnf`):
@@ -1291,6 +1293,7 @@ Feature choices (honoured by `--optimize`):
 | `SETUP_DOMAIN_OPTIMIZE` | `0` | skips the tuning pass at the end of `--domain` |
 | `SETUP_SERVICE_WATCHDOG` | `0\|1` | service watchdog (default on, installed by `--basic`/`--optimize` for the units present): a `zz-setup-watchdog.conf` drop-in gives `nginx.service`, every `phpX.Y-fpm.service`, `mariadb.service` and `elasticsearch.service` `Restart=on-abnormal` when the unit has no `Restart=` of its own (MariaDB's packaged `Restart=on-abort` is kept; crash, OOM kill; not the CPU gate's or `nginx -t`'s clean exit 1), and `setup-service-watchdog.timer` (every 30 s) restarts an enabled nginx/PHP-FPM/Valkey/MariaDB/Elasticsearch unit that has been `failed` (or never started this boot) for 60 s (`activating`, such as a slow Elasticsearch start, is never down).  The same pass restarts a unit that is `active` but hung: one cheap liveness probe per unit, in parallel, 10 s each (Valkey `PING` on its socket, `mariadb-admin --protocol=socket ping`, curl to Elasticsearch's `/` and nginx's `https://127.0.0.1/`, a FastCGI request for the pool's `ping.path = /setup-fpm-ping`, which `--optimize` adds and nginx cannot reach); any answer counts as alive (LOADING, BUSY, Too many connections, HTTP 401/503, the catch-all's empty reply), only a refused connection or no answer fails, and a failure is not counted while the unit's cgroup is busy (2% of a core or 1 MB/s disk I/O).  3 failed probes in a row (~90 s) restart nginx/PHP-FPM/Valkey, 5 (~150 s) MariaDB/Elasticsearch, never within 600 s of their start.  At most 3 restarts per unit per hour for both, logged as `journalctl -t setup-watchdog` (a probe failure and its recovery once each).  A unit stopped with `systemctl stop` stays down; nothing runs while setup.sh, a build or a CPU-change rebuild is in progress.  `0` (persisted as `SERVICE_WATCHDOG`) removes it for hosts with their own monitoring; `SETUP_SERVICE_WATCHDOG_HANG=0` (persisted as `SERVICE_WATCHDOG_HANG`) keeps the down restarts but turns the hang restarts off; `--purge` removes it with the last service |
 | `CONFIG_REPO_URL`, `CONFIG_REPO_REF`, `CONFIG_SOURCE_DIR` | URL, git ref (default `main`), local directory | source of the nginx configuration tree |
+| `MYSQLBACKUP_REPO_URL`, `MYSQLBACKUP_REPO_REF`, `MYSQLBACKUP_SOURCE_DIR` | URL, git ref (default `master`), local directory | source of the MariaDB backup utility |
 | `SETUP_STATE_DIR` | directory | private state directory for tests and image builds |
 
 Builds (one-run inputs):
@@ -1358,12 +1361,12 @@ current builds reloads and restarts nothing.
 
 ## Embedded payloads
 
-`sysctl.conf`, `mysqltuner.pl`, the `mysqlbackup` utility and the
-Elastic/NodeSource signing keys are embedded for offline, single-file use
+`sysctl.conf`, `mysqltuner.pl` and the Elastic/NodeSource signing keys are
+embedded for offline, single-file use
 and verified by the tests; the nginx.org signing-key fingerprints are pinned
 in `tools/build-common.sh`.  There is no Angie key or Sury keyring any more.
-The nginx configuration, Cloudflare IP ranges and the build sources are
-downloaded.
+The nginx configuration, the MariaDB backup utility (`mysqlbackup`, since
+1.22.40), Cloudflare IP ranges and the build sources are downloaded.
 
 ## Testing
 

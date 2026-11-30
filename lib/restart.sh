@@ -346,6 +346,9 @@ run_optimize() {
   harden_wordpress || rc=1
   tune_xenforo_gzip || rc=1
   harden_system 0 || rc=1
+  # The MariaDB backup script follows its repository on every --optimize
+  # (credentials and settings stay as they are).
+  optimize_mysqlbackup || rc=1
   opt_report "## Cron"
   optimize_cron || rc=1
   # Log ownership is repaired before any service is restarted; otherwise

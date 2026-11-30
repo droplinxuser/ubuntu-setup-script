@@ -426,6 +426,64 @@ fetch_server_configs() {
 }
 
 # ---------------------------------------------------------------------------
+# MariaDB backup utility repository
+# ---------------------------------------------------------------------------
+# Download droplinxuser/mysqlbackup (MYSQLBACKUP_REPO_URL, branch or tag
+# MYSQLBACKUP_REPO_REF) once per run and point MYSQLBACKUP_SOURCE_DIR at it.
+# MYSQLBACKUP_SOURCE_DIR set beforehand uses that local checkout instead.
+# Returns 1 (with a warning) when nothing usable was found; the caller
+# decides what that means.  The tree must carry the installer, the script and
+# both samples, and the script must parse, before anything is installed.
+fetch_mysqlbackup() {
+  local tmp archive url src="" f fetched=0
+  if [[ -n ${MYSQLBACKUP_SOURCE_DIR:-} ]]; then
+    src=$MYSQLBACKUP_SOURCE_DIR
+    info "Using the MariaDB backup utility from ${src}"
+  else
+    tmp=$(tmp_dir) || return 1
+    archive="${tmp}/mysqlbackup.tar.gz"
+    url="${MYSQLBACKUP_REPO_URL}/archive/${MYSQLBACKUP_REPO_REF}.tar.gz"
+    info "Downloading the MariaDB backup utility: ${url}"
+    if command -v curl >/dev/null 2>&1 \
+       && retry 3 5 curl -fsSL --proto '=https' --tlsv1.2 "$url" -o "$archive" 2>/dev/null; then
+      fetched=1
+    elif command -v wget >/dev/null 2>&1 \
+         && retry 3 5 wget -q --https-only --timeout=30 -O "$archive" "$url" 2>/dev/null; then
+      fetched=1
+    fi
+    if (( fetched )); then
+      if ! tar -xzf "$archive" -C "$tmp"; then
+        warn "Could not extract the MariaDB backup utility from ${url}"
+        return 1
+      fi
+      src=$(find "$tmp" -mindepth 1 -maxdepth 1 -type d -name 'mysqlbackup-*' 2>/dev/null | head -n1 || true)
+    elif command -v git >/dev/null 2>&1 \
+         && retry 3 5 git clone --depth 1 --branch "$MYSQLBACKUP_REPO_REF" \
+              "${MYSQLBACKUP_REPO_URL}.git" "${tmp}/repo" 2>/dev/null; then
+      src="${tmp}/repo"
+    else
+      warn "Could not download the MariaDB backup utility from ${MYSQLBACKUP_REPO_URL} (${MYSQLBACKUP_REPO_REF})"
+      return 1
+    fi
+  fi
+  if [[ -z $src || ! -d $src ]]; then
+    warn "The MariaDB backup utility download holds no source tree"
+    return 1
+  fi
+  for f in install mysqlbkup.sh mysqlbkup.cnf.sample mysqlbkup.config.sample; do
+    if [[ ! -f $src/$f ]]; then
+      warn "The MariaDB backup utility at ${src} lacks ${f}"
+      return 1
+    fi
+  done
+  if ! bash -n "$src/mysqlbkup.sh" 2>/dev/null; then
+    warn "The MariaDB backup utility at ${src} has a mysqlbkup.sh that does not parse"
+    return 1
+  fi
+  MYSQLBACKUP_SOURCE_DIR=$src
+}
+
+# ---------------------------------------------------------------------------
 # AppArmor local overrides
 # ---------------------------------------------------------------------------
 # Ubuntu profiles end with `include if exists <local/NAME>`.  setup.sh keeps

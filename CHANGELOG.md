@@ -8,6 +8,68 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.40 (2026-12-01)
+
+- **Database dumps are kept for 7 days, not 30 (behaviour change).**  A
+  fresh `--mariadb` now writes `MAX_BACKUPS=7`, which is one nightly dump
+  per database for a week.  `mysqlbkup.sh` deletes older dumps after each
+  verified new one.
+  - **The old floor of 30 is gone:** `--basic` and `--optimize` used to
+    raise any count below 30 back to 30.  They now move a count left at a
+    former default (3 or 5 upstream, 30 in setup.sh) to 7, and keep any
+    other count as the operator's choice.
+  - **Live hosts:** the seven live MariaDB hosts were set to 7 by hand on
+    2026-12-01 (previous file in
+    `/var/backups/mysqlbkup.config.pre-20261201`).
+  - **Backup servers follow:** they mirror the dump folders with `rsync
+    --delete`, so they also hold 7 days from then on.
+
+- **The MariaDB backup utility is downloaded, no longer embedded.**  Until
+  1.22.39 setup.sh carried a frozen copy of `mysqlbkup.sh` as an archive in
+  `lib/payloads.sh`, so a fix to the utility never reached a host, and a
+  `--mariadb` re-run put the frozen copy back over a fixed one.  That copy
+  had also drifted from the live hosts: it never deleted old dumps, while
+  the hosts and this README keep 30.  `--mariadb` now downloads
+  [droplinxuser/mysqlbackup](https://github.com/droplinxuser/mysqlbackup)
+  the same way as the nginx tree: curl, then wget, then git, HTTPS only.
+  - **Defaults and overrides:** `MYSQLBACKUP_REPO_URL`, default branch
+    `MYSQLBACKUP_REPO_REF=master` (pin a tag or commit for change control),
+    or `MYSQLBACKUP_SOURCE_DIR` for a local checkout.
+  - **Checks before install:** the installer, the script and both samples
+    must be present, and the script must parse.
+  - **A failed download is not fatal.** MariaDB is already installed by
+    then, so the run warns and leaves an existing
+    `/usr/local/bin/mysqlbkup.sh` as it is.
+  - **`--optimize` keeps the script current.**  On a host that has the
+    utility, every `--optimize` downloads it and replaces
+    `/usr/local/bin/mysqlbkup.sh` (and the reference copy in
+    `/root/tools/mysqlbackup-master`) when it differs.  The previous script
+    is kept as `/var/backups/setup-mysqlbkup.sh.prev`, and the new one is
+    renamed into place so a starting dump never runs half a file.
+    `/etc/mysqlbkup.cnf` (user and password) and `/etc/mysqlbkup.config`
+    (settings) are never written, and the installer never runs.  An
+    unchanged script, a running dump or a failed download leaves the
+    installed script as it is.
+- **mysqlbackup 1.3: a failed dump no longer replaces good ones.**  The
+  utility ignored mysqldump's exit status (no `pipefail`) and deleted the
+  oldest dumps before writing the new one.  A failed or interrupted dump
+  therefore left a truncated file under the final name and nothing logged.
+  With `rsync --delete` on the backup servers, that bad dump was then
+  copied over the good off-site copies.
+  - **Verified before it counts:** each dump is written to a hidden `.part`
+    file.  It becomes a backup only if the compressor succeeded, the whole
+    file decompresses, and it ends with mysqldump's `-- Dump completed`
+    line.
+  - **Pruning comes last:** old dumps are pruned only after the new one is
+    verified, and the newest is never pruned to make room.
+  - **Failures are reported:** a failure leaves the existing dumps
+    untouched, writes an `ERROR:` line to the backup error log and exits 1.
+  - **Already live:** installed by hand on the seven MariaDB hosts on
+    2026-12-01, after their 03:03 dumps.  It was tested first: 28
+    simulated failure cases (mysqldump error, cut-short dump, compressor
+    error, `force` partial errors, unreadable database list, stale `.part`
+    file, dry mode, first run, low disk), and real MariaDB dumps.
+
 ## 1.22.39 (2026-11-30)
 
 Two fixes from the 1.22.38 rollout to every live host (20 `--optimize`

@@ -322,6 +322,11 @@ Configuration source:
     CONFIG_REPO_REF=main                   branch or tag to download (hosts
                                            that stay on 1.21.x use
                                            angie-final)
+  The MariaDB backup utility is downloaded from
+  https://github.com/droplinxuser/mysqlbackup when MariaDB is installed:
+    MYSQLBACKUP_SOURCE_DIR=/path         use a local checkout
+    MYSQLBACKUP_REPO_URL=https://github.com/... alternate repository
+    MYSQLBACKUP_REPO_REF=master           branch, tag or commit to download
 
 Testing:
   --dry-run                             parse and validate only; show the plan
