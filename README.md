@@ -301,7 +301,7 @@ component, kept on failure).
 |---|---|
 | `/usr/local/lib/setup-nginx/nginx-build.sh` | `status`, `versions`, `check`, `build`, `activate`, `rebuild`, `bolt [seconds]`, `fit` / `restore` (directives of left-out modules), `remove` |
 | `/usr/local/lib/setup-php/php-build.sh` | `status [X.Y]`, `versions X.Y`, `check X.Y`, `build X.Y`, `activate X.Y`, `rebuild X.Y`, `bolt X.Y [seconds]`, `series` (newest released X.Y), `release X.Y` |
-| `/usr/local/lib/setup-valkey/valkey-build.sh` | `status`, `versions`, `check`, `build`, `activate`, `rebuild`, `bolt` |
+| `/usr/local/lib/setup-valkey/valkey-build.sh` | `status`, `versions`, `check`, `build`, `activate`, `rebuild`, `bolt`, `restart` (one restart; a build that does not answer falls back to its LTO build, then to the previous build) |
 
 `check` exits 0 when the build is current and 10 when a rebuild is due.
 `sudo systemctl start setup-nginx-build` (or `setup-php-build@X.Y`,
@@ -863,6 +863,17 @@ Notes:
   `--optimize` first (the one-time migration); `--valkey` refuses until it
   has.
 - `SETUP_VALKEY_BUILD_BOLT=0` skips the BOLT pass.
+- One restart per run (1.22.34).  A fresh install builds, BOLTs and
+  configures Valkey before its first start (one start, no restart).  When
+  `--optimize` has a BOLT pass to make, a configuration that needs a
+  restart and a new build wait for the BOLT swap, so one restart applies all
+  three; when BOLT does not swap (no branch samples, too few samples) the
+  tool's `restart` does it once.  A new configuration that does not start
+  is put back first (the BOLT binary and the new build stay); only when
+  the previous configuration does not start either does the build fall
+  back.  A deferred restart is recorded in
+  `/usr/local/lib/setup-valkey/restart-pending`, so an interrupted run
+  still restarts on the next one; `valkey-build.sh status` shows it.
 
 ### Elasticsearch (`--elastic`)
 

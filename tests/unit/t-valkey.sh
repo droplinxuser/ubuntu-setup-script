@@ -1054,5 +1054,457 @@ check "Chevereto sessions: redis with no save path warns instead of 'socket /tmp
   bash -c '[[ $1 == *"no CHEVERETO_SESSION_SAVE_PATH is set"* && $1 == *WARN* && $1 != *"socket \`/tmp\`"* ]]' _ "$out"
 rm -f "$CS/nginx/conf.d/d.conf"
 
+# ---------------------------------------------------------------------------
+# 1.22.34: one Valkey restart per --optimize (the BOLT swap carries the
+# tuner's and the activate's restarts) and bolt=nolbr / noperf for Valkey
+# ---------------------------------------------------------------------------
+RS=$TMP/onerestart; mkdir -p "$RS"
+# tools/valkey-build.sh on a stubbed host: systemctl restarts are counted in
+# $T/restarts (one line each), $T/active and $T/restart_ok steer the unit.
+rs_tool() ( # shell code
+  T=$RS/tool
+  export VALKEY_BUILD_SOURCE_ONLY=1 VALKEY_BUILD_ROOT=$T/root VALKEY_BUILD_UNIT_DIR=$T/units \
+         VALKEY_BUILD_CACHE=$T/cache VALKEY_BUILD_VALKEY_CONF=$T/valkey.conf VALKEY_BUILD_LINK_DIR=$T/links \
+         VALKEY_BUILD_LOG_DIR=$T/logs VALKEY_BUILD_LEGACY_APT_HOOK=$T/none
+  # shellcheck disable=SC1090,SC1091
+  source "$ROOT/tools/valkey-build.sh" >/dev/null 2>&1
+  set +eE; trap - ERR
+  need_root() { :; }; unit_is_ours() { return 0; }; pkg_installed() { return 1; }
+  cmd_layout() { :; }; answers() { return 0; }; logger() { :; }
+  cpu_fingerprint_matches() { return 0; }
+  systemctl() {
+    case $1 in
+      is-active) [[ $(cat "$T/active") == 1 ]] ;;
+      is-enabled) printf 'enabled\n' ;;
+      show) cat "$T/pid" 2>/dev/null || true ;;
+      # $T/restart_ok: one answer per restart ("0 1"); the last one stays.
+      start|restart) printf '%s\n' "$1" >> "$T/restarts"
+        local ok rest=""; read -r ok rest < "$T/restart_ok"
+        [[ -n $rest ]] && printf '%s\n' "$rest" > "$T/restart_ok"
+        [[ $ok == 1 ]] ;;
+      *) return 0 ;;
+    esac
+  }
+  eval "$1"
+)
+rs_setup() { # -> an active build 9.0.1 (bin "old") and a staged 9.0.2 (bin "new")
+  local T=$RS/tool
+  rm -rf "$T"; mkdir -p "$T/root/bin" "$T/root/lto" "$T/root/staging/bin" "$T/root/staging/lto" "$T/cache" "$T/logs" "$T/llvm"
+  printf 'old\n' > "$T/root/bin/valkey-server"
+  printf 'valkey=9.0.1\nbolt=1\n' > "$T/root/build.info"
+  printf 'new\n' > "$T/root/staging/bin/valkey-server"
+  printf 'lto\n' > "$T/root/staging/lto/valkey-server.lto"
+  printf 'valkey=9.0.2\nbolt=0\n' > "$T/root/staging/build.info"
+  chmod 755 "$T/root/bin/valkey-server" "$T/root/staging/bin/valkey-server"
+  printf '1\n' > "$T/active"; printf '1\n' > "$T/restart_ok"; : > "$T/restarts"; rm -f "$T/pid"
+}
+rs_n() { grep -c . "$1" 2>/dev/null || true; }
+T1=$RS/tool
+
+rs_setup
+out=$(rs_tool 'VALKEY_BUILD_DEFER_RESTART=1 cmd_activate 2>&1')
+check "one restart: activate with VALKEY_BUILD_DEFER_RESTART=1 on a running unit does not restart" \
+  bash -c '[[ $(grep -c . "$1") == 0 && $2 == *"restart deferred"* ]]' _ "$T1/restarts" "$out"
+check "one restart: ... the new build is installed and PREV is kept as its rollback copy" \
+  bash -c '[[ $(cat "$1/bin/valkey-server") == new && $(cat "$1/prev/bin/valkey-server") == old && ! -d $1/staging ]]' _ "$T1/root"
+check "one restart: ... the marker says the new build never ran (prev)" grep -qw prev "$T1/root/restart-pending"
+out=$(rs_tool 'printf "0\n" > "$T/restart_ok"; ( cmd_restart ) 2>&1; echo "rc=$?"')
+check "one restart: a failed 'restart' puts the previous build back and says so" \
+  bash -c '[[ $2 == *"the previous build is back"* && $2 == *"rc=1"* && $(cat "$1/bin/valkey-server") == old && $(grep -c "^valkey=9.0.1" "$1/build.info") == 1 && ! -e $1/restart-pending ]]' _ "$T1/root" "$out"
+check "one restart: ... restart, then the restart on the previous build (2)" test "$(rs_n "$T1/restarts")" = 2
+rs_setup
+rs_tool 'VALKEY_BUILD_DEFER_RESTART=1 cmd_activate >/dev/null 2>&1'
+out=$(rs_tool '( cmd_restart ) 2>&1; echo "rc=$?"')
+check "one restart: 'restart' after a deferred activate: one restart, marker cleared, new build stays" \
+  bash -c '[[ $2 == *"rc=0"* && $(grep -c . "$3") == 1 && $(cat "$1/bin/valkey-server") == new && ! -e $1/restart-pending ]]' _ "$T1/root" "$out" "$T1/restarts"
+rs_setup
+printf 'unit\n' > "$T1/root/restart-pending"; rm -rf "$T1/root/staging"
+mkdir -p "$T1/root/prev/bin"; printf 'older\n' > "$T1/root/prev/bin/valkey-server"
+out=$(rs_tool 'printf "0\n" > "$T/restart_ok"; ( cmd_restart ) 2>&1; echo "rc=$?"')
+check "one restart: a marker for a unit change only never restores an older PREV" \
+  bash -c '[[ $2 == *"rc=1"* && $2 != *"previous build is back"* && $(cat "$1/bin/valkey-server") == old ]]' _ "$T1/root" "$out"
+rs_setup
+rs_tool 'cmd_activate >/dev/null 2>&1'
+check "one restart: without the flag a staged build restarts the running unit as before (1, no marker)" \
+  bash -c '[[ $(grep -c . "$1") == 1 && ! -e $2/restart-pending ]]' _ "$T1/restarts" "$T1/root"
+rs_setup; printf '0\n' > "$T1/active"
+rs_tool 'VALKEY_BUILD_DEFER_RESTART=1 cmd_activate >/dev/null 2>&1'
+check "one restart: a unit that is down starts despite the flag (fresh install, CPU chain)" \
+  bash -c '[[ $(grep -c . "$1") == 1 && ! -e $2/restart-pending ]]' _ "$T1/restarts" "$T1/root"
+rs_setup; rm -rf "$T1/root/staging"; printf 'prev\n' > "$T1/root/restart-pending"
+rs_tool 'cmd_activate >/dev/null 2>&1'
+check "one restart: a marker left by an interrupted run makes the next activate restart (and clears it)" \
+  bash -c '[[ $(grep -c . "$1") == 1 && ! -e $2/restart-pending ]]' _ "$T1/restarts" "$T1/root"
+rs_setup; rm -rf "$T1/root/staging"; printf 'conf pid=100\n' > "$T1/root/restart-pending"; printf '100\n' > "$T1/pid"
+out=$(rs_tool 'cmd_status 2>&1')
+check "one restart: status shows a live marker as ', restart pending'" has "$out" ", restart pending"
+rs_tool 'cmd_activate >/dev/null 2>&1'
+check "one restart: the tuner's marker (conf) of the serving process makes the activate restart" \
+  bash -c '[[ $(grep -c . "$1") == 1 && ! -e $2/restart-pending ]]' _ "$T1/restarts" "$T1/root"
+rs_setup; rm -rf "$T1/root/staging"; printf 'prev pid=100\n' > "$T1/root/restart-pending"; printf '107\n' > "$T1/pid"
+mkdir -p "$T1/root/prev/bin"; printf 'older\n' > "$T1/root/prev/bin/valkey-server"
+out=$(rs_tool 'cmd_status 2>&1')
+check "one restart: a marker of a process that no longer serves (reboot, manual restart) is stale: status says nothing" \
+  bash -c '[[ $1 != *"restart pending"* ]]' _ "$out"
+rs_tool 'cmd_activate >/dev/null 2>&1'
+check "one restart: ... and the next activate drops it without a restart" \
+  bash -c '[[ $(grep -c . "$1") == 0 && ! -e $2/restart-pending && $(cat "$2/bin/valkey-server") == old ]]' _ "$T1/restarts" "$T1/root"
+check "one restart: dispatch, main and the usage know 'restart'" \
+  bash -c 'grep -qE "^    restart\)[[:space:]]+cmd_restart ;;" "$1" && grep -q "build|activate|restart|bolt|bolt-tolerant|rebuild|rebuild-cpu|fetch) need_root; run_locked" "$1" && grep -q "usage: \$0 build \[--cpu-only\]|activate|restart|" "$1"' _ "$ROOT/tools/valkey-build.sh"
+
+# cmd_bolt on a host without branch samples: perf (a stub) fails with perf's
+# words and the probes confirm it; bolt=nolbr / noperf, exit 3, and the next
+# pass stops before perf.
+rs_bolt_setup() { # nolbr|noperf
+  rs_setup; rm -rf "$T1/root/staging"
+  printf 'valkey=9.0.1\nbolt=0\n' > "$T1/root/build.info"
+  printf '#!/bin/sh\nexec sleep 30\n' > "$T1/root/lto/valkey-server.lto"
+  printf '#!/bin/sh\necho PONG\n' > "$T1/root/bin/valkey-cli"
+  printf '#!/bin/sh\nexit 0\n' | tee "$T1/root/bin/valkey-benchmark" "$T1/llvm/perf2bolt" > "$T1/llvm/llvm-bolt"
+  chmod 755 "$T1/root/lto/valkey-server.lto" "$T1/root/bin/valkey-cli" "$T1/root/bin/valkey-benchmark" "$T1/llvm/perf2bolt" "$T1/llvm/llvm-bolt"
+  printf '%s\n' "$1" > "$T1/perf_mode"; : > "$T1/perf.calls"
+}
+RS_BOLT='
+  llvm_install() { LLVM_BIN=$T/llvm; }; setpriv() { return 1; }
+  perf() {
+    printf "%s\n" "$*" >> "$T/perf.calls"
+    [[ $1 == --version ]] && return 0
+    if [[ " $* " == *" -j "* || $(cat "$T/perf_mode") == noperf ]]; then
+      printf "Error: branch stack sampling not supported by this PMU\n"; return 1
+    fi
+    return 0
+  }
+  ( cmd_bolt ) 2>&1; echo "rc=$?"'
+rs_bolt_setup nolbr
+out=$(rs_tool "$RS_BOLT")
+check "cmd_bolt: no branch samples (perf's words and a failing -j probe) -> bolt=nolbr, exit 3" \
+  bash -c '[[ $2 == *"rc=3"* && $(grep -x "bolt=nolbr" "$1") == bolt=nolbr ]]' _ "$T1/root/build.info" "$out"
+check "cmd_bolt: ... the line says 'BOLT skipped until the next build'" has "$out" "BOLT skipped until the next build (bolt=nolbr)"
+check "cmd_bolt: ... the live server was not restarted" test "$(rs_n "$T1/restarts")" = 0
+n=$(rs_n "$T1/perf.calls")
+out=$(rs_tool "$RS_BOLT")
+check "cmd_bolt: the next pass on a bolt=nolbr build stops before perf (exit 3, no perf call)" \
+  bash -c '[[ $1 == *"rc=3"* && $1 == *"BOLT skipped until the next build"* && $(grep -c . "$2") == "$3" ]]' _ "$out" "$T1/perf.calls" "$n"
+rs_bolt_setup noperf
+out=$(rs_tool "$RS_BOLT")
+check "cmd_bolt: not even cycle samples -> bolt=noperf, exit 3" \
+  bash -c '[[ $2 == *"rc=3"* && $(grep -x "bolt=noperf" "$1") == bolt=noperf ]]' _ "$T1/root/build.info" "$out"
+printf '#!/bin/sh\nexit 3\n' > "$RS/fail-bolt.sh"
+rs_tool "SELF=$RS/fail-bolt.sh; bolt_tolerant"
+check "bolt_tolerant keeps bolt=noperf (no 'skipped' over the recorded reason)" grep -qx 'bolt=noperf' "$T1/root/build.info"
+printf 'valkey=9.0.1\nbolt=0\n' > "$T1/root/build.info"
+rs_tool "SELF=$RS/fail-bolt.sh; bolt_tolerant"
+check "bolt_tolerant still records bolt=skipped for a transient failure" grep -qx 'bolt=skipped' "$T1/root/build.info"
+check "cmd_bolt keeps one perf_record_die (transient failures) and cmd_refresh retries only bolt=0" \
+  bash -c 'b=$(sed -n "/^cmd_refresh()/,/^}/p" "$1"); [[ $(grep -c perf_record_die "$1") == 1 && $b == *"[[ \$(info_get \"\$INFO\" bolt) == 0 ]]"* ]]' _ "$ROOT/tools/valkey-build.sh"
+
+# The real cmd_bolt past perf: perf2bolt and llvm-bolt stubs write their -o
+# file, so the swap and its one restart run.  The marker from a deferred
+# activate says the new build never ran (prev, PREV = 9.0.0).
+rs_bolt_swap_setup() { # marker-word
+  rs_bolt_setup nolbr
+  printf 'ok\n' > "$T1/perf_mode"
+  printf '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && { shift; echo out > "$1"; }; shift; done\necho "BOLT-INFO: 900 out of 1000 functions in the binary"\n' > "$T1/llvm/perf2bolt"
+  cp "$T1/llvm/perf2bolt" "$T1/llvm/llvm-bolt"
+  mkdir -p "$T1/root/prev/bin"; printf 'older\n' > "$T1/root/prev/bin/valkey-server"; printf 'valkey=9.0.0\nbolt=1\n' > "$T1/root/prev/build.info"
+  printf '%s pid=\n' "$1" > "$T1/root/restart-pending"
+}
+RS_SWAP='
+  llvm_install() { LLVM_BIN=$T/llvm; }; setpriv() { return 1; }
+  perf() { [[ $1 == --version ]] && return 0; [[ $1 == record ]] && return 0; return 0; }
+  install_stripped() { cp "$1" "$2"; chmod 755 "$2"; }; bolt_stack_check() { :; }; verify_binary() { :; }
+  ( cmd_bolt ) 2>&1; echo "rc=$?"'
+rs_bolt_swap_setup prev
+out=$(rs_tool "$RS_SWAP")
+check "cmd_bolt: the swap carries the deferred activate: exactly 1 restart, marker cleared, bolt=1" \
+  bash -c '[[ $2 == *"rc=0"* && $2 == *"BOLT applied from 900"* && $(grep -c . "$3") == 1 && ! -e $1/restart-pending && $(grep -x "bolt=1" "$1/build.info") == bolt=1 && $(cat "$1/bin/valkey-server") == out ]]' _ "$T1/root" "$out" "$T1/restarts"
+rs_bolt_swap_setup prev; printf '0\n' > "$T1/restart_ok"
+out=$(rs_tool "$RS_SWAP")
+check "cmd_bolt: BOLT and LTO restarts fail with a never-run build: the previous build is back (3 restarts)" \
+  bash -c '[[ $2 == *"rc=1"* && $2 == *"the previous build is back"* && $(grep -c . "$3") == 3 && $(cat "$1/bin/valkey-server") == older && $(grep -c "^valkey=9.0.0" "$1/build.info") == 1 && ! -e $1/restart-pending ]]' _ "$T1/root" "$out" "$T1/restarts"
+rs_bolt_swap_setup unit; printf '0\n' > "$T1/restart_ok"
+out=$(rs_tool "$RS_SWAP")
+check "cmd_bolt: ... with a unit-only marker PREV is never restored (BOLT, then LTO: 2 restarts)" \
+  bash -c '[[ $2 == *"rc=1"* && $2 != *"previous build is back"* && $(grep -c . "$3") == 2 && $(cat "$1/bin/valkey-server") != older && -d $1/prev/bin && $(grep -x "bolt=0" "$1/build.info") == bolt=0 ]]' _ "$T1/root" "$out" "$T1/restarts"
+rs_bolt_swap_setup prev; printf '0\n' > "$T1/restart_ok"
+out=$(rs_tool "VALKEY_BUILD_CONFIG_PENDING=1; $RS_SWAP")
+check "cmd_bolt: with the tuner's configuration pending a failed restart exits 4, binaries and marker untouched" \
+  bash -c 'm=$(cat "$1/restart-pending"); [[ $2 == *"rc=4"* && $2 == *"the configuration goes back first"* && $(grep -c . "$3") == 1 && $(cat "$1/bin/valkey-server") == out && -d $1/prev/bin && $m == *prev* && $m == *bolt* ]]' _ "$T1/root" "$out" "$T1/restarts"
+out=$(rs_tool '( cmd_restart ) 2>&1; echo "rc=$?"')
+check "cmd_restart after that falls back: the BOLT binary to its LTO build, then the previous build" \
+  bash -c '[[ $2 == *"rc=1"* && $2 == *"the previous build is back"* && $(cat "$1/bin/valkey-server") == older && ! -e $1/restart-pending ]]' _ "$T1/root" "$out"
+
+# 1.22.35: a fresh install BOLTs the unit it left down (VALKEY_BUILD_NO_START=1):
+# swap, marker "bolt", no start and no restart; its caller starts it once.
+rs_bolt_swap_setup x; rm -f "$T1/root/restart-pending" "$T1/root/bin/valkey-server"; rm -rf "$T1/root/prev"; printf '0\n' > "$T1/active"
+out=$(rs_tool "VALKEY_BUILD_NO_START=1; $RS_SWAP")
+check "fresh install: cmd_bolt on a unit that is down swaps to BOLT without any start or restart, marker 'bolt'" \
+  bash -c '[[ $2 == *"rc=0"* && $2 == *"left down for the caller"* && $(grep -c . "$3") == 0 && $(cat "$1/bin/valkey-server") == out && $(grep -x "bolt=1" "$1/build.info") == bolt=1 && $(cat "$1/restart-pending") == "bolt pid=" ]]' _ "$T1/root" "$out" "$T1/restarts"
+printf '0 1\n' > "$T1/restart_ok"
+out=$(rs_tool '( cmd_restart ) 2>&1; echo "rc=$?"')
+check "fresh install: the BOLT binary does not start: 'restart' puts the LTO build back and starts it (2 restarts)" \
+  bash -c '[[ $2 == *"back on the LTO build"* && $(grep -c . "$3") == 2 && $(head -n1 "$1/bin/valkey-server") == "#!/bin/sh" && $(grep -x "bolt=0" "$1/build.info") == bolt=0 && ! -e $1/restart-pending ]]' _ "$T1/root" "$out" "$T1/restarts"
+rs_bolt_swap_setup x; printf '0\n' > "$T1/active"
+out=$(rs_tool "$RS_SWAP")
+check "cmd_bolt without VALKEY_BUILD_NO_START still refuses a unit that is down (refresh, rebuild unchanged)" \
+  bash -c '[[ $2 == *"rc=1"* && $2 == *"not running on the compiled unit"* && $(grep -c . "$3") == 0 && $(cat "$1/bin/valkey-server") != out ]]' _ "$T1/root" "$out" "$T1/restarts"
+rs_setup; printf '0\n' > "$T1/active"
+rs_tool 'VALKEY_BUILD_NO_START=1 cmd_activate >/dev/null 2>&1'
+check "fresh install: a no-start activate of a staged build marks 'prev' (rollback copy), no start or restart" \
+  bash -c '[[ $(grep -c . "$1") == 0 && $(cat "$2/bin/valkey-server") == new && $(grep -cw prev "$2/restart-pending" 2>/dev/null) == 1 ]]' _ "$T1/restarts" "$T1/root"
+rs_setup; printf '0\n' > "$T1/active"
+rs_tool 'VALKEY_BUILD_NO_START=1 VALKEY_BUILD_CUTOVER=1 cmd_activate >/dev/null 2>&1'
+check "migration cutover: the no-start activate writes no marker (lib/migrate.sh owns the rollback)" \
+  bash -c '[[ $(grep -c . "$1") == 0 && $(cat "$2/bin/valkey-server") == new && ! -e $2/restart-pending ]]' _ "$T1/restarts" "$T1/root"
+
+# optimize_valkey with a fake tool (it mirrors the tool's restart rules,
+# tested above): every live restart, the tuner's, the tool's and a
+# rollback, is one line in $L/restarts.
+rm -f "$RS/counts"
+(
+  L=$RS/lib; mkdir -p "$L"; export L
+  VALKEY_BUILD_ROOT=$L/root VALKEY_BUILD_TOOL=$L/tool VALKEY_BUILD_INFO=$L/root/build.info
+  VALKEY_BUILD_LOG_DIR=$L/root/logs VALKEY_BUILD_RESTART_MARKER=$L/root/restart-pending
+  cat > "$L/tool" <<'EOF'
+#!/usr/bin/env bash
+R=$L/root I=$L/root/build.info S=$L/root/staging M=$L/root/restart-pending
+live_restart() { printf 'restart valkey-server (tool %s)\n' "$1" >> "$L/restarts"; echo $(( $(cat "$L/pid") + 1 )) > "$L/pid"; echo 1 > "$L/active"; }
+setbolt() { grep -v '^bolt=' "$I" > "$I.new"; printf 'bolt=%s\n' "$1" >> "$I.new"; mv -f "$I.new" "$I"; }
+case $1 in
+  check) cat "$L/check_out"; exit "$(cat "$L/check_rc")" ;;
+  status) printf 'Valkey: build %s, bolt=%s\n' "$(sed -n 's/^valkey=//p' "$I")" "$(sed -n 's/^bolt=//p' "$I")" ;;
+  build) [[ $(cat "$L/build_rc") == 0 ]] || { echo "ERROR: compile failed"; exit 1; }
+         mkdir -p "$S"; printf 'valkey=9.0.2\nbolt=0\n' > "$S/build.info" ;;
+  activate)
+    staged=0; echo "activate NO_START=${VALKEY_BUILD_NO_START:-0}" >> "$L/tool.calls"
+    if [[ -f $S/build.info ]]; then mv -f "$S/build.info" "$I"; rm -rf "$S"; staged=1; echo "prev pid=$(cat "$L/pid")" >> "$M"; fi
+    [[ $(cat "$L/activate_rc") == 0 ]] || { echo "ERROR: layout failed"; exit 1; }
+    [[ ${VALKEY_BUILD_NO_START:-0} == 1 ]] && exit 0
+    if [[ -e $M || $(cat "$L/active") == 0 ]]; then
+      if [[ ${VALKEY_BUILD_DEFER_RESTART:-0} == 1 && $(cat "$L/active") == 1 ]]; then echo "restart deferred"
+      else live_restart activate; rm -f "$M"; fi
+    fi ;;
+  bolt)
+    echo bolt >> "$L/bolt.calls"
+    if [[ $(cat "$L/active") == 0 && $(cat "$L/bolt_mode") == ok ]]; then
+      [[ ${VALKEY_BUILD_NO_START:-0} == 1 ]] || { echo "ERROR: valkey-server is not running on the compiled unit"; exit 1; }
+      setbolt 1; echo "bolt pid=0" >> "$M"; echo "Valkey: BOLT applied; left down for the caller's start"; exit 0
+    fi
+    case $(cat "$L/bolt_mode") in
+      ok) setbolt 1; live_restart bolt; rm -f "$M"; echo "Valkey: BOLT applied from 900 profiled functions" ;;
+      nolbr) setbolt nolbr
+             echo "Valkey: no branch samples on this host (a VM or a CPU without LBR); BOLT skipped until the next build (bolt=nolbr)"; exit 3 ;;
+      swapfail) setbolt 1; echo bolt >> "$M"; live_restart bolt
+             [[ ${VALKEY_BUILD_CONFIG_PENDING:-0} == 1 ]] && { echo "the configuration goes back first"; exit 4; }
+             live_restart lto; setbolt 0; rm -f "$M"; echo "ERROR: Valkey did not restart on the BOLT build; back on the LTO build"; exit 1 ;;
+      *) echo "ERROR: llvm-bolt failed"; exit 1 ;;
+    esac ;;
+  restart)
+    echo "restart CONFIG_PENDING=${VALKEY_BUILD_CONFIG_PENDING:-0}" >> "$L/tool.calls"
+    live_restart restart
+    if [[ $(cat "$L/restart_rc") != 0 ]]; then
+      [[ ${VALKEY_BUILD_CONFIG_PENDING:-0} == 1 ]] && { echo "the configuration goes back first"; exit 4; }
+      live_restart fallback; rm -f "$M"; echo "ERROR: Valkey 9.0.2 did not answer after the restart; the previous build is back"; exit 1
+    fi
+    rm -f "$M" ;;
+esac
+exit 0
+EOF
+  chmod 755 "$L/tool"
+  OPT_REPORT=(); opt_report() { OPT_REPORT+=("$*"); }
+  warn() { :; }
+  valkey_unit_is_ours() { return 0; }; valkey_pkg_installed() { return 1; }
+  valkey_build_retire_legacy() { :; }; valkey_build_install_support() { return 0; }
+  valkey_build_retire_legacy_layout() { :; }; valkey_ensure_www_group() { return 1; }
+  nofile_unit() { printf '524288'; }
+  systemctl() {
+    case $1 in
+      is-active) [[ $(cat "$L/active") == 1 ]] ;;
+      show) cat "$L/pid" ;;
+      is-enabled) cat "$L/enabled" 2>/dev/null || true ;;
+      restart) printf 'restart %s\n' "$2" >> "$L/restarts"; echo $(( $(cat "$L/pid") + 1 )) > "$L/pid" ;;
+      start) printf 'start %s\n' "$2" >> "$L/starts"; [[ $(cat "$L/start_rc" 2>/dev/null) != 1 ]] || return 1; echo 1 > "$L/active" ;;
+      *) return 0 ;;
+    esac
+  }
+  # $L/probe: one answer per probe ("fail ok"); the last one stays.
+  valkey_restart_probe() {
+    local p rest=""
+    read -r p rest < "$L/probe"
+    [[ -n $rest ]] && printf '%s\n' "$rest" > "$L/probe"
+    [[ $p == ok ]] && return 0
+    OPT_RESTART_FAIL_NOTE=PING; return 1
+  }
+  # valkey_build_start's PING: $L/ping, one answer per probe ("fail ok").
+  valkey_build_answers() {
+    local p rest=""
+    read -r p rest < "$L/ping"
+    [[ -n $rest ]] && printf '%s\n' "$rest" > "$L/ping"
+    [[ $p == ok ]]
+  }
+  wait_for_cmd() { shift; "$@"; }
+  opt_rollback_restart() { printf 'rollback %s\n' "$*" >> "$L/rollbacks"; systemctl restart "$1"; }
+  # The tuner: the real restart decision (valkey_tune_restart), when this
+  # run's configuration needs a restart.
+  optimize_valkey_tune() {
+    local k=${1:-valkey}
+    opt_report "## Valkey"
+    if [[ $(cat "$L/tune") == restart ]]; then
+      valkey_tune_restart "${k}-server" "/etc/${k}" "$k" "${k}-systemd" valkey_restart_probe cli "/run/${k}/${k}.sock" || return 1
+    else
+      opt_report "- Restart: skipped (configuration already optimized)"
+    fi
+    return 0
+  }
+  rs_run() { # bolt=(value|keep) tune(restart|none) check-rc bolt-mode [staged]
+    [[ $1 == keep ]] || { rm -rf "$L/root"; mkdir -p "$L/root"; printf 'valkey=9.0.1\nbolt=%s\n' "$1" > "$L/root/build.info"; }
+    if [[ ${5:-} == staged ]]; then
+      mkdir -p "$L/root/staging"; printf 'valkey=9.0.2\nbolt=0\n' > "$L/root/staging/build.info"
+      printf 'staged build 9.0.2 is current (waiting for activate)\n' > "$L/check_out"
+    elif [[ $3 == 10 ]]; then printf 'stale: valkey 9.0.1 -> 9.0.2\n' > "$L/check_out"
+    else printf 'current\n' > "$L/check_out"
+    fi
+    printf '%s\n' "$2" > "$L/tune"; printf '%s\n' "$3" > "$L/check_rc"; printf '%s\n' "$4" > "$L/bolt_mode"
+    printf '%s\n' "${RS_BUILD_RC:-0}" > "$L/build_rc"; printf '%s\n' "${RS_PROBE:-ok}" > "$L/probe"
+    printf '%s\n' "${RS_ACTIVATE_RC:-0}" > "$L/activate_rc"; printf '%s\n' "${RS_RESTART_RC:-0}" > "$L/restart_rc"
+    printf '1\n' > "$L/active"; printf '100\n' > "$L/pid"; : > "$L/restarts"; : > "$L/bolt.calls"; : > "$L/rollbacks"; : > "$L/tool.calls"
+    OPT_REPORT=(); RC=0
+    optimize_valkey "${RS_KIND:-valkey}" 2>/dev/null || RC=$?
+    REP=$(printf '%s\n' "${OPT_REPORT[@]}")
+    NR=$(rs_n "$L/restarts")
+  }
+
+  rs_run 0 restart 0 ok
+  check "optimize: tuner restart + BOLT due + BOLT applied -> exactly 1 live restart" test "$NR" = 1
+  check "optimize: ... the tuner reports its restart as deferred to the BOLT swap" has "$REP" "- Restart: deferred to the BOLT swap"
+  check "optimize: ... one restart (the BOLT swap) applied the configuration and BOLT, probed OK" \
+    bash -c '[[ $1 == *"one restart (the BOLT swap) applied the new configuration and the BOLT binary"* && $1 == *"- Restart: **OK** (applied by the build step"* && $2 == 0 ]]' _ "$REP" "$RC"
+  check "optimize: ... nothing left pending" bash -c '[[ $1 == 0 && ! -e $2 ]]' _ "$VALKEY_RESTART_PENDING" "$VALKEY_BUILD_RESTART_MARKER"
+
+  rs_run 1 restart 0 ok staged
+  check "optimize: tuner restart + a staged build + BOLT -> 1 restart (activate deferred too)" \
+    bash -c '[[ $1 == 1 && $2 == *"applied the new configuration and build and the BOLT binary"* && $(grep -c "tool activate" "$3") == 0 ]]' _ "$NR" "$REP" "$L/restarts"
+
+  rs_run 1 restart 10 ok
+  check "optimize: tuner restart + a build compiled in this run + BOLT -> 1 restart" \
+    bash -c '[[ $1 == 1 && $2 == *"Restart: deferred to the BOLT swap"* && $2 == *"and build and the BOLT binary"* ]]' _ "$NR" "$REP"
+
+  rs_run 1 none 0 ok staged
+  check "optimize: no tuner restart, a staged build + BOLT -> 1 restart (the BOLT swap)" \
+    bash -c '[[ $1 == 1 && $2 == *"applied the new build and the BOLT binary"* && $2 != *"Restart: deferred"* ]]' _ "$NR" "$REP"
+
+  rs_run 0 restart 0 nolbr
+  check "optimize: BOLT due but no branch samples -> exactly 1 restart, through the tool's restart" \
+    bash -c '[[ $1 == 1 && $(grep -c "tool restart" "$3") == 1 && $2 == *"restarted once for the new configuration (BOLT did not run: no branch samples"* ]]' _ "$NR" "$REP" "$L/restarts"
+  check "optimize: ... bolt=nolbr is recorded and reported as not retried" \
+    bash -c '[[ $(grep -x "bolt=nolbr" "$1") == bolt=nolbr && $2 == *"BOLT not possible on this host (no branch samples"*"not retried until the next build"* ]]' _ "$L/root/build.info" "$REP"
+  rs_run keep restart 0 nolbr
+  check "optimize: next run on bolt=nolbr: BOLT not due, the tuner restarts itself (1), no BOLT pass" \
+    bash -c '[[ $1 == 1 && $2 != *"Restart: deferred"* && $2 == *"- Restart: **OK**"* && $2 == *"BOLT not possible on this host (bolt=nolbr); the LTO build serves"* && $(grep -c . "$3") == 0 ]]' _ "$NR" "$REP" "$L/bolt.calls"
+
+  rs_run 1 restart 0 ok
+  check "optimize: BOLT not due (bolt=1): the tuner restarts as before (1), no deferral, no BOLT" \
+    bash -c '[[ $1 == 1 && $2 != *"deferred"* && $2 == *"- Restart: **OK**"* && $(grep -c . "$3") == 0 && $(grep -c "^restart valkey-server$" "$4") == 1 ]]' _ "$NR" "$REP" "$L/bolt.calls" "$L/restarts"
+
+  RS_BUILD_RC=1 rs_run 1 restart 10 ok
+  check "optimize: the build fails: the deferred restart still runs through opt_restart_service (1)" \
+    bash -c '[[ $1 == 1 && $3 == 1 && $2 == *"did not apply the deferred restart; restarting now"* && $2 == *"- Restart: **OK**"* ]]' _ "$NR" "$REP" "$RC"
+  RS_BUILD_RC=1 RS_PROBE=fail rs_run 1 restart 10 ok
+  check "optimize: ... and a failed probe there rolls the configuration back" \
+    bash -c '[[ $2 == *"- Restart: **FAILED** (PING); rolling back"* && $(grep -c "^rollback valkey-server /etc/valkey valkey valkey-systemd" "$1") == 1 ]]' _ "$L/rollbacks" "$REP"
+
+  RS_PROBE=fail rs_run 0 restart 0 ok
+  check "optimize: a failed probe after the BOLT swap's restart rolls the configuration back (rc 1)" \
+    bash -c '[[ $2 == *"- Restart: **FAILED** (PING); rolling back"* && $(grep -c "^rollback " "$1") == 1 && $3 == 1 ]]' _ "$L/rollbacks" "$REP" "$RC"
+
+  rs_run 0 restart 0 fail
+  check "optimize: BOLT fails before the swap: the tool's restart applies the configuration (1)" \
+    bash -c '[[ $1 == 1 && $2 == *"BOLT not applied (ERROR: llvm-bolt failed)"* && $2 == *"restarted once for the new configuration (BOLT did not run: BOLT failed"* ]]' _ "$NR" "$REP"
+
+  # The deferral is on disk as soon as the tuner defers: an interrupted run
+  # still restarts on the next activate (the tool's marker rules above).
+  rm -rf "$L/root"; mkdir -p "$L/root"; printf 'valkey=9.0.1\nbolt=0\n' > "$L/root/build.info"
+  printf '1\n' > "$L/active"; printf '100\n' > "$L/pid"; : > "$L/restarts"; OPT_REPORT=()
+  ( VALKEY_RESTART_DEFER=1; valkey_tune_restart valkey-server /etc/valkey valkey valkey-systemd valkey_restart_probe cli sock
+    [[ $VALKEY_RESTART_PENDING == 1 ]] ) >/dev/null 2>&1
+  r=$?
+  check "optimize: a deferring tuner writes the marker (conf, with the serving MainPID) and does not restart" \
+    bash -c '[[ $3 == 0 && $(cat "$1") == "conf pid=100" && $(grep -c . "$2") == 0 ]]' _ "$L/root/restart-pending" "$L/restarts" "$r"
+
+  rs_run 1 restart 0 swapfail staged
+  check "optimize: the new configuration does not start: it goes back first, the BOLT and new builds stay (2 restarts)" \
+    bash -c '[[ $1 == 2 && $(grep -c "^rollback valkey-server" "$3") == 1 && $(grep -c "^restart " "$4") == 0 && $2 == *"rolling back the configuration first"* && $2 == *"the previous configuration serves; the new build stays"* && $5 == 1 && ! -e $6 ]]' \
+    _ "$NR" "$REP" "$L/rollbacks" "$L/tool.calls" "$RC" "$VALKEY_BUILD_RESTART_MARKER"
+  check "optimize: ... the BOLT build stays recorded (bolt=1) and the report does not blame the build as failed" \
+    bash -c '[[ $(grep -x "bolt=1" "$1") == bolt=1 && $2 != *"BOLT not applied"* ]]' _ "$L/root/build.info" "$REP"
+  RS_PROBE="fail ok" RS_RESTART_RC=1 rs_run 1 restart 0 swapfail staged
+  check "optimize: ... and when the old configuration does not answer either, the tool's fallback (previous build) runs" \
+    bash -c '[[ $(grep -c "^restart CONFIG_PENDING=0" "$1") == 1 && $2 == *"answers again after the build fallback"* && $3 == 1 ]]' _ "$L/tool.calls" "$REP" "$RC"
+
+  RS_RESTART_RC=1 rs_run 0 restart 0 nolbr
+  check "optimize: the build step's one restart fails: FAILED in the report, configuration rolled back once, rc 1" \
+    bash -c '[[ $2 == *"the restart for the new configuration **FAILED**"* && $(grep -c "^rollback " "$1") == 1 && $3 == 1 && $(grep -c "^restart CONFIG_PENDING=1" "$4") == 1 && $2 != *"applied by the build step"* ]]' _ "$L/rollbacks" "$REP" "$RC" "$L/tool.calls"
+
+  RS_ACTIVATE_RC=1 rs_run 1 restart 0 ok staged
+  check "optimize: activate dies after the swap: the deferred restart goes through the tool (PREV rollback), 1 restart" \
+    bash -c '[[ $1 == 1 && $(grep -c "^restart CONFIG_PENDING=1" "$3") == 1 && $(grep -c "^restart valkey-server$" "$4") == 0 && $2 == *"- Restart: **OK** (applied by the build step"* ]]' _ "$NR" "$REP" "$L/tool.calls" "$L/restarts"
+
+  RS_KIND=redis rs_run 0 restart 0 ok
+  check "optimize: Redis never defers: its own restart (1), no build step" \
+    bash -c '[[ $1 == 1 && $2 != *"deferred"* && $2 == *"- Restart: **OK**"* && $(grep -c "^restart redis-server$" "$3") == 1 && $(grep -c . "$4") == 0 && ! -e $5 ]]' _ "$NR" "$REP" "$L/restarts" "$L/bolt.calls" "$L/root/restart-pending"
+
+  # 1.22.35: a fresh install (unit down): valkey_build_ensure full install
+  # builds, installs and BOLTs without starting; valkey_build_start (the
+  # start of install_valkey) is the one start.  $L/starts counts starts.
+  rs_fresh() { # bolt-mode [start-fails] [restart-rc]
+    rm -rf "$L/root"; mkdir -p "$L/root"
+    printf 'stale: no build -> 9.0.2\n' > "$L/check_out"; printf '10\n' > "$L/check_rc"; printf '%s\n' "$1" > "$L/bolt_mode"
+    printf '0\n' > "$L/build_rc"; printf '0\n' > "$L/activate_rc"; printf '%s\n' "${2:-0}" > "$L/start_rc"; printf '%s\n' "${3:-0}" > "$L/restart_rc"
+    printf '0\n' > "$L/active"; printf '0\n' > "$L/pid"; : > "$L/restarts"; : > "$L/starts"; : > "$L/bolt.calls"; : > "$L/tool.calls"
+    printf '%s\n' "${RS_PING:-ok}" > "$L/ping"; printf '%s\n' "${RS_ENABLED:-enabled}" > "$L/enabled"
+    OPT_REPORT=(); RC=0
+    { valkey_build_ensure full install opt_report && { [[ -z ${RS_NOMARK:-} ]] || rm -f "$VALKEY_BUILD_RESTART_MARKER"; } \
+      && valkey_build_start opt_report sock; } 2>/dev/null || RC=$?
+    REP=$(printf '%s\n' "${OPT_REPORT[@]}")
+    NR=$(rs_n "$L/restarts"); NS=$(rs_n "$L/starts")
+  }
+  rs_fresh ok
+  check "fresh install: exactly 1 start and 0 restarts, BOLT applied (bolt=1), marker cleared" \
+    bash -c '[[ $1 == 1 && $2 == 0 && $3 == 0 && $(grep -x "bolt=1" "$4") == bolt=1 && ! -e $5 && $(cat "$6") == 1 && $7 == *"BOLT applied"* && $(grep -c "^activate NO_START=1" "$8") == 1 ]]' \
+    _ "$NS" "$NR" "$RC" "$L/root/build.info" "$VALKEY_BUILD_RESTART_MARKER" "$L/active" "$REP" "$L/tool.calls"
+  rs_fresh nolbr
+  check "fresh install: BOLT not possible (nolbr): 1 start, 0 restarts, the LTO build serves" \
+    bash -c '[[ $1 == 1 && $2 == 0 && $3 == 0 && $(grep -x "bolt=nolbr" "$4") == bolt=nolbr ]]' _ "$NS" "$NR" "$RC" "$L/root/build.info"
+  rs_fresh ok 1 1
+  check "fresh install: the first start fails on the BOLT binary: the tool's restart falls back and Valkey runs" \
+    bash -c '[[ $1 == 1 && $3 == 0 && $(grep -c "^restart CONFIG_PENDING=0" "$4") == 1 && $(grep -c "tool fallback" "$5") == 1 && $(cat "$6") == 1 && ! -e $7 && $2 == *"falls back"* ]]' \
+    _ "$NS" "$REP" "$RC" "$L/tool.calls" "$L/restarts" "$L/active" "$VALKEY_BUILD_RESTART_MARKER"
+  RS_PING="fail ok" rs_fresh ok
+  check "fresh install: the BOLT binary starts but does not answer: the tool's restart falls back (no FAILED line)" \
+    bash -c '[[ $1 == 1 && $3 == 0 && $(grep -c "^restart CONFIG_PENDING=0" "$4") == 1 && $2 == *"falls back"* && $2 != *"FAILED"* && ! -e $5 ]]' \
+    _ "$NS" "$REP" "$RC" "$L/tool.calls" "$VALKEY_BUILD_RESTART_MARKER"
+  RS_NOMARK=1 rs_fresh nolbr 1
+  check "fresh install: a start that fails with no new binary (no bolt/prev marker) returns 1, no tool restart" \
+    bash -c '[[ $1 == 1 && $2 == 1 && $(grep -c "^restart CONFIG_PENDING" "$3") == 0 && $(grep -c . "$4") == 0 ]]' _ "$NS" "$RC" "$L/tool.calls" "$L/restarts"
+  RS_ENABLED=masked rs_fresh nolbr
+  check "fresh install: a masked unit is activated as before (no NO_START), never the no-start path" \
+    bash -c '[[ $(grep -c "^activate NO_START=0" "$1") == 1 ]]' _ "$L/tool.calls"
+  check "install_valkey: a unit that is down gets valkey_build_start (one start), a running one a restart on change" \
+    bash -c 'b=$(sed -n "/^install_valkey()/,/^}/p" "$1"); [[ $b == *"if ! systemctl is-active --quiet valkey-server; then"*"valkey_build_start info \"\$socket\" ||"*"elif [[ \$(file_md5 \"\$conf\") != \"\$before\" ]]; then"* ]]' _ "$ALL_SRC_FILE"
+
+  out=$( ( valkey_build_info_get() { case $1 in (valkey) printf 9.0.1 ;; (bolt) printf 0 ;; esac; }; valkey_build_plan ) )
+  check "dry run: the plan says one restart carries a due BOLT swap (one line)" \
+    bash -c '[[ $1 == *"BOLT due: its one restart also applies the configuration and build"* && $(grep -c . <<<"$1") == 1 ]]' _ "$out"
+  out=$( ( valkey_build_info_get() { case $1 in (valkey) printf 9.0.1 ;; (bolt) printf nolbr ;; esac; }; valkey_build_plan ) )
+  check "dry run: a bolt=nolbr build: 'BOLT not possible on this host', no BOLT due" \
+    bash -c '[[ $1 == *"; BOLT not possible on this host"* && $1 != *"BOLT due"* ]]' _ "$out"
+  printf 'PASSCOUNT %d %d\n' "$PASS" "$FAIL" > "$RS/counts"
+)
+if [[ -f $RS/counts ]]; then read -r _ PASS FAIL < "$RS/counts"
+else t_fail "one restart: the optimize_valkey cases did not finish"
+fi
+check "optimize_valkey keeps the Valkey-only build call (tests/test-tuning.sh greps it)" \
+  bash -c 'b=$(sed -n "/^optimize_valkey()/,/^}/p" "$1"); [[ $b == *"== valkey ]] && (( rc == 0 )) && ! valkey_build_ensure full optimize"* ]]' _ "$ALL_SRC_FILE"
+
 printf '\nTOTAL pass=%d fail=%d\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]

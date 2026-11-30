@@ -7,7 +7,33 @@ manifests, sweep tables and run logs these sections cite (`AUDIT-*.md`,
 removed from the tree on 2026-11-19 to keep the repository lean; every one
 is still in git history, for example
 `git show 84b0db5:tests/stress-site/AUDIT-20261117-1.21.30.md`.  The current
-cycle report is `AUDIT-20261127-1.22.5.md`.
+cycle report is `AUDIT-20261130-1.22.34.md`.
+
+## 1.22.34 — Xeon E-2236 (2026-11-30)
+
+Full report: `AUDIT-20261130-1.22.34.md`.  XenForo only (seeded: 20k
+users, 10k threads, 100k posts, XFES on Elasticsearch), PHP 8.5.13.
+
+- **Valkey restarts per `--optimize`** (20 ms PING probe, under load):
+
+  | Pending | 1.22.33 | 1.22.34 |
+  |---|---|---|
+  | BOLT | 1 (0.209 s down) | 1 (0.243 s) |
+  | BOLT + configuration | 2 (0.455 s) | 1 (0.200 s) |
+  | new build + BOLT + configuration | 3 (0.697 s) | 1 (0.223 s) |
+
+  Fresh install: 1 start + 2 restarts -> 1 start; `--optimize` right
+  after it changes nothing.  No keys lost in any run.
+- **No regression:** 1.22.34 and 1.22.33 measure the same on the same
+  host state (member home 323-324, member thread 295-297, guest home
+  uncached 361-362, cached 113-117k req/s); 1.22.33's `--optimize` on the
+  1.22.34 state changes 0 files.  A 1.5-2.4 % gap to the cycle's first
+  baseline is host-state drift (shown by that cross-run).
+- Suites: test-tuning 4,767/0 (1 HUP skip), dry-run matrix 313/0,
+  t-valkey 348/0.  Security probes: every XenForo and host row passes.
+  PHP 8.5: XenForo production 0 deprecations.
+- The cycle started on a drifted host with no baseline manifest; the
+  pristine package set was rebuilt from `dpkg.log` (695 + kernel 6).
 
 ## 1.22.5 — Xeon E-2236 (2026-11-27)
 

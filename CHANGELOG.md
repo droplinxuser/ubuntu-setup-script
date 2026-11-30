@@ -8,6 +8,42 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.34 (2026-11-30)
+
+- **`--optimize` restarts Valkey once, not two or three times.**  A run
+  with a BOLT pass to make restarted Valkey for the tuned configuration
+  (socket, unit, io-threads), again for a new build, and again for the
+  BOLT swap: each restart saves and reloads the RDB snapshot.  BOLT
+  profiles a private server, so the live one never needs the new binary
+  or configuration before the swap: the tuner and the activate now leave
+  their restart to it, and one restart applies all three.  When BOLT does
+  not swap (no branch samples, too few samples, a BOLT failure) the
+  tool's new `restart` command does it once.  Measured on the Xeon
+  E-2236 test host under load (20 ms PING probe): BOLT + configuration
+  2 restarts -> 1 (0.455 s -> 0.200 s down), staged build + BOLT +
+  configuration 3 -> 1 (0.697 s -> 0.223 s); no keys lost.
+- **A fresh install starts Valkey once.**  It used to start it, restart
+  it for BOLT and restart it again for `valkey.conf`.  The build is now
+  installed and BOLTed with the unit down, and `install_valkey` starts it
+  once, with the same binary, configuration and unit as `--optimize`
+  (an `--optimize` right after changes no file and restarts nothing).  A
+  first start that does not answer PING falls back to the LTO build,
+  then to the previous one.
+- **A configuration that does not start is put back first.**  With the
+  restarts folded, a new `valkey.conf` that fails is rolled back before
+  any binary is touched (the BOLT binary and a new build stay); only when
+  the previous configuration fails too does the build fall back.  A
+  deferred restart is recorded in `restart-pending` (with the serving
+  MainPID), so an interrupted run still restarts on the next activate,
+  and a reboot or manual restart makes the record stale instead of
+  triggering a needless restart.  `valkey-build.sh status` shows it.
+- **Valkey remembers a host without branch samples.**  nginx and PHP have
+  recorded `bolt=nolbr` / `bolt=noperf` since 1.22.5; Valkey retried on
+  every `--optimize` (installing perf and BOLT, booting the private
+  server, failing).  It now records them, reports "BOLT not possible on
+  this host" and waits for the next build; `bolt_tolerant` no longer
+  overwrites the recorded reason with `skipped`.
+
 ## 1.22.33 (2026-11-29)
 
 - **The Sury purge no longer deletes the live PHP session files.**

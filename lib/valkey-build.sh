@@ -94,8 +94,81 @@ EOF
 
 valkey_unit_is_ours() { [[ -f $VALKEY_SERVER_UNIT_FILE ]] && grep -qxF "$VALKEY_BUILD_UNIT_MARKER" "$VALKEY_SERVER_UNIT_FILE"; }
 valkey_pkg_installed() { dpkg-query -W -f='${Status}' "${1:-valkey-server}" 2>/dev/null | grep -q ' installed$'; }
-valkey_build_info_get() { [[ -f $VALKEY_BUILD_INFO ]] && awk -F= -v k="$1" '$1 == k { print substr($0, length(k) + 2); exit }' "$VALKEY_BUILD_INFO"; return 0; }
-valkey_build_bolted() { [[ $(valkey_build_info_get bolt) == 1 ]]; }
+valkey_build_info_get() { # key [build.info]
+  local f=${2:-$VALKEY_BUILD_INFO}
+  [[ -f $f ]] && awk -F= -v k="$1" '$1 == k { print substr($0, length(k) + 2); exit }' "$f"
+  return 0
+}
+
+# 1.22.34: one restart per --optimize.  The BOLT pass profiles a private
+# server and restarts the live one once onto its binary, so while a pass is
+# due the tuner's restart and the activate's restart are left to it.  The
+# marker keeps that on disk (tools/valkey-build.sh marker_add: the tuner
+# writes "conf", a deferred activate "prev", "build" or "unit"), so an
+# interrupted run still restarts on the next activate.
+VALKEY_BUILD_RESTART_MARKER="${VALKEY_BUILD_ROOT}/restart-pending"
+VALKEY_RESTART_PENDING=0      # the tuner left its restart to the build step
+# shellcheck disable=SC2034 # read by optimize_valkey (lib/service-optimizers.sh)
+VALKEY_RESTART_BY_BUILD=0     # ... the build step applied it (1) or its restart failed (2)
+VALKEY_BUILD_CHECK_CACHE=""   # "rc:output" of a check already run this pass
+# build-common's bolt_retry_due (lib/ does not source it): 0 when bolt=VALUE
+# still wants a pass; 1 (applied), nolbr (no branch samples) and noperf
+# (no perf sampling) wait for the next build, which writes bolt=0.
+valkey_bolt_retry_due() { # bolt-value
+  case ${1:-0} in
+    1|nolbr|noperf) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+# 0 when a BOLT pass is due for the build that serves after the activation
+# (the staged one when there is one): our unit, BOLT on, bolt= still due.
+valkey_build_bolt_due() {
+  local f=$VALKEY_BUILD_INFO
+  valkey_unit_is_ours && [[ ${SETUP_VALKEY_BUILD_BOLT:-1} == 1 ]] || return 1
+  [[ -f ${VALKEY_BUILD_ROOT}/staging/build.info ]] && f=${VALKEY_BUILD_ROOT}/staging/build.info
+  [[ -f $f ]] || return 1
+  valkey_bolt_retry_due "$(valkey_build_info_get bolt "$f")"
+}
+# 0 when the activate of this run may leave its restart to the BOLT swap:
+# a pass is due and Valkey runs (a unit that is down starts as before).
+valkey_build_defer_due() { valkey_build_bolt_due && systemctl is-active --quiet valkey-server 2>/dev/null; }
+
+# optimize_valkey (when the tuner needs a restart): 0 when the build step of
+# this run will restart a running Valkey anyway (a BOLT pass is due, or
+# `check` finds the build stale, so a new build is staged and BOLTed).  The
+# check result is kept for valkey_build_ensure (one version lookup); it
+# depends on versions and the CPU only, never on valkey.conf or the unit.
+valkey_build_restart_deferrable() {
+  local rc=0 chk
+  VALKEY_BUILD_CHECK_CACHE=""
+  valkey_unit_is_ours && [[ ${SETUP_VALKEY_BUILD_BOLT:-1} == 1 ]] || return 1
+  systemctl is-active --quiet valkey-server 2>/dev/null || return 1
+  valkey_build_defer_due && return 0
+  valkey_build_install_support >/dev/null 2>&1 || return 1
+  chk=$("$VALKEY_BUILD_TOOL" check 2>/dev/null) || rc=$?
+  VALKEY_BUILD_CHECK_CACHE="${rc}:${chk}"
+  (( rc == 10 ))
+}
+
+# The tuner's deferred restart on disk ("conf" with the serving MainPID),
+# unless a marker of that process already says more.
+valkey_build_mark_conf() {
+  local pid
+  pid=$(systemctl show -p MainPID --value valkey-server 2>/dev/null || true)
+  [[ -f $VALKEY_BUILD_RESTART_MARKER ]] && grep -qw -- "pid=${pid}" "$VALKEY_BUILD_RESTART_MARKER" && return 0
+  { printf 'conf pid=%s\n' "$pid" > "$VALKEY_BUILD_RESTART_MARKER"; } 2>/dev/null || true
+}
+
+# What a deferred restart still has to apply, for the report.
+valkey_build_pending_what() {
+  local w=""
+  if [[ -f $VALKEY_BUILD_RESTART_MARKER ]]; then
+    grep -qwE 'prev|build' "$VALKEY_BUILD_RESTART_MARKER" && w=build
+    grep -qw unit "$VALKEY_BUILD_RESTART_MARKER" && w="${w:+${w} and }unit"
+  fi
+  (( ${VALKEY_RESTART_PENDING:-0} )) && w="configuration${w:+ and }${w}"
+  printf '%s' "$w"
+}
 valkey_build_last_log() { ls -1t "$VALKEY_BUILD_LOG_DIR"/valkey-*.log 2>/dev/null | sed -n 1p; }
 
 # Tool, build-common and the version file into the root (only when they
@@ -201,7 +274,8 @@ valkey_build_run() { # out command [args]
   install -d -m 750 "$VALKEY_BUILD_LOG_DIR"
   f="${VALKEY_BUILD_LOG_DIR}/ensure-${cmd}.log"
   env VALKEY_LIMIT_NOFILE="$(nofile_unit valkey 2>/dev/null || printf 524288)" \
-    VALKEY_BUILD_CUTOVER="${VALKEY_BUILD_CUTOVER_FLAG:-0}" VALKEY_BUILD_NO_START="${VALKEY_BUILD_CUTOVER_FLAG:-0}" \
+    VALKEY_BUILD_CUTOVER="${VALKEY_BUILD_CUTOVER_FLAG:-0}" VALKEY_BUILD_NO_START="${VALKEY_BUILD_NO_START_FLAG:-0}" \
+    VALKEY_BUILD_DEFER_RESTART="${VALKEY_BUILD_DEFER_FLAG:-0}" VALKEY_BUILD_CONFIG_PENDING="${VALKEY_BUILD_CONFIG_FLAG:-0}" \
     "$VALKEY_BUILD_TOOL" "$cmd" "$@" > "$f" 2>&1 || rc=$?
   if (( rc != 0 )); then
     tail -n 8 "$f" >&2 2>/dev/null || true
@@ -220,11 +294,13 @@ valkey_build_run() { # out command [args]
 #        replace the valkey-server package's unit (the migration stopped the
 #        package server and took its snapshot first); the activate then
 #        installs and enables without starting, and leaves the 1.21 layout
-#        in place (lib/migrate.sh starts, verifies and moves it).
-# OUT    report function (info, opt_report), or a file path to append to.
+#        in place (lib/migrate.sh starts, verifies and moves it).  install
+#        with the unit down (not masked) installs and BOLTs without
+#        starting; the caller starts it once (valkey_build_start).
+# OUT   report function (info, opt_report), or a file path to append to.
 # Returns 1 when a build or the activation failed.
 valkey_build_ensure() {
-  local mode=${1:-full} context=${2:-install} out=${3:-info} chk="" rc=0
+  local mode=${1:-full} context=${2:-install} out=${3:-info} chk="" rc=0 settle=0 pid0="" why="" what="" bv
   case $mode in build-only|activate|full|bolt) ;; *) valkey_build_report "$out" "- Valkey: unknown build mode ${mode}"; return 1 ;; esac
   # Ubuntu's redis-server is replaced only by the 1.22 migration (1.22.17),
   # which stops it and carries its dataset first.  Everywhere else a Redis
@@ -239,7 +315,12 @@ valkey_build_ensure() {
   valkey_build_install_support || return 1
 
   if [[ $mode == build-only || $mode == full ]]; then
-    chk=$("$VALKEY_BUILD_TOOL" check 2>/dev/null) || rc=$?
+    if [[ -n ${VALKEY_BUILD_CHECK_CACHE:-} ]]; then
+      rc=${VALKEY_BUILD_CHECK_CACHE%%:*} chk=${VALKEY_BUILD_CHECK_CACHE#*:}
+    else
+      chk=$("$VALKEY_BUILD_TOOL" check 2>/dev/null) || rc=$?
+    fi
+    VALKEY_BUILD_CHECK_CACHE=""
     case $rc in
       0)  if [[ $chk == staged* ]]; then valkey_build_report "$out" "- Valkey: ${chk}"
           else valkey_build_report "$out" "- Valkey: build is current ($("$VALKEY_BUILD_TOOL" status))"
@@ -266,7 +347,28 @@ valkey_build_ensure() {
     # verifies it (executable path, PING, DBSIZE) and owns the rollback.
     local VALKEY_BUILD_CUTOVER_FLAG=0
     [[ $context == migrate ]] && VALKEY_BUILD_CUTOVER_FLAG=1
+    # 1.22.35: a fresh install (unit down) installs without starting, BOLTs
+    # without a restart, and install_valkey starts it once (valkey_build_start).
+    # A masked unit keeps the activate's "installed, not started".
+    local VALKEY_BUILD_NO_START_FLAG=$VALKEY_BUILD_CUTOVER_FLAG
+    if [[ $mode == full && $context == install ]] && ! systemctl is-active --quiet valkey-server 2>/dev/null \
+       && [[ $(systemctl is-enabled valkey-server 2>/dev/null) != masked ]]; then
+      VALKEY_BUILD_NO_START_FLAG=1
+    fi
+    # 1.22.34: a running unit with a BOLT pass due keeps serving until the
+    # BOLT swap, whose one restart applies the new build and the tuner's
+    # configuration too (_valkey_build_settle).  MainPID tells afterwards
+    # whether a restart happened.  A unit that is down starts as before.
+    local VALKEY_BUILD_DEFER_FLAG=0
+    if [[ $mode == full && $context != migrate ]] && valkey_build_defer_due; then
+      VALKEY_BUILD_DEFER_FLAG=1
+    fi
+    if [[ $mode == full && $context != migrate ]] && (( VALKEY_BUILD_DEFER_FLAG || ${VALKEY_RESTART_PENDING:-0} )); then
+      settle=1
+      pid0=$(systemctl show -p MainPID --value valkey-server 2>/dev/null || true)
+    fi
     valkey_build_run "$out" activate || return 1
+    (( settle )) && what=$(valkey_build_pending_what)
     valkey_build_report "$out" "- Valkey: $("$VALKEY_BUILD_TOOL" status)"
     # Local PHP workers reach the socket through the valkey group; they pick
     # up a new membership only on a restart.
@@ -281,16 +383,106 @@ valkey_build_ensure() {
     [[ $mode == activate || $context == migrate ]] && return 0
   fi
 
-  if valkey_build_bolted || [[ ${SETUP_VALKEY_BUILD_BOLT:-1} != 1 ]]; then return 0; fi
   if [[ $mode == bolt ]] && ! valkey_unit_is_ours; then return 0; fi
-  rc=0
-  install -d -m 750 "$VALKEY_BUILD_LOG_DIR"
-  "$VALKEY_BUILD_TOOL" bolt > "${VALKEY_BUILD_LOG_DIR}/ensure-bolt.log" 2>&1 || rc=$?
-  case $rc in
-    0) valkey_build_report "$out" "- Valkey: BOLT applied (profile of a valkey-benchmark run)" ;;
-    *) valkey_build_report "$out" "- Valkey: BOLT not applied ($(tail -n 1 "${VALKEY_BUILD_LOG_DIR}/ensure-bolt.log" 2>/dev/null)); the LTO build keeps serving" ;;
-  esac
+  # 1.22.34: the bolt and restart of a run whose tuner left its restart to
+  # them exit 4 when Valkey does not answer, binaries untouched:
+  # optimize_valkey puts the previous configuration back first.
+  local VALKEY_BUILD_CONFIG_FLAG=0
+  (( settle && ${VALKEY_RESTART_PENDING:-0} )) && VALKEY_BUILD_CONFIG_FLAG=1
+  bv=$(valkey_build_info_get bolt)
+  if [[ ${SETUP_VALKEY_BUILD_BOLT:-1} != 1 ]]; then why="BOLT is off"
+  elif [[ $bv == 1 ]]; then why="already applied"
+  elif ! valkey_bolt_retry_due "$bv"; then
+    # 1.22.34: like nginx and PHP, a host found without branch samples
+    # (nolbr) or perf sampling (noperf) is not retried until the next build.
+    why="not possible on this host, bolt=${bv}"
+    valkey_build_report "$out" "- Valkey: BOLT not possible on this host (bolt=${bv}); the LTO build serves"
+  else
+    rc=0
+    install -d -m 750 "$VALKEY_BUILD_LOG_DIR"
+    VALKEY_BUILD_CONFIG_PENDING=$VALKEY_BUILD_CONFIG_FLAG VALKEY_BUILD_NO_START=${VALKEY_BUILD_NO_START_FLAG:-0} "$VALKEY_BUILD_TOOL" bolt > "${VALKEY_BUILD_LOG_DIR}/ensure-bolt.log" 2>&1 || rc=$?
+    case $rc in
+      0) valkey_build_report "$out" "- Valkey: BOLT applied (profile of a valkey-benchmark run)" ;;
+      3) why=$(grep -m1 -oE 'no branch samples[^;]*|perf cannot sample[^;]*|[0-9]+ functions profiled[^:]*' "${VALKEY_BUILD_LOG_DIR}/ensure-bolt.log" 2>/dev/null || true)
+         if grep -q 'BOLT skipped until the next build' "${VALKEY_BUILD_LOG_DIR}/ensure-bolt.log" 2>/dev/null; then
+           valkey_build_report "$out" "- Valkey: BOLT not possible on this host (${why:-bolt=$(valkey_build_info_get bolt)}); not retried until the next build; the LTO build serves"
+         else
+           valkey_build_report "$out" "- Valkey: BOLT skipped (${why:-too few profiled functions}); the LTO build keeps serving"
+         fi
+         why=${why:-BOLT skipped} ;;
+      4) why="the restart onto the BOLT build with the new configuration failed"
+         valkey_build_report "$out" "- Valkey: BOLT build installed, but Valkey did not answer after its restart with the new configuration" ;;
+      *) why=$(tail -n 1 "${VALKEY_BUILD_LOG_DIR}/ensure-bolt.log" 2>/dev/null || true)
+         valkey_build_report "$out" "- Valkey: BOLT not applied (${why}); the LTO build keeps serving"
+         why="BOLT failed: ${why:-see ensure-bolt.log}" ;;
+    esac
+  fi
+  if (( settle )); then _valkey_build_settle "$out" "$pid0" "$what" "$why" "$rc" || return 1; fi
   return 0
+}
+
+# 1.22.34: the one restart of an --optimize that left its restart to the
+# BOLT swap.  The swap restarted the unit when MainPID changed and the
+# marker is gone; otherwise the tool's "restart" applies the pending build
+# and configuration now.  optimize_valkey probes the result and, when the
+# restart failed (VALKEY_RESTART_BY_BUILD=2) or the probe does, puts the
+# previous configuration back before any binary.
+_valkey_build_settle() { # out pid-before what bolt-not-applied-reason bolt-rc
+  local out=$1 pid0=$2 what=$3 why=$4 brc=${5:-0} pid
+  [[ -n $what ]] || return 0
+  # shellcheck disable=SC2034 # read by optimize_valkey (lib/service-optimizers.sh)
+  VALKEY_RESTART_PENDING=0 VALKEY_RESTART_BY_BUILD=1
+  # shellcheck disable=SC2034
+  if (( brc == 4 )); then VALKEY_RESTART_BY_BUILD=2; return 1; fi
+  pid=$(systemctl show -p MainPID --value valkey-server 2>/dev/null || true)
+  if [[ ! -e $VALKEY_BUILD_RESTART_MARKER && $pid =~ ^[1-9][0-9]*$ && $pid != "$pid0" ]] \
+     && systemctl is-active --quiet valkey-server 2>/dev/null; then
+    if [[ -z $why ]]; then
+      valkey_build_report "$out" "- Valkey: one restart (the BOLT swap) applied the new ${what} and the BOLT binary"
+    elif (( brc != 0 && brc != 3 )); then
+      # cmd_bolt's own fallback restarted it (LTO, or the previous build).
+      valkey_build_report "$out" "- Valkey: the BOLT build did not start; the tool's fallback restarted Valkey with the new ${what} (${why})"
+    else
+      valkey_build_report "$out" "- Valkey: one restart applied the new ${what} (BOLT did not run: ${why})"
+    fi
+    return 0
+  fi
+  if valkey_build_run "$out" restart; then
+    valkey_build_report "$out" "- Valkey: restarted once for the new ${what} (BOLT did not run: ${why:-no restart from the BOLT pass})"
+    return 0
+  fi
+  # shellcheck disable=SC2034
+  VALKEY_RESTART_BY_BUILD=2
+  valkey_build_report "$out" "- Valkey: the restart for the new ${what} **FAILED** ($(tail -n 1 "${VALKEY_BUILD_LOG_DIR}/ensure-restart.log" 2>/dev/null || true))"
+  return 1
+}
+
+# 1.22.35: the one start of a fresh install, after valkey_build_ensure left
+# the unit down (BOLT swapped, no restart) and valkey.conf is written.  A
+# binary that never ran (marker: bolt, prev) must also answer on SOCKET
+# (the tool's answers()), else it goes back through the tool's "restart"
+# (BOLT -> LTO, then the previous build).  A valkey.conf that does not start
+# takes the same path: a fresh install has no previous configuration.
+valkey_build_answers() { # socket
+  local r
+  r=$("$VALKEY_CLI_BIN" -s "$1" ping 2>/dev/null) || true
+  [[ $r == PONG || $r == NOAUTH* || $r == LOADING* ]]
+}
+valkey_build_start() { # out socket
+  local out=${1:-info} sock=${2:-} new=0 f="${VALKEY_BUILD_LOG_DIR}/ensure-restart.log"
+  [[ -f $VALKEY_BUILD_RESTART_MARKER ]] && grep -qwE 'bolt|prev' "$VALKEY_BUILD_RESTART_MARKER" && new=1
+  systemctl reset-failed valkey-server >/dev/null 2>&1 || true
+  if ! systemctl start valkey-server 2>/dev/null || { (( new )) && ! wait_for_cmd 30 valkey_build_answers "$sock"; }; then
+    (( new )) || return 1
+    valkey_build_report "$out" "- Valkey: did not start or answer on a binary that never ran; the tool falls back (BOLT -> LTO, then the previous build); a valkey.conf error does the same (journalctl -u valkey-server)"
+    # The fallback exits 1 even when the LTO build came back: the unit decides.
+    "$VALKEY_BUILD_TOOL" restart > "$f" 2>&1 || true
+    systemctl is-active --quiet valkey-server 2>/dev/null \
+      || { valkey_build_report "$out" "- **FAILED** Valkey start (tool output: ${f})"; return 1; }
+    valkey_build_report "$out" "- Valkey: $(tail -n 1 "$f" 2>/dev/null || true)"
+  fi
+  rm -f "$VALKEY_BUILD_RESTART_MARKER"
+  valkey_build_retire_legacy_layout "$out"
 }
 
 # Read-only (diagnostics): never runs pre hooks or starts anything.
@@ -311,11 +503,17 @@ valkey_build_status() {
 }
 
 valkey_build_plan() {
-  local v
+  local v b="" bv
   v=$(valkey_build_info_get valkey)
   if [[ -n $v ]]; then
-    printf 'Valkey %s compiled from source (/usr/local/lib/setup-valkey); rebuilt when Valkey (or LLVM) releases a newer version%s' \
-      "$v" "$( s=$(valkey_build_info_get series); [[ -n $s ]] && printf ', staying on the %s series (valkey.conf persists data with AOF)' "$s")"
+    # 1.22.34: a due BOLT pass carries the run's one Valkey restart.
+    bv=$(valkey_build_info_get bolt)
+    if valkey_bolt_retry_due "$bv"; then
+      [[ ${SETUP_VALKEY_BUILD_BOLT:-1} == 1 ]] && b='; BOLT due: its one restart also applies the configuration and build'
+    elif [[ $bv != 1 ]]; then b='; BOLT not possible on this host'
+    fi
+    printf 'Valkey %s compiled from source (/usr/local/lib/setup-valkey); rebuilt when Valkey (or LLVM) releases a newer version%s%s' \
+      "$v" "$( s=$(valkey_build_info_get series); [[ -n $s ]] && printf ', staying on the %s series (valkey.conf persists data with AOF)' "$s")" "$b"
   elif valkey_pkg_installed valkey-server; then
     printf 'Valkey: the valkey-server package is replaced by a source build (newest release, or the package series when valkey.conf persists data with AOF) by the 1.22 migration'
   else

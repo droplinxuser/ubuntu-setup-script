@@ -1499,7 +1499,8 @@ install_valkey() {
 
   # Build (when there is none or check finds it stale), verify, install our
   # unit, create the valkey user and /var/lib/valkey, seed
-  # /etc/valkey/valkey.conf only when it is missing, enable and start.  It
+  # /etc/valkey/valkey.conf only when it is missing, enable; a unit that is
+  # down is started once below (valkey_build_start).  It
   # runs before the config writer below: the user must exist before
   # ensure_log_dirs creates /var/www/logs/valkey for it.
   if ! valkey_build_ensure full install info; then
@@ -1586,10 +1587,15 @@ install_valkey() {
   # not restart.  Since 1.22.5 the running server gets the snapshot
   # schedule first, so its shutdown writes dump.rdb and the restart reloads
   # the cache and sessions instead of emptying them.
+  # 1.22.35: a unit that is down (a fresh install: valkey_build_ensure left
+  # it down with BOLT applied) starts once here, with a binary fallback.
+  # A failure before this line leaves it down; its marker stays while it
+  # is down, so the next --valkey or --optimize still falls back.
   systemctl enable valkey-server >/dev/null 2>&1 || true
-  if [[ $(file_md5 "$conf") != "$before" ]] || ! systemctl is-active --quiet valkey-server; then
-    if systemctl is-active --quiet valkey-server && [[ -S $socket ]] \
-       && ! grep -qx '# setup.sh kept operator persistence' "$conf"; then
+  if ! systemctl is-active --quiet valkey-server; then
+    valkey_build_start info "$socket" || { warn "Valkey did not start (journalctl -u valkey-server)"; return 1; }
+  elif [[ $(file_md5 "$conf") != "$before" ]]; then
+    if [[ -S $socket ]] && ! grep -qx '# setup.sh kept operator persistence' "$conf"; then
       valkey_live_persist_on "$VALKEY_CLI_BIN" -s "$socket" || true
     fi
     systemctl restart valkey-server

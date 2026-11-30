@@ -49,6 +49,12 @@
 # Usage (root):
 #   valkey-build.sh build [--cpu-only]  build + verify into ROOT/staging
 #   valkey-build.sh activate      staging -> ROOT/bin, unit/layout, restart, PING
+#                                 (VALKEY_BUILD_DEFER_RESTART=1: no restart of
+#                                 a running unit, ROOT/restart-pending instead)
+#   valkey-build.sh restart       the deferred restart, PING; the LTO or the
+#                                 previous build comes back when it fails
+#                                 (VALKEY_BUILD_CONFIG_PENDING=1: exit 4
+#                                 instead, for restart and bolt)
 #   valkey-build.sh bolt          profile a valkey-benchmark run, BOLT
 #   valkey-build.sh rebuild       build, activate, bolt
 #   valkey-build.sh rebuild-cpu   setup-build-cpu.service: the build.info
@@ -68,6 +74,10 @@ LTO_DIR=$ROOT/lto
 STAGE=$ROOT/staging
 PREV=$ROOT/prev
 INFO=$ROOT/build.info
+# 1.22.34: a restart left to the BOLT swap (or to "restart"): the running
+# server is not on the installed build or valkey.conf yet (words: see
+# marker_add).
+RESTART_MARKER=$ROOT/restart-pending
 LOG_DIR=${VALKEY_BUILD_LOG_DIR:-$ROOT/logs}
 SRC_CACHE=${VALKEY_BUILD_CACHE:-/var/cache/setup-valkey-build}
 UNIT_DIR=${VALKEY_BUILD_UNIT_DIR:-/etc/systemd/system}
@@ -720,9 +730,91 @@ restore_prev() {
   rm -rf "${PREV:?}"
 }
 
+# RESTART_MARKER words: prev (PREV is the rollback copy of an installed
+# build that never ran), build (a first build, no PREV), bolt (BIN holds a
+# BOLT binary that never ran), unit / conf (only the unit or valkey.conf
+# changed; conf is written by --optimize's tuner), and pid=N, the MainPID
+# that served when it was written.
+main_pid() { systemctl show -p MainPID --value "$UNIT.service" 2>/dev/null || true; }
+marker_has() { [[ -f $RESTART_MARKER ]] && grep -qw -- "$1" "$RESTART_MARKER"; }
+marker_add() { # word (kept with the words and the pid already there)
+  local w pid="" out=""
+  local -a ws=()
+  [[ -f $RESTART_MARKER ]] && { read -r -a ws < "$RESTART_MARKER" || true; }
+  for w in "${ws[@]}"; do
+    case $w in pid=*) pid=${w#pid=} ;; "$1") ;; *) out+="$w " ;; esac
+  done
+  [[ -n $pid ]] || pid=$(main_pid)
+  printf '%s%s pid=%s\n' "$out" "$1" "$pid" > "$RESTART_MARKER"
+}
+# False once the unit runs another process than the marker's: Valkey was
+# started since (a reboot, a manual restart), on the installed build and
+# the current valkey.conf, so nothing is pending any more.
+marker_live() {
+  local p
+  [[ -f $RESTART_MARKER ]] || return 1
+  p=$(sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p' "$RESTART_MARKER")
+  [[ -z $p ]] || ! systemctl is-active --quiet "$UNIT.service" || [[ $p == "$(main_pid)" ]]
+}
+
+bolt_word() {
+  case $(info_get "$INFO" bolt) in
+    1) printf applied ;;
+    nolbr|noperf) printf 'not possible on this host' ;;
+    *) printf pending ;;
+  esac
+}
+
+# A restart on the installed binaries failed.  What never ran goes back, in
+# turn: a BOLT binary gives way to its LTO build, then a new build to the
+# previous one.  PREV is restored only while the marker says the installed
+# build never ran: a PREV kept from an older activate would put an older
+# server on data a newer one wrote.  Always dies.
+restart_fallback() {
+  local v
+  v=$(info_get "$INFO" valkey)
+  if marker_has bolt && [[ -f $LTO_DIR/valkey-server.lto ]]; then
+    install_stripped "$LTO_DIR/valkey-server.lto" "$BIN/valkey-server.new"; mv -f "$BIN/valkey-server.new" "$BIN/valkey-server"
+    info_set "$INFO" bolt 0
+    if restart_checked; then rm -f "$RESTART_MARKER"; die "Valkey did not restart on the BOLT build; back on the LTO build"; fi
+  fi
+  if marker_has prev && restore_prev; then
+    rm -f "$RESTART_MARKER"
+    restart_checked || true
+    die "Valkey ${v} did not answer after the restart; the previous build is back"
+  fi
+  rm -f "$RESTART_MARKER"
+  die "valkey-server did not start on the build (journalctl -u valkey-server)"
+}
+
+# restart_checked, else restart_fallback.  A restart that took clears the
+# marker.  1.22.34: with VALKEY_BUILD_CONFIG_PENDING=1 (--optimize left a
+# valkey.conf change to this restart) a failure exits 4 and leaves the
+# binaries and the marker alone: the caller puts the previous configuration
+# back first, and runs "restart" again only when that does not answer.
+restart_or_back() {
+  if restart_checked; then rm -f "$RESTART_MARKER"; return 0; fi
+  if [[ ${VALKEY_BUILD_CONFIG_PENDING:-0} == 1 ]]; then
+    say "valkey-server did not answer after the restart with the new configuration; the configuration goes back first"
+    exit 4
+  fi
+  restart_fallback
+}
+
+# 1.22.34: the restart an activate deferred (VALKEY_BUILD_DEFER_RESTART=1)
+# when no BOLT swap applied it, and the binary fallback after a failed one.
+cmd_restart() {
+  need_root
+  unit_is_ours || die "valkey-server is not on the compiled unit"
+  [[ -x $BIN/valkey-server ]] || die "no build to restart"
+  restart_or_back
+  say "Valkey $(info_get "$INFO" valkey) active after one restart"
+}
+
 cmd_activate() {
   local staged=0 f state
   need_root
+  marker_live || rm -f "$RESTART_MARKER"
   if [[ -x $STAGE/bin/valkey-server && -f $STAGE/build.info ]]; then staged=1
   elif [[ ! -x $BIN/valkey-server ]]; then die "no build to activate (run: valkey-build.sh build)"
   fi
@@ -746,12 +838,16 @@ cmd_activate() {
     mv -f "$STAGE/lto/valkey-server.lto" "$LTO_DIR/"
     mv -f "$STAGE/build.info" "$INFO"
     rm -rf "${STAGE:?}"
+    # From here PREV is the rollback copy of a build that never ran, also
+    # when this activate dies before its restart (1.22.34).
+    [[ -d $PREV/bin && ${VALKEY_BUILD_CUTOVER:-0} != 1 ]] && marker_add prev
   fi
   LAYOUT_UNIT_CHANGED=0
   cmd_layout >/dev/null
   state=$(unit_state)
   # The migration cutover starts the unit itself: it verifies the running
   # executable, PING and the dataset, and owns the rollback to the package.
+  # 1.22.35: a fresh install starts it once, after BOLT and valkey.conf.
   if [[ ${VALKEY_BUILD_NO_START:-0} == 1 ]]; then
     say "Valkey $(info_get "$INFO" valkey) installed; valkey-server.service ($state) is left to the caller to start"
     return 0
@@ -759,22 +855,31 @@ cmd_activate() {
   # A restart only for a new binary, a changed unit, or a unit that is
   # down: it saves and reloads the RDB snapshot (1.22.5 default), which
   # takes time on a large dataset, and empties a cache without one.
-  if systemctl is-active --quiet "$UNIT.service" && (( ! staged )) && [[ $LAYOUT_UNIT_CHANGED != 1 ]]; then
+  # 1.22.34: a live marker left by a deferred restart that never came (an
+  # interrupted --optimize) also means the server is not on the installed
+  # build or valkey.conf.
+  if systemctl is-active --quiet "$UNIT.service" && (( ! staged )) && [[ $LAYOUT_UNIT_CHANGED != 1 && ! -e $RESTART_MARKER ]]; then
     answers || die "valkey-server runs but does not answer"
     say "Valkey $(info_get "$INFO" valkey) already active"
     return 0
   fi
   if systemctl is-active --quiet "$UNIT.service" || [[ $state == enabled || ${VALKEY_BUILD_START:-0} == 1 ]]; then
-    [[ $state == masked ]] && { say "valkey-server.service is masked: Valkey $(info_get "$INFO" valkey) installed, not started"; return 0; }
-    if ! restart_checked; then
-      if (( staged )) && restore_prev; then
-        restart_checked || true
-        die "Valkey $(info_get "$INFO" valkey) did not answer after the restart; the previous build is back"
-      fi
-      die "valkey-server did not start on the build (journalctl -u valkey-server)"
+    [[ $state == masked ]] && { rm -f "$RESTART_MARKER"; say "valkey-server.service is masked: Valkey $(info_get "$INFO" valkey) installed, not started"; return 0; }
+    # 1.22.34: --optimize with a BOLT pass due: the pass profiles a private
+    # server and restarts the live one once onto its binary, so this restart
+    # (and the tuner's) is folded into that one.  PREV stays as the rollback
+    # copy; "restart" applies it when the BOLT swap does not happen.  A unit
+    # that is down starts here as before.
+    if [[ ${VALKEY_BUILD_DEFER_RESTART:-0} == 1 ]] && systemctl is-active --quiet "$UNIT.service"; then
+      [[ $LAYOUT_UNIT_CHANGED == 1 ]] && marker_add unit
+      [[ -e $RESTART_MARKER ]] || marker_add build
+      say "Valkey $(info_get "$INFO" valkey) installed; restart deferred to the BOLT swap (or valkey-build.sh restart)"
+      return 0
     fi
-    say "Valkey $(info_get "$INFO" valkey) active (BOLT $( [[ $(info_get "$INFO" bolt) == 1 ]] && echo applied || echo pending))"
+    restart_or_back
+    say "Valkey $(info_get "$INFO" valkey) active (BOLT $(bolt_word))"
   else
+    rm -f "$RESTART_MARKER"
     say "Valkey $(info_get "$INFO" valkey) installed; valkey-server.service is $state and was not started"
   fi
 }
@@ -876,11 +981,23 @@ bolt_private_args() { # work-dir
     --dir "$1" --maxmemory 512mb --maxmemory-policy allkeys-lru --daemonize no --logfile "$1/server.log"
 }
 cmd_bolt() {
-  local n perf work p2b bolt samples base=$LTO_DIR/valkey-server.lto bench sock ok=0 _
+  local n perf work p2b bolt samples base=$LTO_DIR/valkey-server.lto bench sock ok=0 _ rc=0 v
   local -a args=()
   need_root
   [[ -f $base && -f $INFO ]] || die "no build to BOLT"
-  unit_is_ours && systemctl is-active --quiet "$UNIT.service" || die "valkey-server is not running on the compiled unit"
+  # 1.22.34: a host recorded without branch samples (or without perf
+  # sampling) waits for the next build (which writes bolt=0), like nginx and
+  # PHP: no perf/bolt install and no private server on every --optimize.
+  v=$(info_get "$INFO" bolt)
+  if [[ $v == nolbr || $v == noperf ]]; then
+    say "Valkey: BOLT not possible on this host (bolt=$v); BOLT skipped until the next build"
+    return 3
+  fi
+  marker_live || rm -f "$RESTART_MARKER"
+  # 1.22.35: a fresh install (VALKEY_BUILD_NO_START=1) BOLTs the unit it
+  # left down; the caller's one start runs the BOLT binary.
+  unit_is_ours && { systemctl is-active --quiet "$UNIT.service" || [[ ${VALKEY_BUILD_NO_START:-0} == 1 ]]; } \
+    || die "valkey-server is not running on the compiled unit"
   n=$(info_get "$INFO" llvm)
   perf=$(command -v perf || true)
   if [[ -z $perf ]] || ! "$perf" --version >/dev/null 2>&1; then
@@ -916,8 +1033,24 @@ cmd_bolt() {
   say "Valkey: profiling a valkey-benchmark run for BOLT (private server, pid $BOLT_PID; the live server is not touched)"
   "$perf" record -q -e cycles:u -j any,u -o "$work/perf.data" -p "$BOLT_PID" -- \
     "$bench" -s "$sock" --dbnum 9 -c 50 -n 400000 -r 100000 -d 256 -q \
-      -t get,set,hset,lpush,mset,incr > "$work/bench.log" 2>&1 \
-    || perf_record_die "$work/bench.log"
+      -t get,set,hset,lpush,mset,incr > "$work/bench.log" 2>&1 || rc=$?
+  if (( rc != 0 )); then
+    # 1.22.34: bolt_record's classification (build-common), for a -p PID
+    # recording: no branch samples -> nolbr, not even cycle samples ->
+    # noperf; both stop the refresh and the --optimize retry until the next
+    # build.  Anything else is transient and dies with perf's reason.
+    if perf_branch_unsupported "$work/bench.log" "$perf"; then
+      if perf_unsupported "$work/bench.log" "$perf" -e cycles:u; then
+        info_set "$INFO" bolt noperf
+        say "Valkey: perf cannot sample on this host; BOLT skipped until the next build (bolt=noperf)"
+      else
+        info_set "$INFO" bolt nolbr
+        say "Valkey: no branch samples on this host (a VM or a CPU without LBR); BOLT skipped until the next build (bolt=nolbr)"
+      fi
+      return 3
+    fi
+    perf_record_die "$work/bench.log"
+  fi
   kill "$BOLT_PID" 2>/dev/null || true; wait "$BOLT_PID" 2>/dev/null || true; BOLT_PID=""
   "$p2b" -p "$work/perf.data" -o "$work/valkey.fdata" "$base" > "$work/p2b.log" 2>&1 \
     || { tail -n 5 "$work/p2b.log" >&2; die "perf2bolt failed"; }
@@ -935,24 +1068,28 @@ cmd_bolt() {
   install -m 600 "$work/valkey.fdata" "$LTO_DIR/valkey-server.fdata"
   install_stripped "$work/valkey.bolt" "$BIN/valkey-server.new"; mv -f "$BIN/valkey-server.new" "$BIN/valkey-server"
   info_set "$INFO" bolt 1
-  if ! restart_checked; then
-    install_stripped "$base" "$BIN/valkey-server.new"; mv -f "$BIN/valkey-server.new" "$BIN/valkey-server"
-    info_set "$INFO" bolt 0
-    restart_checked || true
-    die "Valkey did not restart on the BOLT build; back on the LTO build"
+  # This restart also carries a deferred activate and the tuner's
+  # configuration (RESTART_MARKER, 1.22.34); a failure falls back to the
+  # LTO build, then to the previous build (restart_fallback).
+  marker_add bolt
+  if ! systemctl is-active --quiet "$UNIT.service"; then
+    say "Valkey: BOLT applied from ${samples} profiled functions; valkey-server is left down for the caller's start ('restart' falls back to the LTO build)"
+    return 0
   fi
+  restart_or_back
   say "Valkey: BOLT applied from ${samples} profiled functions"
 }
 
 # BOLT never fails a rebuild: the LTO build serves.  A run that could not
 # BOLT records bolt=skipped so the daily refresh does not retry it until the
-# next build.
+# next build.  bolt=nolbr / noperf (the pass recorded why) stay as they are
+# (1.22.34).
 bolt_tolerant() {
   local rc=0
   [[ ${SETUP_VALKEY_BUILD_BOLT:-1} == 1 ]] || return 0
   # A process of its own: errexit does not apply inside an "||" list.
   SETUP_BUILD_LOCK_HELD=1 "$BASH" "$SELF" bolt || rc=$?
-  (( rc == 0 )) || { [[ $(info_get "$INFO" bolt) == 1 ]] || info_set "$INFO" bolt skipped; }
+  if (( rc != 0 )) && bolt_retry_due "$(info_get "$INFO" bolt)"; then info_set "$INFO" bolt skipped; fi
   return 0
 }
 
@@ -1054,7 +1191,7 @@ cmd_status() {
     printf 'Valkey: build %s (clang %s, recipe %s, built %s), bolt=%s, cpu match=%s, unit ours=%s (%s, %s), source=%s, log %s%s\n' \
       "$(info_get "$INFO" valkey)" "$(info_get "$INFO" llvm)" "$(info_get "$INFO" recipe)" "$(info_get "$INFO" built)" \
       "$(info_get "$INFO" bolt)" "$cpu" "$unit" "${act:-unknown}" "$(unit_state)" "$(info_get "$INFO" src_check)" \
-      "$(info_get "$INFO" log)" "$( [[ -f $STAGE/build.info ]] && printf ', staged %s' "$(info_get "$STAGE/build.info" valkey)")"
+      "$(info_get "$INFO" log)" "$( [[ -f $STAGE/build.info ]] && printf ', staged %s' "$(info_get "$STAGE/build.info" valkey)"; marker_live && printf ', restart pending')"
   elif [[ -f $STAGE/build.info ]]; then
     printf 'Valkey: build %s staged, not active%s\n' "$(info_get "$STAGE/build.info" valkey)" \
       "$(pkg_installed valkey-server && printf ' (valkey-server package %s serves)' "$(pkg_version)")"
@@ -1074,6 +1211,7 @@ dispatch() {
   case $cmd in
     build)         cmd_build "$@" ;;
     activate)      cmd_activate ;;
+    restart)       cmd_restart ;;
     bolt)          cmd_bolt ;;
     bolt-tolerant) bolt_tolerant ;;
     rebuild)       cmd_rebuild ;;
@@ -1086,7 +1224,7 @@ dispatch() {
 main() {
   local cmd=${1:-status}
   case $cmd in
-    build|activate|bolt|bolt-tolerant|rebuild|rebuild-cpu|fetch) need_root; run_locked "$@" ;;
+    build|activate|restart|bolt|bolt-tolerant|rebuild|rebuild-cpu|fetch) need_root; run_locked "$@" ;;
     refresh)    cmd_refresh ;;
     check)      cmd_check ;;
     versions)   resolve_all ;;
@@ -1096,7 +1234,7 @@ main() {
     status)     cmd_status ;;
     unit-text)  unit_text ;;
     apt-hook)   cmd_apt_hook ;;
-    *) die "usage: $0 build [--cpu-only]|activate|bolt|rebuild|rebuild-cpu|refresh|check|fetch|layout|pre|post|versions|status|unit-text" ;;
+    *) die "usage: $0 build [--cpu-only]|activate|restart|bolt|rebuild|rebuild-cpu|refresh|check|fetch|layout|pre|post|versions|status|unit-text" ;;
   esac
 }
 

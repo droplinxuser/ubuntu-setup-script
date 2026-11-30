@@ -1313,14 +1313,102 @@ restart_php_workers_for_group() {
 # stale, swap it in (a restart only when a new build was staged), BOLT.
 # A failed build keeps the running build serving and fails the run, like
 # nginx and PHP.
+#
+# 1.22.34: one restart per run.  When the build step will restart a running
+# Valkey anyway (a BOLT pass is due, or a stale build is rebuilt and then
+# BOLTed), the tuner leaves its restart to it (VALKEY_RESTART_DEFER): the
+# BOLT swap, or the tool's "restart" when the swap does not happen, applies
+# configuration, build and BOLT in one go.  Whatever the build step did not
+# settle is restarted here; when that one restart fails, the configuration
+# goes back before any binary (valkey_restart_recover).  Redis never
+# defers.
+VALKEY_RESTART_DEFER=0
+VALKEY_RESTART_ARGS=()   # unit conf_dir conf_name dropin_name (opt_restart_service)
+VALKEY_RESTART_PROBE=()  # probe command and its arguments
 optimize_valkey() {
-  local rc=0
+  local rc=0 VALKEY_BUILD_CONFIG_FLAG=0
+  VALKEY_RESTART_DEFER=0 VALKEY_RESTART_PENDING=0 VALKEY_RESTART_BY_BUILD=0
+  VALKEY_RESTART_ARGS=() VALKEY_RESTART_PROBE=() VALKEY_BUILD_CHECK_CACHE=""
+  [[ ${1:-valkey} == valkey ]] && VALKEY_RESTART_DEFER=1
   optimize_valkey_tune "$@" || rc=$?
+  VALKEY_RESTART_DEFER=0
   if [[ ${1:-valkey} == valkey ]] && (( rc == 0 )) && ! valkey_build_ensure full optimize opt_report; then
-    warn "Valkey: the build failed; the running Valkey build keeps serving (see the report for the log)"
+    if (( VALKEY_RESTART_BY_BUILD == 2 )); then
+      warn "Valkey: the restart of the build step failed (see the report)"
+    else
+      warn "Valkey: the build failed; the running Valkey build keeps serving (see the report for the log)"
+    fi
+    rc=1
+  fi
+  VALKEY_BUILD_CHECK_CACHE=""
+  (( ${#VALKEY_RESTART_ARGS[@]} )) || return "$rc"
+  if (( VALKEY_RESTART_PENDING )); then
+    # The build step failed or ended before its restart.  A build or unit
+    # its activate installed that never ran goes through the tool's
+    # restart (it owns those rollbacks); else the tuner's own restart.
+    VALKEY_RESTART_PENDING=0
+    opt_report "- Restart: the build step did not apply the deferred restart; restarting now"
+    if [[ -f $VALKEY_BUILD_RESTART_MARKER ]] && grep -qwE 'prev|build|bolt|unit' "$VALKEY_BUILD_RESTART_MARKER"; then
+      VALKEY_BUILD_CONFIG_FLAG=1
+      if valkey_build_run opt_report restart; then VALKEY_RESTART_BY_BUILD=1; else VALKEY_RESTART_BY_BUILD=2; fi
+      VALKEY_BUILD_CONFIG_FLAG=0
+    else
+      rm -f "$VALKEY_BUILD_RESTART_MARKER"
+      opt_restart_service "${VALKEY_RESTART_ARGS[@]}" "${VALKEY_RESTART_PROBE[@]}" || rc=1
+      return "$rc"
+    fi
+  fi
+  OPT_CUTOVER=1 OPT_RESTART_FAIL_NOTE=""
+  if (( VALKEY_RESTART_BY_BUILD == 1 )) && "${VALKEY_RESTART_PROBE[@]}"; then
+    opt_report "- Restart: **OK** (applied by the build step's single restart)"
+  elif (( VALKEY_RESTART_BY_BUILD )); then
+    valkey_restart_recover
     rc=1
   fi
   return "$rc"
+}
+
+# The tuner's restart (opt_restart_service arguments).  1.22.34: while the
+# BOLT swap of this run restarts Valkey anyway (it profiles a private
+# server, so the live one never needs this configuration first), the
+# restart is left to it: optimize_valkey gives that restart, or its
+# fallback, this probe and this rollback.  The marker keeps the deferral
+# on disk for a run that is interrupted before it.
+valkey_tune_restart() { # unit conf_dir conf_name dropin_name probe [args]
+  if [[ $3 == valkey && ${VALKEY_RESTART_DEFER:-0} == 1 ]] && valkey_build_restart_deferrable; then
+    VALKEY_RESTART_PENDING=1
+    VALKEY_RESTART_ARGS=("$1" "$2" "$3" "$4")
+    VALKEY_RESTART_PROBE=("${@:5}")
+    valkey_build_mark_conf
+    opt_report "- Restart: deferred to the BOLT swap (one restart applies this configuration and the new binary)"
+    return 0
+  fi
+  opt_restart_service "$@"
+}
+
+# The restart that carried this run's configuration failed (or its probe
+# did).  The previous configuration goes back first: the binaries are
+# rarely the cause, and the BOLT and new builds stay when Valkey answers on
+# them.  Only then does the tool's "restart" fall back to the LTO or the
+# previous build.
+valkey_restart_recover() {
+  opt_report "- Restart: **FAILED**${OPT_RESTART_FAIL_NOTE:+ (${OPT_RESTART_FAIL_NOTE})}; rolling back the configuration first"
+  opt_rollback_restart "${VALKEY_RESTART_ARGS[@]}"
+  OPT_RESTART_FAIL_NOTE=""
+  if "${VALKEY_RESTART_PROBE[@]}"; then
+    rm -f "$VALKEY_BUILD_RESTART_MARKER"
+    opt_report "- Restart: the previous configuration serves; the new build stays"
+    return 0
+  fi
+  if [[ -f $VALKEY_BUILD_RESTART_MARKER ]]; then
+    valkey_build_run opt_report restart || true
+    OPT_RESTART_FAIL_NOTE=""
+    if "${VALKEY_RESTART_PROBE[@]}"; then
+      opt_report "- Restart: Valkey answers again after the build fallback, on the previous configuration"
+      return 0
+    fi
+  fi
+  opt_report "- Restart: **FAILED**${OPT_RESTART_FAIL_NOTE:+ (${OPT_RESTART_FAIL_NOTE})}: Valkey does not answer after the rollback (journalctl -u valkey-server)"
 }
 
 # --optimize report: Chevereto sites still on file sessions are shown the
@@ -2596,7 +2684,7 @@ optimize_valkey_tune() {
     if (( ! keep_persist )) && ! valkey_live_persist_on "$cli" --kind="$kind" "${live_ep[@]}"; then
       opt_report "- **WARNING**: the running ${kind} did not take the snapshot settings before the restart; its shutdown may not save the cache (it then restarts empty)"
     fi
-    opt_restart_service "$unit" "$conf_dir" "$kind" "${kind}-systemd" valkey_restart_probe "$cli" "$socket_path" \
+    valkey_tune_restart "$unit" "$conf_dir" "$kind" "${kind}-systemd" valkey_restart_probe "$cli" "$socket_path" \
       || return 1
     # A socket path change does not alter the supplementary groups the PHP
     # workers already have.  Restarting PHP just because the cache moved to
