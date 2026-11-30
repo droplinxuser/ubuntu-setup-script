@@ -6,14 +6,12 @@
 #   - the application requirement table (install vs preflight mode), the
 #     /var/www and vhost walks and the binding gate on the candidate's
 #     modules;
-#   - the refusals: the 1.22 migration's PHP part pending (every state the
-#     migration can leave), an Angie-legacy web tier, the 4 GB class, and a
-#     run that refuses changes nothing;
+#   - the refusals: the 4 GB class, and a run that refuses changes nothing;
 #   - the rollback leaves the previous version active (marker, links, unit
 #     restarted, the target stopped and disabled), the prepare-phase
 #     rollback restarts nothing;
 #   - after the commit the previous version's unit is disabled (not masked),
-#     a package or running unit is reported, older builds are retired and
+#     a foreign or running unit is reported, older builds are retired and
 #     the kept rollback build is not.
 # No root, no services and no system changes are required: every path of
 # lib/php-build.sh points below a scratch directory in /tmp, systemctl and
@@ -44,16 +42,14 @@ TMP=$(mktemp -d "${TMPDIR:-/tmp}/setup-test-php-upgrade.XXXXXX")
 export SETUP_TEST_SOURCE_ONLY=1
 export SETUP_STATE_DIR="$TMP/state"
 export SETUP_TUNING_FILE="$TMP/setup-tuning"
-export SETUP_MIGRATE_STATE_FILE="$TMP/state/migrate-1.22"
 export PHP_BUILD_ROOT="$TMP/root" PHP_BUILD_CACHE="$TMP/cache" PHP_BUILD_UNIT_DIR="$TMP/units" \
   PHP_BUILD_ETC="$TMP/etc/php" PHP_BUILD_TMPFILES="$TMP/tmpfiles/setup-php.conf" \
   PHP_BUILD_TMPFILES_POOLS="$TMP/tmpfiles/setup-php-pools.conf" \
   PHP_BUILD_LINK_BIN="$TMP/usr/local/bin" PHP_BUILD_LINK_SBIN="$TMP/usr/local/sbin" \
   PHP_BUILD_USR_BIN="$TMP/usr/bin" PHP_BUILD_BACKUP_DIR="$TMP/backups" \
   PHP_BUILD_ALT_LINK="$TMP/alternatives/php" PHP_BUILD_SCAN_CACHE="$TMP/scan-cache" \
-  PHP_BUILD_NGINX="$TMP/nginx-empty" PHP_BUILD_WWW="$TMP/www-empty" PHP_BUILD_ANGIE_ETC="$TMP/angie"
-export PHP_BUILD_EXTRA_WEB_TREES=""
-unset PHP_EXT_EXTRA PHP_BUILD_EXT_RESET PHP_BUILD_APPS PHP_EXT_DETECT_TREE PHP_BUILD_DETECT_ROOTS \
+  PHP_BUILD_NGINX="$TMP/nginx-empty" PHP_BUILD_WWW="$TMP/www-empty"
+unset PHP_EXT_EXTRA PHP_BUILD_EXT_RESET PHP_BUILD_APPS PHP_BUILD_DETECT_ROOTS \
   SETUP_PHP_ALLOW_MISSING_EXT SETUP_MEM_TOTAL_MB PHP_INI_SCAN_DIR FAKE_LOG UPGRADE_PHP
 mkdir -p "$TMP/state" "$TMP/nginx-empty/conf.d" "$TMP/www-empty"
 # shellcheck disable=SC1090,SC1091
@@ -196,7 +192,6 @@ stub_host() {
   setup_build_llvm_release() { printf 'llvm_release %s\n' "$*" >> "$STUB_LOG"; }
   setup_build_remove_shared_units_if_last() { printf 'shared_units_if_last %s\n' "$*" >> "$STUB_LOG"; }
   wait_for_cmd() { return 0; }
-  web_server_state() { printf '%s' "${STUB_WEB:-nginx}"; }
   mem_total_mb() { printf '16384'; }
 }
 
@@ -355,55 +350,16 @@ check "probe: the home page is probed (/index.php only reaches nginx's 301)" \
   bash -c 'grep -q "://\${host}/?setup_probe=" "$1" && ! grep -q "/index.php?setup_probe=\\\${RANDOM}" "$1"' _ "$ROOT/lib/php-upgrade.sh"
 
 # ---------------------------------------------------------------------------
-# Refusals: migration pending, Angie legacy, memory class
+# Refusals: memory class
 # ---------------------------------------------------------------------------
-pend() ( # STATE-FILE-TEXT -> pending|clear
-  MIGRATE_STATE_FILE=$(mktemp "$TMP/mstate.XXXXXX")
-  printf '%s' "$1" > "$MIGRATE_STATE_FILE"
-  migrate_running() { [[ ${STUB_MIGRATE_RUNNING:-0} == 1 ]]; }
-  migrate_sury_active_versions() { if [[ -n ${STUB_SURY_ACTIVE:-} ]]; then printf '%s\n' "$STUB_SURY_ACTIVE"; fi; return 0; }
-  migrate_pkg_list() { if [[ ${1:-} == sury && -n ${STUB_SURY_PKGS:-} ]]; then printf '%s\n' "$STUB_SURY_PKGS"; fi; return 0; }
-  case ${PEND_MODE:-} in
-    needed) unset -f migrate_php_pending; migrate_needed() { [[ ${1:-} == php && ${STUB_NEEDED:-1} == 0 ]]; } ;;
-    state) unset -f migrate_php_pending migrate_needed ;;
-    none) unset -f migrate_php_pending migrate_needed migrate_state_get ;;
-  esac
-  if php_upgrade_migration_pending; then echo pending; else echo clear; fi
-)
-check "pending: a fresh host is clear" test "$(pend "")" = clear
-check "pending: a PHP switch in flight" test "$(pend $'inflight=php-9.7\n')" = pending
-check "pending: the Sury purge in flight" test "$(pend $'inflight=purge\n')" = pending
-check "pending: the migration unit runs" test "$(STUB_MIGRATE_RUNNING=1 pend "")" = pending
-check "pending: a Sury version serving with its part not done" test "$(STUB_SURY_ACTIVE=9.7 pend "")" = pending
-check "pending: a refused part of a serving Sury version" test "$(STUB_SURY_ACTIVE=9.7 pend $'php-9.7=refused:no module probe\n')" = pending
-check "pending: a done part with no Sury package left is clear" test "$(pend $'php-9.7=done\n')" = clear
-check "pending: a done part with Sury packages and no purge yet" test "$(STUB_SURY_PKGS=php9.7-fpm pend $'php-9.7=done\n')" = pending
-check "pending: a deferred Sury purge does not block" \
-  test "$(STUB_SURY_PKGS=php9.7-fpm pend $'php-9.7=done\nsury-purge=deferred:collateral\n')" = clear
-check "pending: a finished Sury purge is clear" test "$(STUB_SURY_PKGS=php9.7-fpm pend $'php-9.7=done\nsury-purge=done\n')" = clear
-check "pending: a blocked nginx part never locks PHP out" test "$(pend $'nginx=refused:status_zone\nphp-9.7=done\n')" = clear
-check "pending: migrate_needed php is the fallback (pending)" test "$(PEND_MODE=needed STUB_NEEDED=0 pend "")" = pending
-check "pending: migrate_needed php is the fallback (clear)" test "$(PEND_MODE=needed STUB_NEEDED=1 pend "")" = clear
-check "pending: the fallback still honours a running unit" test "$(PEND_MODE=needed STUB_MIGRATE_RUNNING=1 pend "")" = pending
-check "pending: the state-file fallback sees a switch in flight" test "$(PEND_MODE=state pend $'inflight=php-9.7\n')" = pending
-check "pending: the state-file fallback is clear on a fresh host" test "$(PEND_MODE=state pend "")" = clear
-check "pending: without lib/migrate.sh nothing is pending" test "$(PEND_MODE=none pend $'inflight=php-9.7\n')" = clear
-
 refusals() ( # -> reasons, one per line
   stub_host
   SETUP_MEM_TOTAL_MB=${STUB_MEM:-16384}
-  migrate_php_pending() { [[ ${STUB_PENDING:-0} == 1 ]]; }
   php_upgrade_refusals
 )
 check "refusals: none on a migrated nginx host" test -z "$(refusals)"
-out=$(STUB_PENDING=1 refusals) || true
-check "refusals: the pending PHP migration" has "$out" "the 1.22 migration of PHP is not finished; run --optimize first"
-out=$(STUB_WEB=angie-legacy refusals) || true
-check "refusals: an Angie-legacy web tier" has "$out" "the web tier is still Angie"
 out=$(STUB_MEM=2048 refusals) || true
 check "refusals: below the 4 GB class" has "$out" "below 4 GB class"
-out=$(STUB_PENDING=1 STUB_WEB=angie-legacy refusals) || true
-check "refusals: one line per reason" test "$(grep -c . <<<"$out")" = 2
 
 R=$TMP/refuse
 upg_refuse() (
@@ -411,14 +367,13 @@ upg_refuse() (
   stub_host
   mk_build 9.7 ctype
   php_active_set 9.7
-  migrate_php_pending() { return 0; }
-  SETUP_MEM_TOTAL_MB=16384
+  SETUP_MEM_TOTAL_MB=2048
   UPGRADE_PHP=9.8
   run_php_upgrade
 )
 out=$(upg_refuse 2>&1) && st=0 || st=$?
-check "--upgrade-php refuses while the PHP migration is pending" test "$st" = 1
-check "the refusal names the reason" has "$out" "Refusing --upgrade-php=9.8: the 1.22 migration of PHP is not finished"
+check "--upgrade-php refuses below the 4 GB class" test "$st" = 1
+check "the refusal names the reason" has "$out" "Refusing --upgrade-php=9.8: below 4 GB class"
 check "the refusal says nothing changed" has "$out" "Nothing was changed."
 check "a refused run keeps the active version" test "$(cat "$R/etc/setup-active")" = 9.7
 check "a refused run builds nothing" test ! -e "$R/root/9.8"
@@ -491,7 +446,7 @@ su() ( # SANDBOX -> rc=, output in SANDBOX/out
   mk_build 9.8
   php_build_unit_text 9.8 > "$PHP_BUILD_UNIT_DIR/php9.8-fpm.service"
   if [[ ${SU_FOREIGN:-0} == 1 ]]; then
-    printf '[Service]\nExecStart=/usr/sbin/php-fpm9.7 --nodaemonize\n' > "$PHP_BUILD_UNIT_DIR/php9.7-fpm.service"
+    printf '[Service]\nExecStart=/opt/php-9.7/sbin/php-fpm --nodaemonize\n' > "$PHP_BUILD_UNIT_DIR/php9.7-fpm.service"
   else
     php_build_unit_text 9.7 > "$PHP_BUILD_UNIT_DIR/php9.7-fpm.service"
   fi
@@ -506,8 +461,8 @@ check "commit: one serving unit passes" has "$out" "rc=0"
 check "commit: the disable is reported" file_has "$SU/out" "Disabled php9.7-fpm"
 SU2=$TMP/single-foreign
 out=$(SU_FOREIGN=1 STUB_ENABLED="php9.7-fpm php9.8-fpm" STUB_ACTIVE="php9.8-fpm" su "$SU2") || true
-check "commit: a package unit is never disabled" file_lacks "$SU2/stub.log" "disable php9.7-fpm"
-check "commit: a package unit enabled beside the target fails the check" has "$out" "rc=1"
+check "commit: a unit that is not ours is never disabled" file_lacks "$SU2/stub.log" "disable php9.7-fpm"
+check "commit: a unit that is not ours enabled beside the target fails the check" has "$out" "rc=1"
 check "commit: and names the remedy" file_has "$SU2/out" "systemctl disable php9.7-fpm"
 SU3=$TMP/single-running
 out=$(STUB_ENABLED="php9.7-fpm php9.8-fpm" STUB_ACTIVE="php9.7-fpm php9.8-fpm" su "$SU3") || true

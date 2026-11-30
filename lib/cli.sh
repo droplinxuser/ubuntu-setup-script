@@ -32,7 +32,7 @@ SERVICE_ORDER=(basic nginx php mariadb valkey elastic others domain)
 # --optimize because it owns the FastCGI socket nginx points at; --purge has
 # its own dependency order in build_purge_order().
 INSTALL_ORDER=(nginx php mariadb valkey elastic)
-OPTIMIZE_ORDER=(php nginx mariadb valkey redis elastic)
+OPTIMIZE_ORDER=(php nginx mariadb valkey elastic)
 declare -A SVC_STATUS=()
 declare -A SVC_SECONDS=()
 
@@ -55,15 +55,15 @@ Basic (always required for an install; all values are optional):
              --optimize boots the host with mitigations=off (no PTI/IBRS/
              MDS clearing: faster syscalls and context switches, no
              protection between local processes; for single-tenant,
-             key-only hosts).  GRUB only, applied at the next reboot.
-             mitigations=on was removed; --purge basic removes it.
+             key-only hosts).  GRUB only, applied at the next reboot;
+             --purge basic removes it.
 
 Services (optional; only the ones listed are installed):
   --nginx
       nginx (latest mainline from nginx.org, built from source) and its
       configuration tree (server-configs-nginx layout under /etc/nginx).
       There is no bot filter: put Cloudflare or another CDN/WAF in front of
-      the origin.  --angie is still accepted as a deprecated alias.
+      the origin.
   --php       [ver=8.5] [ext=LIST] [children=auto|N] [max_requests=N]
       ver          PHP series to build (default: the newest php.net release;
                    any series from 8.1 on)
@@ -95,7 +95,7 @@ Services (optional; only the ones listed are installed):
                  loss starts the cache empty) and may be evicted under
                  memory pressure; never volatile-*, which
                  evicts the TTL-carrying session keys first
-      network    socket only (port 0; tcp= was removed in 1.22.28): --optimize
+      network    socket only (port 0): --optimize
                  moves WordPress (Redis Object Cache), XenForo, Chevereto,
                  PHP sessions and Pingvin to /run/valkey/valkey.sock; TCP
                  stays, with a warning, only while a client it cannot move
@@ -120,13 +120,8 @@ Source builds (always; there are no package modes):
       new release or a changed extension set needs it; the running binary
       serves until the new one passes its checks.  After a CPU change the
       services stay down until setup-build-cpu.service has rebuilt them for
-      the new CPU (no generic fallback binary).
-      --source and SETUP_PHP_BUILD / SETUP_NGINX_BUILD / SETUP_VALKEY_BUILD /
-      SETUP_PHP_FPM_MODULES were removed in 1.22.0; they are ignored with a
-      warning.  Use --php ext= to add PHP extensions.
-      SETUP_PRECOMPRESS_ASSETS was removed in 1.22.1 (nginx has no
-      gzip_static or brotli_static; dynamic gzip and Brotli compress every
-      response); it is ignored with a warning.
+      the new CPU (no generic fallback binary).  Use --php ext= to add PHP
+      extensions.
 
 Small hosts (below the 4 GB class, MemTotal under 3500 MB):
       nginx only.  --php, --valkey, --mariadb, --elastic, --upgrade-php and
@@ -174,7 +169,7 @@ Optimize-only mode (Ubuntu 22.04, 24.04 or 26.04):
       tree from server-configs-nginx (or CONFIG_SOURCE_DIR), applies the
       hardware-aware OS profile (CPU governor, PAM security limits, and
       kernel/network/memory sysctls) and then tunes every installed service
-      (nginx, PHP-FPM, MariaDB, Valkey or Redis, Elasticsearch) for the
+      (nginx, PHP-FPM, MariaDB, Valkey, Elasticsearch) for the
       current CPU/RAM/disk.  It also enables FastCGI guest caching for
       detected WordPress and XenForo vhosts, including the shared cache
       zone, style/language cache keys and session-cookie bypass.
@@ -182,29 +177,14 @@ Optimize-only mode (Ubuntu 22.04, 24.04 or 26.04):
       stale (then BOLTs it from live traffic), but never installs a new
       service.  Brotli is built into nginx; the only packages it may add are
       the build prerequisites.
-      One-time migration (hosts provisioned by 1.21.x): the first --optimize
-      builds nginx, every active PHP version and Valkey from source while
-      Angie, Sury PHP-FPM and the valkey-server package keep serving, moves
-      /etc/angie to /etc/nginx (Angie ACME vhosts go to the self-signed
-      pair), switches each service over with a verified cutover and an
-      automatic rollback, and only then purges the old packages, repos and
-      keys.  It runs as the transient unit setup-migrate-1.22 (log:
-      /var/log/setup-migrate-1.22.log), so a dropped SSH session does not
-      stop it; re-run the command to follow it again.  Every .deb and
-      configuration it replaces is kept in /var/backups/setup-1.22.  A
-      blocked part (an Angie-only directive, an extension the build cannot
-      provide) is reported and left serving as before; below the 4 GB class
-      only nginx is migrated.  PHP is built minimal: only the extensions a
-      detected application requires (plus imagick when Sury loaded it, and
-      the operator's ext=); every other module Sury loaded is dropped and
-      listed (--optimize ext=NAME adds one back).  --dry-run prints the
-      migration plan.
+      A host still in a setup.sh 1.21 state is refused; run v1.22.35
+      --optimize there first (it carries the one-time migration).
       It also never
       touches the resolver (DNS), the firewall (UFW) or swap: those are
       --basic decisions and stay as the operator left them.  Allocations
       are planned together from one
       80%-of-RAM budget, and a service is reloaded (nginx, PHP-FPM) or tuned
-      online (Valkey/Redis) only when its generated configuration actually
+      online (Valkey) only when its generated configuration actually
       changed.  Startup-only settings are reported and apply on the next full
       restart.  A live TCP PHP-FPM pool used through the shared local_php
       upstream is migrated to the Unix socket, and nginx is repointed to it.
@@ -215,9 +195,7 @@ Optimize-only mode (Ubuntu 22.04, 24.04 or 26.04):
       WordPress/XenForo configs under /var/www are audited, and the report
       lists persistent MariaDB and local Valkey socket settings the admin
       still needs to apply.
-      Hosts built before 1.8.34 also get the legacy nightly
-      `chown -R /var/www/` crontab entry migrated to the log-safe find form,
-      and /var/www/logs ownership repaired before any service is restarted.
+      /var/www/logs ownership is repaired before any service is restarted.
       Configuration files are backed up under /tmp/setup-optimize-*
       and a Markdown report is written to /var/log/setup-optimize-*.md.
       The report ends with a read-only Verify block (nginx/TLS library,
@@ -236,7 +214,7 @@ Optimize-only mode (Ubuntu 22.04, 24.04 or 26.04):
           (XF_JOB_CRON, NODE_MAJOR, NODE_ALLOW_MAJOR_UPGRADE,
           PHP_EXT_EXTRA ...).  TCP_CC,
           QDISC, STORAGE_CLASS and the
-          PHP/compression/rate-limit pins are cleared and go back to the
+          PHP and compression pins are cleared and go back to the
           current defaults (bbr/fq, etc.);
         - /var/lib/setup.sh/explicit-options.conf is moved to /tmp, dropping
           recorded php_children/max_requests, mariadb/valkey/elastic sizes
@@ -244,8 +222,8 @@ Optimize-only mode (Ubuntu 22.04, 24.04 or 26.04):
         - tuning environment variables (SETUP_TCP_CC, SETUP_QDISC,
           SETUP_STORAGE_CLASS, SETUP_PHP_WORKERS_PER_CPU,
           SETUP_BROTLI_LEVEL, SETUP_NGINX_COMPRESSION,
-          SETUP_MARIADB_IO_CAPACITY, SETUP_LIMIT_REQ_EXEMPT,
-          SETUP_PHP_PAGE_GZIP, SETUP_PHP_JIT_WORDPRESS) are ignored with a
+          SETUP_MARIADB_IO_CAPACITY, SETUP_PHP_PAGE_GZIP,
+          SETUP_PHP_JIT_WORDPRESS) are ignored with a
           warning, so two servers with the same hardware get the same
           profile.  Feature choices (Node major, application cache
           and security toggles) and the CONFIG_* source knobs still apply.
@@ -279,9 +257,7 @@ PHP upgrade (standalone):
       rollback: --upgrade-php=OLD switches back without rebuilding when that
       build is still current.  --upgrade-php=<the active series> only
       rebuilds a stale build (no switch and no re-tune; --optimize tunes).
-      Refused while the 1.22 migration of PHP is
-      unfinished, while the web tier is still Angie, and below the 4 GB
-      class.  Use --dry-run to print the plan without changes.  It cannot
+      Refused below the 4 GB class.  Use --dry-run to print the plan without changes.  It cannot
       be combined with install flags, --optimize, --purge, --diagnostics,
       --restart-all or --domain.
 
@@ -335,7 +311,7 @@ Testing:
 Diagnostics:
   --diagnostics
       Collects host/hardware details, running services and their status,
-      nginx/PHP/MariaDB/Valkey/Redis/Elasticsearch runtime statistics,
+      nginx/PHP/MariaDB/Valkey/Elasticsearch runtime statistics,
       slow-query and slow-request logs, service error logs and kernel/OOM
       reports, plus read-only verification (effective FPM OPcache/JIT per
       PHP series, Valkey INFO per socket, CPU frequency
@@ -347,7 +323,7 @@ Diagnostics:
 Restart all:
   --restart-all
       Detects installed/running services, reloads systemd, stops nginx and
-      every active PHP-FPM version, restarts active Valkey/Redis,
+      every active PHP-FPM version, restarts active Valkey,
       Elasticsearch and MariaDB, waits for MariaDB SELECT 1, then starts
       PHP-FPM followed by nginx.  Only services that were active are stopped
       and started again.  Use --dry-run to print the detected plan.
@@ -362,9 +338,10 @@ Notes:
     grew the set) and re-applies the managed configuration, and it refuses
     another ver=.  Change the version with --upgrade-php=8.6 (keeps
     extensions and custom configuration).
-  * A host still serving through Angie, Sury PHP or the valkey-server
-    package must run --optimize first (the one-time migration); --nginx,
-    --domain, --php and --valkey refuse on such a host until it has.
+  * Every run except --purge and --diagnostics refuses a host still in a
+    setup.sh 1.21 state (Angie, Sury PHP, a package Valkey/Redis serving
+    next to 1.21 traces, or an unfinished 1.22 migration): run setup.sh
+    v1.22.35 --optimize first.
 
 Examples:
   bash setup.sh --basic server=dedi host=custom.host time=Asia/Manila swap=8G \
@@ -393,9 +370,7 @@ kv_set() {
     basic:server|basic:host|basic:time|basic:swap|basic:mitigations) ;;
     php:ver|php:ext|php:children|php:max_requests) ;;
     mariadb:user|mariadb:pass|mariadb:size|mariadb:bind) ;;
-    valkey:ram|valkey:policy|valkey:tcp) ;;
-    # Removed in 1.22.5; recognised only so it is ignored with a warning.
-    valkey:io_threads) ;;
+    valkey:ram|valkey:policy) ;;
     elastic:host|elastic:ram) ;;
     *) die "--${ctx}: unknown option '${key}'" ;;
   esac
@@ -410,29 +385,6 @@ kv_set() {
   if [[ $ctx:$key == php:ext && -z $val ]]; then
     die "--php ext= requires a list (e.g. ext=intl,gmp) or none (the value is empty)"
   fi
-  # 1.22.5: noeviction was removed (a full cache failed every write).
-  # Sessions survive restarts through the RDB snapshot; size ram= for them.
-  if [[ $ctx:$key == valkey:policy && $val == noeviction ]]; then
-    die "--valkey policy=noeviction was removed in 1.22.5: a full cache failed every write. Keep the default allkeys-lru and size --valkey ram= to hold sessions plus cache (sessions survive clean restarts and reboots through the RDB snapshot); do not use volatile-*, which evicts the TTL-carrying session keys first"
-  fi
-  # 1.22.5: io_threads was removed (io-threads 1 -> 4 measured no gain and
-  # 8 threads burned 430% CPU for less throughput); io-threads is pinned to
-  # 1.  A script or runbook that still passes it is ignored, never refused;
-  # validate_all reports it once.
-  if [[ $ctx:$key == valkey:io_threads ]]; then
-    RETIRED_VALKEY_IO_THREADS="--valkey io_threads=${val}"
-    return 0
-  fi
-  # 1.22.28: Valkey is socket-only and the known applications move to the
-  # socket on --optimize; tcp=on (keep TCP 6379 open) was removed.  tcp=auto
-  # was the default and is what every run does now, so it is ignored with a
-  # note; anything else stops before a change.
-  if [[ $ctx:$key == valkey:tcp ]]; then
-    case ${val,,} in
-      auto) RETIRED_VALKEY_TCP="--valkey tcp=auto"; return 0 ;;
-      *) die "--valkey tcp='${val}' was removed in 1.22.28: Valkey runs socket-only (port 0). --optimize moves WordPress (Redis Object Cache), XenForo, Chevereto, PHP sessions and Pingvin to the Unix socket itself; move any other client to /run/valkey/valkey.sock. Nothing was changed" ;;
-    esac
-  fi
   OPT["${ctx}.${key}"]=$val
 }
 
@@ -442,9 +394,6 @@ kv_set() {
 # with `shift "$KV_CONSUMED"`.  One implementation replaced five near-identical
 # loops (--basic, --php, --mariadb, --valkey, --elastic).
 KV_CONSUMED=0
-# Set by kv_set when the removed --valkey io_threads= is passed (1.22.5).
-RETIRED_VALKEY_IO_THREADS=""
-RETIRED_VALKEY_TCP=""
 kv_consume() {
   local ctx=$1 allow_cont=$2 last_key=""
   shift 2
@@ -468,23 +417,11 @@ NORMALIZED_ARGS=()
 # People paste commands from documentation into shells that keep typographic
 # dashes (em dash U+2014, en dash U+2013). Accept them instead of failing with
 # "Unknown argument" and rewrite them to ASCII "--".
-# Anubis was removed in 1.21.62.  The word is still recognised so a script,
-# a runbook or a persisted command that carries `anubis=...` stops with an
-# explanation instead of "Unknown argument", and so nobody believes a bot
-# filter is protecting the host when it is not.
-anubis_gone() {
-  die "Anubis support was removed in 1.21.62; put Cloudflare (or another CDN/WAF) in front of the origin instead. On a host that still runs Anubis, run tools/remove-anubis.sh first."
-}
-
 # mitigations= belongs to --basic and --optimize.  Only off (the default
-# since 1.22.5) is accepted, and it changes nothing; mitigations=on was
-# removed and is refused here, the rest by validate_all.
+# since 1.22.5) is accepted, and it changes nothing; validate_all refuses
+# any other value.
 mitigations_set() {
   [[ -n $1 ]] || die "mitigations= accepts only off, the default (the value is empty)"
-  case ${1,,} in
-    on|yes|1|true|auto)
-      die "mitigations=on was removed in 1.22.5: every host setup.sh manages boots with mitigations=off; --purge basic removes it" ;;
-  esac
   CPU_MITIGATIONS_SETTING=$1
 }
 
@@ -528,37 +465,10 @@ parse_args() {
       --nginx)
         ENABLED[nginx]=1; shift
         ;;
-      --angie)
-        # 1.22.0 replaced Angie with nginx built from source.  Runbooks and
-        # persisted commands still say --angie; they get nginx and a nudge.
-        warn "--angie is deprecated: Angie was replaced by nginx (built from source) in 1.22.0; installing nginx. Use --nginx."
-        ENABLED[nginx]=1; shift
-        ;;
       --valkey)
         ENABLED[valkey]=1; shift
         kv_consume valkey 0 "$@"
         shift "$KV_CONSUMED"
-        ;;
-      --source=*|--source)
-        # Removed in 1.22.0: nginx, PHP and Valkey are always built from
-        # source.  A script or runbook that still passes --source (with its
-        # words, `--source nginx php`) keeps working: the option and its
-        # values are consumed and ignored with a warning.  `none` asked for
-        # packages, which no longer exist, so it is named explicitly.
-        local srcwords=""
-        if [[ $1 == --source=* ]]; then
-          srcwords=${1#--source=}; shift
-        else
-          shift
-          while (( $# )) && [[ $1 != --* ]]; do
-            srcwords+="${srcwords:+ }$1"; shift
-          done
-        fi
-        if [[ ,${srcwords// /,}, == *,none,* ]]; then
-          warn "--source=none is ignored: package builds were removed in 1.22.0; nginx, PHP and Valkey are always built from source"
-        else
-          warn "--source${srcwords:+=${srcwords}} is ignored: nginx, PHP and Valkey are always built from source since 1.22.0"
-        fi
         ;;
       --others)
         ENABLED[others]=1; shift
@@ -605,9 +515,6 @@ parse_args() {
               shift
               continue
               ;;
-            anubis=*)
-              anubis_gone
-              ;;
           esac
           d=${1,,}; d=${d%.}
           group+=("$d"); got_domain=1
@@ -630,9 +537,8 @@ parse_args() {
         ;;
       --optimize)
         OPTIMIZE=1; shift
-        while (( $# )) && [[ $1 == anubis=* || $1 == mitigations=* || $1 == ext=* ]]; do
+        while (( $# )) && [[ $1 == mitigations=* || $1 == ext=* ]]; do
           case $1 in
-            anubis=*) anubis_gone ;;
             # 1.22.13: the PHP extension set on any supported release
             # (--php needs 26.04): same NAME, -NAME and none as --php ext=.
             ext=*)    OPT[php.ext]=${1#*=} ;;
@@ -669,9 +575,6 @@ parse_args() {
         done
         ;;
       --dry-run|--check) DRY_RUN=1; shift ;;
-      anubis=*)
-        # Recognised only to explain that the feature is gone.
-        anubis_gone ;;
       mitigations=*)
         # Same for mitigations= after another flag: `--optimize --dry-run
         # mitigations=off` used to die as an unknown argument although the
@@ -682,11 +585,6 @@ parse_args() {
         shift ;;
       --version) printf '%s %s\n' "$SCRIPT_NAME" "$SCRIPT_VERSION"; exit 0 ;;
       --help|-h) usage; exit 0 ;;
-      --migrate-1.22-unit)
-        # Internal: main() dispatches it only as the first argument (the
-        # setup-migrate-1.22 unit that --optimize starts); anywhere else it
-        # is a mistake, not a mode.
-        die "--migrate-1.22-unit is internal to the 1.22 migration; run --optimize instead" ;;
       *) die "Unknown argument: '$1' (use --help)" ;;
     esac
   done

@@ -7,10 +7,10 @@
 #     deleted): PHP_BUILD_MALLOC=glibc (3-4 % slower on uncached XenForo
 #     pages, twice the PHP-FPM memory), PHP_BUILD_MALLOC=jemalloc
 #     (below mimalloc on every tier) and nginx's MALLOC option (within noise
-#     of glibc; nginx always links glibc's malloc).  A conf or env value
-#     naming one warns once and the default is used; any other
-#     PHP_BUILD_MALLOC value warns and builds on mimalloc (never a die, so
-#     the daily refresh cannot loop on it); a build made with another
+#     of glibc; nginx always links glibc's malloc).  An nginx conf or env
+#     value naming one warns once and the default is used; PHP reads no
+#     PHP_BUILD_MALLOC or BOLT_NOLBR any more (always mimalloc, never a die,
+#     so the daily refresh cannot loop on it); a build made with another
 #     allocator is stale; the default keys (nginx tls_opts= of aws-lc, the
 #     PHP library cache key with mimalloc) are pinned;
 #   - OPENSSL_VERSION=lts (PHP side; nginx in t-nginx-build.sh) warns and
@@ -77,7 +77,6 @@ check "malloc_linked: a mimalloc binary runs on mimalloc" bc "malloc_linked mima
 check "malloc_linked: ... and passes the arguments (-n -v)" test "$(cat "$TMP/bin-mi.args")" = "-n -v"
 check "malloc_linked: a glibc binary is not on mimalloc" not bc "malloc_linked mimalloc '$TMP/bin-gl' -v"
 check "malloc_linked: jemalloc is never 'linked' (removed)" not bc "malloc_linked jemalloc '$TMP/bin-mi' -v"
-check "mimalloc_linked stays as the mimalloc case of malloc_linked" bc "mimalloc_linked '$TMP/bin-mi' -v && ! mimalloc_linked '$TMP/bin-gl' -v"
 printf '#!/bin/sh\nexit 3\n' > "$TMP/bin-bad"; chmod 755 "$TMP/bin-bad"
 check "malloc_linked: a binary that fails silently is refused" not bc "malloc_linked mimalloc '$TMP/bin-bad' -v"
 
@@ -96,8 +95,8 @@ check "nginx: no allocator code at all (no malloc_setup, MALLOC link, malloc_lin
 check "valkey keeps its own bundled jemalloc" bash -c 'grep -qF "MALLOC=jemalloc" "$1"' _ "$ROOT/tools/valkey-build.sh"
 check "conf files: no JEMALLOC_VERSION, no nginx MALLOC= or MIMALLOC_VERSION" \
   bash -c '! grep -qE "^(JEMALLOC_VERSION|MALLOC|MIMALLOC_VERSION)=" "$1/nginx-build.conf" && ! grep -q "^JEMALLOC_VERSION=" "$1/php-build.conf"' _ "$ROOT"
-check "conf files: PHP_BUILD_MALLOC is mimalloc, with MIMALLOC_VERSION" \
-  bash -c 'grep -qx "PHP_BUILD_MALLOC=mimalloc" "$1/php-build.conf" && grep -qx "MIMALLOC_VERSION=latest" "$1/php-build.conf"' _ "$ROOT"
+check "conf files: MIMALLOC_VERSION is listed (mimalloc is the only PHP allocator; PHP_BUILD_MALLOC is no longer a key)" \
+  bash -c 'grep -qx "MIMALLOC_VERSION=latest" "$1/php-build.conf" && ! grep -q "^PHP_BUILD_MALLOC=" "$1/php-build.conf"' _ "$ROOT"
 
 # ---------------------------------------------------------------------------
 # nginx: MALLOC removed (warn once, glibc; a non-glibc build is stale)
@@ -147,10 +146,10 @@ check "nginx: ... and stays so with every removed option set" \
   test "$(tnb $'MALLOC=jemalloc\nBOLT_NOLBR=1\nTLS_LIB=openssl\nOPENSSL_VERSION=lts' 'tls_key "$TLS_LIB"' | tail -n 1)" = 24760def2037b6f3
 
 # ---------------------------------------------------------------------------
-# php: mimalloc is the only allocator (1.22.5).  PHP_BUILD_MALLOC=glibc and
-# =jemalloc were removed (warn once, mimalloc); any other value warns and
-# uses mimalloc, never dies; a glibc/jemalloc build (or one with no malloc=)
-# is stale; a CPU rebuild of one builds mimalloc.
+# php: mimalloc is the only allocator (1.22.5).  A leftover PHP_BUILD_MALLOC
+# or BOLT_NOLBR is not read (no warning, mimalloc, never a die); a
+# glibc/jemalloc build (or one with no malloc=) is stale; a CPU rebuild
+# needs a recorded mimalloc version.
 # ---------------------------------------------------------------------------
 pt() { # PHP_BUILD_MALLOC code [conf-text]
   local d=$TMP/php-$RANDOM
@@ -159,34 +158,15 @@ pt() { # PHP_BUILD_MALLOC code [conf-text]
   PHP_BUILD_MALLOC=$1 PHP_BUILD_SOURCE_ONLY=1 PHP_BUILD_ROOT=$d/root PHP_BUILD_CACHE=$d/cache PHP_BUILD_CONF=$d/php-build.conf \
     bash -c 'source "$1/tools/php-build.sh"; set +eE; trap - ERR; logger() { :; }; eval "$2"' _ "$ROOT" "$2" 2>&1
 }
-for TBA_M in glibc jemalloc; do
-  out=$(pt "$TBA_M" 'printf "impl=%s\n" "$MALLOC_IMPL"')
-  check "php: env PHP_BUILD_MALLOC=$TBA_M warns once and uses mimalloc" \
-    bash -c '[[ $(grep -c "WARNING: PHP: PHP_BUILD_MALLOC=$2 was removed in 1.22.5 .*; using the default (mimalloc)" <<<"$1") == 1 && $1 == *impl=mimalloc* ]]' _ "$out" "$TBA_M"
-  out=$(pt "" 'printf "impl=%s\n" "$MALLOC_IMPL"' "PHP_BUILD_MALLOC=$TBA_M")
-  check "php: PHP_BUILD_MALLOC=$TBA_M in php-build.conf warns the same way" \
-    bash -c '[[ $1 == *"PHP_BUILD_MALLOC=$2 was removed in 1.22.5"* && $1 == *impl=mimalloc* ]]' _ "$out" "$TBA_M"
-done
-check "php: the glibc warning gives the measured reason" \
-  has "$(pt glibc 'echo loaded')" "PHP_BUILD_MALLOC=glibc was removed in 1.22.5 (measured 3-4 % slower on uncached XenForo pages and twice the PHP-FPM memory of mimalloc); using the default (mimalloc)"
-check "php: PHP_BUILD_MALLOC=mimalloc is kept, with no warning" test "$(pt mimalloc 'printf %s "$MALLOC_IMPL"')" = mimalloc
 check "php: the default is mimalloc, with no warning" test "$(pt "" 'printf %s "$MALLOC_IMPL"')" = mimalloc
-# Reviewer concern: a typo must never make every daily refresh fail a
-# rebuild.  It warns, uses mimalloc, and a mimalloc build stays current.
-out=$(pt mimaloc 'printf "impl=%s\n" "$MALLOC_IMPL"')
-check "php: an unknown PHP_BUILD_MALLOC (a typo) warns once and uses mimalloc" \
-  bash -c '[[ $(grep -c "WARNING: PHP: PHP_BUILD_MALLOC=mimaloc is not an allocator this build knows (expected mimalloc); using the default (mimalloc)" <<<"$1") == 1 && $1 == *impl=mimalloc* ]]' _ "$out"
-out=$(pt "" 'printf "impl=%s\n" "$MALLOC_IMPL"' 'PHP_BUILD_MALLOC=tcmalloc')
-check "php: ... the same from php-build.conf" \
-  bash -c '[[ $1 == *"PHP_BUILD_MALLOC=tcmalloc is not an allocator"* && $1 == *impl=mimalloc* ]]' _ "$out"
+check "php: a leftover env PHP_BUILD_MALLOC is not read (no warning, mimalloc)" \
+  test "$(pt glibc 'printf %s "$MALLOC_IMPL"')" = mimalloc
+check "php: a leftover PHP_BUILD_MALLOC in php-build.conf is not read either" \
+  test "$(pt "" 'printf %s "$MALLOC_IMPL"' 'PHP_BUILD_MALLOC=tcmalloc')" = mimalloc
 check "php: no die on PHP_BUILD_MALLOC is left in php-build.sh" \
   bash -c '! grep -nE "die .*PHP_BUILD_MALLOC|MALLOC_IMPL != glibc|MALLOC_IMPL:-glibc" "$1"' _ "$ROOT/tools/php-build.sh"
-out=$(pt "" 'echo loaded' 'BOLT_NOLBR=1')
-check "php: a leftover BOLT_NOLBR=1 warns once and loads" \
-  bash -c '[[ $(grep -c "BOLT_NOLBR=1 was removed in 1.22.5" <<<"$1") == 1 && $1 == *loaded* ]]' _ "$out"
-check "php: BOLT_NOLBR=0 (the old default line) draws no warning" test "$(pt "" 'echo loaded' 'BOLT_NOLBR=0')" = loaded
-out=$(PHP_BUILD_BOLT_NOLBR=1 pt "" 'echo loaded')
-check "php: env PHP_BUILD_BOLT_NOLBR=1 warns the same way" bash -c '[[ $1 == *"BOLT_NOLBR=1 was removed in 1.22.5"* && $1 == *loaded* ]]' _ "$out"
+check "php: a leftover BOLT_NOLBR=1 (conf or env) loads with no warning" \
+  bash -c '[[ $1 == loaded && $2 == loaded ]]' _ "$(pt "" 'echo loaded' 'BOLT_NOLBR=1')" "$(PHP_BUILD_BOLT_NOLBR=1 pt "" 'echo loaded')"
 check "php libs_for: the default set ends with mimalloc" test "$(pt "" 'libs_for "ctype" | tr "\n" " "')" = "zlib-ng openssl pcre2 libxml2 mimalloc "
 out=$(pt glibc 'libs_for "ctype" | tr "\n" " "')
 check "php libs_for: PHP_BUILD_MALLOC=glibc still builds mimalloc" \
@@ -197,15 +177,8 @@ check "php: the library cache key of a default set is pinned (3ad749cd04b2a9e9)"
   test "$(pt glibc 'BASE_FLAGS=-O3; n=20; mapfile -t LIBS < <(libs_for ctype); declare -A VERS=([zlib-ng]=2.2.5 [openssl]=3.6.0 [pcre2]=10.46 [libxml2]=2.15.1 [mimalloc]=3.1.5); lib_cache_key abc' | tail -n 1)" = 3ad749cd04b2a9e9
 check "php: ... and differs from the 1.22.4 glibc key (02907f906fb7881f)" \
   test "$(pt "" 'BASE_FLAGS=-O3; n=20; mapfile -t LIBS < <(libs_for ctype); declare -A VERS=([zlib-ng]=2.2.5 [openssl]=3.6.0 [pcre2]=10.46 [libxml2]=2.15.1 [mimalloc]=3.1.5); lib_cache_key abc')" != 02907f906fb7881f
-rm_() { # recorded-malloc -> recorded_malloc 8.5
-  pt "" 'mkdir -p "$ROOT/8.5"; printf "version=8.5.1\n%s" "'"${1:+malloc=$1
-}"'" > "$ROOT/8.5/build.info"; recorded_malloc 8.5'
-}
-check "php recorded_malloc: mimalloc stays mimalloc" test "$(rm_ mimalloc)" = mimalloc
-check "php recorded_malloc: none recorded is glibc (a pre-1.22.5 build)" test "$(rm_ "")" = glibc
-check "php recorded_malloc: jemalloc reads as recorded (the BOLT verify checks only mimalloc)" test "$(rm_ jemalloc)" = jemalloc
-check "php cmd_build always builds mimalloc; only cmd_bolt reads the recorded allocator" \
-  bash -c 'sed -n "/^cmd_build() {/,/^}/p" "$1" | grep -qx "  MALLOC_IMPL=mimalloc" && ! sed -n "/^cmd_build() {/,/^}/p" "$1" | grep -q recorded_malloc && sed -n "/^cmd_bolt() {/,/^}/p" "$1" | grep -qF "MALLOC_IMPL=\$(recorded_malloc \"\$ver\")"' _ "$ROOT/tools/php-build.sh"
+check "php: no recorded_malloc left; cmd_build and cmd_bolt never change the allocator" \
+  bash -c '! grep -q recorded_malloc "$1" && ! sed -n "/^cmd_build() {/,/^}/p;/^cmd_bolt() {/,/^}/p" "$1" | grep -q "MALLOC_IMPL="' _ "$ROOT/tools/php-build.sh"
 pck() { # env-malloc recorded-extra -> cmd_check 8.4 output
   pt "$1" 'cpu_fingerprint_matches() { return 0; }; resolve_set() { :; }
     mkdir -p "$ROOT/8.4/sbin"; printf "ctype\n" > "$ROOT/8.4/exts.want"
@@ -213,29 +186,28 @@ pck() { # env-malloc recorded-extra -> cmd_check 8.4 output
     rc=0; cmd_check 8.4 || rc=$?; echo "rc=$rc"'
 }
 check "php check: a glibc build is stale (rebuilt on mimalloc)" \
-  bash -c '[[ $1 == *"malloc glibc -> mimalloc"* && $1 == *rc=10* ]]' _ "$(pck "" 'malloc=glibc\nbolt=1\nbolt_mode=lbr\n')"
-check "php check: a pre-1.22.5 build (no malloc=) is stale as glibc" \
-  bash -c '[[ $1 == *"malloc glibc -> mimalloc"* && $1 == *rc=10* ]]' _ "$(pck "" '')"
+  bash -c '[[ $1 == *"malloc glibc -> mimalloc"* && $1 == *rc=10* ]]' _ "$(pck "" 'malloc=glibc\nbolt=1\n')"
+check "php check: a build that records no malloc= is stale" \
+  bash -c '[[ $1 == *"malloc none -> mimalloc"* && $1 == *rc=10* ]]' _ "$(pck "" '')"
 check "php check: a jemalloc build is stale (rebuilt on mimalloc)" \
   bash -c '[[ $1 == *"malloc jemalloc -> mimalloc"* && $1 == *rc=10* ]]' _ "$(pck "" 'malloc=jemalloc\n')"
-check "php check: ... also while PHP_BUILD_MALLOC=glibc is still set (warning, no die)" \
-  bash -c '[[ $1 == *"was removed in 1.22.5"* && $1 == *"malloc glibc -> mimalloc"* && $1 == *rc=10* && $1 != *ERROR* ]]' _ "$(pck glibc 'malloc=glibc\n')"
-check "php check: a build BOLTed without branch samples (bolt_mode=nolbr) is stale" \
-  bash -c '[[ $1 == *"BOLT profile without branch samples (removed in 1.22.5)"* && $1 == *rc=10* ]]' _ "$(pck "" 'malloc=mimalloc\nbolt=1\nbolt_mode=nolbr\n')"
-check "php check: a default build (mimalloc, bolt_mode=lbr) is current" \
-  bash -c '[[ $1 == *current* && $1 == *rc=0* ]]' _ "$(pck "" 'malloc=mimalloc\nbolt=1\nbolt_mode=lbr\n')"
-check "php check: a mimalloc build stays current under a typo in PHP_BUILD_MALLOC (no daily rebuild loop)" \
-  bash -c '[[ $1 == *"is not an allocator"* && $1 == *current* && $1 == *rc=0* && $1 != *ERROR* ]]' _ "$(pck mimaloc 'malloc=mimalloc\nbolt=1\nbolt_mode=lbr\n')"
-# CPU rebuild (exact versions) of a glibc build: mimalloc= was never
-# recorded, so resolve_set looks it up and the rebuild moves to mimalloc.
+check "php check: ... also while PHP_BUILD_MALLOC=glibc is still set (not read, no die)" \
+  bash -c '[[ $1 == *"malloc glibc -> mimalloc"* && $1 == *rc=10* && $1 != *ERROR* ]]' _ "$(pck glibc 'malloc=glibc\n')"
+check "php check: a default build (mimalloc, BOLTed) is current" \
+  bash -c '[[ $1 == *current* && $1 == *rc=0* ]]' _ "$(pck "" 'malloc=mimalloc\nbolt=1\n')"
+check "php check: a mimalloc build stays current under a leftover PHP_BUILD_MALLOC (no daily rebuild loop)" \
+  bash -c '[[ $1 == *current* && $1 == *rc=0* && $1 != *ERROR* ]]' _ "$(pck mimaloc 'malloc=mimalloc\nbolt=1\n')"
+# CPU rebuild (exact versions): the recorded mimalloc version is reused; a
+# build that never recorded one cannot be rebuilt exactly (cmd_build then
+# says "run rebuild"), and nothing is looked up.
 prs() { # recorded-extra -> resolve_set 8.4 ctype 1
   pt "" 'components_for() { printf "%s\n" php mimalloc; }; resolve() { [[ $1 == mimalloc ]] && echo 3.1.5; }
     mkdir -p "$ROOT/8.4"; { printf "php=8.4.1\n"; printf "%b" "'"$1"'"; } > "$ROOT/8.4/build.info"
     rc=0; resolve_set 8.4 ctype 1 || rc=$?; echo "rc=$rc"'
 }
 out=$(prs 'malloc=glibc\n')
-check "php CPU rebuild: a glibc build resolves mimalloc and says so" \
-  bash -c '[[ $1 == *"php=8.4.1"* && $1 == *"mimalloc=3.1.5"* && $1 == *"recorded allocator glibc was removed in 1.22.5; rebuilding with mimalloc 3.1.5"* && $1 == *rc=0* ]]' _ "$out"
+check "php CPU rebuild: a build without a recorded mimalloc version is refused (no lookup)" \
+  bash -c '[[ $1 == *"php=8.4.1"* && $1 == *"mimalloc=?"* && $1 != *"mimalloc=3.1.5"* && $1 == *rc=1* ]]' _ "$out"
 out=$(prs 'mimalloc=3.0.9\nmalloc=mimalloc\n')
 check "php CPU rebuild: a mimalloc build keeps its recorded mimalloc version" \
   bash -c '[[ $1 == *"mimalloc=3.0.9"* && $1 != *"was removed"* && $1 == *rc=0* ]]' _ "$out"

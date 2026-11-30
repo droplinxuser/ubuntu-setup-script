@@ -10,6 +10,10 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 TMP=$(mktemp -d /tmp/setup-test-matrix.XXXXXX)
 cd "$TMP" || exit 1
 printf 'CREATE TABLE t (id INT);\n' > "$TMP/dump.sql"
+# The 1.21-state guard (legacy_121_reason) reads the host: a CI runner image
+# may serve its own php*-fpm package, which the guard refuses.  Every row
+# runs without it except the guard rows at the end, which turn it back on.
+export SETUP_LEGACY_121_CHECK=0
 
 PASS=0
 FAIL=0
@@ -137,15 +141,12 @@ run ok   --dry-run --basic --mariadb user=demo pass=temp
 run ok   --dry-run --basic --mariadb user=demo pass=temp size=auto bind=127.0.0.1,IPV4
 run ok   --dry-run --basic --valkey
 run ok   --dry-run --basic --valkey ram=2g policy=allkeys-lfu
-# 1.22.5: io_threads= was removed (io-threads is always 1); a passed value,
-# even one the old validator refused, is ignored with a warning, never fatal.
-run_warn 'Ignored (removed in 1.22.5; io-threads above 1' --dry-run --basic --valkey ram=2g policy=allkeys-lfu io_threads=2
-run_warn 'Ignored (removed in 1.22.5; io-threads above 1' --dry-run --basic --valkey io_threads=0
-# 1.22.5: noeviction was removed.  1.22.28: tcp= was removed (auto is ignored, anything else stops).
+# Removed options: io_threads= (1.22.5), noeviction (1.22.5) and tcp=
+# (1.22.28) fail like any unknown option or policy.
+run_msg "unknown option 'io_threads'" --dry-run --basic --valkey ram=2g policy=allkeys-lfu io_threads=2
 run fail --dry-run --basic --valkey policy=noeviction
+run_msg "unknown option 'tcp'" --dry-run --basic --valkey tcp=auto
 run fail --dry-run --basic --valkey tcp=on
-run ok   --dry-run --basic --valkey tcp=auto
-run fail --dry-run --basic --valkey tcp=off
 run ok   --dry-run --basic --valkey ram=auto
 run ok   --dry-run --basic --elastic ram=4g host=localhost
 run fail --dry-run --basic --elastic host=localhost:9200
@@ -197,7 +198,6 @@ fi
 run ok   --dry-run --optimize
 run ok   $'—optimize' --dry-run
 run ok   $'–optimize' --dry-run
-run fail --dry-run --optimize anubis=yes
 run fail --reset-overrides
 run fail --dry-run --optimize --reset-overrides
 run fail --dry-run --basic --reset-overrides
@@ -420,35 +420,14 @@ else
   printf 'FAIL  run log leaks or omits a password argument\n'
 fi
 # Environment overrides are validated and fall back safely.
-run_env ok SETUP_PHP_JIT=tracing --dry-run --optimize
-run_env ok SETUP_PHP_JIT=bogus --dry-run --optimize
 run_env ok SETUP_PHP_JIT_WORDPRESS=1 --dry-run --optimize
-# Network tuning and rate-limit exemption overrides.
+# Network tuning overrides.
 run_env ok SETUP_TCP_CC=cubic --dry-run --optimize
 run_env ok SETUP_QDISC=fq_codel --dry-run --optimize
-# SETUP_LIMIT_REQ_EXEMPT lost its generic limits: accepted, with a warning.
-run_env_msg ok 'SETUP_LIMIT_REQ_EXEMPT=10.0.0.5' 'SETUP_LIMIT_REQ_EXEMPT is ignored' --dry-run --optimize
-# --source and the SETUP_*_BUILD knobs were removed in 1.22.0 (nginx, PHP and
-# Valkey are always built from source).  A runbook that still passes them
-# keeps working: each spelling is consumed and ignored with a warning.
-run_warn 'is ignored'                --dry-run --optimize --source=all
-run_warn '--source=nginx php is ignored' --dry-run --optimize --source nginx php
-run_warn '--source=none is ignored'  --dry-run --optimize --source=none
-run_warn 'is ignored'                --dry-run --basic --nginx --php --valkey --source=valkey
-run_warn 'is ignored'                --dry-run --optimize --source=nginx
-run_warn '--source is ignored'       --dry-run --optimize --source
-run_env_msg ok 'SETUP_VALKEY_BUILD=clang' 'Ignored (removed in 1.22.0' --dry-run --optimize
-run_env_msg ok 'SETUP_VALKEY_BUILD=gcc'   'Ignored (removed in 1.22.0' --dry-run --optimize
-run_env_msg ok 'SETUP_PHP_BUILD=package'  'Ignored (removed in 1.22.0' --dry-run --basic --php
-run_env_msg ok 'SETUP_NGINX_BUILD=clang'  'Ignored (removed in 1.22.0' --dry-run --basic --nginx
-run_env_msg ok 'SETUP_ANGIE_BUILD=package' 'Ignored (removed in 1.22.0' --dry-run --basic --nginx
-run_env_msg ok 'SETUP_PHP_FPM_MODULES=all' 'Ignored (removed in 1.22.0' --dry-run --basic --php
-# The old compression name still works under the new one.
-run_env ok SETUP_ANGIE_COMPRESSION=gzip --dry-run --basic --nginx
-# Asset precompression was removed in 1.22.1 (no gzip_static/brotli_static):
-# the knob is accepted and ignored with a warning, on every path.
-run_env_msg ok 'SETUP_PRECOMPRESS_ASSETS=1' 'Ignored (removed in 1.22.1' --dry-run --optimize
-run_env_msg ok 'SETUP_PRECOMPRESS_ASSETS=0' 'Ignored (removed in 1.22.1' --dry-run --basic --nginx
+# --source was removed in 1.22.0 (nginx, PHP and Valkey are always built
+# from source): it fails like any unknown argument.
+run_msg "Unknown argument: '--source=all'" --dry-run --optimize --source=all
+run_msg "Unknown argument: '--source'" --dry-run --optimize --source nginx php
 # An invalid SETUP_NODE_MAJOR falls back to the default major, never fails.
 run_env ok SETUP_NODE_MAJOR=bogus --dry-run --basic --others nodejs
 # SETUP_NGINX_COMPRESSION only tests for 0; any other value keeps Brotli on.
@@ -459,34 +438,26 @@ run_env ok SETUP_PURGE_MALWARE=0 --dry-run --optimize
 # checked and a missing directory does not fail.
 run_env ok CONFIG_SOURCE_DIR=/nonexistent --dry-run --basic --nginx
 
-# Anubis support was removed in 1.21.62: every spelling must fail the parse
-# with an explanation, and so must a leftover SETUP_ANUBIS in the environment.
-run fail --dry-run --basic --nginx anubis=yes
-run fail --dry-run --basic --nginx anubis=no
-run fail --dry-run --optimize anubis=yes
-run fail --dry-run --optimize anubis=no
-# CPU mitigations: off is the default since 1.22.5 and mitigations=on was
-# removed (refused with an explanation; off stays accepted as a no-op).
+# CPU mitigations: off is the default since 1.22.5 and the only accepted
+# value (a no-op); anything else is refused.
 run ok   --dry-run --basic mitigations=off
-run_msg "mitigations=on was removed" --dry-run --basic mitigations=on
-run_msg "mitigations=on was removed" --dry-run --optimize mitigations=on
-run_msg "mitigations=on was removed" --dry-run --optimize mitigations=ON
+run_msg "accepts only off" --dry-run --basic mitigations=on
+run_msg "accepts only off" --dry-run --optimize mitigations=on
+run_msg "accepts only off" --dry-run --optimize mitigations=ON
 run_warn "CPU mitigations:" --dry-run --basic
 run ok   --dry-run --optimize mitigations=off
-run fail --dry-run --optimize anubis=yes mitigations=off
 run fail --dry-run --basic mitigations=maybe
 run fail --dry-run --optimize mitigations=
 # Any order: mitigations= after --dry-run used to be an unknown argument.
 run ok   --optimize --dry-run mitigations=off
-run_msg "mitigations=on was removed" --basic --dry-run mitigations=on
+run_msg "accepts only off" --basic --dry-run mitigations=on
 run fail --optimize --dry-run mitigations=sometimes
 run fail --dry-run --php mitigations=off
 run fail --dry-run mitigations=off
 run_env ok   SETUP_CPU_MITIGATIONS=off --dry-run --optimize
 run_env fail SETUP_CPU_MITIGATIONS=sometimes --dry-run --optimize
-run_env_msg fail SETUP_CPU_MITIGATIONS=on "mitigations=on (SETUP_CPU_MITIGATIONS=on) was removed" --dry-run --optimize
-run_env_msg fail SETUP_CPU_MITIGATIONS=1 "was removed in 1.22.5" --dry-run --basic
-run fail --dry-run --optimize anubis=1
+run_env_msg fail SETUP_CPU_MITIGATIONS=on "accepts only off" --dry-run --optimize
+run_env_msg fail SETUP_CPU_MITIGATIONS=1 "accepts only off" --dry-run --basic
 # 1.22.13: --optimize ext=LIST changes the PHP extension set on any release.
 run ok   --dry-run --optimize ext=-calendar,-gettext,-shmop,-ftp,-pdo,-pdo_mysql,-xmlreader
 run ok   --dry-run --optimize mitigations=off ext=imagick
@@ -497,42 +468,16 @@ run_msg "cannot compile this extension" --dry-run --optimize ext=xsl
 run_msg "is not an extension name" --dry-run --optimize 'ext=bad;name'
 run_msg "requires a list" --dry-run --optimize ext=
 run_msg "cannot be combined with other names" --dry-run --optimize ext=none,intl
-run fail --dry-run --optimize anubis=yes ext=imagick
-run fail --dry-run --basic anubis=yes
-run fail --dry-run --basic --nginx anubis=maybe
-run fail --dry-run --basic --php anubis=yes
-run_env fail SETUP_ANUBIS=1 --dry-run --basic --nginx
-run_env fail SETUP_ANUBIS=bogus --dry-run --basic --nginx
 
 # ---------------------------------------------------------------------------
-# 1.22.0: nginx built from source, --angie alias, --php ext=, memory gate,
+# 1.22.0: nginx built from source, --angie removed, --php ext=, memory gate,
 # the migration plan of --optimize.
 # ---------------------------------------------------------------------------
-# --nginx installs the compiled nginx; --angie is a deprecated alias that
-# still installs nginx, with a warning naming --nginx.
+# --nginx installs the compiled nginx; the --angie alias and the --purge angie
+# target are gone (unknown words).
 run ok   --dry-run --basic --nginx
-run_warn '--angie is deprecated' --dry-run --basic --angie
-run_warn 'Use --nginx' --dry-run --basic --angie --php
-run fail --dry-run --angie
-run fail --dry-run --optimize --angie
-run fail --dry-run --restart-all --angie
-run_warn '--purge angie is deprecated' --dry-run --purge angie
-out=$(bash "$SCRIPT_DIR/setup.sh" --dry-run --purge angie 2>&1)
-if grep -qE '^Purge order: nginx$' <<<"$out"; then
-  PASS=$((PASS + 1)); printf 'PASS  --purge angie purges nginx\n'
-else
-  FAIL=$((FAIL + 1)); printf 'FAIL  --purge angie does not map to the nginx target\n'
-  grep -E '^Purge order' <<<"$out" | sed 's/^/      /'
-fi
-run_warn '--angie is deprecated' --dry-run --basic --nginx --angie
-out=$(bash "$SCRIPT_DIR/setup.sh" --dry-run --basic --angie 2>&1)
-if grep -qE '^Services +:.*(^|[[:space:]:])nginx([[:space:]]|$)' <<<"$out" \
-   && ! grep -qE '^Services +:.*angie' <<<"$out"; then
-  PASS=$((PASS + 1)); printf 'PASS  --angie selects the nginx service\n'
-else
-  FAIL=$((FAIL + 1)); printf 'FAIL  --angie does not select the nginx service\n'
-  grep -E '^Services' <<<"$out" | sed 's/^/      /'
-fi
+run_msg "Unknown argument: '--angie'" --dry-run --basic --angie
+run_msg "--purge: unknown target 'angie'" --dry-run --purge angie
 out=$(bash "$SCRIPT_DIR/setup.sh" --dry-run --basic --nginx 2>&1)
 if [[ $out != *deprecated* ]]; then
   PASS=$((PASS + 1)); printf 'PASS  --nginx prints no deprecation warning\n'
@@ -590,7 +535,7 @@ run_env ok   SETUP_MEM_TOTAL_MB=2g --dry-run --basic --nginx
 # The gate is checked before ext= is recorded: a small host is refused even
 # with a valid list.
 run_env_msg fail SETUP_MEM_TOTAL_MB=2048 "$GATE" --dry-run --basic --php ext=intl
-run_env_msg ok   SETUP_MEM_TOTAL_MB=2048 'Migration 1.22' --dry-run --optimize
+run_env_msg ok   SETUP_MEM_TOTAL_MB=2048 'optimize scan only' --dry-run --optimize
 # Outside --dry-run SETUP_MEM_TOTAL_MB is ignored with a warning (R39): an
 # exported value must not let a 1-2 GB host build PHP, nor refuse a large
 # one.  validate_all runs before the root check, so an unprivileged call
@@ -610,32 +555,49 @@ if (( ${EUID:-$(id -u)} != 0 )); then
   fi
 fi
 
-# --optimize --dry-run prints the 1.22 migration plan (or "nothing to
-# migrate") from migrate_plan; a --domain run never plans or starts it.
-out=$(bash "$SCRIPT_DIR/setup.sh" --dry-run --optimize 2>&1)
-if grep -qE '^Migration 1\.22(: nothing to migrate \((nginx|angie-legacy|none)\)| \(runs detached as setup-migrate-1\.22, log )' <<<"$out"; then
-  PASS=$((PASS + 1)); printf 'PASS  --optimize --dry-run prints the migrate_plan lines\n'
-else
-  FAIL=$((FAIL + 1)); printf 'FAIL  --optimize --dry-run prints no migrate_plan line\n'
-  grep -E 'Migration' <<<"$out" | sed 's/^/      /'
-fi
-# A pending migration is planned, never started, by a dry run: the detached
-# unit's plan names the cutover windows and the kept backups.
-if grep -q '^Migration 1\.22 (runs detached' <<<"$out"; then
-  if [[ $out == *"cutover windows:"* && $out == *"removals run only after every cutover verified"* ]]; then
-    PASS=$((PASS + 1)); printf 'PASS  the migration plan names the cutover windows and removals\n'
-  else
-    FAIL=$((FAIL + 1)); printf 'FAIL  the migration plan is incomplete\n'
-  fi
-fi
-out=$(bash "$SCRIPT_DIR/setup.sh" --dry-run --domain a.example.com 2>&1)
-if [[ $out != *"Migration 1.22"* && $out != *setup-migrate-1.22* ]]; then
-  PASS=$((PASS + 1)); printf 'PASS  --domain --dry-run never plans the migration\n'
-else
-  FAIL=$((FAIL + 1)); printf 'FAIL  --domain --dry-run mentions the migration\n'
-fi
-# The migration unit's hidden mode is not a command-line option.
+# The removed migration unit's hidden mode is an unknown argument.
 run fail --dry-run --optimize --migrate-1.22-unit /tmp/report
+
+# ---------------------------------------------------------------------------
+# The 1.21-state guard: a host whose 1.22 migration never finished is refused
+# by every mode with one message, before anything changes; --diagnostics and
+# --purge still run.  The fixture STATE_DIR holds an unfinished state file
+# and dpkg-query reports no packages, so no row depends on the runner.
+# ---------------------------------------------------------------------------
+GUARD_STATE="$TMP/guard-state"
+mkdir -p "$GUARD_STATE"
+printf 'complete=0\nnginx=done\n' > "$GUARD_STATE/migrate-1.22"
+GUARD='This host is still in a setup.sh 1.21 state (unfinished 1.22 migration'
+# run_guard ok|fail STATE_DIR TEXT ARGS...: the guard on, with STATE_DIR.
+# fail: the call fails and prints TEXT; ok: it succeeds without TEXT.
+run_guard() {
+  local expect=$1 state=$2 text=$3
+  shift 3
+  local out rc
+  out=$(env SETUP_LEGACY_121_CHECK=1 SETUP_STATE_DIR="$state" \
+    SETUP_LEGACY_121_DPKG="$NOPKG/dpkg-query" bash "$SCRIPT_DIR/setup.sh" "$@" 2>&1)
+  rc=$?
+  if { [[ $expect == fail ]] && (( rc != 0 )) && grep -qF -- "$text" <<<"$out"; } \
+     || { [[ $expect == ok ]] && (( rc == 0 )) && ! grep -qF -- "$text" <<<"$out"; }; then
+    PASS=$((PASS + 1))
+    printf 'PASS  rc=%d  1.21 guard (%s) %s\n' "$rc" "$expect" "$*"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL  rc=%d expected=%s 1.21 guard "%s"  %s\n' "$rc" "$expect" "$text" "$*"
+    printf '%s\n' "$out" | sed 's/^/      /' | head -6
+  fi
+}
+run_guard fail "$GUARD_STATE" "$GUARD" --dry-run --optimize
+run_guard fail "$GUARD_STATE" "$GUARD" --dry-run --upgrade-php=8.6
+run_guard fail "$GUARD_STATE" "$GUARD" --dry-run --basic --nginx
+run_guard fail "$GUARD_STATE" "$GUARD" --dry-run --basic --php
+run_guard fail "$GUARD_STATE" "$GUARD" --dry-run --basic --valkey
+run_guard fail "$GUARD_STATE" "$GUARD" --dry-run --domain a.example.com
+run_guard fail "$GUARD_STATE" "$GUARD" --dry-run --restart-all
+run_guard ok   "$GUARD_STATE" "1.21 state" --dry-run --diagnostics
+run_guard ok   "$GUARD_STATE" "1.21 state" --dry-run --purge nginx
+# A clean host (no state file, no package) passes with the guard on.
+run_guard ok   "$TMP/guard-clean" "1.21 state" --dry-run --optimize
 
 printf '\nTOTAL pass=%d fail=%d\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]

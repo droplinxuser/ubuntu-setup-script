@@ -2,8 +2,8 @@
 # Build a PHP-FPM from source with one named optimisation profile and install
 # it under /opt/php-<tag>, without touching the distribution's PHP packages.
 #
-# The audit compares install sources on one host (Sury package, Ubuntu
-# package, source).  A source build compiles in the distribution's php.ini path
+# The audit compares install sources on one host (the compiled series and
+# source builds).  A source build compiles in the distribution's php.ini path
 # (--with-config-file-path) and is started by its own unit on the same FastCGI
 # socket, so swapping an arm changes the binary and nothing the application
 # sees.  tests/bench-php-matrix/switch-php-arm.sh assembles the per-arm

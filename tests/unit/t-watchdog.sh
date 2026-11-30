@@ -93,7 +93,7 @@ EOF
 # Probe fakes: $FAKE/probe/<name> holds the exit status on its first line
 # and the output after it; without that file the command exits 99 (an
 # inconclusive probe).  Every call is logged to $FAKE/probe-calls.
-for c in ss curl valkey-cli redis-cli mariadb-admin php; do
+for c in ss curl valkey-cli mariadb-admin php; do
   cat > "$FAKE/bin/$c" <<'EOF'
 #!/bin/bash
 n=${0##*/}
@@ -140,7 +140,7 @@ reset_fake() {
   # first answer); the "never answered" cases remove these markers.
   mkdir -p "$ST"
   local u
-  for u in valkey-server.service redis-server.service mariadb.service elasticsearch.service nginx.service php8.5-fpm.service; do
+  for u in valkey-server.service mariadb.service elasticsearch.service nginx.service php8.5-fpm.service; do
     : > "$ST/$u.seen"
   done
 }
@@ -149,7 +149,7 @@ run_wd() { # now
     SETUP_BUILD_LOCK="$TMP/build.lock" SETUP_RUN_LOCK="$TMP/run.lock" SETUP_BUILD_CPU_ATTEMPTS="$TMP/cpu.attempts" \
     SETUP_TUNING_FILE="$TMP/wd-tuning" SETUP_WATCHDOG_NOW="$1" SETUP_WATCHDOG_MONO_NOW="${MONO:-100000}" \
     SETUP_WATCHDOG_CGROUP_ROOT="$TMP/cg" SETUP_WATCHDOG_PHP_ETC="$TMP/php" SETUP_WATCHDOG_PHP_ROOT="$TMP/no-php-build" \
-    SETUP_WATCHDOG_VALKEY_CONF="$TMP/valkey.conf" SETUP_WATCHDOG_REDIS_CONF="$TMP/redis.conf" \
+    SETUP_WATCHDOG_VALKEY_CONF="$TMP/valkey.conf" \
     SETUP_WATCHDOG_VALKEY_ROOT="$TMP/no-valkey-build" SETUP_WATCHDOG_ES_YML="$TMP/es.yml" \
     bash "${WD_FILE:-$ROOT/lib/watchdog.sh}" run
 }
@@ -226,7 +226,6 @@ skip_case() { # desc setup-command...
 }
 skip_case "CPU-change rebuild pending" eval 'printf 1 > "$TMP/cpu.attempts"'
 skip_case "setup-build-cpu.service running" eval 'printf "setup-build-cpu.service loaded activating start Rebuild\n" > "$FAKE/busy"'
-skip_case "the 1.22 migration unit running" eval 'printf "setup-migrate-1.22.service loaded active running x\n" > "$FAKE/busy"'
 skip_case "the host shutting down" eval 'echo stopping > "$FAKE/system"'
 skip_case "the host still booting" eval 'echo starting > "$FAKE/system"'
 reset_fake

@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# Unit tests for the 1.22.0 glue in setup.sh and lib/*.sh: the CLI aliases
-# and retired knobs, --php ext= validation, the 4 GB memory gate,
-# web_server_state consumers (restart, diagnostics, purge, cron), the cron
-# legacy strip, the absolute PHP CLI in cron lines, the apt pin cleanup of
-# --purge and the single migration entry point.
+# Unit tests for the 1.22.0 glue in setup.sh and lib/*.sh: the removed CLI
+# options, --php ext= validation, the 4 GB memory gate,
+# the diagnostics web tree, the cron web tree and legacy strip, the absolute PHP CLI in cron lines, the apt pin cleanup of
+# --purge, distro nginx clearing and the 1.21-state guard.
 # No root, no services and no system changes are required: every function
 # that would touch the host runs in a subshell with stubs, and scratch data
 # stays under /tmp.
@@ -33,8 +32,7 @@ TMP=$(mktemp -d /tmp/setup-test-glue.XXXXXX)
 export SETUP_TEST_SOURCE_ONLY=1
 export SETUP_STATE_DIR="$TMP/state"
 # A stale operator export must not change what the sourced helpers see.
-unset SETUP_MEM_TOTAL_MB SETUP_PHP_BUILD SETUP_ANGIE_BUILD SETUP_NGINX_BUILD \
-  SETUP_VALKEY_BUILD SETUP_PHP_FPM_MODULES SETUP_ANGIE_COMPRESSION
+unset SETUP_MEM_TOTAL_MB
 # shellcheck disable=SC1090,SC1091
 source "$ROOT/setup.sh"
 # setup.sh installs an ERR trap for production diagnostics; these tests
@@ -60,7 +58,7 @@ has() { [[ $1 == *"$2"* ]]; }
 lacks() { [[ $1 != *"$2"* ]]; }
 
 # ---------------------------------------------------------------------------
-# --nginx, the --angie alias and the retired --source option
+# --nginx and the removed --angie and --source options
 # ---------------------------------------------------------------------------
 parse_probe() ( # ARGS... -> warnings, then nginx=<0|1>
   ENABLED=()
@@ -72,51 +70,11 @@ out=$(parse_probe --basic --nginx 2>&1) || true
 check "--nginx enables nginx" has "$out" "nginx=1"
 check "--nginx prints no deprecation warning" lacks "$out" "deprecated"
 out=$(parse_probe --basic --angie 2>&1) || true
-check "--angie still enables nginx" has "$out" "nginx=1"
-check "--angie warns that it is a deprecated alias" has "$out" "--angie is deprecated"
-check "--angie names --nginx as the replacement" has "$out" "Use --nginx"
+check "--angie is an unknown argument" has "$out" "Unknown argument: '--angie'"
+check "--angie no longer enables nginx" lacks "$out" "nginx=1"
 out=$(parse_probe --basic --source nginx php --nginx 2>&1) || true
-check "--source WORDS is consumed and ignored with a warning" has "$out" "--source=nginx php is ignored"
-check "the flag after --source WORDS is still parsed" has "$out" "nginx=1"
-out=$(parse_probe --optimize --source=none 2>&1) || true
-check "--source=none names the removed package builds" has "$out" "--source=none is ignored"
-
-# ---------------------------------------------------------------------------
-# Retired build knobs: dropped at source time and remembered for the warning
-# ---------------------------------------------------------------------------
-retired_probe() {
-  env SETUP_VALKEY_BUILD=gcc SETUP_PHP_FPM_MODULES=all PHP_BUILD=package \
-    SETUP_TEST_SOURCE_ONLY=1 SETUP_STATE_DIR="$TMP/state" \
-    bash -c 'source "$1" >/dev/null 2>&1
-             printf "retired=%s\n" "${RETIRED_BUILD_ENV[*]}"
-             printf "valkey_env=%s\n" "${SETUP_VALKEY_BUILD+set}"
-             printf "php_build=%s\n" "${PHP_BUILD+set}"' _ "$ROOT/setup.sh"
-}
-out=$(retired_probe 2>&1) || true
-check "SETUP_VALKEY_BUILD is recorded as retired" has "$out" "SETUP_VALKEY_BUILD=gcc"
-check "SETUP_PHP_FPM_MODULES is recorded as retired" has "$out" "SETUP_PHP_FPM_MODULES=all"
-check "a retired SETUP_* knob is dropped from the environment" has "$out" "valkey_env="$'\n'
-check "a host-file PHP_BUILD pin is dropped from memory" has "$out" "php_build="
-check "a host-file PHP_BUILD pin is not kept" lacks "$out" "php_build=set"
-check "validate_all prints the retired-knob warning" \
-  grep -q 'Ignored (removed in 1.22.0' "$ROOT/lib/validate.sh"
-# Asset precompression, removed in 1.22.1: SETUP_PRECOMPRESS_ASSETS is
-# remembered for the warning and dropped; a persisted PRECOMPRESS_ASSETS
-# is dropped from memory.
-precompress_probe() {
-  env SETUP_PRECOMPRESS_ASSETS=0 PRECOMPRESS_ASSETS=1 \
-    SETUP_TEST_SOURCE_ONLY=1 SETUP_STATE_DIR="$TMP/state" \
-    bash -c 'source "$1" >/dev/null 2>&1
-             printf "mem=%s\n" "${PRECOMPRESS_ASSETS+set}"
-             printf "env=%s\n" "${SETUP_PRECOMPRESS_ASSETS+set}"
-             printf "retired=%s\n" "$RETIRED_PRECOMPRESS_ENV"' _ "$ROOT/setup.sh"
-}
-out=$(precompress_probe 2>&1) || true
-check "SETUP_PRECOMPRESS_ASSETS is recorded as removed" has "$out" "retired=SETUP_PRECOMPRESS_ASSETS=0"
-check "SETUP_PRECOMPRESS_ASSETS is dropped from the environment" has "$out" "env="$'\n'
-check "a persisted PRECOMPRESS_ASSETS is dropped from memory" has "$out" "mem="$'\n'
-check "validate_all warns that SETUP_PRECOMPRESS_ASSETS is ignored (removed in 1.22.1)" \
-  grep -qF 'Ignored (removed in 1.22.1' "$ROOT/lib/validate.sh"
+check "--source is an unknown argument" has "$out" "Unknown argument: '--source'"
+check "--source no longer lets the run continue" lacks "$out" "nginx=1"
 
 # ---------------------------------------------------------------------------
 # --php ext=LIST
@@ -167,9 +125,6 @@ check "install_php records ext= before it lists the apps and builds" \
   before "$ROOT/lib/services.sh" install_php '^[[:space:]]+php_ext_request_apply' 'php_build_ensure "[$]ver"'
 check "php_build_ensure applies ext= before it computes the extension set" \
   before "$ROOT/lib/php-build.sh" php_build_ensure 'php_ext_request_apply' 'php_build_effective_exts'
-check "php_build_ensure never applies ext= in the migrate context" \
-  bash -c 'sed -n "/^php_build_ensure()/,/^}/p" "$1" | grep -B2 -E "^[[:space:]]+php_ext_request_apply" \
-    | grep -q "context != migrate"' _ "$ROOT/lib/php-build.sh"
 
 # ---------------------------------------------------------------------------
 # Memory gate (section 7, R39)
@@ -228,93 +183,196 @@ done
 check "the 4 GB class is 3500 MB" test "$MEM_GATE_MIN_MB" = 3500
 
 # ---------------------------------------------------------------------------
-# web_server_state and its consumers
+# The diagnostics web tree and binary
 # ---------------------------------------------------------------------------
 WSS_DIR="$TMP/wss"
 mkdir -p "$WSS_DIR"
-wss() ( # NAME STATE_LINE ANGIE_PKG(0|1)
-  MIGRATE_STATE_FILE="$WSS_DIR/state-$1"
-  MIGRATE_ANGIE_ETC="$WSS_DIR/no-angie"
-  NGINX_BUILD_ROOT="$WSS_DIR/no-nginx"
-  [[ -z $2 ]] || printf '%s\n' "$2" > "$MIGRATE_STATE_FILE"
-  ANGIE_PKG=$3
-  dpkg-query() { [[ $ANGIE_PKG == 1 && ${!#} == angie ]] && printf 'ii '; return 0; }
-  web_server_state
-)
-check "nginx=done reads as nginx" test "$(wss state-done nginx=done 1)" = nginx
-check "nginx=cutover reads as nginx" test "$(wss state-cutover nginx=cutover 1)" = nginx
-check "an installed Angie without a finished part is angie-legacy" \
-  test "$(wss legacy nginx=blocked:disk 1)" = angie-legacy
-check "no Angie and no nginx build is none" test "$(wss none '' 0)" = none
-
-# Each consumer with web_server_state stubbed.
-with_state() ( # STATE FUNC ARGS...
-  WSTATE=$1
-  shift
-  web_server_state() { printf '%s' "$WSTATE"; }
-  "$@"
-)
-check "restart: nginx state restarts nginx" test "$(with_state nginx restart_web_unit)" = nginx
-check "restart: legacy state restarts angie" test "$(with_state angie-legacy restart_web_unit)" = angie
-check "restart: none falls back to nginx" test "$(with_state none restart_web_unit)" = nginx
-check "diagnostics: legacy reads /etc/angie" test "$(with_state angie-legacy diag_web_etc)" = /etc/angie
-check "diagnostics: nginx reads /etc/nginx" test "$(with_state nginx diag_web_etc)" = /etc/nginx
-check "diagnostics: legacy mode is detected" with_state angie-legacy diag_angie_legacy
-check "diagnostics: nginx is not legacy" not with_state nginx diag_angie_legacy
-check "purge: legacy mode is detected" with_state angie-legacy purge_angie_legacy
-check "purge: none is not legacy" not with_state none purge_angie_legacy
+check "diagnostics: the web tree is /etc/nginx" test "$(diag_web_etc)" = /etc/nginx
 printf '#!/bin/sh\nexit 0\n' > "$WSS_DIR/nginx"
 chmod +x "$WSS_DIR/nginx"
 check "diagnostics: the compiled nginx binary is reported" \
-  test "$(NGINX_BIN="$WSS_DIR/nginx" with_state nginx diag_web_bin)" = "$WSS_DIR/nginx"
-# validate_all: an install step on a host the migration still owns waits for
-# --optimize (legacy_stack_refusals reads web_server_state and migrate_needed).
-lsr() ( # STATE NEEDED_PARTS SERVICE|domain:APP -> refusal lines
-  WSTATE=$1
-  NEEDED=" $2 "
-  ENABLED=()
-  DOMAINS=()
-  DOMAIN_APP=()
-  case $3 in
-    domain:*) DOMAINS=(a.example.com); DOMAIN_APP[a.example.com]=${3#domain:} ;;
-    *) ENABLED[$3]=1 ;;
-  esac
-  web_server_state() { printf '%s' "$WSTATE"; }
-  migrate_needed() { [[ $NEEDED == *" ${1:-any} "* ]]; }
-  legacy_stack_refusals
-)
-check "legacy mode refuses --nginx until --optimize" has "$(lsr angie-legacy '' nginx)" "--nginx: this host still serves through Angie"
-check "legacy mode refuses --domain until --optimize" has "$(lsr angie-legacy '' domain:basic)" "--domain: this host still serves through Angie"
-check "nginx mode does not refuse --nginx" test -z "$(lsr nginx '' nginx)"
-check "a pending Sury PHP refuses --php" has "$(lsr nginx php php)" "--php: the Sury PHP packages"
-check "a pending Sury PHP refuses a PHP --domain app" has "$(lsr nginx php domain:wordpress)" "needs PHP"
-check "a pending Sury PHP does not refuse a static --domain" test -z "$(lsr nginx php domain:basic)"
-check "a pending valkey-server refuses --valkey" has "$(lsr nginx valkey valkey)" "--valkey: the valkey-server package"
-check "nothing pending refuses nothing" test -z "$(lsr nginx '' php)"
-no_state() ( unset -f web_server_state; "$@" )
-check "restart without lib/migrate.sh restarts nginx" test "$(no_state restart_web_unit)" = nginx
-check "purge without lib/migrate.sh is not legacy" not no_state purge_angie_legacy
+  test "$(NGINX_BIN="$WSS_DIR/nginx" diag_web_bin)" = "$WSS_DIR/nginx"
+
+# ---------------------------------------------------------------------------
+# The 1.21-state guard (legacy_121_reason, validate_all)
+# ---------------------------------------------------------------------------
+# Each case runs in a fresh shell with its own STATE_DIR (STATE_DIR is
+# readonly once setup.sh is sourced), a fixture root for the host paths and
+# dpkg-query/systemctl stand-ins that print the case's files.
+L121="$TMP/l121"
+mkdir -p "$L121/bin"
+printf '#!/bin/sh\ncat "$L121_DPKG_OUT" 2>/dev/null\nexit 0\n' > "$L121/bin/dpkg"
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" > "$L121_SCTL_ARGS"\ncat "$L121_SCTL_OUT" 2>/dev/null\nexit 0\n' > "$L121/bin/sctl"
+chmod +x "$L121/bin/dpkg" "$L121/bin/sctl"
+# l121 CASE [managed|unmanaged] -> "rc=N REPLY", warnings included.
+# A managed case has a STATE_DIR; the fixture root never has a tuning file.
+l121() {
+  local c="$L121/$1"
+  mkdir -p "$c/root"
+  [[ ${2:-managed} == managed ]] && mkdir -p "$c/state"
+  env -u SETUP_LEGACY_121_CHECK SETUP_TEST_SOURCE_ONLY=1 SETUP_STATE_DIR="$c/state" \
+    SETUP_LEGACY_121_ROOT="$c/root" SETUP_LEGACY_121_DPKG="$L121/bin/dpkg" \
+    SETUP_LEGACY_121_SYSTEMCTL="$L121/bin/sctl" L121_DPKG_OUT="$c/dpkg" \
+    L121_SCTL_OUT="$c/sctl" L121_SCTL_ARGS="$c/sctl.args" ${L121_ENV:-} \
+    bash -c 'source "$1" >/dev/null 2>&1
+             trap - ERR
+             rc=0
+             legacy_121_reason 2>&1 || rc=$?
+             printf "rc=%s %s\n" "$rc" "$REPLY"' _ "$ROOT/setup.sh"
+}
+l121_case() { # CASE FILE CONTENT: one fixture file under the case directory
+  mkdir -p "$(dirname "$L121/$1/$2")"
+  printf '%b' "$3" > "$L121/$1/$2"
+}
+check "1.21 guard: a clean managed host passes" test "$(l121 clean)" = "rc=1 "
+l121_case finished state/migrate-1.22 'complete=1\ncomplete\nnginx=done\n'
+check "1.21 guard: a finished migration passes" test "$(l121 finished)" = "rc=1 "
+l121_case unfinished state/migrate-1.22 'complete=0\nnginx=done\n'
+check "1.21 guard: a state file without complete=1 refuses" \
+  has "$(l121 unfinished)" "rc=0 unfinished 1.22 migration ($L121/unfinished/state/migrate-1.22)"
+l121_case inflight state/migrate-1.22 'complete=1\ninflight=php-8.3\n'
+check "1.21 guard: an inflight= line refuses" has "$(l121 inflight)" "rc=0 unfinished 1.22 migration"
+l121_case policy root/usr/sbin/policy-rc.d '#!/bin/sh\n# setup.sh-1.22 migrate policy-rc.d\nexit 101\n'
+check "1.21 guard: the migration policy-rc.d refuses" \
+  test "$(l121 policy)" = "rc=0 migration policy-rc.d left in place"
+l121_case policy-other root/usr/sbin/policy-rc.d '#!/bin/sh\nexit 101\n'
+check "1.21 guard: an operator policy-rc.d passes" test "$(l121 policy-other)" = "rc=1 "
+L121_TRIGGERS=(etc/apt/apt.conf.d/99setup-{php-fpm,angie,valkey}-build
+  etc/systemd/system/setup-{angie-build,angie-build-refresh,php-fpm-build-refresh,valkey-build-refresh}.{service,timer}
+  etc/systemd/system/setup-php-fpm-build@8.3.service
+  etc/systemd/system/{nginx,valkey-server,php8.3-fpm}.service.d/zz-setup-build.conf
+  usr/bin/php8.3.sury)
+i=0
+for p in "${L121_TRIGGERS[@]}"; do
+  i=$((i + 1))
+  l121_case "trigger-$i" "root/$p" ''
+  check "1.21 guard: the 1.21 trigger /$p refuses" test "$(l121 "trigger-$i")" = "rc=0 1.21 build trigger /$p"
+done
+l121_case clang root/usr/local/lib/setup-php/8.3/build.info 'version=8.3.20\nmode=clang\n'
+check "1.21 guard: a 1.21 mode=clang PHP build refuses" \
+  test "$(l121 clang)" = "rc=0 1.21 build trigger /usr/local/lib/setup-php/8.3/build.info"
+l121_case build root/usr/local/lib/setup-php/8.3/build.info 'version=8.3.20\nmalloc=mimalloc\n'
+check "1.21 guard: a 1.22 PHP build passes" test "$(l121 build)" = "rc=1 "
+l121_case unmanaged-trigger root/etc/apt/apt.conf.d/99setup-valkey-build ''
+check "1.21 guard: trigger files are not checked on an unmanaged host" \
+  test "$(l121 unmanaged-trigger unmanaged)" = "rc=1 "
+# The dpkg stand-in lines are "STATUS PACKAGE [VERSION]".  A package that
+# serves with no migration state file refuses only with 1.21 evidence (a
+# Sury version, keyring or apt source, or /etc/angie): every run creates
+# STATE_DIR, so a fresh 1.22 host is "managed" too.
+L121_SURY='8.3.14-1+ubuntu24.04.1+deb.sury.org+1'
+l121_case serving dpkg "ii  php8.3-fpm ${L121_SURY}\nii  php8.3-common ${L121_SURY}\n"
+l121_case serving sctl 'Id=php8.3-fpm.service\nActiveState=active\nFragmentPath=/lib/systemd/system/php8.3-fpm.service\n'
+check "1.21 guard: a serving package php-fpm refuses" test "$(l121 serving)" = "rc=0 php8.3-fpm package is serving"
+check "1.21 guard: systemctl is asked about the installed package units" \
+  grep -qx 'show -p Id,ActiveState,FragmentPath php8.3-fpm.service' "$L121/serving/sctl.args"
+l121_case fresh-ubuntu dpkg 'ii  php8.3-fpm 8.3.6-0ubuntu0.24.04.5\nii  php8.3-common 8.3.6-0ubuntu0.24.04.5\n'
+l121_case fresh-ubuntu sctl 'Id=php8.3-fpm.service\nActiveState=active\nFragmentPath=/usr/lib/systemd/system/php8.3-fpm.service\n'
+out=$(l121 fresh-ubuntu)
+check "1.21 guard: a fresh managed host with an Ubuntu php-fpm serving passes" has "$out" "rc=1 "
+check "1.21 guard: the Ubuntu php-fpm gets the not-tuned warning" \
+  has "$out" "package(s) php8.3-fpm serve on a host with no 1.21 state"
+l121_case fresh-sury dpkg "ii  php8.3-fpm ${L121_SURY}\n"
+l121_case fresh-sury sctl 'Id=php8.3-fpm.service\nActiveState=active\nFragmentPath=/usr/lib/systemd/system/php8.3-fpm.service\n'
+check "1.21 guard: a Sury php-fpm serving without a state file refuses" \
+  test "$(l121 fresh-sury)" = "rc=0 php8.3-fpm package is serving"
+l121_case fresh-redis dpkg 'ii  redis-server 5:7.0.15-1ubuntu0.24.04.1\n'
+l121_case fresh-redis sctl 'Id=redis-server.service\nActiveState=active\nFragmentPath=/usr/lib/systemd/system/redis-server.service\n'
+check "1.21 guard: a distro redis-server serving on a fresh managed host passes" \
+  has "$(l121 fresh-redis)" "rc=1 "
+l121_case sury-source dpkg 'ii  redis-server 5:7.0.15-1ubuntu0.24.04.1\n'
+l121_case sury-source sctl 'Id=redis-server.service\nActiveState=active\nFragmentPath=/usr/lib/systemd/system/redis-server.service\n'
+l121_case sury-source root/etc/apt/sources.list.d/php.sources 'Types: deb\nURIs: https://packages.sury.org/php/\n'
+check "1.21 guard: the Sury apt source is 1.21 evidence" \
+  test "$(l121 sury-source)" = "rc=0 redis-server package is serving"
+l121_case angie-tree dpkg 'ii  valkey-server 8.0.2+dfsg1-1ubuntu1\n'
+l121_case angie-tree sctl 'Id=valkey-server.service\nActiveState=active\nFragmentPath=/usr/lib/systemd/system/valkey-server.service\n'
+mkdir -p "$L121/angie-tree/root/etc/angie"
+check "1.21 guard: /etc/angie is 1.21 evidence" \
+  test "$(l121 angie-tree)" = "rc=0 valkey-server package is serving"
+l121_case serving-second dpkg 'ii  php8.1-fpm\nii  debsuryorg-archive-keyring 2024.02.05\nhi  redis-server\n'
+l121_case serving-second sctl 'Id=php8.1-fpm.service\nActiveState=inactive\nFragmentPath=/lib/systemd/system/php8.1-fpm.service\n\nId=redis-server.service\nActiveState=activating\nFragmentPath=/usr/lib/systemd/system/redis-server.service\n'
+check "1.21 guard: each unit block maps to its package" \
+  test "$(l121 serving-second)" = "rc=0 redis-server package is serving"
+l121_case angie dpkg 'ii  angie\n'
+l121_case angie sctl 'Id=angie.service\nActiveState=active\nFragmentPath=/etc/systemd/system/angie.service\n'
+l121_case angie root/etc/angie/angie.conf ''
+check "1.21 guard: an active Angie with /etc/angie/angie.conf refuses" \
+  test "$(l121 angie)" = "rc=0 angie package is serving"
+l121_case held dpkg 'hi  valkey-server\nii  php8.3-fpm\n'
+l121_case held sctl 'Id=valkey-server.service\nActiveState=active\nFragmentPath=/etc/systemd/system/valkey-server.service\n\nId=php8.3-fpm.service\nActiveState=inactive\nFragmentPath=/lib/systemd/system/php8.3-fpm.service\n'
+out=$(l121 held)
+check "1.21 guard: held, inert packages pass" has "$out" "rc=1 "
+check "1.21 guard: held, inert packages get one warning" \
+  has "$out" "package(s) valkey-server php8.3-fpm stay installed but do not serve"
+check "1.21 guard: the warning never advises a purge" lacks "$out" "apt-get purge php"
+# A finished migration may leave a package serving (refused-mem, refused:*):
+# v1.22.35 cannot change that, so the host passes with a warning.  Angie
+# still refuses.
+l121_case refused-mem state/migrate-1.22 'complete=1\ncomplete\nphp-8.1=refused-mem\nredis=refused-mem\n'
+l121_case refused-mem dpkg 'ii  php8.1-fpm\nii  redis-server\n'
+l121_case refused-mem sctl 'Id=php8.1-fpm.service\nActiveState=active\nFragmentPath=/lib/systemd/system/php8.1-fpm.service\n\nId=redis-server.service\nActiveState=active\nFragmentPath=/lib/systemd/system/redis-server.service\n'
+out=$(l121 refused-mem)
+check "1.21 guard: a finished migration with a package left serving passes" has "$out" "rc=1 "
+check "1.21 guard: a package the finished migration left serving is named" \
+  has "$out" "package(s) php8.1-fpm redis-server still serve, as the finished 1.22 migration left them"
+l121_case refused-angie state/migrate-1.22 'complete=1\ncomplete\nnginx=blocked:x\n'
+l121_case refused-angie dpkg 'ii  redis-server\nii  angie\n'
+l121_case refused-angie sctl 'Id=redis-server.service\nActiveState=active\nFragmentPath=/lib/systemd/system/redis-server.service\n\nId=angie.service\nActiveState=active\nFragmentPath=/lib/systemd/system/angie.service\n'
+check "1.21 guard: Angie serving refuses even after a finished migration" \
+  test "$(l121 refused-angie)" = "rc=0 angie package is serving"
+l121_case masked dpkg 'hi  redis-server\n'
+l121_case masked sctl 'Id=redis-server.service\nActiveState=inactive\nFragmentPath=/dev/null\n'
+check "1.21 guard: a masked redis-server passes" has "$(l121 masked)" "rc=1 "
+l121_case config-files dpkg 'rc  angie\n'
+check "1.21 guard: a config-files package is ignored" test "$(l121 config-files)" = "rc=1 "
+check "1.21 guard: no installed package, no systemctl call" not test -e "$L121/config-files/sctl.args"
+l121_case foreign dpkg 'ii  php8.3-fpm\n'
+l121_case foreign sctl 'Id=php8.3-fpm.service\nActiveState=active\nFragmentPath=/usr/lib/systemd/system/php8.3-fpm.service\n'
+check "1.21 guard: an unmanaged host with a serving php-fpm is left to the installers" \
+  test "$(l121 foreign unmanaged)" = "rc=1 "
+l121_case foreign-angie dpkg 'ii  angie\n'
+l121_case foreign-angie sctl 'Id=angie.service\nActiveState=active\nFragmentPath=/lib/systemd/system/angie.service\n'
+check "1.21 guard: an unmanaged host with a serving Angie gets the variant" \
+  test "$(l121 foreign-angie unmanaged)" = "rc=2 a packaged angie is serving; this script installs its own nginx build, remove the package first"
+l121_case foreign-inert dpkg 'ii  php8.3-fpm\n'
+l121_case foreign-inert sctl 'Id=php8.3-fpm.service\nActiveState=inactive\nFragmentPath=/usr/lib/systemd/system/php8.3-fpm.service\n'
+check "1.21 guard: an unmanaged host with an inert package passes silently" \
+  test "$(l121 foreign-inert unmanaged)" = "rc=1 "
+l121_case off state/migrate-1.22 'complete=0\n'
+check "1.21 guard: SETUP_LEGACY_121_CHECK=0 skips every check" \
+  test "$(L121_ENV=SETUP_LEGACY_121_CHECK=0 l121 off)" = "rc=1 "
+# validate_all: --purge and --diagnostics never call the guard; every other
+# mode stops with the one message (tests/test-dry-run-matrix.sh has a row
+# per mode).
+l121_run() {
+  ( cd "$TMP" && env -u SETUP_TEST_SOURCE_ONLY -u SETUP_LEGACY_121_CHECK \
+      SETUP_STATE_DIR="$L121/unfinished/state" bash "$ROOT/setup.sh" "$@" 2>&1 )
+}
+rc=0; out=$(l121_run --dry-run --purge nginx) || rc=$?
+check "1.21 guard: --purge is not refused" test "$rc" = 0
+check "1.21 guard: --purge does not run the guard" lacks "$out" "1.21 state"
+rc=0; out=$(l121_run --dry-run --diagnostics) || rc=$?
+check "1.21 guard: --diagnostics is not refused" test "$rc" = 0
+check "1.21 guard: --diagnostics does not run the guard" lacks "$out" "1.21 state"
+rc=0; out=$(l121_run --dry-run --optimize) || rc=$?
+check "1.21 guard: --optimize is refused" test "$rc" != 0
+check "1.21 guard: the refusal is the one message" has "$out" \
+  "This host is still in a setup.sh 1.21 state (unfinished 1.22 migration ($L121/unfinished/state/migrate-1.22)). Run setup.sh v1.22.35 --optimize first (git checkout v1.22.35); that release carries the one-time migration. Nothing was changed."
+check "1.21 guard: legacy_stack_refusals is gone" not grep -q legacy_stack_refusals "$ROOT/lib/validate.sh"
 
 # ---------------------------------------------------------------------------
 # Cron: gate, legacy strip, absolute PHP CLI
 # ---------------------------------------------------------------------------
-cwe() ( # STATE CNC(0|1) -> cron_web_etc output, rc as the last line
-  WSTATE=$1
-  CNC=$2
-  web_server_state() { printf '%s' "$WSTATE"; }
+cwe() ( # CNC(0|1) -> cron_web_etc output, rc as the last line
+  CNC=$1
   cron_nginx_configured() { (( CNC )); }
   local rc=0
   cron_web_etc || rc=$?
   printf '\nrc=%s' "$rc"
 )
-check "cron: a configured nginx serves /etc/nginx" test "$(cwe nginx 1)" = $'/etc/nginx\nrc=0'
-check "cron: no configured nginx means no web jobs" test "$(cwe nginx 0)" = $'\nrc=1'
-if [[ -f /etc/angie/angie.conf ]]; then
-  check "cron: legacy mode serves /etc/angie" test "$(cwe angie-legacy 1)" = $'/etc/angie\nrc=0'
-else
-  check "cron: legacy mode without angie.conf has no web jobs (never /etc/nginx)" \
-    test "$(cwe angie-legacy 1)" = $'\nrc=1'
-fi
+check "cron: a configured nginx serves /etc/nginx" test "$(cwe 1)" = $'/etc/nginx\nrc=0'
+check "cron: no configured nginx means no web jobs" test "$(cwe 0)" = $'\nrc=1'
 check "cron: cron_nginx_configured asks no package database" \
   bash -c 'sed -n "/^cron_nginx_configured()/,/^}/p" "$1" | grep -qE "pkg_ok|dpkg" && exit 1; exit 0' _ "$ROOT/lib/util.sh"
 check "cron: NGINX_BIN missing is not configured" \
@@ -322,19 +380,15 @@ check "cron: NGINX_BIN missing is not configured" \
 
 STRIP_IN=$(cat <<'EOF'
 2 1 * * * /etc/nginx/scripts/cloudflare.sh >/dev/null 2>&1
-2 1 * * * /etc/angie/scripts/cloudflare.sh >/dev/null 2>&1
-0 0 * * * chown www-data:www-data -R /var/www/ >/dev/null 2>&1
 0 0 * * * /usr/bin/find /var/www -mindepth 1 -exec chown www-data:www-data {} +
-4 4 4 * * /usr/bin/mysqlcheck -Aos --auto-repair
+4 4 4 * * /usr/bin/mariadb-check -Aas
 15 2 * * * /usr/local/bin/operator-job.sh
 EOF
 )
 STRIP_OUT=$(printf '%s\n' "$STRIP_IN" | cron_strip_legacy_jobs)
 check "cron strip keeps /etc/nginx/scripts/cloudflare.sh" has "$STRIP_OUT" "/etc/nginx/scripts/cloudflare.sh"
-check "cron strip drops /etc/angie/scripts/cloudflare.sh" lacks "$STRIP_OUT" "/etc/angie/scripts/cloudflare.sh"
-check "cron strip drops the blanket chown" lacks "$STRIP_OUT" "chown www-data:www-data -R"
-check "cron strip drops the old find chown" lacks "$STRIP_OUT" "/usr/bin/find /var/www"
-check "cron strip drops the old mysqlcheck path" lacks "$STRIP_OUT" "mysqlcheck"
+check "cron strip drops a find chown outside the block" lacks "$STRIP_OUT" "/usr/bin/find /var/www"
+check "cron strip drops a mariadb-check line outside the block" lacks "$STRIP_OUT" "mariadb-check"
 check "cron strip keeps an operator job" has "$STRIP_OUT" "/usr/local/bin/operator-job.sh"
 
 cpc() ( # CLI(empty = none) CMD
@@ -378,7 +432,6 @@ purge_run() ( # FUNC [PHP_VER]
   ok() { :; }
   info() { :; }
   warn() { :; }
-  anubis_host_present() { return 1; }
   purge_service_stop() { printf 'stop %s\n' "$1" >> "$PIN_DIR/calls"; }
   nginx_build_purge() { :; }
   valkey_build_purge() { :; }
@@ -386,7 +439,6 @@ purge_run() ( # FUNC [PHP_VER]
   setup_build_remove_shared_units_if_last() { printf 'shared %s\n' "$1" >> "$PIN_DIR/calls"; }
   cron_remove_line() { :; }
   systemctl() { return 1; }
-  web_server_state() { printf '%s' "${WSTATE:-nginx}"; }
   "$1"
 ) >/dev/null 2>&1
 
@@ -398,10 +450,6 @@ check "purge nginx drops the nginx and Angie patterns" \
 check "purge keeps the pin header" grep -qxF "$PIN_HEAD" "$PIN"
 check "purge keeps the Pin-Priority line" grep -qx 'Pin-Priority: -1' "$PIN"
 check "purge nginx stops nginx" grep -qx 'stop nginx' "$PIN_DIR/calls"
-check "purge nginx leaves angie alone outside legacy mode" not grep -qx 'stop angie' "$PIN_DIR/calls"
-: > "$PIN_DIR/calls"
-WSTATE=angie-legacy purge_run purge_nginx || true
-check "purge nginx in legacy mode stops angie" grep -qx 'stop angie' "$PIN_DIR/calls"
 purge_run purge_valkey || true
 check "purge valkey drops valkey-server and valkey-tools" \
   test "$(pin_pkgs)" = 'libapache2-mod-php* php-* php[0-9]*'
@@ -424,118 +472,58 @@ check "no pattern was expanded against the working directory" \
   not grep -qE 'nginx-x|php-y|angie-z' "$PIN"
 
 # ---------------------------------------------------------------------------
-# Single migration entry point
+# Distro nginx clearing (lib/services.sh, before a fresh --nginx build)
 # ---------------------------------------------------------------------------
-MIG_DIR="$TMP/mig"
-mkdir -p "$MIG_DIR"
-mig_step() ( # DRY SKIP NEEDED RC -> "rc=<step rc> calls=<n> legacy=<0|1> ran=<0|1>"
-  DRY_RUN=$1
-  OPT_SKIP_MIGRATION=$2
-  NEEDED=$3
-  MRC=$4
-  OPT_WEB_LEGACY=0
-  OPT_DETECT_NOTES=()
-  : > "$MIG_DIR/calls"
-  migrate_run() { printf 'run\n' >> "$MIG_DIR/calls"; return "$MRC"; }
-  migrate_running() { return 1; }
-  migrate_needed() { (( NEEDED )); }
-  detect_installed_services() { :; }
-  plan_memory_budget() { :; }
-  step() { :; }
-  opt_report() { :; }
-  local rc=0
-  optimize_migration_step || rc=$?
-  printf 'rc=%s calls=%s legacy=%s ran=%s' "$rc" "$(wc -l < "$MIG_DIR/calls" | tr -d ' ')" \
-    "$OPT_WEB_LEGACY" "$OPT_MIGRATE_RAN"
+dn_list() ( # "STATUS NAME"... -> the distro nginx package list, one line
+  printf '%s\n' "$@" > "$TMP/dn-dpkg"
+  dpkg-query() { awk '{ printf "%s\t%s\n", $1, $2 }' "$TMP/dn-dpkg"; }
+  services_pkg_list_distro_nginx | paste -sd' ' -
 )
-check "optimize runs a pending migration" test "$(mig_step 0 0 1 0)" = 'rc=0 calls=1 legacy=0 ran=1'
-check "the pass after --domain never starts the migration" test "$(mig_step 0 1 1 0)" = 'rc=0 calls=0 legacy=0 ran=0'
-check "a dry run never starts the migration" test "$(mig_step 1 0 1 0)" = 'rc=0 calls=0 legacy=0 ran=0'
-check "nothing pending runs nothing" test "$(mig_step 0 0 0 0)" = 'rc=0 calls=0 legacy=0 ran=0'
-check "migrate_run status 2 is legacy mode, not a failure" test "$(mig_step 0 0 1 2)" = 'rc=0 calls=1 legacy=1 ran=1'
-check "migrate_run status 1 fails the run" test "$(mig_step 0 0 1 1)" = 'rc=1 calls=1 legacy=0 ran=1'
-check "any other migrate_run status fails the run" test "$(mig_step 0 0 1 125)" = 'rc=1 calls=1 legacy=0 ran=1'
-
-post_domain() ( # -> the OPT_SKIP_MIGRATION run_optimize saw, then the value after
-  SVC_STATUS=()
-  # shellcheck disable=SC2154  # SVC_STATUS is lib's associative array
-  SVC_STATUS[domain]=OK
-  ENABLED=()
-  unset SETUP_DOMAIN_OPTIMIZE
-  info() { :; }
-  run_optimize() { printf 'during=%s ' "$OPT_SKIP_MIGRATION"; }
-  OPT_SKIP_MIGRATION=0
-  run_post_domain_optimize
-  printf 'after=%s' "$OPT_SKIP_MIGRATION"
-)
-check "run_post_domain_optimize skips the migration and resets the flag" \
-  test "$(post_domain)" = 'during=1 after=0'
-
-# Source checks: optimize_migration_step is the only caller of migrate_run
-# outside lib/migrate.sh, and only run_optimize calls the step.
-callers() { # NAME -> file:line of every non-comment call outside lib/migrate.sh
-  local f
-  for f in "$ROOT/setup.sh" "$ROOT"/lib/*.sh; do
-    [[ $f == */lib/migrate.sh ]] && continue
-    grep -nE "(^|[^_[:alnum:]-])$1([[:space:];|&)]|$)" "$f" \
-      | grep -vE "^[0-9]+:[[:space:]]*#" \
-      | grep -vE "declare -F $1" \
-      | grep -vE "^[0-9]+:[[:space:]]*$1\(\)" \
-      | sed "s|^|${f#"$ROOT"/}:|" || true
-  done
+out=$(dn_list 'ii nginx-common' 'rc nginx-core' 'ii libnginx-mod-http-echo:amd64' 'ii python3-certbot-nginx' \
+  'ii angie' 'ii php8.3-fpm' 'ii certbot' 'ii nginx-extras-doc' 'un nginx')
+check "distro nginx: exactly its packages (rc kept, :arch cut; angie, php, certbot and look-alikes not)" \
+  test "$out" = 'libnginx-mod-http-echo nginx-common nginx-core python3-certbot-nginx'
+check "distro nginx: the list contains no glob" not grep -qE '[*?[]' <<<"$out"
+check "distro nginx: nothing installed is an empty list" test -z "$(dn_list 'un nginx')"
+# apt-get -s stub: every named package as Purg, plus DN_EXTRA, status DN_RC.
+dn_stubs() {
+  APT_OPTS=()
+  apt-get() { printf 'Purg %s [1.0]\n' "${@:3}"; [[ -z ${DN_EXTRA:-} ]] || printf '%s\n' "$DN_EXTRA"; return "${DN_RC:-0}"; }
 }
-mr=$(callers migrate_run)
-check "migrate_run is called once outside lib/migrate.sh" test "$(printf '%s\n' "$mr" | grep -c .)" = 1
-check "that call is in lib/optimize.sh" has "$mr" "lib/optimize.sh:"
-check "optimize_migration_step calls migrate_run" \
-  bash -c 'sed -n "/^optimize_migration_step()/,/^}/p" "$1" | grep -qE "^[[:space:]]+migrate_run "' _ "$ROOT/lib/optimize.sh"
-ms=$(callers optimize_migration_step)
-check "only lib/restart.sh calls optimize_migration_step" \
-  test "$(printf '%s\n' "$ms" | grep -c .)" = 1
-check "run_optimize is that caller" \
-  bash -c 'sed -n "/^run_optimize()/,/^}/p" "$1" | grep -q "optimize_migration_step"' _ "$ROOT/lib/restart.sh"
-check "create_domains does not touch the migration" \
-  bash -c 'grep -l "^create_domains()" "$@" | while read -r f; do sed -n "/^create_domains()/,/^}/p" "$f"; done \
-    | grep -qE "migrate_(run|detach|main)|optimize_migration_step" && exit 1; exit 0' _ "$ROOT"/lib/*.sh
-
-check "run_optimize runs the migration step after plan_memory_budget" \
-  before "$ROOT/lib/restart.sh" run_optimize '^[[:space:]]+plan_memory_budget' 'optimize_migration_step'
-check "run_optimize runs the migration step before run_os_tuning" \
-  before "$ROOT/lib/restart.sh" run_optimize 'optimize_migration_step' '^[[:space:]]+run_os_tuning'
-check "run_optimize keeps no migrate_run block of its own" \
-  bash -c 'sed -n "/^run_optimize()/,/^}/p" "$1" | grep -vE "^[[:space:]]*#" | grep -qE "migrate_(run|detach)" && exit 1; exit 0' \
-  _ "$ROOT/lib/restart.sh"
-# A rerun of --optimize while the unit works only attaches: main() follows
-# the running unit (migrate_attach_running) and never calls migrate_detach_cmd,
-# which with no command used to start a unit and report a false status 125.
-check "main attaches with migrate_attach_running" \
-  bash -c 'sed -n "/^main()/,/^}/p" "$1" | grep -qE "^[[:space:]]+migrate_attach_running"' _ "$ROOT/lib/restart.sh"
-md=$(callers migrate_detach_cmd)
-check "nothing outside lib/migrate.sh calls migrate_detach_cmd" test -z "$md"
-check "migrate_attach_running never starts a unit" \
-  bash -c 'sed -n "/^migrate_attach_running()/,/^}/p" "$1" | grep -vE "^[[:space:]]*#" \
-    | grep -qE "systemd-run|acquire_run_lock|migrate_detach" && exit 1; exit 0' _ "$ROOT/lib/restart.sh"
-attach_rc() ( # RC_FILE_CONTENT(empty = no file) -> status of migrate_attach_running
-  MIGRATE_STATE_FILE="$MIG_DIR/attach-state"
-  MIGRATE_LOG=""
-  rm -f "${MIGRATE_STATE_FILE}.rc"
-  [[ -z $1 ]] || printf '%s\n' "$1" > "${MIGRATE_STATE_FILE}.rc"
-  systemctl() { printf '0\n'; }
-  info() { :; }
-  warn() { :; }
+dn_sim() ( # -> "rc=<status> coll=<collateral>"
+  dn_stubs
   local rc=0
-  migrate_attach_running || rc=$?
-  printf '%s' "$rc"
+  services_purge_sim purge nginx-common nginx-core 2>/dev/null || rc=$?
+  printf 'rc=%s coll=%s' "$rc" "${SERVICES_SIM_COLLATERAL[*]}"
 )
-check "an attach after the unit finished returns its recorded 0" test "$(attach_rc 0)" = 0
-check "an attach returns the recorded failure status" test "$(attach_rc 7)" = 7
-check "an attach with no recorded result fails, never 125" test "$(attach_rc '')" = 1
-# The unit plans as the migration will leave the host, from the reset
-# in-memory profile.
-check "run_migrate_unit resets the in-memory profile before it detects" \
-  before "$ROOT/lib/restart.sh" run_migrate_unit 'reset_operator_overrides 2' 'detect_installed_services migrate'
-check "run_migrate_unit detects (migrate) before plan_memory_budget" \
-  before "$ROOT/lib/restart.sh" run_migrate_unit 'detect_installed_services migrate' '^[[:space:]]+plan_memory_budget'
+check "purge simulation: only the listed packages is no collateral" test "$(dn_sim)" = 'rc=0 coll='
+check "purge simulation: another removed package is collateral (:arch cut)" \
+  test "$(DN_EXTRA='Remv certbot-helper:amd64 [1.0]' dn_sim)" = 'rc=0 coll=certbot-helper'
+check "purge simulation: an apt refusal is status 2" test "$(DN_RC=100 dn_sim)" = 'rc=2 coll='
+dn_clear() ( # -> what services_distro_nginx_clear says before it would purge
+  dn_stubs
+  services_pkg_list_distro_nginx() { printf 'nginx-common\n'; }
+  systemctl() { [[ $* == "is-active --quiet nginx" ]] && return "${DN_ACTIVE:-3}"; return 0; }
+  NGINX_BIN=$TMP/dn-no-nginx
+  die() { printf 'DIE %s\n' "$*"; exit 1; }
+  info() { printf 'INFO %s\n' "$*"; exit 0; }
+  services_distro_nginx_clear 2>/dev/null
+)
+check "distro nginx: a serving nginx is refused, nothing changed" \
+  bash -c '[[ $1 == "DIE nginx: the distro nginx packages (nginx-common) are installed on a host that already runs an nginx"*"Nothing was changed" ]]' \
+  _ "$(DN_ACTIVE=0 dn_clear)"
+check "distro nginx: collateral refuses the purge, nothing changed" \
+  bash -c '[[ $1 == *"would also remove certbot-helper"*"Nothing was changed" ]]' _ "$(DN_EXTRA='Remv certbot-helper [1.0]' dn_clear)"
+check "distro nginx: apt refusing the simulation refuses the purge" \
+  has "$(DN_RC=100 dn_clear)" "DIE nginx: apt refuses to purge the distro nginx packages (nginx-common"
+check "distro nginx: with no package left nothing happens" \
+  test -z "$( dn_stubs; services_pkg_list_distro_nginx() { :; }; services_distro_nginx_clear 2>&1 )"
+
+# --optimize reports what detection found but does not tune, before the tuners.
+check "run_optimize reports the detection notes after plan_memory_budget" \
+  before "$ROOT/lib/restart.sh" run_optimize '^[[:space:]]+plan_memory_budget' '## Not tuned'
+check "run_optimize reports the detection notes before run_os_tuning" \
+  before "$ROOT/lib/restart.sh" run_optimize '## Not tuned' '^[[:space:]]+run_os_tuning'
 
 # log_excerpt never copies a log into itself (1.22.0 --upgrade-php test: the
 # tool's stderr was the log, `tail log >&2` grew it to 1.7 TB).

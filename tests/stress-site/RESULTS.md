@@ -7,7 +7,34 @@ manifests, sweep tables and run logs these sections cite (`AUDIT-*.md`,
 removed from the tree on 2026-11-19 to keep the repository lean; every one
 is still in git history, for example
 `git show 84b0db5:tests/stress-site/AUDIT-20261117-1.21.30.md`.  The current
-cycle report is `AUDIT-20261130-1.22.34.md`.
+cycle report is `AUDIT-20261130-1.22.36.md`.
+
+## 1.22.36 — Xeon E-2236 (2026-11-30)
+
+Full report: `AUDIT-20261130-1.22.36.md`.  XenForo only (seeded: 20k
+users, 10k threads, 100k posts, XFES on Elasticsearch), PHP 8.5.13,
+MariaDB 11.8.
+
+- **MariaDB query cache on by default** (64 MB arm: +9.6-11.2 % on the
+  uncached and member tiers; +9.2-11.9 % with a writer posting 2
+  replies/s; +7.5-10.3 % at 48 workers, 200 connections and the writer).
+  1.22.35 -> 1.22.36 on the same host and data (median of 5):
+
+  | Tier | 1.22.35 | 1.22.36 | p99 |
+  |---|---:|---:|---|
+  | guest home (cached) | 116,271 | 115,673 (noise) | 1.02 -> 1.00 ms |
+  | guest home (uncached) | 368 | 407 (+10.6 %) | 344 -> 326 ms |
+  | guest thread (uncached) | 385 | 419 (+8.8 %) | 352 -> 298 ms |
+  | member home | 329 | 364 (+10.6 %) | 410 -> 380 ms |
+  | member thread | 298 | 325 (+9.1 %) | 471 -> 400 ms |
+
+- Rejected (under 2 % or slower): `zend.enable_gc=0`, InnoDB adaptive
+  hash index, jemalloc for mariadbd, `SCHED_BATCH` PHP-FPM workers,
+  multi-size THP, one-thread-per-connection (-2.5 to -5.2 %).
+- The 1.21 migration and its leftovers removed (about 14,200 lines);
+  fresh-install and `--optimize` parity with 1.22.35 apart from the query
+  cache.  A read-only check of all 22 live hosts passed the new 1.21-state
+  guard.
 
 ## 1.22.35 — live migration follow-up (2026-11-30)
 
@@ -20,8 +47,8 @@ cycle report is `AUDIT-20261130-1.22.34.md`.
   two (2 at the cutover).  The third restart was redundant: the queued pass
   BOLTed binaries the run had just BOLTed.  1.22.35 reads `bolt=` under the
   build lock when the pass runs and skips them (unit tests in
-  `tests/unit/t-migrate.sh`, including the pass waking during the run's
-  own BOLT).
+  `tests/unit/t-migrate.sh`, removed with the migration in 1.22.36,
+  including the pass waking during the run's own BOLT).
 
 ## 1.22.34 — Xeon E-2236 (2026-11-30)
 

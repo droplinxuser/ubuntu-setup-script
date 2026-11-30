@@ -246,7 +246,7 @@ check "configure_sysctl finishes the fd ceilings after the dedupe" \
 mkdir -p "$TMP/u1" "$TMP/u2"
 for f in nginx.service php8.4-fpm.service php8.5-fpm.service valkey-server.service; do : > "$TMP/u1/$f"; done
 ln -s valkey-server.service "$TMP/u1/valkey.service"
-for f in mariadb.service elasticsearch.service redis-server.service nginx.service; do : > "$TMP/u2/$f"; done
+for f in mariadb.service elasticsearch.service nginx.service; do : > "$TMP/u2/$f"; done
 ln -s mariadb.service "$TMP/u2/mysql.service"
 out=$(NOFILE_UNIT_DIRS="$TMP/u1 $TMP/u2" nofile_present_services | tr '\n' ' ')
 check "present: nginx once, php per series, valkey once, mariadb, elastic" eq "$out" "elastic mariadb nginx php php valkey "
@@ -272,7 +272,8 @@ check "report: no services, no lines" eq "$out" ""
 out=$(
   opt_report() { printf '%s\n' "$*"; }
   verify_summary_lines() { printf 'nginx: test\n'; }
-  OPT_WEB_LEGACY=1 NOFILE_PRESENT="nginx mariadb" NOFILE_FILE_MAX=1048576 opt_report_verify
+  diag_web_etc() { printf '%s' "$TMP/none"; }
+  NOFILE_PRESENT="nginx mariadb" NOFILE_FILE_MAX=1048576 opt_report_verify
 )
 check "Verify block carries the plan lines" has "$out" "- LimitNOFILE mariadb: unit 1048576"
 check "Verify block shows the WARN as **WARNING**" has "$out" "- **WARNING** fs.file-max 1048576 is below"
@@ -305,10 +306,6 @@ elasticsearch_write_systemd_limits
 out=$(cat "$TMP/dropin")
 check "elasticsearch drop-in: LimitNOFILE from the plan" has "$out" $'\nLimitNOFILE=1048576\n'
 check "elasticsearch drop-in: same other lines as 1.22.4" has "$out" $'[Service]\nLimitMEMLOCK=infinity\nLimitNOFILE=1048576\nLimitNPROC=4096\nUMask=0027'
-valkey_write_systemd_limits redis-server redis
-check "redis drop-in: LimitNOFILE from the plan" has "$(cat "$TMP/dropin")" $'\nLimitNOFILE=524288\n'
-NOFILE_VALKEY_MAXCLIENTS=600000 valkey_write_systemd_limits redis-server redis
-check "redis drop-in: a larger plan value is written" has "$(cat "$TMP/dropin")" $'\nLimitNOFILE=1048576\n'
 check "valkey layout passes the plan to the tool" has "$(declare -f valkey_build_layout)" 'VALKEY_LIMIT_NOFILE=$(nofile_unit valkey'
 check "valkey tool runs get the plan" has "$(declare -f valkey_build_run)" 'VALKEY_LIMIT_NOFILE="$(nofile_unit valkey'
 
@@ -325,7 +322,7 @@ check "valkey tool: a lower current value is not kept" has "$(vk)" $'\nLimitNOFI
 
 # Report strings follow the plan.
 check "mariadb optimizer reports the plan value" has "$(grep -h 'systemd LimitNOFILE=' "$ROOT/lib/service-optimizers.sh")" 'nofile_unit mariadb'
-check "valkey optimizer reports the plan value" has "$(grep -h 'systemd limits: LimitNOFILE=' "$ROOT/lib/service-optimizers.sh")" 'nofile_unit valkey'
+check "valkey unit gets the plan value (VALKEY_LIMIT_NOFILE from nofile_unit)" has "$(grep -h 'VALKEY_LIMIT_NOFILE=' "$ROOT/lib/valkey-build.sh")" 'nofile_unit valkey'
 check "no literal LimitNOFILE left in the lib unit writers" eq "$(cat "$ROOT/lib/nginx-build.sh" "$ROOT/lib/php-build.sh" | grep -cE '^LimitNOFILE=[0-9]+$' || true)" 0
 
 # nginx_worker_rlimit_fit: raised to a power of two only when the worst case

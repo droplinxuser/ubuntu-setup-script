@@ -71,8 +71,6 @@ ensure_log_dirs() {
   ensure_log_dir gifsicle      www-data     www-data
   getent passwd mysql         >/dev/null 2>&1 && ensure_log_dir mariadb       mysql        mysql
   getent passwd valkey        >/dev/null 2>&1 && ensure_log_dir valkey        valkey       valkey
-  # --optimize points an adopted Redis at ${LOG_ROOT}/redis like Valkey.
-  getent passwd redis         >/dev/null 2>&1 && ensure_log_dir redis         redis        redis
   getent passwd elasticsearch >/dev/null 2>&1 && ensure_log_dir elasticsearch elasticsearch elasticsearch
 
   log_file nginx/error.log        www-data www-data
@@ -86,7 +84,6 @@ ensure_log_dirs() {
   getent passwd mysql         >/dev/null 2>&1 && log_file mariadb/backup.log mysql mysql
   getent passwd mysql         >/dev/null 2>&1 && log_file mariadb/backup-err.log mysql mysql
   getent passwd valkey        >/dev/null 2>&1 && log_file valkey/valkey.log valkey valkey
-  getent passwd redis         >/dev/null 2>&1 && log_file redis/redis.log   redis  redis
   getent passwd elasticsearch >/dev/null 2>&1 && log_file elasticsearch/essearch.log elasticsearch elasticsearch
   # getent returns 2 when a service user is not installed yet; a chain ending
   # in that test must not fail the whole basic step.
@@ -609,24 +606,17 @@ cron_compact_managed() {
   '
 }
 
-# Drop bare ownership/maintenance jobs that no longer belong outside the
-# managed block: the pre-1.8.34 blanket chown, an earlier log-safe find, the
-# old /etc/angie Cloudflare script and the old mysqlcheck paths.
+# Drop bare ownership/maintenance jobs that belong inside the managed block:
+# a find-based chown, mariadb-check and mysqlbkup copied outside it.
 # write_cron() and purge_basic() both use this so a host cannot keep two
 # competing jobs (one of them broken).  Callers only ever pass the lines
 # OUTSIDE the managed block (cron_strip_managed first), so the managed
 # /etc/nginx/scripts/cloudflare.sh job is never seen here.  An unmanaged
-# /etc/nginx/scripts/cloudflare.sh line is kept too: since 1.22 that is the
-# live web tree again, not a pre-Angie leftover (R43, R75).  /etc/angie lines
-# point into a tree the migration moves to the backups, so they go; the
-# managed block regenerates the job for whichever tree serves.
+# /etc/nginx/scripts/cloudflare.sh line is kept too: it is the live web
+# tree (R43, R75).
 cron_strip_legacy_jobs() {
   awk '
-    /chown[[:space:]]+www-data:www-data[[:space:]]+(-R|--recursive)[[:space:]]+\/var\/www([[:space:]]|\/|$)/ { next }
-    /chown[[:space:]]+(-R|--recursive)[[:space:]]+www-data:www-data[[:space:]]+\/var\/www([[:space:]]|\/|$)/ { next }
     /\/usr\/bin\/find[[:space:]]+\/var\/www([[:space:]]|\/|$)/ && /chown/ { next }
-    /\/etc\/angie\/scripts\/cloudflare\.sh/ { next }
-    /\/usr\/bin\/mysqlcheck/ { next }
     /\/usr\/bin\/mariadb-check/ { next }
     /\/usr\/local\/bin\/mysqlbkup\.sh/ { next }
     { print }
@@ -640,29 +630,17 @@ cron_nginx_configured() {
   [[ -x ${NGINX_BIN:-/usr/local/lib/setup-nginx/sbin/nginx} && -f /etc/nginx/nginx.conf ]]
 }
 
-# The web tree the managed web jobs serve: /etc/angie while the host stays in
-# legacy-Angie mode (the nginx part of the migration refused or pending: Angie
-# still serves and still needs its Cloudflare real-IP refresh, R51), otherwise
-# /etc/nginx once the compiled nginx is configured.  Prints nothing and
-# returns 1 when no web server this script manages is configured.
+# The web tree the managed web jobs serve: /etc/nginx once the compiled nginx
+# is configured.  Prints nothing and returns 1 when it is not.
 cron_web_etc() {
-  local st=""
-  if declare -F web_server_state >/dev/null 2>&1; then
-    st=$(web_server_state 2>/dev/null || true)
-  fi
-  if [[ $st == angie-legacy ]]; then
-    [[ -f /etc/angie/angie.conf ]] || return 1
-    printf '/etc/angie'
-    return 0
-  fi
   cron_nginx_configured || return 1
   printf '/etc/nginx'
 }
 
 # Absolute PHP CLI for the managed cron lines and the hardening helpers.
 # /usr/bin/php is the path the cron strings name; the PHP build lays it once
-# dpkg no longer owns it (php_build_links), and Sury's alternatives link
-# provides it until the migration.  /usr/local/bin/php is the build's own
+# dpkg no longer owns it (php_build_links), or a package's alternatives
+# link provides it.  /usr/local/bin/php is the build's own
 # link and is used when /usr/bin/php is absent (dpkg still owned the path
 # when the links were laid).  Prints nothing and returns 1 without a CLI.
 php_cli_path() {
@@ -697,20 +675,8 @@ cron_mariadb_configured() {
 # largest table, writes blocked on FULLTEXT tables such as xf_search_index),
 # so the managed job is always ANALYZE (-Aas).  Output goes to
 # ${LOG_ROOT}/mariadb/check.log, which the managed logrotate rule rotates.
-# The opt-in OPTIMIZE rebuild (SETUP_MARIADB_MONTHLY_OPTIMIZE=1, persisted as
-# MARIADB_MONTHLY_OPTIMIZE) was removed in 1.22.5: setup.sh ignores the
-# environment knob with a warning, and a persisted line is dropped from the
-# host file here (once, with one note) while write_cron rewrites the -Aos
-# job to ANALYZE.
-mariadb_monthly_optimize_retire() {
-  local tf=${SETUP_TUNING_FILE:-/etc/default/setup-tuning}
-  [[ ${EUID} -eq 0 || -n ${SETUP_TUNING_FILE:-} ]] || return 0
-  [[ -f $tf ]] && grep -qE '^MARIADB_MONTHLY_OPTIMIZE=' "$tf" 2>/dev/null || return 0
-  sed_in_place -E '/^MARIADB_MONTHLY_OPTIMIZE=/d' "$tf"
-  tune_note "cron: MARIADB_MONTHLY_OPTIMIZE removed from /etc/default/setup-tuning (the monthly OPTIMIZE option was removed in 1.22.5; mariadb-check runs ANALYZE)"
-}
-
-# The managed monthly mariadb-check line (see above).
+# The opt-in OPTIMIZE rebuild was removed in 1.22.5; write_cron rewrites an
+# old -Aos job to ANALYZE.
 mariadb_check_cron_line() {
   printf '4 4 4 * * /usr/bin/mariadb-check -Aas >> %s/mariadb/check.log 2>&1' "$LOG_ROOT"
 }
@@ -719,10 +685,6 @@ write_cron() {
   local cur tmp line group seen=" "
   local nginx_cron=0 mariadb_cron=0 wp_cron=0 xf_cron=0
   local -a lines=() existing=() preserved=()
-
-  # Drop a persisted MARIADB_MONTHLY_OPTIMIZE (removed in 1.22.5) whether or
-  # not MariaDB is still installed; the -Aos job is regenerated below.
-  mariadb_monthly_optimize_retire
 
   # Regenerate entries for installed services even when this run only selected
   # --basic.  This is what restores the managed block after --purge basic (or
@@ -795,18 +757,15 @@ write_cron() {
       group=wordpress
     elif [[ $line == *xf:run-jobs* ]]; then
       group=xenforo
-    elif [[ $line == *'/etc/nginx/'* || $line == *'/etc/angie/'* || $line == *'/usr/bin/find /var/www'* || $line == *"${CRON_WWW_CHOWN_LEGACY}"* ]]; then
+    elif [[ $line == *'/etc/nginx/'* || $line == *'/usr/bin/find /var/www'* ]]; then
       group=nginx
     else
       group=unknown
     fi
     case "$group" in
       nginx)
-        # Regenerated above for the tree that serves.  An /etc/angie line is
-        # never carried over: after the migration that tree sits in the
-        # backups and the job would fail every night (R43, R75).
+        # Regenerated above for the tree that serves.
         (( nginx_cron )) && continue
-        [[ $line == *'/etc/angie/'* ]] && continue
         cron_nginx_configured || continue
         ;;
       mariadb)
@@ -818,15 +777,6 @@ write_cron() {
         continue
         ;;
     esac
-    # A preserved entry from an older release is rewritten in place so the
-    # destructive blanket chown cannot survive a --basic run that does not
-    # select --nginx again.  The earlier log-safe find (which did not exclude
-    # the backup directory or *.log files) is upgraded to the current form.
-    if [[ $line == *"${CRON_WWW_CHOWN_LEGACY}"* ]]; then
-      line="0 0 * * * ${CRON_WWW_CHOWN} >/dev/null 2>&1"
-    elif [[ $line == *'/usr/bin/find /var/www'* ]] && [[ $line != *"${CRON_WWW_CHOWN}"* ]]; then
-      line="0 0 * * * ${CRON_WWW_CHOWN} >/dev/null 2>&1"
-    fi
     [[ $seen == *" ${line} "* ]] && continue
     seen+="${line} "
     preserved+=("$line")

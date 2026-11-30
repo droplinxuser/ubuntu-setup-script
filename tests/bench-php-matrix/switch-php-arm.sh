@@ -2,7 +2,7 @@
 # Put exactly one PHP arm in front of nginx's shared FastCGI socket
 # (/run/php/php-fpm.sock) and prove it is serving.
 #
-# Usage: switch-php-arm.sh series-X.Y|sury|ubuntu|src-TAG|ols-lsphp|ols-src-TAG
+# Usage: switch-php-arm.sh series-X.Y|src-TAG|ols-lsphp|ols-src-TAG
 #
 # "series-X.Y" (the 1.22 layout) starts phpX.Y-fpm.service, a series that
 # tools/php-build.sh compiled and install-php-series.sh laid out under
@@ -10,14 +10,11 @@
 # the unit is started, never enabled (/etc/php/setup-active is not changed).
 # The probe requires HTTP 200 and XenForo markup from xf.test.local on
 # 127.0.0.1 (PROBE_URL overrides) and that the FPM master is that build.
-# The other arms below are the 1.21 (Sury package) comparisons.
 #
-# "sury" and "ubuntu" both start the distribution unit (php8.5-fpm); which
-# package provides it is decided by the caller (the audit purges one before
-# installing the other).  "src-TAG" starts php-src-TAG.service built by
-# build-php-source.sh and gives it a private extension directory that mirrors
-# the distribution's conf.d minus redis/imagick, with the arm's own builds
-# added from its ext/ directory (the unit sets PHP_INI_SCAN_DIR).
+# "src-TAG" starts php-src-TAG.service built by build-php-source.sh and
+# gives it a private extension directory that mirrors the distribution's
+# conf.d minus redis/imagick, with the arm's own builds added from its ext/
+# directory (the unit sets PHP_INI_SCAN_DIR).
 #
 # "ols-lsphp" and "ols-src-TAG" stop nginx and every FPM pool and serve the
 # XenForo vhost from OpenLiteSpeed (install-ols.sh) with LiteSpeed's lsphp85
@@ -26,18 +23,17 @@
 set -Eeuo pipefail
 export LC_ALL=C
 
-ARM=${1:?usage: switch-php-arm.sh series-X.Y|sury|ubuntu|src-TAG|dropin-TAG|ols-lsphp|ols-src-TAG}
+ARM=${1:?usage: switch-php-arm.sh series-X.Y|src-TAG|ols-lsphp|ols-src-TAG}
 PHP_INI_DIR=/etc/php/8.5/fpm
 SOCK=/run/php/php-fpm.sock
 SETUP_PHP=${PHP_BUILD_ROOT:-/usr/local/lib/setup-php}
 
 stop_all() {
   local u
-  # Every pool this host can serve from: every phpX.Y-fpm (package or
-  # compiled series), the extracted Ubuntu unit and every source build.
+  # Every pool this host can serve from: every compiled phpX.Y-fpm series
+  # and every source build.
   # Started-only units are not enabled, so list every loaded unit rather
   # than unit files (--plain: no status bullet in the first column).
-  systemctl stop php8.5-fpm php-pkg-ubuntu.service >/dev/null 2>&1 || true
   for u in $(systemctl list-units --all --plain --no-legend --no-pager \
                | awk '$1 ~ /^php([0-9]+\.[0-9]+-fpm|-src-.*)?\.service$/ { print $1 }'); do
     systemctl stop "$u" >/dev/null 2>&1 || true
@@ -122,12 +118,6 @@ prepare_src_scan_dir() {
   export PHP_INI_SCAN_DIR="$CONF_DIR:$EXT_DIR"
 }
 
-# "dropin-TAG" serves the packaged php8.5-fpm unit, configuration and Sury
-# extensions with only the binary replaced by /opt/php-TAG/sbin/php-fpm
-# (build-php-dropin.sh), through a runtime drop-in that a reboot or any
-# other arm removes.
-DROPIN_DIR=/run/systemd/system/php8.5-fpm.service.d
-rm -f "$DROPIN_DIR/zz-bench-dropin.conf"
 case $ARM in
   series-*)
     VER=${ARM#series-}
@@ -138,38 +128,6 @@ case $ARM in
     BIN=$SETUP_PHP/$VER/bin/php
     export PHP_INI_SCAN_DIR=/etc/php/$VER/fpm/conf.d
     PHP_ARGS=(-c "/etc/php/$VER/fpm/php.ini")
-    ;;
-  sury)
-    UNIT=php8.5-fpm
-    BIN=/usr/bin/php8.5
-    PHP_ARGS=()
-    ;;
-  dropin-*)
-    TAG=${ARM#dropin-}
-    [[ -x /opt/php-$TAG/sbin/php-fpm ]] || { echo "no /opt/php-$TAG/sbin/php-fpm; run build-php-dropin.sh $TAG" >&2; exit 1; }
-    mkdir -p "$DROPIN_DIR"
-    printf '[Service]\nExecStart=\nExecStart=/opt/php-%s/sbin/php-fpm --nodaemonize --fpm-config /etc/php/8.5/fpm/php-fpm.conf\n' \
-      "$TAG" > "$DROPIN_DIR/zz-bench-dropin.conf"
-    UNIT=php8.5-fpm
-    BIN=/opt/php-$TAG/bin/php
-    PHP_ARGS=(-c "$PHP_INI_DIR/php.ini")
-    ;;
-  ubuntu)
-    # The Ubuntu archive's packages, extracted (not installed) so they
-    # coexist with Sury's.  Same php.ini/pool; its own extension set and a
-    # scan dir that mirrors the setup-managed settings.
-    UNIT=php-pkg-ubuntu.service
-    BIN=/opt/php-ubuntu/usr/bin/php8.5
-    UBUNTU_CONF=/etc/php-ubuntu/conf.d
-    UBUNTU_EXTDIR=$(dirname "$(find /opt/php-ubuntu/usr/lib/php -name 'mysqli.so' -print -quit 2>/dev/null)")
-    [[ -x $BIN && -n $UBUNTU_EXTDIR ]] \
-      || { echo "no $BIN; run extract-php-debs.sh first" >&2; exit 1; }
-    mkdir -p "$UBUNTU_CONF"
-    for ini in custom_dan.ini zz-setup-optimize.ini zzz-audit.ini; do
-      [[ -f $PHP_INI_DIR/conf.d/$ini ]] && cp -f "$PHP_INI_DIR/conf.d/$ini" "$UBUNTU_CONF/"
-    done
-    export PHP_INI_SCAN_DIR="$UBUNTU_CONF"
-    PHP_ARGS=(-d "extension_dir=$UBUNTU_EXTDIR")
     ;;
   src-*)
     TAG=${ARM#src-}
@@ -208,8 +166,6 @@ case $ARM in
 esac
 
 stop_all
-# The drop-in above was written or removed: let systemd see it before start.
-systemctl daemon-reload
 if [[ $ARM == ols-* ]]; then
   systemctl stop nginx >/dev/null 2>&1 || true
   systemctl stop lshttpd >/dev/null 2>&1 || true

@@ -49,7 +49,7 @@ tnb_env() {
     NGINX_BUILD_UNIT_DIR="$d/units" NGINX_BUILD_CONF="$d/nginx-build.conf" \
     NGINX_BUILD_NGINX_CONF="$d/etc/nginx.conf" NGINX_BUILD_PIDFILE="$d/run/nginx.pid" \
     NGINX_BUILD_TMPFILES="$d/tmpfiles.conf" NGINX_BUILD_LINK="$d/link/nginx" \
-    SETUP_BUILD_LOCK="$d/build.lock" SETUP_MIGRATE_STATE="$d/migrate-1.22" SETUP_RUN_LOCK="$d/setup.lock" \
+    SETUP_BUILD_LOCK="$d/build.lock" SETUP_RUN_LOCK="$d/setup.lock" \
     SETUP_BUILD_CPU_ATTEMPTS="$d/cpu.attempts" SETUP_BUILD_MIRROR=off SETUP_CPUINFO="$TNB_CPU/x86-a"
   unset NGINX_BUILD_CI NGINX_BUILD_CONTEXT NGINX_BUILD_KEEP_WORK NGINX_BUILD_COMMON SETUP_BUILD_LOCK_HELD
 }
@@ -267,10 +267,7 @@ tnb_res_ok() {
   return 0
 }
 check "directive classes: limit_conn/ssi/gzip_static/brotli_static droppable, auth_request blocks, auth_basic/limit_req/brotli/gzip are built in" tnb_res_ok
-check "the migration's fallback droppable list matches the tool's (gzip_static and brotli_static included)" \
-  bash -c 'a=$(sed -n "s/^DROPPABLE_RE=//p" "$1"); b=$(sed -n "s/^MIGRATE_NGINX_DROPPABLE_RE=//p" "$2"); [[ -n $a && $a == "$b" ]]' \
-  _ "$TNB_REPO/tools/nginx-build.sh" "$TNB_REPO/lib/migrate.sh"
-check "lib/nginx-build.sh exports the tool's droppable list to the migration (gzip_static included)" \
+check "the tool's droppable list includes gzip_static and brotli_static" \
   bash -c 'v=$(sed -n "s/^DROPPABLE_RE='"'"'\(.*\)'"'"'\$/\1/p" "$1" | sed -n 1p); [[ gzip_static =~ $v && brotli_static =~ $v ]]' _ "$TNB_REPO/tools/nginx-build.sh"
 check "build recipe 5 (1.22.1): a host built with recipe 4 is stale and rebuilds without gzip_static/brotli_static" \
   grep -qx 'BUILD_RECIPE=5' "$TNB_REPO/tools/nginx-build.sh"
@@ -571,10 +568,6 @@ tnb_fit_case() ( # variant -> result line
       restore_config 2>/dev/null
       printf 'restored=%s listgone=%s' "$(cmp -s "$site" "$NB/site.orig" && echo 1 || echo 0)" \
         "$([[ -e $STATE/disabled.list ]] && echo 0 || echo 1)" ;;
-    angie)
-      printf '%s\n' '    # setup-angie-build-off: ssi on;' '#   a plain comment stays' > "$NB/etc/conf.d/old.conf"
-      restore_config 2>/dev/null
-      printf '%s|%s' "$(sed -n 1p "$NB/etc/conf.d/old.conf")" "$(sed -n 2p "$NB/etc/conf.d/old.conf")" ;;
     blocker)
       printf '%s\n' 'server {' '    location /g {' '        grpc_pass grpc://backend;' '    }' '}' > "$site"
       cp "$site" "$NB/site.orig"
@@ -607,10 +600,8 @@ check "fit: a commented-out limit_conn* is reported as a removed security contro
   tnb_has "$(tnb_fit_case roundtrip)" "warn=1 "
 check "restore: the file is byte-identical to the original and disabled.list is gone" \
   tnb_has "$(tnb_fit_case roundtrip)" "restored=1 listgone=1"
-check "fit: the migration's fit writes no disabled.list (it reports its own lines) and still restores" \
+check "fit: a candidate fit (CONTEXT=migrate) writes no disabled.list (its caller reports the lines) and still restores" \
   bash -c '[[ $1 == "rc=0 marked=3 "*"list=[] "*"restored=1 "* ]]' _ "$(tnb_fit_case migrate)"
-check "restore: the 1.21 Angie marker is undone too; plain comments stay" \
-  test "$(tnb_fit_case angie)" = "    ssi on;|#   a plain comment stays"
 check "fit: a content handler of a left-out module (grpc_pass) is a blocker; nothing is edited" \
   test "$(tnb_fit_case blocker)" = "rc=1 unchanged=1 emerg=1"
 check "fit: a symlinked file (pointing outside the tree) is never edited; the fit fails" \
@@ -795,7 +786,7 @@ tnb_swap_case() ( # mode -> "rc=N bin=OLD|NEW restart=N start=N"
   : > "$UNIT_DIR/nginx.service"; : > "$NGINX_CONF"
   systemctl() { printf '%s\n' "$*" >> "$NB/systemctl.log"; [[ $TNB_MODE != startfail ]]; }
   serving_probe() { return 0; }
-  ports_taken() { [[ $TNB_MODE == taken ]] && printf 'angie.service'; }
+  ports_taken() { [[ $TNB_MODE == taken ]] && printf 'nginx'; }
   master_pid() { [[ -f $NB/master ]] && printf 4242; }
   upgrade_master() { [[ $TNB_MODE == gone ]] && rm -f "$NB/master"; [[ $TNB_MODE == upgraded ]]; }
   case $1 in kept|gone|upgraded) : > "$NB/master" ;; migrate) CONTEXT=migrate ;; esac

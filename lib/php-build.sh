@@ -90,26 +90,16 @@ PHP_BUILDABLE_EXTS=(bcmath calendar ctype curl dom exif fileinfo filter ftp gd g
   igbinary imagick intl libxml mbstring mysqli mysqlnd opcache openssl pcntl pdo pdo_mysql pdo_sqlite phar
   posix redis session shmop simplexml soap sockets sodium sqlite3 sysvmsg sysvsem sysvshm tokenizer
   xml xmlreader xmlwriter zip zlib)
-# Build options that no longer exist (gd-avif: AVIF in GD; redis-zstd:
-# phpredis zstd compression; both dropped before 1.22.5 shipped).  --php
-# ext= refuses them like any unbuildable name; one still named by a
-# persisted PHP_EXT_EXTRA or by the current build is left out with a
-# warning instead of failing every build.
-PHP_RETIRED_EXTS=(gd-avif redis-zstd)
 # Modules every build carries (and SAPI modules): never part of a set.
 PHP_CORE_EXTS=(core date hash json pcre random reflection spl standard lexbor uri cgi-fcgi)
 
 _pb_warn() { if declare -F warn >/dev/null; then warn "$*"; else printf 'WARN: %s\n' "$*" >&2; fi; }
 _pb_note() { if declare -F tune_note >/dev/null; then tune_note "$*"; fi; }
 # OUT of php_build_ensure/php_build_start: a report function (opt_report,
-# info) or, as lib/migrate.sh passes it, a file path the line is appended
-# to.  Executing a path would lose every line, the failure reasons and log
-# paths included.
+# info); without one the line goes to stderr.
 _pb_report() { # out line
   local out=${1:-info}; shift
-  if [[ $out == */* ]] && ! declare -F "$out" >/dev/null; then
-    printf '%s\n' "$*" >> "$out" 2>/dev/null || printf '%s\n' "$*" >&2
-  elif declare -F "$out" >/dev/null || command -v "$out" >/dev/null 2>&1; then
+  if declare -F "$out" >/dev/null || command -v "$out" >/dev/null 2>&1; then
     "$out" "$*"
   else
     printf '%s\n' "$*" >&2
@@ -118,7 +108,6 @@ _pb_report() { # out line
 _pb_valid_ver() { [[ ${1:-} =~ ^[0-9]+\.[0-9]+$ ]]; }
 _pb_ver_ge() { [[ $(printf '%s\n%s\n' "$1" "$2" | sort -V | sed -n 1p) == "$2" ]]; } # $1 >= $2
 _pb_norm() { tr ',[:upper:]' ' [:lower:]' <<<"$*" | tr -s ' \t' '\n' | sed '/^$/d' | sort -u; }
-_pb_csv() { _pb_norm "$@" | paste -sd, -; }
 
 # The extensions APP needs from a minimal source build.  The single table is
 # php_upgrade_app_requirements (lib/php-upgrade.sh); this copy only serves
@@ -142,7 +131,6 @@ php_build_app_exts() { # app
 
 php_build_ext_buildable() { [[ " ${PHP_BUILDABLE_EXTS[*]} " == *" ${1,,} "* ]]; }
 php_build_buildable_exts() { printf '%s\n' "${PHP_BUILDABLE_EXTS[@]}"; }
-_pb_retired() { [[ " ${PHP_RETIRED_EXTS[*]} " == *" ${1,,} "* ]]; }
 
 # PECL extensions whose newest release does not compile against a newer PHP
 # series yet: EXT=newest series it builds for.  redis 6.3.0 (the newest
@@ -158,9 +146,6 @@ php_build_ext_buildable_for() { # X.Y EXT
   max=${PHP_EXT_SERIES_MAX[$e]:-}
   [[ -z $max || -z $v ]] || _pb_ver_ge "$max" "$v"
 }
-
-# (The probe of what a Sury PHP loads is lib/migrate.sh's own,
-# migrate_sury_modules: the only one, and the only Sury path here.)
 
 # ---------------------------------------------------------------------------
 # Detection
@@ -183,46 +168,22 @@ _pb_vhost_root() { # file
   printf '%s' "${root%/}"
 }
 
-# Web trees besides /etc/nginx whose vhosts count.  PHP_BUILD_EXTRA_WEB_TREES
-# when set (empty: none).  Otherwise /etc/angie only during the 1.21 -> 1.22
-# legacy window: while Angie still serves (web_server_state angie-legacy:
-# the migration builds PHP before /etc/nginx exists) or while the migration
-# state file has no complete=1.  A leftover /etc/angie after the migration
-# (or one an operator kept) never adds its vhosts' sets to later builds;
-# lib/migrate.sh owns the Angie paths and passes PHP_EXT_DETECT_TREE itself.
-_pb_extra_web_trees() {
-  local a=${PHP_BUILD_ANGIE_ETC:-/etc/angie} st=${MIGRATE_STATE_FILE:-}
-  if [[ -n ${PHP_BUILD_EXTRA_WEB_TREES+x} ]]; then printf '%s' "$PHP_BUILD_EXTRA_WEB_TREES"; return 0; fi
-  [[ -d $a/conf.d ]] || return 0
-  if declare -F web_server_state >/dev/null && [[ $(web_server_state 2>/dev/null || true) == angie-legacy ]]; then
-    printf '%s' "$a"; return 0
-  fi
-  if [[ -n $st && -f $st ]] && ! grep -qx 'complete=1' "$st" 2>/dev/null; then printf '%s' "$a"; fi
-  return 0
-}
-
 # "app<TAB>root" for every PHP document root on the host: the vhosts of the
-# live web tree (/etc/nginx, plus /etc/angie during the legacy window, see
-# _pb_extra_web_trees), the /var/www walk (php_upgrade_app_roots),
-# PHP_EXT_DETECT_TREE (another web tree, e.g. the migration's /etc/angie
-# copy) and PHP_BUILD_DETECT_ROOTS (document roots).  A PHP root that is
-# none of the three applications is reported as "php".
+# live web tree (/etc/nginx), the /var/www walk (php_upgrade_app_roots) and
+# PHP_BUILD_DETECT_ROOTS (document roots).  A PHP root that is none of the
+# three applications is reported as "php".
 php_build_detect_apps() {
-  local t file root app line extra
+  local t=${PHP_BUILD_NGINX:-/etc/nginx} file root app line
   local -A seen=()
-  extra=$(_pb_extra_web_trees)
   {
-    for t in "${PHP_BUILD_NGINX:-/etc/nginx}" ${PHP_EXT_DETECT_TREE:-} ${extra}; do
-      [[ -d $t/conf.d ]] || continue
-      for file in "$t"/conf.d/*.conf; do
-        [[ -f $file ]] || continue
-        root=$(_pb_vhost_root "$file")
-        [[ -n $root && -d $root ]] || continue
-        app=$(_pb_app_type "$root")
-        if [[ -n $app ]]; then printf '%s\t%s\n' "$app" "$root"
-        elif compgen -G "$root/*.php" >/dev/null; then printf 'php\t%s\n' "$root"
-        fi
-      done
+    for file in "$t"/conf.d/*.conf; do
+      [[ -f $file ]] || continue
+      root=$(_pb_vhost_root "$file")
+      [[ -n $root && -d $root ]] || continue
+      app=$(_pb_app_type "$root")
+      if [[ -n $app ]]; then printf '%s\t%s\n' "$app" "$root"
+      elif compgen -G "$root/*.php" >/dev/null; then printf 'php\t%s\n' "$root"
+      fi
     done
     if declare -F php_upgrade_app_roots >/dev/null; then php_upgrade_app_roots "${PHP_BUILD_WWW:-/var/www}" 2>/dev/null || true; fi
     for line in ${PHP_BUILD_DETECT_ROOTS:-}; do
@@ -482,13 +443,7 @@ php_build_effective_exts() { # [X.Y]
     any=1
     for name in $(php_build_app_exts "$app"); do set[${name,,}]=1; req[${name,,}]=1; newreq[${name,,}]=1; done
   done
-  for name in $(_pb_norm "${PHP_EXT_EXTRA:-}"); do
-    if _pb_retired "$name"; then
-      _pb_warn "PHP: ${name} is no longer a build option; left out (PHP_EXT_EXTRA still names it: --php ext=-${name} removes it)"
-      continue
-    fi
-    set[$name]=1
-  done
+  for name in $(_pb_norm "${PHP_EXT_EXTRA:-}"); do set[$name]=1; done
   if [[ ${PHP_BUILD_EXT_RESET:-0} != 1 ]]; then
     # PHP_EXT_DROP (1.22.15, php_ext_prune_leftovers) names modules the
     # current build may not carry over by itself; an application's set and
@@ -497,10 +452,6 @@ php_build_effective_exts() { # [X.Y]
     for name in $(_pb_norm "${PHP_EXT_DROP:-}"); do dropset[$name]=1; done
     for name in "${!prevset[@]}"; do
       [[ -n ${dropset[$name]:-} ]] && continue
-      if _pb_retired "$name"; then
-        _pb_warn "PHP${ver:+ ${ver}}: ${name} is no longer a build option; the next build leaves it out"
-        continue
-      fi
       set[$name]=1
     done
   fi
@@ -532,8 +483,8 @@ php_build_effective_exts() { # [X.Y]
     # add-on on Sury PHP 8.6 (no php8.6-redis package; Credis fallback)
     # failed its migration build on "redis builds up to PHP 8.5" while the
     # pre-flight, which waives what the current PHP does not load, had
-    # planned it.  "Serving" is asked of PHP X.Y itself (Sury's binary in a
-    # migration, our build otherwise: php_upgrade_loaded_modules); without
+    # planned it.  "Serving" is asked of PHP X.Y itself (our build:
+    # php_upgrade_loaded_modules); without
     # an answer (a fresh install, nothing serving X.Y), or when it does load
     # the module, the build still refuses.
     if (( ! serving_asked )); then
@@ -617,13 +568,11 @@ php_ext_prune_leftovers() { # [dry]
   line=$(grep -h 'extensions loaded today kept in PHP_EXT_EXTRA:' "$log" 2>/dev/null | tail -n 1 || true)
   [[ -n $line ]] || return 0
   for name in $(_pb_norm "${line##*PHP_EXT_EXTRA:}"); do sury[$name]=1; done
-  for t in "${PHP_BUILD_NGINX:-/etc/nginx}" ${PHP_EXT_DETECT_TREE:-}; do
-    [[ -d $t/conf.d ]] || continue
-    for file in "$t"/conf.d/*.conf; do
-      [[ -f $file ]] || continue
-      root=$(_pb_vhost_root "$file")
-      [[ -z $root || -d $root ]] || return 0
-    done
+  t=${PHP_BUILD_NGINX:-/etc/nginx}
+  for file in "$t"/conf.d/*.conf; do
+    [[ -f $file ]] || continue
+    root=$(_pb_vhost_root "$file")
+    [[ -z $root || -d $root ]] || return 0
   done
   while IFS=$'\t' read -r app root; do
     [[ -n $app ]] || continue
@@ -721,16 +670,15 @@ php_build_ext_option() { # list
 php_cli_bin() { printf '%s/%s/bin/php' "$PHP_BUILD_ROOT" "$1"; }
 php_fpm_bin() { printf '%s/%s/sbin/php-fpm' "$PHP_BUILD_ROOT" "$1"; }
 
-# Versions with a 1.22 build (binary + build.info; a 1.21 php-fpm-only
-# build, mode=clang, does not count).  Never runs a PHP binary (a CLI built
-# for the previous CPU would SIGILL during a CPU change, R60).
+# Versions with a build (php-fpm, the CLI and build.info).  Never runs a PHP
+# binary (a CLI built for the previous CPU would SIGILL during a CPU change,
+# R60).
 php_build_installed_versions() {
   local d v
   for d in "$PHP_BUILD_ROOT"/[0-9]*.[0-9]*; do
     v=${d##*/}
     _pb_valid_ver "$v" || continue
     [[ -x $d/sbin/php-fpm && -x $d/bin/php && -f $d/build.info ]] || continue
-    grep -qx 'mode=clang' "$d/build.info" && continue
     printf '%s\n' "$v"
   done | sort -V
 }
@@ -763,21 +711,13 @@ _pb_tool() {
 php_build_latest_series() { bash "$(_pb_tool)" series 2>/dev/null || true; }
 php_build_release() { bash "$(_pb_tool)" release "$1" 2>/dev/null || true; }
 
-# php-fpm -t of the live (or a staged) /etc/php tree, exactly as the unit
-# starts it: -y, -c and PHP_INI_SCAN_DIR (replacing any inherited value: the
-# compiled scan dir is the CLI's).  Fails on "Unable to load"/"already
-# loaded" warnings and when OPcache is missing.  Output on stdout.
-# With an ETC_ROOT other than /etc/php (the staged tree tested before a
-# cutover), the staged candidate ROOT/X.Y/staging/sbin/php-fpm is tested when
-# one exists: that is the binary the cutover activates (after a build-only
-# step it is the only new one), and the staged tree's 00-setup-opcache.ini
-# points at the staged opcache.so (php_build_layout).
-php_fpm_test() { # X.Y [ETC_ROOT]
-  local ver=$1 e=${2:-$PHP_BUILD_ETC}/$1/fpm bin out rc=0
+# php-fpm -t of the live /etc/php tree, exactly as the unit starts it: -y,
+# -c and PHP_INI_SCAN_DIR (replacing any inherited value: the compiled scan
+# dir is the CLI's).  Fails on "Unable to load"/"already loaded" warnings
+# and when OPcache is missing.  Output on stdout.
+php_fpm_test() { # X.Y
+  local ver=$1 e=$PHP_BUILD_ETC/$1/fpm bin out rc=0
   bin=$(php_fpm_bin "$ver")
-  if [[ -n ${2:-} && $2 != "$PHP_BUILD_ETC" && -x $PHP_BUILD_ROOT/$ver/staging/sbin/php-fpm ]]; then
-    bin=$PHP_BUILD_ROOT/$ver/staging/sbin/php-fpm
-  fi
   [[ -x $bin ]] || { printf 'no compiled php-fpm for PHP %s (%s)\n' "$ver" "$bin"; return 1; }
   out=$(PHP_INI_SCAN_DIR=$e/conf.d "$bin" -t -y "$e/php-fpm.conf" -c "$e/php.ini" 2>&1) || rc=$?
   out+=$'\n'$(PHP_INI_SCAN_DIR=$e/conf.d "$bin" -c "$e/php.ini" -m 2>&1 || true)
@@ -936,20 +876,10 @@ _pb_backup_dir() { # name -> created path
   printf '%s' "$d"
 }
 
-# Our unit file.  1.21's drop-ins go to the backups: zz-setup-build.conf
-# (an ExecStart= override that would start the old php-fpm) and limits.conf
-# (its settings are part of the unit now).  An operator's own drop-in stays.
+# Our unit file.  An operator's own drop-in stays.
 php_build_unit_write() { # X.Y
-  local ver=$1 f d b
+  local ver=$1 f
   f="${PHP_BUILD_UNIT_DIR}/php${ver}-fpm.service"
-  d="$f.d"
-  for b in zz-setup-build.conf limits.conf; do
-    [[ -f $d/$b ]] || continue
-    mv -f "$d/$b" "$(_pb_backup_dir "php-${ver}-dropins-$(date -u +%Y%m%d-%H%M%S)")/$b"
-    PHP_BUILD_CHANGED=1
-    PHP_BUILD_UNIT_CHANGED=1
-  done
-  rmdir "$d" 2>/dev/null || true
   if _pb_write "$f" 644 "$(php_build_unit_text "$ver")"; then PHP_BUILD_UNIT_CHANGED=1; fi
   systemctl daemon-reload 2>/dev/null || true
 }
@@ -971,8 +901,8 @@ _pb_symlink() { # src dst
 }
 
 # A path in /usr/bin may be ours only when no package owns it (dpkg -S) and,
-# for php, no alternatives link manages it (Sury's php-cli postrm would
-# otherwise fight over it).  Until the Sury purge, the /usr/local links serve.
+# for php, no alternatives link manages it (a package's php-cli would
+# otherwise fight over it).  Until then, the /usr/local links serve.
 PHP_BUILD_ALT_LINK=${PHP_BUILD_ALT_LINK:-/etc/alternatives/php}
 _pb_usr_free() { # path
   local p=$1
@@ -982,67 +912,16 @@ _pb_usr_free() { # path
   return 0
 }
 
-# The "php" alternatives group, when something registered one: a Sury or
-# Ubuntu php-cli, or a 1.22 migration draft that registered our CLI (R2.1
-# wants /usr/bin/php as a plain symlink, never an alternative).  For the
-# active version CLI:
-#   - every alternative is ours (no package left in the group): our entries
-#     are removed, which deletes the group and its /usr/bin/php link, so the
-#     plain symlink below takes over;
-#   - the selected alternative is ours (a package is still in the group,
-#     e.g. a deferred Sury purge): it is moved to CLI, so cron's
-#     /usr/bin/php follows a switch instead of running the old series (and
-#     never dangles once php_build_purge retired that series);
-#   - a package's alternative is selected (the operator's choice): untouched.
-# Our entries for versions without a CLI any more are always dropped.
-_pb_alt_php_sync() { # active-cli
-  local cli=$1 sel a mine=1 rc=0
-  local -a alts=()
-  [[ -e $PHP_BUILD_ALT_LINK || -L $PHP_BUILD_ALT_LINK ]] || return 0
-  command -v update-alternatives >/dev/null 2>&1 || return 0
-  mapfile -t alts < <(update-alternatives --list php 2>/dev/null || true)
-  sel=$(readlink "$PHP_BUILD_ALT_LINK" 2>/dev/null || true)
-  for a in "${alts[@]}"; do
-    [[ -n $a ]] || continue
-    if [[ $a == "$PHP_BUILD_ROOT"/* ]]; then
-      if [[ ! -x $a ]]; then update-alternatives --remove php "$a" >/dev/null 2>&1 || rc=1; fi
-    else
-      mine=0
-    fi
-  done
-  if (( mine )); then
-    for a in "${alts[@]}"; do
-      [[ $a == "$PHP_BUILD_ROOT"/* && -x $a ]] || continue
-      update-alternatives --remove php "$a" >/dev/null 2>&1 || rc=1
-    done
-    return "$rc"
-  fi
-  if [[ $sel == "$PHP_BUILD_ROOT"/* && $sel != "$cli" ]]; then
-    update-alternatives --install "${PHP_BUILD_USR_BIN}/php" php "$cli" 1000 >/dev/null 2>&1 || rc=1
-    update-alternatives --set php "$cli" >/dev/null 2>&1 || rc=1
-  fi
-  return "$rc"
-}
-
-# Drop our alternative entry for one version's CLI (php_build_purge).
-_pb_alt_php_remove() { # cli
-  local list
-  command -v update-alternatives >/dev/null 2>&1 || return 0
-  list=$(update-alternatives --list php 2>/dev/null || true)
-  grep -qxF -- "$1" <<<"$list" || return 0
-  update-alternatives --remove php "$1" >/dev/null 2>&1 || true
-}
-
 # Links for X.Y: /usr/local/bin/phpX.Y, the /usr/local/sbin/php-fpmX.Y
 # wrapper, and for the active version /usr/local/bin/php (always, also while
 # dpkg still owns /usr/bin/php: php_cli_path falls back to it).
 # /usr/bin/phpX.Y and /usr/bin/php (cron's PATH has no /usr/local/bin) only
-# where dpkg no longer owns the path and, for /usr/bin/php, after the "php"
-# alternatives group was reconciled (_pb_alt_php_sync).  Plain symlinks: the
+# where dpkg no longer owns the path and, for /usr/bin/php, while no "php"
+# alternatives group exists (_pb_usr_free).  Plain symlinks: the
 # CLI has no CPU gate (accepted risk R60: until the CPU chain finishes after
 # a hardware change, a cron run can hit SIGILL; operators never change
-# CPUs).  Idempotent; the migration reruns it after the Sury purge, and
-# --upgrade-php (php_upgrade_set_active) after every switch.
+# CPUs).  Idempotent; --upgrade-php (php_upgrade_set_active) reruns it
+# after every switch.
 php_build_links() { # X.Y
   local ver=$1 cli wrap rc=0
   cli=$(php_cli_bin "$ver")
@@ -1055,26 +934,9 @@ php_build_links() { # X.Y
   _pb_usr_free "${PHP_BUILD_USR_BIN}/php${ver}" && { _pb_symlink "$cli" "${PHP_BUILD_USR_BIN}/php${ver}" || rc=1; }
   if [[ $(php_active_version) == "$ver" ]]; then
     _pb_symlink "$cli" "${PHP_BUILD_LINK_BIN}/php" || rc=1
-    _pb_alt_php_sync "$cli" || _pb_warn "PHP ${ver}: the php alternatives group could not be reconciled (update-alternatives --display php)"
     _pb_usr_free "${PHP_BUILD_USR_BIN}/php" && { _pb_symlink "$cli" "${PHP_BUILD_USR_BIN}/php" || rc=1; }
   fi
   return "$rc"
-}
-
-# The 1.22.3 migration diverts Sury's /usr/bin/phpX.Y to phpX.Y.sury at the
-# PHP cutover (lib/migrate.sh).  Purging our build takes the diversion back:
-# Sury's binary is renamed back when it is still installed, and a package
-# installed later writes /usr/bin/phpX.Y again (a leftover diversion sent
-# php8.5-cli to phpX.Y.sury and its postinst failed).  Read from dpkg, not
-# the migration state, which --purge all removes.
-_pb_undivert_cli() { # X.Y
-  local p="${PHP_BUILD_USR_BIN}/php$1"
-  command -v dpkg-divert >/dev/null 2>&1 || return 0
-  [[ $(dpkg-divert --list "$p" 2>/dev/null) == *"${p}.sury"* ]] || return 0
-  _pb_unlink_ours "$p"
-  dpkg-divert --local --rename --remove "$p" >/dev/null 2>&1 \
-    || _pb_warn "PHP $1: could not remove the diversion of ${p} (dpkg-divert --list ${p})"
-  return 0
 }
 
 # Remove a link only when it points into our root (never an operator's).
@@ -1114,8 +976,8 @@ php_build_php_ini_text() { # X.Y fpm|cli
   fi
 }
 
-php_build_fpm_conf_text() { # X.Y [ETC_ROOT]
-  local ver=$1 etc=${2:-$PHP_BUILD_ETC}
+php_build_fpm_conf_text() { # X.Y
+  local ver=$1
   cat <<EOF
 ${PHP_BUILD_MARK}: PHP ${ver} FPM global settings.
 ; Pools live in pool.d/*.conf ([www] comes from configs/php/www.conf).
@@ -1131,13 +993,13 @@ process_control_timeout = 10s
 rlimit_files = ${NOFILE_PHP_RLIMIT_FILES:-524288}
 rlimit_core = 0
 
-include = ${etc}/${ver}/fpm/pool.d/*.conf
+include = ${PHP_BUILD_ETC}/${ver}/fpm/pool.d/*.conf
 EOF
 }
 
-php_build_opcache_ini_text() { # X.Y [opcache.so]
+php_build_opcache_ini_text() { # X.Y
   printf '%s: OPcache before PHP 8.5 is a shared module of\n; this build (compiled in from 8.5).  Settings: conf.d/zz-setup-optimize.ini.\nzend_extension=%s\n' \
-    "$PHP_BUILD_MARK" "${2:-$PHP_BUILD_ROOT/$1/lib/opcache.so}"
+    "$PHP_BUILD_MARK" "$PHP_BUILD_ROOT/$1/lib/opcache.so"
 }
 
 # Keys of a managed www.conf that the tuner or the operator owns: kept when
@@ -1168,34 +1030,6 @@ php_build_pool_merge() { # template current
     }' "$2" "$1"
 }
 
-# Pool files adopted from a package or 1.21 (www_8x.conf) can open with a
-# full [global] section.  php-fpm.conf includes pool.d last, so those values
-# would silently override php-fpm.conf's: the section is commented out
-# (marker "; setup-1.22-off: ", the file backed up once first) so php-fpm.conf
-# stays the only source of global settings.
-php_build_pool_strip_global() { # X.Y [ETC_ROOT]
-  local ver=$1 e=${2:-$PHP_BUILD_ETC}/$1 pool tmp b=""
-  for pool in "$e"/fpm/pool.d/*.conf; do
-    [[ -f $pool && ! -L $pool ]] || continue
-    grep -qiE '^[[:space:]]*\[global\][[:space:]]*([;#].*)?$' "$pool" || continue
-    [[ -n $b ]] || b=$(_pb_backup_dir "php-${ver}-pool-global-$(date -u +%Y%m%d-%H%M%S)")
-    cp -a "$pool" "$b/"
-    tmp="${pool%/*}/.${pool##*/}.tmp.$$"
-    if awk -v m="$PHP_BUILD_OFF_MARK" '
-        /^[[:space:]]*\[[^]]+\]/ { g = (tolower($0) ~ /^[[:space:]]*\[global\]/) }
-        g && $0 !~ /^[[:space:]]*([;#].*)?$/ { print m $0; next }
-        { print }' "$pool" > "$tmp"; then
-      chmod --reference="$pool" "$tmp" 2>/dev/null || chmod 644 "$tmp"
-      mv -f "$tmp" "$pool"
-      _pb_warn "PHP ${ver}: ${pool} had a [global] section; commented out (php-fpm.conf holds the global settings; original in ${b})"
-      PHP_BUILD_CHANGED=1
-    else
-      rm -f "$tmp"
-    fi
-  done
-  return 0
-}
-
 # A managed file: written when absent, ours, or (once backed up) a package's
 # or an earlier hand-made one.  Status 0 when it changed.
 _pb_write_managed() { # X.Y file text
@@ -1207,39 +1041,21 @@ _pb_write_managed() { # X.Y file text
   _pb_write "$f" 644 "$text"
 }
 
-# conf.d holds settings only.  Package entries go to the backups: symlinks
-# into mods-available (or dangling ones), files dpkg owns, 1.21's
-# setup-disabled-modules list.  An operator's .ini stays, with its
+# conf.d holds settings only.  An operator's .ini stays, with its
 # extension=/zend_extension= lines commented out under the marker
 # "; setup-1.22-off: " (the static build has every extension compiled in; a
 # .so line prints "Unable to load" on every start and cron run).  Our
 # 00-setup-opcache.ini is the only extension line kept.  Rewrites go through
 # a temp file and mv, so a symlink to an operator file becomes a regular
-# copy instead of being written through.  Runs on every layout (a deferred
-# Sury purge can re-create symlinks); the 1.22 migration calls it at cutover.
-_pb_dpkg_owned() { command -v dpkg >/dev/null 2>&1 && dpkg -S "$1" >/dev/null 2>&1; }
+# copy instead of being written through.  Runs on every layout.
 
-php_confd_convert() { # X.Y [ETC_ROOT]
-  local ver=$1 e=${2:-$PHP_BUILD_ETC}/$1 sapi d f base b="" stamp tmp move
-  stamp=$(date -u +%Y%m%d-%H%M%S)
+php_confd_convert() { # X.Y
+  local ver=$1 e=$PHP_BUILD_ETC/$1 sapi d f base tmp
   for sapi in fpm cli; do
     d=$e/$sapi/conf.d
     [[ -d $d ]] || continue
-    for f in "$d"/* "$e/$sapi/setup-disabled-modules"; do
-      [[ -e $f || -L $f ]] || continue
+    for f in "$d"/*; do
       base=${f##*/}
-      move=0
-      if [[ $base == setup-disabled-modules ]]; then move=1
-      elif [[ -L $f ]] && { [[ $(readlink "$f") == *mods-available* ]] || [[ ! -e $f ]]; }; then move=1
-      elif [[ -f $f && ! -L $f && $base != 00-setup-opcache.ini ]] && _pb_dpkg_owned "$f"; then move=1
-      fi
-      if (( move )); then
-        [[ -n $b ]] || b=$(_pb_backup_dir "php-${ver}-confd-${stamp}")
-        install -d -m 700 "$b/$sapi"
-        mv -f "$f" "$b/$sapi/"
-        PHP_BUILD_CHANGED=1
-        continue
-      fi
       [[ -f $f && $base == *.ini && $base != 00-setup-opcache.ini ]] || continue
       grep -qE '^[[:space:]]*(zend_)?extension[[:space:]]*=' "$f" || continue
       tmp="$d/.${base}.tmp.$$"
@@ -1347,53 +1163,33 @@ php_build_golden_refresh() { # X.Y
 #   (php_confd_convert) plus 00-setup-opcache.ini before 8.5 (removed from
 #   8.5: never carried from another version, R56), custom_dan.ini (fpm),
 #   pool.d/www.conf when absent or ours (marker line: rewritten from the
-#   template keeping the tuner's keys); a pool without the marker, Sury's,
-#   1.21's or an operator's, is adopted as it is (the tuner normalises the
-#   managed keys); a [global] section in any pool file is commented out,
+#   template keeping the tuner's keys); a pool without the marker (an
+#   operator's) is adopted as it is (the tuner normalises the managed keys),
 #   per-user session dirs, tmpfiles, the unit and the links.
-# ETC_ROOT renders the same tree elsewhere (the migration tests the build in
-# ROOT/X.Y/staging-etc with php_fpm_test X.Y ETC_ROOT before cutover); then
-# no unit, link or tmpfiles is touched.
-# Refuses while a package php-fpm of X.Y still runs: its reload would load
-# the stripped conf.d (R15).  The migration stops it first.
-php_build_layout() { # X.Y [fresh|adopt|auto] [ETC_ROOT]
-  local ver=$1 how=${2:-auto} etc=${3:-$PHP_BUILD_ETC} real=0 e text tpl sapi frag pool
+php_build_layout() { # X.Y
+  local ver=$1 how=fresh e text tpl sapi frag pool
   _pb_valid_ver "$ver" || { _pb_warn "php_build_layout: bad version '${ver}'"; return 1; }
-  [[ $etc == "$PHP_BUILD_ETC" ]] && real=1
-  e=$etc/$ver
-  if (( real )) && systemctl is-active --quiet "php${ver}-fpm" 2>/dev/null && ! php_build_unit_is_ours "$ver"; then
-    _pb_warn "PHP ${ver}: the package php${ver}-fpm still serves; /etc/php/${ver} is laid out only after it stopped (migration step 9)"
-    return 1
-  fi
+  e=$PHP_BUILD_ETC/$ver
   _pb_ini_production "$ver" >/dev/null || { _pb_warn "PHP ${ver}: no build (php.ini-production missing); build first"; return 1; }
-  if [[ $how == auto ]]; then
-    how=fresh
-    compgen -G "$e/fpm/pool.d/*.conf" >/dev/null && how=adopt
-  fi
+  compgen -G "$e/fpm/pool.d/*.conf" >/dev/null && how=adopt
   install -d -m 755 "$e/fpm/conf.d" "$e/fpm/pool.d" "$e/cli/conf.d"
-  php_confd_convert "$ver" "$etc"
+  php_confd_convert "$ver"
   for sapi in fpm cli; do
     text=$(php_build_php_ini_text "$ver" "$sapi") || return 1
     _pb_write_managed "$ver" "$e/$sapi/php.ini" "$text" || true
     frag="$e/$sapi/conf.d/00-setup-opcache.ini"
     if _pb_ver_ge "$ver" 8.5; then
       [[ -e $frag || -L $frag ]] && { rm -f "$frag"; PHP_BUILD_CHANGED=1; }
-    elif (( ! real )) && [[ -f $PHP_BUILD_ROOT/$ver/staging/lib/opcache.so ]]; then
-      # A staged tree is tested with the staged candidate (php_fpm_test X.Y
-      # ETC_ROOT), which needs its own opcache.so, not the active build's.
-      _pb_write "$frag" 644 "$(php_build_opcache_ini_text "$ver" "$PHP_BUILD_ROOT/$ver/staging/lib/opcache.so")" || true
     else
       _pb_write "$frag" 644 "$(php_build_opcache_ini_text "$ver")" || true
     fi
   done
-  _pb_write_managed "$ver" "$e/fpm/php-fpm.conf" "$(php_build_fpm_conf_text "$ver" "$etc")" || true
-  # Adopted pools must not carry their own [global] (see the function).
-  php_build_pool_strip_global "$ver" "$etc"
+  _pb_write_managed "$ver" "$e/fpm/php-fpm.conf" "$(php_build_fpm_conf_text "$ver")" || true
   # www.conf: written when absent; rewritten from the template when it is
   # ours (first line PHP_BUILD_MARK), keeping the tuner's and operator's
   # keys (php_build_pool_merge), so a template change reaches every host.
-  # A pool without the marker (an operator's, Sury's, 1.21's) is adopted as
-  # it is: the tuner normalises the managed keys.
+  # A pool without the marker (an operator's) is adopted as it is: the tuner
+  # normalises the managed keys.
   pool="$e/fpm/pool.d/www.conf"
   if [[ ! -f $pool ]] || { [[ ! -L $pool ]] && head -n 1 "$pool" | grep -qF "$PHP_BUILD_MARK"; }; then
     tpl=${SCRIPT_DIR:-}/configs/php/www.conf
@@ -1406,15 +1202,13 @@ php_build_layout() { # X.Y [fresh|adopt|auto] [ETC_ROOT]
       _pb_write "$pool" 644 "$(cat "$tpl")" || true
     fi
   fi
-  if (( real )) && declare -F sync_php_ini_template >/dev/null; then
+  if declare -F sync_php_ini_template >/dev/null; then
     sync_php_ini_template "$ver" || true
   elif [[ ! -f $e/fpm/conf.d/custom_dan.ini ]]; then
-    if [[ -f $PHP_BUILD_ETC/$ver/fpm/conf.d/custom_dan.ini ]]; then cp -p "$PHP_BUILD_ETC/$ver/fpm/conf.d/custom_dan.ini" "$e/fpm/conf.d/"
-    elif [[ -f ${SCRIPT_DIR:-}/configs/php/custom_dan.ini ]]; then install -m 644 "${SCRIPT_DIR}/configs/php/custom_dan.ini" "$e/fpm/conf.d/custom_dan.ini"
+    if [[ -f ${SCRIPT_DIR:-}/configs/php/custom_dan.ini ]]; then install -m 644 "${SCRIPT_DIR}/configs/php/custom_dan.ini" "$e/fpm/conf.d/custom_dan.ini"
     elif [[ -f $PHP_BUILD_TEMPLATES/custom_dan.ini ]]; then install -m 644 "$PHP_BUILD_TEMPLATES/custom_dan.ini" "$e/fpm/conf.d/custom_dan.ini"
     fi
   fi
-  (( real )) || return 0
   # php-fpm.conf and www.conf log below /var/www/logs/php: FPM refuses to
   # start when the directory is missing.
   if declare -F ensure_log_dirs >/dev/null; then ensure_log_dirs; else install -d -m 755 /var/www/logs/php; fi
@@ -1510,15 +1304,14 @@ php_build_start() { # X.Y OUT
 }
 
 # Bring PHP X.Y to its build.
-#   MODE     build-only  build into staging when stale (the running build,
-#                        or Sury during the migration, keeps serving)
+#   MODE     build-only  build into staging when stale (the running build
+#                        keeps serving)
 #            activate    swap a staged build in (restarts our running unit),
 #                        write the unit; install/optimize also lay out
 #                        /etc/php/X.Y and start the active version
 #            full        both (default)
 #   CONTEXT  install | optimize (also BOLT under traffic) | upgrade |
-#            migrate (activate after the package unit stopped; layout,
-#            enable and start are the caller's) | refresh
+#            refresh
 #   OUT      report function (opt_report, info)
 # Returns 1 on any failure, with the reason and log path reported.
 php_build_ensure() { # X.Y MODE CONTEXT OUT
@@ -1538,8 +1331,7 @@ php_build_ensure() { # X.Y MODE CONTEXT OUT
     # the set, so the request takes effect whichever step builds first
     # (install_php runs this in run_service's subshell, --upgrade-php in an
     # async subshell): a caller that already applied it changes nothing.
-    # The migration's union goes through PHP_EXT_EXTRA itself.
-    if [[ $context != migrate ]] && declare -F php_ext_request_apply >/dev/null; then
+    if declare -F php_ext_request_apply >/dev/null; then
       php_ext_request_apply
     fi
     exts=$(php_build_effective_exts "$ver" 2>"${PHP_BUILD_LOG_DIR}/exts-${ver}.err") \
@@ -1652,10 +1444,8 @@ php_build_purge() { # [X.Y]
       rm -f "$PHP_BUILD_UNIT_DIR/php${v}-fpm.service"
     fi
     systemctl stop "setup-php-build@${v}.service" >/dev/null 2>&1 || true
-    _pb_alt_php_remove "$(php_cli_bin "$v")"
     _pb_unlink_ours "${PHP_BUILD_LINK_BIN}/php${v}"
     _pb_unlink_ours "${PHP_BUILD_LINK_SBIN}/php-fpm${v}"
-    _pb_undivert_cli "$v"
     _pb_unlink_ours "${PHP_BUILD_USR_BIN}/php${v}"
     rm -rf "${PHP_BUILD_ROOT:?}/${v}"
   done

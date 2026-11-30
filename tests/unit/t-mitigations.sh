@@ -2,9 +2,8 @@
 # Unit tests for the 1.22.5 CPU mitigations default: mitigations=off is
 # applied on every --basic and --optimize (managed GRUB drop-in, boot menu
 # checked, reboot reported while the running kernel lacks it), still skipped
-# in containers and without GRUB, mitigations=on / SETUP_CPU_MITIGATIONS=on
-# refused, a persisted CPU_MITIGATIONS=on moved to off, and --purge basic
-# still removing the drop-in.
+# in containers and without GRUB, any mitigations= or SETUP_CPU_MITIGATIONS
+# value but off refused, and --purge basic still removing the drop-in.
 # No root, no services and no system changes are required: the GRUB files,
 # update-grub, /proc/cmdline and the tuning file are stand-ins under /tmp.
 # Usage: bash tests/unit/t-mitigations.sh
@@ -69,9 +68,8 @@ mkdir -p "$B/grub.d"
 mit() {
   (
     MODE=$1
-    CPU_MITIGATIONS=${2:-} CPU_MITIGATIONS_SETTING="" CPU_MITIGATIONS_RETIRED_ON=${3:-0}
+    CPU_MITIGATIONS=${2:-} CPU_MITIGATIONS_SETTING=""
     CPU_MITIGATIONS_DROPIN=$B/grub.d/zz-setup-mitigations.cfg
-    CPU_MITIGATIONS_LEGACY_DROPIN=$B/grub.d/99-setup-mitigations.cfg
     CPU_MITIGATIONS_GRUBCFG=$B/grub.cfg
     CPU_MITIGATIONS_GRUB_DEFAULT=$B/grub
     [[ $MODE == nogrub ]] && CPU_MITIGATIONS_GRUB_DEFAULT=$B/missing-grub
@@ -136,13 +134,6 @@ reset_boot
 check "1: a failing update-grub never fails the run" test "$(mit fail)" = "1 1"
 check "1: ... and is reported for the next run to retry" grep -q "^WARN .*update-grub failed.*the next run retries" "$B/report"
 
-# Legacy 99- name retired.
-reset_boot
-printf 'GRUB_CMDLINE_LINUX_DEFAULT="x mitigations=off"\n' > "$B/grub.d/99-setup-mitigations.cfg"
-mit ok >/dev/null
-check "1: the pre-1.21.44 drop-in is replaced" \
-  bash -c 'test ! -e "$1/99-setup-mitigations.cfg" && test -f "$1/zz-setup-mitigations.cfg"' _ "$B/grub.d"
-
 # Both entry points apply it.
 check "1: --basic (install_basic) and --optimize (run_os_tuning) call configure_cpu_mitigations" \
   bash -c 'sed -n "/^install_basic()/,/^}/p" "$1" | grep -q "^[[:space:]]*configure_cpu_mitigations$" && sed -n "/^run_os_tuning()/,/^}/p" "$1" | grep -q "^[[:space:]]*configure_cpu_mitigations$"' _ "$ALL_SRC_FILE"
@@ -151,49 +142,16 @@ check "1: configure_cpu_mitigations no longer returns early on an unset choice" 
 check "1: the drop-in comment no longer points at mitigations=on" \
   lacks "$(cpu_mitigations_dropin_text)" "mitigations=on"
 
-# ---------------------------------------------------------------------------
-# (3) a persisted CPU_MITIGATIONS=on moves to off
-# ---------------------------------------------------------------------------
-reset_boot
-printf 'NODE_MAJOR=22\nCPU_MITIGATIONS=on\nXF_JOB_CRON=1\n' > "$B/setup-tuning"
-check "3: a persisted on writes the drop-in like the default" test "$(mit ok on)" = "1 1"
-check "3: the report says the pin moved to off" \
-  grep -q "^NOTE - CPU mitigations: the persisted CPU_MITIGATIONS=on was removed in 1.22.5; this host moves to mitigations=off" "$B/report"
-check "3: the pin is rewritten to off" grep -qx "CPU_MITIGATIONS=off" "$B/setup-tuning"
-check "3: no on pin is left" not grep -q "CPU_MITIGATIONS=on" "$B/setup-tuning"
-check "3: the other pins stay" \
-  bash -c 'grep -qx "NODE_MAJOR=22" "$1" && grep -qx "XF_JOB_CRON=1" "$1"' _ "$B/setup-tuning"
-: > "$B/report"
-mit ok off >/dev/null
-check "3: the next run (pin now off) reports no move" not grep -q "was removed in 1.22.5" "$B/report"
-# validate_all normalises CPU_MITIGATIONS to off before the tuner runs and
-# carries the old value in CPU_MITIGATIONS_RETIRED_ON.
-reset_boot
-printf 'CPU_MITIGATIONS="on"\n' > "$B/setup-tuning"
-mit ok off 1 >/dev/null
-check "3: the flag from validate_all (CPU_MITIGATIONS already off) also moves the pin" \
-  bash -c 'grep -qx "CPU_MITIGATIONS=off" "$1" && grep -q "was removed in 1.22.5" "$2"' _ "$B/setup-tuning" "$B/report"
-reset_boot
-printf 'CPU_MITIGATIONS=on\n' > "$B/setup-tuning"
-mit container on >/dev/null
-check "3: the pin moves even in a container (boot loader not managed)" grep -qx "CPU_MITIGATIONS=off" "$B/setup-tuning"
-
 # validate_all: structural (it needs the whole parsed state to run).
 vbody=$(sed -n '/^validate_all()/,/^}/p' "$ALL_SRC_FILE")
-check "3: validate_all records a persisted on" has "$vbody" "CPU_MITIGATIONS_RETIRED_ON=1"
-check "3: validate_all leaves CPU_MITIGATIONS=off for every run" \
+check "2: validate_all leaves CPU_MITIGATIONS=off for every run" \
   bash -c 'grep -qx "  CPU_MITIGATIONS=off" <<<"$1"' _ "$vbody"
-check "3: validate_all no longer maps any value to on" lacks "$vbody" "CPU_MITIGATIONS_SETTING=on"
+check "2: validate_all no longer maps any value to on" lacks "$vbody" "CPU_MITIGATIONS_SETTING=on"
 
 # ---------------------------------------------------------------------------
-# (2) the CLI refuses mitigations=on; off stays a no-op
+# (2) only off is accepted, and it stays a no-op
 # ---------------------------------------------------------------------------
 ms() { ( CPU_MITIGATIONS_SETTING=""; mitigations_set "$1"; printf 'SET=%s' "$CPU_MITIGATIONS_SETTING" ) 2>&1; }
-for v in on ON yes 1 true auto; do
-  out=$(ms "$v"); rc=$?
-  check "2: mitigations=${v} is refused" test "$rc" -ne 0
-  check "2: ... with the removal message" has "$out" "mitigations=on was removed in 1.22.5"
-done
 out=$(ms off); rc=$?
 check "2: mitigations=off is accepted" bash -c '[[ $1 == 0 && $2 == *"SET=off"* ]]' _ "$rc" "$out"
 out=$(ms ""); rc=$?
@@ -202,15 +160,16 @@ check "2: the help no longer offers mitigations=on" lacks "$(usage 2>&1)" "mitig
 check "2: the help names the default" has "$(usage 2>&1)" "always off (the default since 1.22.5)"
 
 # End to end through the dry run (no root).
-# dr VAR=value ARGS...: setup.sh as a fresh process (not the sourced test mode).
-dr() { ( cd "$TMP" && env -u SETUP_TEST_SOURCE_ONLY -u SETUP_STATE_DIR "$1" bash "$ROOT/setup.sh" "${@:2}" 2>&1 ); }
+# dr VAR=value ARGS...: setup.sh as a fresh process (not the sourced test mode),
+# without the 1.21-state guard (a CI runner image may serve php*-fpm).
+dr() { ( cd "$TMP" && env -u SETUP_TEST_SOURCE_ONLY -u SETUP_STATE_DIR SETUP_LEGACY_121_CHECK=0 "$1" bash "$ROOT/setup.sh" "${@:2}" 2>&1 ); }
 out=$(dr SETUP_CPU_MITIGATIONS=on --dry-run --optimize); rc=$?
 check "2: SETUP_CPU_MITIGATIONS=on is refused" test "$rc" -ne 0
-check "2: ... naming the variable" has "$out" "SETUP_CPU_MITIGATIONS=on) was removed in 1.22.5"
+check "2: ... saying only off is accepted" has "$out" "accepts only off"
 out=$(dr X_UNUSED=1 --dry-run --basic mitigations=on); rc=$?
-check "2: --basic mitigations=on is refused" bash -c '[[ $1 != 0 && $2 == *"mitigations=on was removed"* ]]' _ "$rc" "$out"
+check "2: --basic mitigations=on is refused" bash -c '[[ $1 != 0 && $2 == *"accepts only off"* ]]' _ "$rc" "$out"
 out=$(dr X_UNUSED=1 --optimize --dry-run mitigations=on); rc=$?
-check "2: a loose mitigations=on after --dry-run is refused" bash -c '[[ $1 != 0 && $2 == *"mitigations=on was removed"* ]]' _ "$rc" "$out"
+check "2: a loose mitigations=on after --dry-run is refused" bash -c '[[ $1 != 0 && $2 == *"accepts only off"* ]]' _ "$rc" "$out"
 out=$(dr X_UNUSED=1 --dry-run --basic mitigations=sometimes); rc=$?
 check "2: an unknown value is refused, saying only off is accepted" \
   bash -c '[[ $1 != 0 && $2 == *"accepts only off"* ]]' _ "$rc" "$out"
@@ -226,7 +185,7 @@ check "2: mitigations=off and SETUP_CPU_MITIGATIONS=off stay accepted" test "$rc
 plan() {
   (
     MODE=$1
-    CPU_MITIGATIONS=off CPU_MITIGATIONS_RETIRED_ON=${2:-0}
+    CPU_MITIGATIONS=off
     CPU_MITIGATIONS_DROPIN=$B/grub.d/zz-setup-mitigations.cfg
     CPU_MITIGATIONS_GRUBCFG=$B/grub.cfg
     CPU_MITIGATIONS_GRUB_DEFAULT=$B/grub
@@ -241,7 +200,6 @@ reset_boot
 check "plan: a fresh host would add mitigations=off" has "$(plan ok)" "would add mitigations=off (default;"
 check "plan: a container is skipped" has "$(plan container)" "mitigations=off ignored (container)"
 check "plan: a host without GRUB is skipped" has "$(plan nogrub)" "not applied (no GRUB)"
-check "plan: a persisted on is announced as moving to off" has "$(plan ok 1)" "CPU_MITIGATIONS=on moves to off"
 mit ok >/dev/null
 check "plan: an applied but not yet booted drop-in says a reboot is needed" has "$(plan ok)" "reboot needed to apply"
 check "plan: an active one says so" has "$(plan live)" "and active"
@@ -250,8 +208,8 @@ check "plan: an active one says so" has "$(plan live)" "and active"
 # (4) --purge basic still removes the drop-in and regenerates grub
 # ---------------------------------------------------------------------------
 pbody=$(sed -n '/^purge_basic()/,/^}/p' "$ALL_SRC_FILE")
-check "4: --purge basic removes the drop-in (both names)" \
-  has "$pbody" 'rm -f "$CPU_MITIGATIONS_DROPIN" "$CPU_MITIGATIONS_LEGACY_DROPIN"'
+check "4: --purge basic removes the drop-in" \
+  has "$pbody" 'rm -f "$CPU_MITIGATIONS_DROPIN"'
 check "4: --purge basic regenerates the boot menu" has "$pbody" "update-grub"
 check "4: --purge basic drops the pin" bash -c 'grep -q "^[[:space:]]*purge_cpu_mitigations_pin" <<<"$1"' _ "$pbody"
 printf 'NODE_MAJOR=22\nCPU_MITIGATIONS=on\nexport CPU_MITIGATIONS=off\n' > "$TMP/pin"

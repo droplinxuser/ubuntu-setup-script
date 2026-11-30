@@ -77,7 +77,6 @@ CONF=${PHP_BUILD_CONF:-$ROOT/php-build.conf}
 LIB=${PHP_BUILD_LIB:-$ROOT/php-build-lib.sh}
 LOG_DIR=${PHP_BUILD_LOG_DIR:-$ROOT/logs}
 ACTIVE_FILE=${PHP_BUILD_ACTIVE_FILE:-$PHP_ETC/setup-active}
-BACKUP_DIR=${PHP_BUILD_BACKUP_DIR:-/var/backups/setup-1.22}
 SESSION_DIR=/var/lib/php/sessions
 MYSQL_SOCK=/run/mysqld/mysqld.sock
 # Debian's compiled-in include_path, which PEAR-less hosts and operator code
@@ -100,42 +99,9 @@ ZLIB_IMPL=${PHP_BUILD_ZLIB:-zlib-ng}
 # php-fpm and php as a static object that replaces malloc; Zend MM still
 # serves request memory, so libxml2, GD, curl, OpenSSL and the like move to
 # it).  Recorded as build.info malloc=; a build without it, or on another
-# allocator, is reported stale by `check` and rebuilt on mimalloc (a CPU
-# rebuild too).
-# php-build.conf PHP_BUILD_MALLOC (env PHP_BUILD_MALLOC overrides) is only
-# read to warn.  Removed in 1.22.5 (operator rule: options that measured no
-# faster): PHP_BUILD_MALLOC=glibc (3-4 % slower on uncached XenForo pages
-# and twice the PHP-FPM memory under load),
-# PHP_BUILD_MALLOC=jemalloc (below mimalloc on every XenForo tier) and
-# BOLT_NOLBR=1 (a plain-cycles BOLT profile, 1-3 % slower than no BOLT).
-# Either still set draws one warning and the default; a build made with
-# one is stale (cmd_check).  Any other value (a typo) warns too and builds
-# on mimalloc: it never fails a build, so the daily refresh cannot loop on
-# it.
-MALLOC_IMPL=${PHP_BUILD_MALLOC:-$(conf_opt PHP_BUILD_MALLOC mimalloc)}
-case $MALLOC_IMPL in
-  mimalloc) ;;
-  glibc)
-    opt_removed "PHP: PHP_BUILD_MALLOC=glibc" "measured 3-4 % slower on uncached XenForo pages and twice the PHP-FPM memory of mimalloc" mimalloc ;;
-  jemalloc)
-    opt_removed "PHP: PHP_BUILD_MALLOC=jemalloc" "measured slower than mimalloc on every tier" mimalloc ;;
-  *)
-    say "WARNING: PHP: PHP_BUILD_MALLOC=$MALLOC_IMPL is not an allocator this build knows (expected mimalloc); using the default (mimalloc)" ;;
-esac
+# allocator, is reported stale by `check` and rebuilt on mimalloc.  glibc
+# and jemalloc measured slower (1.22.5).
 MALLOC_IMPL=mimalloc
-PHP_NOLBR=${PHP_BUILD_BOLT_NOLBR:-$(conf_opt BOLT_NOLBR 0)}
-[[ $PHP_NOLBR == 0 ]] \
-  || opt_removed "PHP: BOLT_NOLBR=$PHP_NOLBR" "plain-cycles BOLT measured slower than no BOLT" "no BOLT without branch samples"
-unset PHP_NOLBR
-# The allocator a build recorded (none: glibc, before 1.22.5).  Only the
-# verify of a BOLT pass reads it: an older glibc or jemalloc build that is
-# BOLTed before its rebuild is not checked for mimalloc.
-recorded_malloc() { # X.Y
-  local m
-  m=$(info_get "$1" malloc)
-  printf '%s' "${m:-glibc}"
-}
-
 # Bump LIB_RECIPE when a library's configure options change: it is part of
 # the library cache key.  6: 1.22 (SQLite, ICU; the CPU fingerprint joined
 # the key: 1.21 reused libraries compiled -march=native for the previous CPU
@@ -222,7 +188,7 @@ unit_runs_build() { # X.Y
   [[ ${exe%" (deleted)"} == "$(vdir "$1")/sbin/php-fpm"* ]]
 }
 
-# Our own unit (written by setup.sh's php_build_layout), not Sury's.
+# Our own unit (written by setup.sh's php_build_layout).
 unit_is_ours() { # X.Y
   local f
   f=$(unit_file "$1")
@@ -475,13 +441,6 @@ resolve_set() { # X.Y set exact
   if (( exact )); then
     for c in "${COMPONENTS[@]}"; do
       v=$(info_get "$ver" "$c")
-      # A build on an allocator removed in 1.22.5 (glibc, jemalloc) recorded
-      # no mimalloc=: a CPU rebuild resolves it (the cached lookup, else
-      # upstream) and moves the build to mimalloc.
-      if [[ -z $v && $c == mimalloc ]]; then
-        v=$(resolve mimalloc "$ver") || v=""
-        if [[ -n $v ]]; then say "PHP $ver: the recorded allocator $(recorded_malloc "$ver") was removed in 1.22.5; rebuilding with mimalloc $v"; fi
-      fi
       if [[ -n $v ]]; then printf '%s=%s\n' "$c" "$v"; else printf '%s=?\n' "$c"; rc=1; fi
     done
     return "$rc"
@@ -807,46 +766,6 @@ lib_cache_key() { # FP [LIB...]
     for line in "${libs[@]}"; do printf '%s=%s\n' "$line" "${VERS[$line]}"; done; } | sha256sum | cut -c1-16
 }
 
-# 1.22.5 changed the fingerprint the key hashes: a cache built under this
-# host's own 1.22.0-1.22.4 fingerprint (V1, and V1 with rdrnd/rdseed) holds
-# the same objects for the same CPU, recipe, LLVM, flags and versions, so it
-# is renamed to DEPS once instead of recompiling every library.  Those
-# caches never held the allocator (mimalloc arrived in 1.22.5 too), so the
-# old key is hashed without it and only the allocator is built after the
-# rename (reads cmd_build's work, j and log); if that fails the reused
-# cache is dropped and cmd_build builds every library.
-lib_cache_migrate() { # DEPS
-  local extra old l
-  local -a old_libs=()
-  for l in "${LIBS[@]}"; do [[ $l == "$MALLOC_IMPL" ]] || old_libs+=("$l"); done
-  (( ${#old_libs[@]} )) || return 0
-  for extra in "" rdrnd rdseed "rdrnd rdseed"; do
-    old=$SRC_CACHE/deps-$(lib_cache_key "$(cpu_fingerprint "$extra" "$CPU_ISA_FLAGS_V1")" "${old_libs[@]}")
-    [[ $old != "$1" && -f $old/.done ]] || continue
-    # The marker goes first and comes back last: a run killed in between
-    # leaves an unmarked directory, which the next run rebuilds.
-    rm -rf "$1"; mv "$old" "$1"; rm -f "$1/.done"
-    # The libraries' .pc, .la and *-config files (and a few binaries) hold
-    # the old directory as their prefix: rewrite it, or every pkg-config
-    # include path points at a directory that no longer exists.  Both
-    # names are deps-<16 hex>, so binaries keep their length.
-    if ! { { grep -rlF -- "/${old##*/}" "$1" || true; } | xargs -r sed -i "s|/${old##*/}|/${1##*/}|g"; } 2>/dev/null \
-      || grep -rqF -- "/${old##*/}" "$1" 2>/dev/null; then
-      say "library cache: ${old##*/} could not be moved to ${1##*/}; building every library"
-      rm -rf "$1"; return 0
-    fi
-    say "library cache ${old##*/} reused as ${1##*/} (same CPU, 1.22.5 fingerprint)"
-    if [[ " ${LIBS[*]} " == *" $MALLOC_IMPL "* && ! -s $1/lib/$MALLOC_IMPL.o ]] \
-      && ! ( build_libs "$1" "$work" "$j" "$log" "$MALLOC_IMPL" ); then
-      say "library cache: $MALLOC_IMPL did not build into the reused cache; building every library"
-      rm -rf "$1"; return 0
-    fi
-    touch "$1/.done"
-    return 0
-  done
-  return 0
-}
-
 cmd_build() { # X.Y [exact]
   local ver=$1 exact=${2:-0} set work src stage dir key deps n j line log libs_csv
   local -A VERS=()
@@ -854,10 +773,6 @@ cmd_build() { # X.Y [exact]
   need_root
   ver_supported "$ver" || die "PHP $ver is not supported (8.1 or newer)"
   [[ $(uname -m) == x86_64 || $(uname -m) == aarch64 ]] || die "unsupported architecture $(uname -m)"
-  # Always mimalloc (1.22.5), a CPU rebuild of an older glibc build too
-  # (resolve_set looks its version up).  Never a die here: a bad
-  # PHP_BUILD_MALLOC only warned at load time.
-  MALLOC_IMPL=mimalloc
   set=$(want_exts "$ver")
   # Unknown names stop the build before anything is downloaded.
   ext_flags "$ver" "$set" /nonexistent >/dev/null
@@ -920,7 +835,6 @@ cmd_build() { # X.Y [exact]
   # of another CPU must never be linked after a hardware change.
   key=$(lib_cache_key "$(cpu_fingerprint)")
   deps=$SRC_CACHE/deps-$key
-  [[ -f $deps/.done ]] || lib_cache_migrate "$deps"
   if [[ ! -f $deps/.done ]]; then
     rm -rf "$deps"; mkdir -p "$deps"
     say "building ${LIBS[*]} with clang $n"
@@ -1124,13 +1038,10 @@ verify_candidates() { # X.Y fpm cli opcache.so set work
       && "$cli" -n "$work/setup-check.phar" 2>&1) || true
     [[ $out == *phar-ok* ]] || die "the CLI candidate cannot run a phar archive: $(printf '%s' "$out" | sed -n 1p)"
   fi
-  # A BOLT pass over an older glibc build (recorded_malloc) has nothing to
-  # check; every new build must run on mimalloc.
-  if [[ $MALLOC_IMPL == mimalloc ]]; then
-    for f in "$fpm" "$cli"; do
-      malloc_linked "$MALLOC_IMPL" "$f" -n -v || die "${f##*/} does not run on $MALLOC_IMPL"
-    done
-  fi
+  # Every build, and every BOLT pass over one, must run on mimalloc.
+  for f in "$fpm" "$cli"; do
+    malloc_linked "$MALLOC_IMPL" "$f" -n -v || die "${f##*/} does not run on $MALLOC_IMPL"
+  done
   # FPM accepts a minimal configuration of its own (the live /etc/php tree
   # is tested by setup.sh's php_fpm_test once the layout is written).
   cat > "$work/fpm-test.conf" <<EOF
@@ -1203,7 +1114,7 @@ swap_back() { # dst
 # BOLT input, the ini templates, build.info last.  A running unit of OURS is
 # restarted (~100 ms for FPM; the socket is re-bound); one that is stopped
 # stays stopped (the CPU chain or setup.sh starts it); a unit that is not
-# ours (Sury's, during the migration) is never touched.
+# ours is never touched.
 cmd_activate() {
   local ver=$1 dir stage f
   need_root
@@ -1240,8 +1151,6 @@ cmd_bolt() {
   unit_runs_build "$ver" || die "php$ver-fpm is not running the build"
   n=$(info_get "$ver" llvm)
   [[ $n =~ ^[0-9]+$ ]] || die "build.info names no LLVM version: rebuild"
-  # The verify below checks the allocator the build recorded.
-  MALLOC_IMPL=$(recorded_malloc "$ver")
   # A working perf (e.g. a provider kernel's own) is used as it is, like the
   # nginx and Valkey passes; only a missing one is installed.
   perf=$(command -v perf || true)
@@ -1317,9 +1226,7 @@ cmd_bolt() {
     restart_checked "$ver" || say "PHP $ver: the LTO build did not start either (systemctl status php$ver-fpm)"
     die "PHP $ver did not start on the BOLT binary; back on the LTO build"
   fi
-  # A bolt_mode= left by the removed plain-cycles profile goes: this one is
-  # a branch-record profile.
-  sed -i -e 's/^bolt=.*/bolt=1/' -e '/^bolt_mode=/d' "$dir/build.info"
+  sed -i 's/^bolt=.*/bolt=1/' "$dir/build.info"
   say "PHP $ver: BOLT applied ($samples php-fpm functions profiled)"
 }
 
@@ -1387,14 +1294,12 @@ cmd_rebuild_cpu() {
 #     unit without php-fpm.conf or php.ini (dpkg deletes conffiles whatever
 #     they hold): restore every missing managed file from the copy setup.sh
 #     keeps in ROOT/X.Y/etc-golden.
-#  2. A Sury package upgrade still pending a purge can re-create its
-#     mods-available symlinks in conf.d: moved to the backups.
-#  3. CPU gate: a -march=native build on another CPU may SIGILL.  The unit
+#  2. CPU gate: a -march=native build on another CPU may SIGILL.  The unit
 #     stays down (operator rule: no generic fallback) and only the serial
 #     rebuild chain is started.
-#  4. php-fpm -t of the live tree, and no load warnings.
+#  3. php-fpm -t of the live tree, and no load warnings.
 cmd_pre() {
-  local ver=$1 dir built now gold e f out d stamp sapi
+  local ver=$1 dir built now gold e f out
   local -a tf=()
   dir=$(vdir "$ver"); e=$PHP_ETC/$ver; gold=$dir/etc-golden
   [[ -x $dir/sbin/php-fpm && -f $dir/build.info ]] || { say "PHP $ver: no compiled build in $dir"; exit 1; }
@@ -1406,17 +1311,6 @@ cmd_pre() {
       cp -p "$gold/$f" "$e/$f"
     done < <(cd "$gold" && find . -type f | sed 's|^\./||')
   fi
-  stamp=$(date -u +%Y%m%d-%H%M%S)
-  for sapi in fpm cli; do
-    d=$e/$sapi/conf.d
-    for f in "$d"/*; do
-      [[ -L $f ]] || continue
-      [[ $(readlink "$f") == *mods-available* ]] || continue
-      install -d -m 700 "$BACKUP_DIR" "$BACKUP_DIR/php-$ver-confd-$stamp"
-      mv -f "$f" "$BACKUP_DIR/php-$ver-confd-$stamp/$sapi-${f##*/}"
-      say "PHP $ver: moved package symlink $f to $BACKUP_DIR/php-$ver-confd-$stamp"
-    done
-  done
   built=$(info_get "$ver" cpu); now=$(cpu_fingerprint)
   if ! cpu_fingerprint_matches "$built" "$(info_get "$ver" cpu_info)"; then
     logger -t "$LOG_TAG" "PHP $ver: built for CPU ${built:-unknown}, this CPU is ${now:-unknown}: php$ver-fpm stays down until setup-build-cpu.service rebuilt it" 2>/dev/null || true
@@ -1447,7 +1341,6 @@ cmd_pre() {
 cmd_check() {
   local ver=$1 name want have stale="" rc=0 recipe bcpu set hset
   [[ -f $(vdir "$ver")/build.info ]] || { echo "no build"; return 10; }
-  [[ $(info_get "$ver" mode) == clang ]] && { echo "1.21 build (replaced by the 1.22 layout)"; return 10; }
   recipe=$(info_get "$ver" recipe)
   [[ ${recipe:-1} == "$BUILD_RECIPE" ]] || stale+="recipe ${recipe:-1} -> $BUILD_RECIPE, "
   bcpu=$(info_get "$ver" cpu)
@@ -1455,13 +1348,10 @@ cmd_check() {
   set=$(want_exts "$ver" 2>/dev/null) || { echo "stale: no extension set recorded"; return 10; }
   hset=$(set_norm "$(info_get "$ver" exts)")
   [[ $set == "$hset" ]] || stale+="extensions ${hset// /,} -> ${set// /,}, "
-  # The allocator (1.22.5: mimalloc only; a build without malloc= is
-  # glibc's).  A build on a removed one (glibc, jemalloc) never matches: it
-  # is rebuilt on mimalloc.
+  # The allocator (1.22.5: mimalloc only).  A build that records another one,
+  # or none, never matches: it is rebuilt on mimalloc.
   have=$(info_get "$ver" malloc)
-  [[ ${have:-glibc} == "$MALLOC_IMPL" ]] || stale+="malloc ${have:-glibc} -> $MALLOC_IMPL, "
-  # A BOLT pass from the removed plain-cycles profile (BOLT_NOLBR=1).
-  [[ $(info_get "$ver" bolt_mode) != nolbr ]] || stale+="BOLT profile without branch samples (removed in 1.22.5), "
+  [[ $have == "$MALLOC_IMPL" ]] || stale+="malloc ${have:-none} -> $MALLOC_IMPL, "
   while IFS='=' read -r name want; do
     have=$(info_get "$ver" "$name")
     if [[ $want == "?" ]]; then rc=2; continue; fi
@@ -1485,9 +1375,6 @@ active_version() {
 # versions (kept for one --upgrade-php rollback) are never rebuilt here.
 cmd_refresh() {
   local ver out rc new old
-  if declare -F migration_pending >/dev/null && migration_pending; then
-    say "refresh skipped: the 1.22 migration is not finished"; return 0
-  fi
   # A setup.sh run holds its run lock: --upgrade-php may be switching the
   # active version (it also holds the build lock from the build to the
   # commit), or --optimize is laying /etc/php out.  The chain refresh checks
@@ -1531,7 +1418,6 @@ cmd_status() {
     ver=${d#"$ROOT"/}; ver=${ver%/build.info}
     valid_ver "$ver" || continue
     [[ -n ${1:-} && $1 != "$ver" ]] && continue
-    if [[ $(info_get "$ver" mode) == clang ]]; then printf 'PHP %s: 1.21 build (php-fpm only), replaced by the next build\n' "$ver"; continue; fi
     cpu=match; cpu_fingerprint_matches "$(info_get "$ver" cpu)" "$(info_get "$ver" cpu_info)" || cpu=CHANGED
     printf 'PHP %s: build %s (clang %s, recipe %s), bolt=%s, jit=%s, cpu=%s, running=%s, active=%s, exts=%s\n' "$ver" \
       "$(info_get "$ver" version)" "$(info_get "$ver" llvm)" "$(info_get "$ver" recipe)" "$(info_get "$ver" bolt)" \

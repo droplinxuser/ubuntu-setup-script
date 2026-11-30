@@ -120,8 +120,8 @@ PHP
 
 # Run the WordPress helper with the absolute PHP CLI (php_cli_path, lib/util.sh)
 # instead of whatever `php` the PATH finds first: root hardens wp-config.php
-# with it, so the binary must be the one setup.sh manages or Sury's until the
-# migration, never a stray copy earlier in PATH.  Returns 127 without a CLI.
+# with it, so the binary must be the one setup.sh manages, never a stray copy
+# earlier in PATH.  Returns 127 without a CLI.
 harden_php() {
   local cli
   cli=$(php_cli_path) || return 127
@@ -227,18 +227,9 @@ harden_wordpress_audit_db() {
 
 # Directories nginx serves files from: every root and alias in the conf.d
 # vhosts (a variable suffix such as `root /srv/$host` is cut at the `$`).
-# Empty when nginx is not configured.  A host left in legacy-Angie mode (the
-# nginx part of the 1.22 migration refused or pending) still serves from
-# /etc/angie, so its roots are read there (R51).
+# Empty when nginx is not configured.
 harden_served_roots() {
-  local target=${HARDEN_NGINX_DIR:-} f p
-  if [[ -z $target ]]; then
-    target=/etc/nginx
-    if declare -F web_server_state >/dev/null 2>&1 \
-       && [[ $(web_server_state 2>/dev/null || true) == angie-legacy ]]; then
-      target=/etc/angie
-    fi
-  fi
+  local target=${HARDEN_NGINX_DIR:-/etc/nginx} f p
   [[ -d $target/conf.d ]] || return 0
   for f in "$target"/conf.d/*.conf; do
     [[ -f $f ]] || continue

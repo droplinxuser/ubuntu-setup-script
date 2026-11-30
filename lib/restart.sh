@@ -17,7 +17,7 @@ list_active_php_units() {
 # and the restart itself.
 active_cache_unit() {
   local unit
-  for unit in valkey-server valkey redis-server; do
+  for unit in valkey-server valkey; do
     if systemctl is-active --quiet "$unit" 2>/dev/null; then
       printf '%s' "$unit"
       return 0
@@ -26,30 +26,12 @@ active_cache_unit() {
   return 0
 }
 
-# The web server unit --restart-all stops first and starts last: nginx, or
-# angie while the host stays in legacy-Angie mode (the nginx part of the 1.22
-# migration refused or pending).  Angie is then restarted as it is; no nginx
-# logic is applied to it (R51).
-restart_web_unit() {
-  if declare -F web_server_state >/dev/null 2>&1 \
-     && [[ $(web_server_state 2>/dev/null || true) == angie-legacy ]]; then
-    printf 'angie'
-  else
-    printf 'nginx'
-  fi
-}
-
-# 1 while --restart-all has stopped Angie (legacy mode) and not started it
-# again; on_exit starts it so an interrupted run cannot leave it down.
-RESTART_ANGIE_PAUSED=0
-
 restart_all_plan() {
-  local unit cache_unit="" web_unit
+  local unit cache_unit=""
   local -a active=() php_units=()
   detect_installed_services
-  web_unit=$(restart_web_unit)
   mapfile -t php_units < <(list_active_php_units)
-  systemctl is-active --quiet "$web_unit" 2>/dev/null && active+=("$web_unit")
+  systemctl is-active --quiet nginx 2>/dev/null && active+=(nginx)
   systemctl is-active --quiet mariadb 2>/dev/null && active+=(mariadb)
   cache_unit=$(active_cache_unit)
   [[ -n $cache_unit ]] && active+=("$cache_unit")
@@ -60,27 +42,23 @@ restart_all_plan() {
   printf 'Active services:     %s\n' "${active[*]:-none}"
   printf 'Order:\n'
   printf '  daemon-reload\n'
-  if [[ $web_unit == angie ]]; then
-    printf '  stop angie (if active; legacy mode: the nginx part of the 1.22 migration is not done)\n'
-  else
-    printf '  stop nginx (if active)\n'
-  fi
+  printf '  stop nginx (if active)\n'
   printf '  stop active php*-fpm.service\n'
-  printf '  restart active Valkey/Redis service\n'
+  printf '  restart active Valkey service\n'
   printf '  restart active Elasticsearch\n'
   printf '  wait for the Elasticsearch HTTP endpoint (up to 300s)\n'
   printf '  restart active MariaDB\n'
   printf '  wait for SELECT 1 (up to 300s)\n'
   printf '  start the PHP-FPM versions that were stopped\n'
-  printf '  start %s if it was stopped\n' "$web_unit"
+  printf '  start nginx if it was stopped\n'
   if (( ${#active[@]} == 0 )); then
     printf 'No active supported services detected.\n'
   fi
 }
 
 run_restart_all() {
-  local unit rc=0 web_unit
-  local nginx_active=0 mariadb_active=0 angie_active=0
+  local unit rc=0
+  local nginx_active=0 mariadb_active=0
   local elastic_active=0 es_url="" es_ok=0
   local -a php_units=() cache_units=() failures=()
 
@@ -100,11 +78,7 @@ run_restart_all() {
   fi
 
   systemctl daemon-reload || warn "systemctl daemon-reload failed"
-  web_unit=$(restart_web_unit)
   systemctl is-active --quiet nginx 2>/dev/null && nginx_active=1
-  if [[ $web_unit == angie ]] && systemctl is-active --quiet angie 2>/dev/null; then
-    angie_active=1
-  fi
   mapfile -t php_units < <(list_active_php_units)
   unit=$(active_cache_unit)
   [[ -n $unit ]] && cache_units+=("$unit")
@@ -112,7 +86,7 @@ run_restart_all() {
   systemctl is-active --quiet mariadb 2>/dev/null && mariadb_active=1
 
   # Report installed-but-inactive units without starting them.
-  for unit in "$web_unit" mariadb valkey-server redis-server elasticsearch; do
+  for unit in nginx mariadb valkey-server elasticsearch; do
     if ! systemctl is-active --quiet "$unit" 2>/dev/null \
        && systemctl cat "$unit" >/dev/null 2>&1; then
       info "Skipping ${unit}: installed but inactive"
@@ -121,16 +95,6 @@ run_restart_all() {
 
   # 1. Stop the request tiers, nginx first, then all active PHP versions
   #    (the same pause the MariaDB tuner uses before its restart).
-  if (( angie_active )); then
-    if systemctl stop angie 2>/dev/null; then
-      RESTART_ANGIE_PAUSED=1
-      info "Paused angie before the restart (legacy mode)"
-    else
-      warn "Could not stop angie before the restart"
-      failures+=("stop angie")
-      rc=1
-    fi
-  fi
   opt_pause_web_frontends "the restart"
   if (( nginx_active && OPT_WEB_PAUSED_NGINX == 0 )); then
     failures+=("stop nginx")
@@ -208,16 +172,6 @@ run_restart_all() {
     failures+=("start php-fpm/nginx")
     rc=1
   fi
-  if (( RESTART_ANGIE_PAUSED )); then
-    if systemctl start angie 2>/dev/null; then
-      info "Started angie"
-    else
-      warn "Could not start angie after the restart"
-      failures+=("start angie")
-      rc=1
-    fi
-    RESTART_ANGIE_PAUSED=0
-  fi
 
   if (( rc == 0 )); then
     ok "All detected services restarted successfully"
@@ -249,58 +203,25 @@ run_os_tuning() {
   repair_cloud_init_hostname
 }
 
-# Repair legacy cron jobs written by older releases.  It is deliberately a
-# text migration, not a purge: the ownership job's intent (keep web content
-# owned by www-data) is preserved, but it no longer touches the per-service
-# log tree or the database backup directory, and the old Angie/mysqlcheck
-# paths are replaced by the managed block.
-repair_optimize_legacy_cron() {
-  local cur unmanaged="" backup="" had_legacy=0 had_cloudflare=0 had_mysqlcheck=0
+# The managed cron block for --optimize.  write_cron owns it and regenerates
+# the entries for the installed services, so a host whose block was removed
+# by --purge basic also gets its backups and log-owner job back.
+optimize_cron() {
+  local cur backup=""
   if ! command -v crontab >/dev/null 2>&1; then
     opt_report "- Cron: skipped (crontab is not installed)"
     return 0
   fi
   cur=$(crontab -l 2>/dev/null || true)
-  if [[ -n $cur ]] \
-     && printf '%s\n' "$cur" | grep -qE 'chown[[:space:]]+www-data:www-data[[:space:]]+(-R|--recursive)[[:space:]]+/var/www|chown[[:space:]]+(-R|--recursive)[[:space:]]+www-data:www-data[[:space:]]+/var/www'; then
-    had_legacy=1
-  fi
-  # Only lines OUTSIDE the managed block are stripped as legacy
-  # (cron_strip_legacy_jobs).  The managed /etc/nginx/scripts/cloudflare.sh
-  # job is the current one, so scanning the whole crontab reported a false
-  # "removed legacy path" on every run (R22, R43).  What goes is an
-  # unmanaged /etc/angie/scripts/cloudflare.sh line.
-  [[ -n $cur ]] && unmanaged=$(printf '%s\n' "$cur" | cron_strip_managed || true)
-  if printf '%s\n' "$unmanaged" | grep -qF -- '/etc/angie/scripts/cloudflare.sh'; then
-    had_cloudflare=1
-  fi
-  if printf '%s\n' "$cur" | grep -qF -- '/usr/bin/mysqlcheck'; then
-    had_mysqlcheck=1
-  fi
   if [[ -n $cur ]]; then
     backup=$(tmp_file)
     printf '%s\n' "$cur" > "$backup"
   fi
-  # Let write_cron own the managed block.  It strips bare legacy/safe chown
-  # lines and the old nginx/mysqlcheck paths, then regenerates entries for
-  # installed services, so a host whose block was removed by --purge basic
-  # also gets its backups and log-owner repair back.
   if write_cron; then
-    if (( had_legacy )); then
-      opt_report "- Cron: migrated the legacy 'chown -R /var/www' entry"
-    fi
-    if (( had_cloudflare )); then
-      opt_report "- Cron: removed the unmanaged /etc/angie/scripts/cloudflare.sh line (the managed block carries the Cloudflare job)"
-    fi
-    if (( had_mysqlcheck )); then
-      opt_report "- Cron: removed the legacy /usr/bin/mysqlcheck path"
-    fi
-    if (( had_legacy == 0 && had_cloudflare == 0 && had_mysqlcheck == 0 )); then
-      if (( CRON_UPDATED )); then
-        opt_report "- Cron: managed block updated for installed services"
-      else
-        opt_report "- Cron: managed block already current (not rewritten)"
-      fi
+    if (( CRON_UPDATED )); then
+      opt_report "- Cron: managed block updated for installed services"
+    else
+      opt_report "- Cron: managed block already current (not rewritten)"
     fi
     # The backup only matters when the crontab was actually replaced.
     if [[ -n $backup ]] && (( CRON_UPDATED )); then
@@ -313,12 +234,10 @@ repair_optimize_legacy_cron() {
 }
 
 # Older releases created every /var/www/logs/<service> directory as www-data.
-# A service that writes its own log (MariaDB, Redis/Valkey, Elasticsearch) then
-# fails to reopen or rotate it, sometimes only after the next restart.  Fix the
-# ownership that this run can prove is wrong, and repair the two paths the old
-# blanket cron also flattened (/var/www and /var/www/mysql_database).  The
-# quiet mode uses info() (for --restart-all); the default writes the optimize
-# report.
+# A service that writes its own log (MariaDB, Valkey, Elasticsearch) then
+# fails to reopen or rotate it, sometimes only after the next restart.  Fix
+# the ownership that this run can prove is wrong.  The quiet mode uses
+# info() (for --restart-all); the default writes the optimize report.
 repair_log_ownership() {
   local quiet=${1:-0} svc owner grp dir rc=0
   ensure_log_dirs
@@ -358,45 +277,9 @@ gifsicle www-data www-data
 mariadb mysql mysql
 elasticsearch elasticsearch elasticsearch
 valkey valkey valkey
-redis redis redis
 EOF
-
-  # The legacy cron also flattened the web root and the database backup
-  # directory to www-data.  Both are security-sensitive: /var/www should be
-  # root-owned, and dumps must not be readable by the web user.  Change them
-  # only when the owner is still www-data, so an operator's deliberate layout
-  # is left alone.
-  if [[ -d /var/www ]] \
-     && [[ $(stat -c '%U' /var/www 2>/dev/null || true) == www-data ]]; then
-    if chown root:root /var/www 2>/dev/null && chmod 755 /var/www 2>/dev/null; then
-      repair_note "- Web root: /var/www -> root:root (755)"
-    else
-      warn "Could not reset /var/www ownership"
-      repair_note "- Web root: **FAILED** to reset /var/www"
-      rc=1
-    fi
-  fi
-  if [[ -d /var/www/mysql_database ]] \
-     && [[ $(stat -c '%U' /var/www/mysql_database 2>/dev/null || true) == www-data ]]; then
-    if chown -R root:root /var/www/mysql_database 2>/dev/null \
-       && chmod 700 /var/www/mysql_database 2>/dev/null; then
-      repair_note "- Backups: /var/www/mysql_database -> root:root (700)"
-    else
-      warn "Could not reset /var/www/mysql_database ownership"
-      repair_note "- Backups: **FAILED** to reset /var/www/mysql_database"
-      rc=1
-    fi
-  fi
   return "$rc"
 }
-
-# 1 when --optimize skips the web tier because Angie still serves (legacy
-# mode: the nginx part of the 1.22 migration is refused or pending).
-OPT_WEB_LEGACY=0
-# 1 for the closing pass after --domain (run_post_domain_optimize): the
-# one-time 1.22 migration belongs to an explicit --optimize, never to a
-# domain install.  optimize_migration_step (lib/optimize.sh) honours it.
-OPT_SKIP_MIGRATION=0
 
 run_optimize() {
   local rc=0 service
@@ -434,13 +317,10 @@ run_optimize() {
   if (( ${#OPTIMIZE_IGNORED_ENV[@]} > 0 )); then
     opt_report "- Ignored tuning environment: \`${OPTIMIZE_IGNORED_ENV[*]}\`"
   fi
-  # --optimize ext=LIST (1.22.13): recorded before the migration plans and
-  # before the PHP build computes the set (PHP_EXT_EXTRA persisted; a
-  # removal exports PHP_BUILD_EXT_RESET so this run's build may shrink).
+  # --optimize ext=LIST (1.22.13): recorded before the PHP build computes the
+  # set (PHP_EXT_EXTRA persisted; a removal exports PHP_BUILD_EXT_RESET so
+  # this run's build may shrink).
   if [[ -n ${OPT[php.ext]:-} ]]; then
-    # The detached migration unit reads it from here (lib/migrate.sh
-    # MIGRATE_PASS_ENV, migrate_php_minimal_split).
-    export SETUP_OPTIMIZE_PHP_EXT=${OPT[php.ext]}
     php_ext_request_apply
     opt_report "- PHP extensions: \`ext=${OPT[php.ext]}\` recorded (PHP_EXT_EXTRA=${PHP_EXT_EXTRA:-none})"
   fi
@@ -456,54 +336,16 @@ run_optimize() {
   # One /var/www walk for every WordPress/XenForo finder in this run.
   app_config_scan_prime
   plan_memory_budget
-  # The one-time 1.22 migration (Angie -> compiled nginx, Sury -> compiled
-  # PHP, the valkey-server package -> compiled Valkey) runs before anything
-  # tunes or reloads the web tier: the tuners below work on what it leaves.
-  # optimize_migration_step (lib/optimize.sh) is its only entry point: it
-  # plans with the services the migration moves, runs migrate_run (detached
-  # into its own unit, so a dropped session cannot stop a cutover half way;
-  # this run follows the log and folds its lines into the report), then
-  # detects again and re-plans from what serves now.  OPT_SKIP_MIGRATION=1
-  # (the pass after --domain) only detects and reports.  migrate_run status
-  # 2 (no failure, but the nginx part is not done and Angie still serves)
-  # leaves OPT_WEB_LEGACY=1, so every web-tier step is skipped (R19, R51).
-  # A delayed BOLT unit an earlier migration queued is cancelled: this run
-  # tunes (and reloads) the services and BOLTs them itself.  Left running,
-  # each disturbed the other (1.22.4, EPYC replica on 24.04 and 26.04): this
-  # run's PHP pass found the build lock held, the queued pass sampled PHP
-  # while this run reloaded it (136 functions, skipped), and it re-BOLTed a
-  # Valkey this run had just BOLTed and restarted (perf lost the process).
-  # Only while it still waits (its shell's child is the initial sleep); a
-  # pass already swapping binaries is left to finish.
-  if systemctl is-active -q setup-migrate-bolt-1.22.service 2>/dev/null; then
-    local qpid qchild
-    qpid=$(systemctl show -p MainPID --value setup-migrate-bolt-1.22.service 2>/dev/null || true)
-    qchild=$(pgrep -P "${qpid:-0}" -a 2>/dev/null | awk 'NR == 1 { print $2 }' || true)
-    if [[ ${qchild##*/} == sleep ]]; then
-      systemctl stop setup-migrate-bolt-1.22.service >/dev/null 2>&1 || true
-      info "Cancelled the queued post-migration BOLT pass (this run applies BOLT itself)"
-    else
-      info "Waiting for the post-migration BOLT pass to finish (up to 15 minutes)"
-      local waited=0
-      while systemctl is-active -q setup-migrate-bolt-1.22.service 2>/dev/null && (( waited < 900 )); do
-        sleep 5; waited=$(( waited + 5 ))
-      done
-    fi
-  fi
-  optimize_migration_step || rc=1
-  if (( OPT_MIGRATE_RAN )); then
-    # The vhost trees may have changed with the cutover.
-    app_config_scan_prime
+  # What was found but is not tuned (the 4 GB class gate).
+  if (( ${#OPT_DETECT_NOTES[@]} > 0 )); then
+    local note
+    opt_report "## Not tuned"
+    for note in "${OPT_DETECT_NOTES[@]}"; do
+      opt_report "- ${note}"
+    done
   fi
   run_os_tuning
   report_foreign_sysctl_sources
-  if (( ! OPT_WEB_LEGACY )) && declare -F web_server_state >/dev/null 2>&1 \
-     && [[ $(web_server_state 2>/dev/null || true) == angie-legacy ]]; then
-    OPT_WEB_LEGACY=1
-  fi
-  if (( OPT_WEB_LEGACY )); then
-    opt_report "- Web tier: Angie still serves (legacy mode); nginx and PHP-FPM tuning skipped until the nginx part of the migration completes"
-  fi
   # Security first: fix wp-config.php, scoped database users, malware and the
   # OS-level controls before the cron/managed blocks are regenerated.  The
   # WordPress step runs before write_cron so the managed wp-cron entry is
@@ -512,12 +354,11 @@ run_optimize() {
   harden_wordpress || rc=1
   tune_xenforo_gzip || rc=1
   harden_system 0 || rc=1
-  # Old hosts can still carry the pre-1.8.34 nightly chown that flattened the
-  # log tree to www-data.  Migrate that cron entry and repair the resulting
-  # ownership before any service is restarted; otherwise MariaDB/Valkey/
-  # Elasticsearch may fail to reopen or rotate their logs later.
-  opt_report "## Legacy host repair"
-  repair_optimize_legacy_cron || rc=1
+  opt_report "## Cron"
+  optimize_cron || rc=1
+  # Log ownership is repaired before any service is restarted; otherwise
+  # MariaDB/Valkey/Elasticsearch may fail to reopen or rotate their logs.
+  opt_report "## Logs"
   repair_log_ownership 0 || rc=1
   if command -v logrotate >/dev/null 2>&1; then
     configure_logrotate 0
@@ -525,7 +366,7 @@ run_optimize() {
   else
     opt_report "- Log rotation: logrotate is not installed; central logs may grow"
   fi
-  # Created after the migration, which can change what is installed.
+  # Created once detection knows what is installed.
   if (( ${#OPT_DETECTED[@]} > 0 )); then
     OPT_BACKUP_DIR=$(tmp_dir setup-optimize.XXXXXX) \
       || die "Could not create an optimize backup directory"
@@ -537,7 +378,7 @@ run_optimize() {
   watchdog_ensure opt_report "- " || true
   step "Optimizing installed services"
   if (( ${#OPT_DETECTED[@]} == 0 )); then
-    info "No supported installed services detected (nginx, PHP-FPM, MariaDB, Valkey/Redis, Elasticsearch)"
+    info "No supported installed services detected (nginx, PHP-FPM, MariaDB, Valkey, Elasticsearch)"
     opt_report "No supported installed services detected."
     # No service configuration was touched, so there is nothing to roll back.
     OPT_BACKUP_DIR=""
@@ -565,22 +406,18 @@ run_optimize() {
   # PHP first: it owns the FastCGI socket nginx may point at.
   OPT_PHP_OK=0
   OPT_PHP_SOCKET=""
-  # In legacy-Angie mode PHP still answers Angie's tree; the PHP tuner reads
-  # /etc/nginx for its [PATH=] sections, so it waits for the nginx part too.
-  if [[ ${OPT_DETECTED[*]} == *php:* ]] && (( ! OPT_WEB_LEGACY )); then
+  if [[ ${OPT_DETECTED[*]} == *php:* ]]; then
     OPT_PHP_OK=1
     optimize_php_services || { rc=1; OPT_PHP_OK=0; }
   fi
   for service in "${OPTIMIZE_ORDER[@]}"; do
     # optimize_php_services() ran above (it is versioned, not a single unit).
     [[ $service == php ]] && continue
-    [[ $service == nginx ]] && (( OPT_WEB_LEGACY )) && continue
     [[ " ${OPT_DETECTED[*]} " == *" ${service} "* ]] || continue
     case "$service" in
       nginx)   optimize_nginx   || rc=1 ;;
       mariadb) optimize_mariadb || rc=1 ;;
-      valkey)  optimize_valkey valkey || rc=1 ;;
-      redis)   optimize_valkey redis  || rc=1 ;;
+      valkey)  optimize_valkey  || rc=1 ;;
       elastic) optimize_elastic || rc=1 ;;
     esac
   done
@@ -591,7 +428,7 @@ run_optimize() {
   # computed from a tree one version behind would be rewritten by the next run
   # (and a freshly deployed app root would never get its section).  Re-run the
   # writer after nginx and reload only when it changed something.
-  if [[ " ${OPT_DETECTED[*]} " == *" nginx "* ]] && (( ! OPT_WEB_LEGACY )); then
+  if [[ " ${OPT_DETECTED[*]} " == *" nginx "* ]]; then
     php_refresh_after_nginx opt_report "- " || rc=1
   fi
   # Chevereto sites whose sessions are not in Valkey (read-only warning).
@@ -655,10 +492,6 @@ on_exit() {
   if (( ${OPT_WEB_PAUSED_NGINX:-0} )) || (( ${#OPT_WEB_PAUSED_PHP[@]} > 0 )); then
     opt_resume_web_frontends "an interrupted run" || true
   fi
-  if (( ${RESTART_ANGIE_PAUSED:-0} )); then
-    RESTART_ANGIE_PAUSED=0
-    systemctl start angie 2>/dev/null || warn "Could not start angie after an interrupted restart"
-  fi
   # An --upgrade-php run that died between purging the old version and the
   # target serving (signal, set -e, die) would leave the host with no PHP.
   if (( ${PHP_UPGRADE_IN_FLIGHT:-0} )) && (( rc != 0 )); then
@@ -702,85 +535,12 @@ run_post_domain_optimize() {
   info "Re-tuning installed services for the new vhost(s) (the --optimize pass)"
   OPTIMIZE=1
   OPT_KEEP_EXPLICIT=$keep
-  # A domain install never starts the one-time 1.22 migration as a side
-  # effect (a pending Sury or valkey-server part would otherwise detach the
-  # whole migration from a --domain run): only an explicit --optimize does.
-  OPT_SKIP_MIGRATION=1
   run_optimize
-  OPT_SKIP_MIGRATION=0
   OPT_KEEP_EXPLICIT=0
   OPTIMIZE=0
 }
 
-# Hidden mode `setup.sh --migrate-1.22-unit FILE`: lib/migrate.sh starts it
-# as the transient unit setup-migrate-1.22 (migrate_detach); an operator
-# never types it.  Its output goes to the migration log the unit names, so
-# no run log is started here.  It sets up what the migration's tuner calls
-# read (the --optimize globals up to plan_memory_budget; the tuning file was
-# sourced at startup) and hands over to migrate_unit_main, which takes the
-# run lock itself (the starting run released it) and records the result.
-run_migrate_unit() {
-  local out=${1:-} rc=0
-  trap on_exit EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
-  [[ ${EUID} -eq 0 ]] || die "--migrate-1.22-unit must run as root"
-  [[ $out == /* ]] || die "--migrate-1.22-unit needs the absolute path of the report file"
-  declare -F migrate_unit_main >/dev/null 2>&1 \
-    || die "lib/migrate.sh is not loaded; cannot run the 1.22 migration unit"
-  OPTIMIZE=1
-  OPT_REPORT=()
-  # The in-memory profile defaults the starting --optimize reset to (TCP_CC,
-  # PHP_JIT_WORDPRESS, ...).  That run already moved the pin files away, so
-  # mode 2 only resets the shell values and moves nothing.
-  RESET_ACTIONS=()
-  OPTIMIZE_IGNORED_ENV=()
-  reset_operator_overrides 2 >/dev/null || true
-  # Plan as the migration will leave the host: nginx in place of Angie and
-  # the package PHP and Valkey it replaces are booked, so the render's
-  # nginx_apply_profile and the cache budget size from the full plan (R23).
-  detect_installed_services migrate
-  app_config_scan_prime
-  plan_memory_budget
-  migrate_unit_main "$out" || rc=$?
-  exit "$rc"
-}
-
-# Attach-only follow of a running setup-migrate-1.22 unit: never starts a
-# unit and never touches the run lock (the caller does not hold it yet).
-# Follows the migration log from its current end until the unit's main
-# process exits, then returns the status the unit recorded.  A unit that
-# finished between the caller's migrate_running check and this call is not
-# an error: its recorded result is returned as it is (unlike
-# migrate_detach_cmd with no command, which would try to start a new unit).
-migrate_attach_running() {
-  local unit=${MIGRATE_UNIT:-setup-migrate-1.22} log=${MIGRATE_LOG:-} rcfile pid=0 off=0 rc
-  rcfile="${MIGRATE_STATE_FILE:-/var/lib/setup/migrate-1.22.state}.rc"
-  if [[ -n $log && -f $log ]]; then
-    off=$(stat -c %s -- "$log" 2>/dev/null || echo 0)
-    [[ $off =~ ^[0-9]+$ ]] || off=0
-  fi
-  pid=$(systemctl show -p MainPID --value "$unit" 2>/dev/null || echo 0)
-  if [[ $pid =~ ^[0-9]+$ ]] && (( pid > 0 )); then
-    info "The 1.22 migration is already running (${unit}); following ${log:-its log} until it ends"
-    if [[ -n $log && -f $log ]]; then
-      tail -c "+$(( off + 1 ))" -F --pid="$pid" -- "$log" 2>/dev/null || true
-    else
-      while kill -0 "$pid" 2>/dev/null; do sleep 2; done
-    fi
-  fi
-  rc=$(tr -dc '0-9' 2>/dev/null < "$rcfile" || true)
-  if [[ -z $rc ]]; then
-    warn "The migration unit left no result in ${rcfile}; see ${log:-its log}"
-    return 1
-  fi
-  return "$rc"
-}
-
 main() {
-  if [[ ${1:-} == --migrate-1.22-unit ]]; then
-    run_migrate_unit "${2:-}"
-  fi
   normalize_cli_args "$@"
   set -- "${NORMALIZED_ARGS[@]}"
 
@@ -848,22 +608,7 @@ main() {
     exit 0
   fi
 
-  # A rerun of --optimize while the 1.22 migration unit works attaches to it
-  # instead of failing on the run lock the unit holds: follow its log until it
-  # ends, then take the lock and continue with the normal run.
-  if (( OPTIMIZE )) && declare -F migrate_running >/dev/null 2>&1 && migrate_running; then
-    local attach_rc=0
-    migrate_attach_running || attach_rc=$?
-    (( attach_rc == 0 )) || warn "The 1.22 migration unit ended with status ${attach_rc}; see ${MIGRATE_LOG:-its log}"
-  fi
   (( ${LOCK_HELD:-0} )) || acquire_run_lock
-  # First thing on every real run (after the lock): remove a policy-rc.d a
-  # crashed migration left, finish an interrupted dpkg run and bring back the
-  # side of an interrupted switch that can serve (R21, R34, R50, R73).  A
-  # crash, OOM kill or reboot never ran the traps that would have done it.
-  if declare -F migrate_resume_safe >/dev/null 2>&1; then
-    migrate_resume_safe
-  fi
 
   [[ -r /etc/os-release ]] || die "Cannot read /etc/os-release"
   # shellcheck disable=SC1091

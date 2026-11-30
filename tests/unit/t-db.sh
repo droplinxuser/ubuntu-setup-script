@@ -5,10 +5,8 @@
 #        room PHP leaves, tmp_table_size capped when it does not fit, PHP
 #        workers never cut; shown in the --optimize report and the dry run.
 #   DB2  the monthly mariadb-check always runs ANALYZE (-a), logs to
-#        /var/www/logs/mariadb/check.log; the cron converges.  The OPTIMIZE
-#        opt-in (SETUP_MARIADB_MONTHLY_OPTIMIZE, removed in 1.22.5) is
-#        ignored, and a persisted MARIADB_MONTHLY_OPTIMIZE is deleted from
-#        the host file with one note while the job moves to ANALYZE.
+#        /var/www/logs/mariadb/check.log; the cron converges, and an old
+#        OPTIMIZE (-Aos) job is rewritten to ANALYZE.
 #   DB3  xpack.ml.enabled: false in the managed Elasticsearch block.
 # (DB4, the fd ceilings, is covered in tests/unit/t-nofile.sh.)
 # No root, no services and no system changes: every probe is a stub, the
@@ -29,6 +27,8 @@ trap 'rm -rf "$TMP"' EXIT
 
 export SETUP_TEST_SOURCE_ONLY=1
 export SETUP_STATE_DIR="$TMP/state"
+# A runner with the query cache opt-out set would change every drop-in below.
+unset SETUP_MARIADB_QUERY_CACHE MARIADB_QUERY_CACHE
 # shellcheck disable=SC1090,SC1091
 source "$ROOT/setup.sh"
 trap - ERR
@@ -64,10 +64,11 @@ check "tmp: a plan cap lowers it" eq "$(mariadb_tmp_table_mb 32768 8192 48)" 48
 check "tmp: the cap never goes below 16" eq "$(mariadb_tmp_table_mb 32768 8192 8)" 16
 check "tmp: a cap above the value changes nothing" eq "$(mariadb_tmp_table_mb 32768 8192 512)" 128
 check "tmp: a garbage cap is ignored" eq "$(mariadb_tmp_table_mb 32768 8192 x)" 128
-check "fixed non-pool: log buffer + aria + 32 MB key buffer (32 GB)" eq "$(mariadb_fixed_nonpool_mb 32768)" $(( 64 + 256 + 32 ))
+check "fixed non-pool: log buffer + aria + 32 MB key buffer + 32 MB query cache (32 GB)" eq "$(mariadb_fixed_nonpool_mb 32768)" $(( 64 + 256 + 32 + 32 ))
+check "fixed non-pool: the query cache opt-out books no query cache" eq "$(MARIADB_QUERY_CACHE=0 mariadb_fixed_nonpool_mb 32768)" $(( 64 + 256 + 32 ))
 # 12 active queries x (2.5 + 128/2) = 30 + 768.
-check "non-pool: fixed + threads x (2.5 MB + tmp/2)" eq "$(mariadb_nonpool_mb 32768 12 128)" $(( 352 + 30 + 768 ))
-check "non-pool: odd thread count rounds the session share up" eq "$(mariadb_nonpool_mb 4096 3 32)" $(( 16 + 32 + 32 + 8 + 48 ))
+check "non-pool: fixed + threads x (2.5 MB + tmp/2)" eq "$(mariadb_nonpool_mb 32768 12 128)" $(( 384 + 30 + 768 ))
+check "non-pool: odd thread count rounds the session share up" eq "$(mariadb_nonpool_mb 4096 3 32)" $(( 16 + 32 + 32 + 16 + 8 + 48 ))
 
 # The profile writer uses the same helpers (no second formula).
 profile_body=$(declare -f mariadb_compute_profile)
@@ -248,7 +249,6 @@ ${CRON_BEGIN}
 4 4 4 * * /usr/bin/mariadb-check -Aos --auto-repair > /dev/null 2>&1
 ${CRON_END}
 EOF
-unset SETUP_MARIADB_MONTHLY_OPTIMIZE MARIADB_MONTHLY_OPTIMIZE
 write_cron
 c=$(cat "$CRONF")
 check "cron: the 1.22.4 OPTIMIZE line is replaced" lacks "$c" "-Aos"
@@ -262,47 +262,7 @@ check "cron: the check log is covered by the managed logrotate glob" \
 write_cron
 check "cron: a re-run converges (unchanged)" eq "$CRON_UPDATED" 0
 check "cron: nothing persisted" eq "$(cat "$SETUP_TUNING_FILE")" ""
-# The OPTIMIZE opt-in was removed in 1.22.5: the environment knob no longer
-# changes the job or the host file (setup.sh drops it with a warning).
-SETUP_MARIADB_MONTHLY_OPTIMIZE=1 write_cron
-check "cron: SETUP_MARIADB_MONTHLY_OPTIMIZE=1 no longer selects OPTIMIZE" lacks "$(cat "$CRONF")" "-Aos"
-check "cron: SETUP_MARIADB_MONTHLY_OPTIMIZE=1 is not persisted" eq "$(cat "$SETUP_TUNING_FILE")" ""
 check "the cron line takes no OPTIMIZE form" lacks "$(declare -f mariadb_check_cron_line)" "-Aos"
-check "no mariadb_monthly_optimize switch remains" eq "$(declare -F mariadb_monthly_optimize || true)" ""
-check "reset no longer keeps MARIADB_MONTHLY_OPTIMIZE" \
-  bash -c '! printf "%s\n" "$@" | grep -qx MARIADB_MONTHLY_OPTIMIZE' _ "${RESET_KEEP_PINS[@]}"
-# Migration: a host that persisted MARIADB_MONTHLY_OPTIMIZE=1 under 1.22.4
-# (-Aos job) has the key deleted from the host file, other keys kept, the job
-# rewritten to ANALYZE, and exactly one note, also across a second run.
-cat > "$CRONF" <<EOF
-${CRON_BEGIN}
-3 3 * * * /usr/local/bin/mysqlbkup.sh 1>> ${LOG_ROOT}/mariadb/backup.log 2>> ${LOG_ROOT}/mariadb/backup-err.log
-4 4 4 * * /usr/bin/mariadb-check -Aos --auto-repair >> ${LOG_ROOT}/mariadb/check.log 2>&1
-${CRON_END}
-EOF
-printf 'XF_JOB_CRON=1\nMARIADB_MONTHLY_OPTIMIZE=1\nNODE_MAJOR=22\n' > "$SETUP_TUNING_FILE"
-(
-  tune_note() { printf '%s\n' "$*" >> "$TMP/monthly-notes"; }
-  MARIADB_MONTHLY_OPTIMIZE=1
-  write_cron
-  write_cron
-)
-check "migrate: MARIADB_MONTHLY_OPTIMIZE is deleted from the host file" \
-  eq "$(grep -c '^MARIADB_MONTHLY_OPTIMIZE=' "$SETUP_TUNING_FILE")" 0
-check "migrate: the other host-file keys are kept" \
-  eq "$(cat "$SETUP_TUNING_FILE")" $'XF_JOB_CRON=1\nNODE_MAJOR=22'
-check "migrate: the persisted OPTIMIZE job is rewritten to ANALYZE" \
-  has "$(cat "$CRONF")" "4 4 4 * * /usr/bin/mariadb-check -Aas >> ${LOG_ROOT}/mariadb/check.log 2>&1"
-check "migrate: no OPTIMIZE job is left" lacks "$(cat "$CRONF")" "-Aos"
-check "migrate: still one mariadb-check line" eq "$(grep -c mariadb-check "$CRONF")" 1
-check "migrate: reported once across two runs" eq "$(grep -c 'MARIADB_MONTHLY_OPTIMIZE removed' "$TMP/monthly-notes")" 1
-check "migrate: the note says it was removed in 1.22.5" has "$(cat "$TMP/monthly-notes")" "removed in 1.22.5"
-# A host with the key but no MariaDB any more still loses the key.
-printf 'MARIADB_MONTHLY_OPTIMIZE=0\n' > "$SETUP_TUNING_FILE"
-( cron_mariadb_configured() { return 1; }; write_cron )
-check "migrate: the key is dropped even without MariaDB" eq "$(cat "$SETUP_TUNING_FILE")" ""
-: > "$SETUP_TUNING_FILE"
-unset SETUP_MARIADB_MONTHLY_OPTIMIZE MARIADB_MONTHLY_OPTIMIZE
 # --purge still removes the managed line by its path.
 check "purge removes the mariadb-check line by path" has "$(declare -f purge_mariadb)" "cron_remove_line '/usr/bin/mariadb-check'"
 # A stray bare line outside the block is dropped (legacy strip).
@@ -429,5 +389,309 @@ check "innodb: the candidate query skips views" has "$ic_def" "t.table_type = 'B
 om_def=$(declare -f optimize_mariadb)
 check "innodb: optimize_mariadb converts only on a running server, before the profile" \
   bash -c '[[ $1 == *"if (( active )); then"*"mariadb_innodb_convert"*"mariadb_compute_profile"* ]]' _ "$om_def"
+
+# ---------------------------------------------------------------------------
+# DB5: query cache on by default (1.22.36), SETUP_MARIADB_QUERY_CACHE=0 opts
+#      out and persists; --optimize applies it online (size before type, the
+#      ON/OFF read-back of query_cache_type counts as a match).
+# ---------------------------------------------------------------------------
+qc_stubs() {
+  stub_ram=$1
+  mem_total_mb() { printf '%s' "$stub_ram"; }
+  effective_cpus() { printf '12'; }
+  mariadb_storage_class() { printf 'nvme'; }
+  mariadb_io_capacity() { printf '4000 8000'; }
+  php_pool_max_children() { printf '12'; }
+  app_persistent_db_configs() { printf '0'; }
+  effective_backlog() { printf '4096'; }
+  mariadb_server_version() { printf '11.8.6'; }
+  command() { [[ $1 == -v && $2 == mariadb ]] && return 1; builtin command "$@"; }
+  OPT_MARIADB_TMP_CAP_MB=0
+}
+qc_profile() { # ram [query-cache 0|1] -> MARIADB_PROFILE_QC_MB
+  (
+    qc_stubs "$1"
+    MARIADB_QUERY_CACHE=${2:-1}
+    mariadb_compute_profile 1024
+    printf '%s' "$MARIADB_PROFILE_QC_MB"
+  )
+}
+qc_dropin() { # ram [query-cache 0|1] -> performance settings
+  (
+    qc_stubs "$1"
+    MARIADB_QUERY_CACHE=${2:-1}
+    mariadb_performance_settings 1024
+  )
+}
+check "qc: RAM/1024 clamped to 16..64 MB" eq "$(mariadb_query_cache_mb 4096):$(mariadb_query_cache_mb 32768):$(mariadb_query_cache_mb 65536):$(mariadb_query_cache_mb 262144)" "16:32:64:64"
+# 8 MB steps: MemTotal a few MB either side of a GB boundary gives one value.
+check "qc: 8 MB steps (31500/32700/40000/63500 MB RAM)" \
+  eq "$(mariadb_query_cache_mb 31500):$(mariadb_query_cache_mb 32700):$(mariadb_query_cache_mb 40000):$(mariadb_query_cache_mb 63500)" "24:24:32:56"
+check "qc profile: 4 GB -> 16 MB" eq "$(qc_profile 4096)" 16
+check "qc profile: 64 GB -> 64 MB" eq "$(qc_profile 65536)" 64
+check "qc profile: 256 GB -> 64 MB (cap)" eq "$(qc_profile 262144)" 64
+check "qc profile: opted out -> 0" eq "$(qc_profile 65536 0)" 0
+out=$(qc_dropin 4096)
+check "qc drop-in (4 GB): type 1, 16M, limit 1M" has "$out" $'query_cache_type = 1\nquery_cache_size = 16M\nquery_cache_limit = 1M'
+out=$(qc_dropin 65536)
+check "qc drop-in (64 GB): type 1, 64M, limit 1M" has "$out" $'query_cache_type = 1\nquery_cache_size = 64M\nquery_cache_limit = 1M'
+out=$(qc_dropin 262144)
+check "qc drop-in (256 GB): 64M cap" has "$out" $'query_cache_size = 64M\nquery_cache_limit = 1M'
+out=$(qc_dropin 65536 0)
+check "qc drop-in (opt-out): size 0 and type 0" has "$out" $'query_cache_size = 0\nquery_cache_type = 0'
+check "qc drop-in (opt-out): no query_cache_limit, no type 1" \
+  bash -c '[[ $1 != *query_cache_limit* && $1 != *"query_cache_type = 1"* ]]' _ "$out"
+# Parity: install and --optimize both write the drop-in from one helper, and
+# the base block in 50-server.cnf no longer carries the query cache.
+check "qc: install writes the tuning drop-in (same bytes as --optimize)" \
+  has "$(declare -f configure_mariadb)" 'write_mariadb_tuning_dropin "$size_mb"'
+check "qc: --optimize writes the same drop-in" \
+  has "$(declare -f optimize_mariadb)" 'write_mariadb_tuning_dropin "$size_mb" "$max_conn" "$cnf"'
+# Same bytes: the install call (size only) and the --optimize call (size and
+# the profile's max_connections) generate one file, cache on and opted out.
+qc_parity() { # ram query-cache -> rc
+  (
+    qc_stubs "$1"
+    MARIADB_QUERY_CACHE=$2
+    mariadb_compute_profile 1024
+    write_mariadb_tuning_dropin 1024 "" "$TMP/qc-install.cnf"
+    write_mariadb_tuning_dropin 1024 "$MARIADB_PROFILE_MAX_CONN" "$TMP/qc-optimize.cnf"
+    [[ -s $TMP/qc-install.cnf ]] && cmp -s "$TMP/qc-install.cnf" "$TMP/qc-optimize.cnf" \
+      && grep -q '^query_cache_' "$TMP/qc-install.cnf"
+  )
+}
+check "qc parity: install and --optimize drop-ins are byte-identical (cache on)" qc_parity 65536 1
+check "qc parity: install and --optimize drop-ins are byte-identical (opted out)" qc_parity 65536 0
+printf '[mysqld]\nbind-address = 127.0.0.1\n' > "$TMP/qc-50.cnf"
+( mkdir() { :; }; chown() { :; }; chmod() { :; }; nofile_internal() { printf '524288'; }
+  mariadb_write_base_block "$TMP/qc-50.cnf" 127.0.0.1 ) >/dev/null 2>&1 || true
+check "qc: the base block no longer writes the query cache" \
+  bash -c '[[ -s $1 && $(cat "$1") == *skip_name_resolve* && $(cat "$1") != *query_cache* ]]' _ "$TMP/qc-50.cnf"
+# An old base block with size=0/type=0 is stripped by the install-block
+# cleanup (the keys now belong to the 99- drop-in).
+cat > "$TMP/qc-old-50.cnf" <<EOF
+[mysqld]
+${MARIADB_BEGIN}
+skip_name_resolve = 1
+query_cache_size = 0
+query_cache_type = 0
+${MARIADB_END}
+EOF
+( qc_stubs 65536; info() { :; }; opt_report() { :; }
+  mariadb_strip_install_block 1024 200 "$TMP/qc-old-50.cnf" ) >/dev/null 2>&1
+check "qc: the old size=0/type=0 base lines are stripped from 50-server.cnf" \
+  bash -c '[[ $(cat "$1") == *skip_name_resolve* && $(cat "$1") != *query_cache* ]]' _ "$TMP/qc-old-50.cnf"
+# End to end, a 1.22.35 host: its managed block is today's plus the two
+# lines after skip_name_resolve.  --optimize strips them before it takes
+# base_before, so regenerating the block changes nothing (base_changed stays
+# 0 and the online path is still open; no restart for the migration).
+qc_base() { # file bind
+  ( mkdir() { :; }; chown() { :; }; chmod() { :; }; nofile_internal() { printf '524288'; }
+    mariadb_write_base_block "$1" "$2" ) >/dev/null 2>&1
+}
+printf '[mysqld]\nbind-address = 127.0.0.1\n' > "$TMP/qc-135.cnf"
+qc_base "$TMP/qc-135.cnf" 127.0.0.1
+awk '{ print } /^skip_name_resolve = 1$/ { print "query_cache_size = 0"; print "query_cache_type = 0" }' \
+  "$TMP/qc-135.cnf" > "$TMP/qc-135.tmp" && cat "$TMP/qc-135.tmp" > "$TMP/qc-135.cnf"
+check "qc 1.22.35 fixture: the old block carries size=0/type=0" \
+  has "$(cat "$TMP/qc-135.cnf")" $'skip_name_resolve = 1\nquery_cache_size = 0\nquery_cache_type = 0\nopen_files_limit'
+( qc_stubs 65536; info() { :; }; opt_report() { :; }
+  mariadb_strip_install_block 1024 200 "$TMP/qc-135.cnf" ) >/dev/null 2>&1
+qc_md5_before=$(file_md5 "$TMP/qc-135.cnf")
+qc_base "$TMP/qc-135.cnf" 127.0.0.1
+check "qc 1.22.35 host: strip then base block leaves 50-server.cnf unchanged (no restart)" \
+  eq "$(file_md5 "$TMP/qc-135.cnf")" "$qc_md5_before"
+check "qc 1.22.35 host: no query cache key is left in 50-server.cnf" \
+  bash -c '[[ $(cat "$1") != *query_cache* ]]' _ "$TMP/qc-135.cnf"
+# The order that makes it so: strip before base_before is taken.
+om_body=$(declare -f optimize_mariadb)
+check "qc: optimize_mariadb strips the old keys before it hashes 50-server.cnf" \
+  bash -c '[[ $1 == *"mariadb_strip_install_block"*"base_before=\$(file_md5"* ]]' _ "$om_body"
+
+# Opt-out load and persistence (same pattern as SETUP_PHP_OPCACHE_FILE_OVERRIDE).
+qc_load() { ( unset MARIADB_QUERY_CACHE_PERSIST; mariadb_query_cache_opts_load; printf '%s %s' "$MARIADB_QUERY_CACHE" "${MARIADB_QUERY_CACHE_PERSIST:-0}" ); }
+check "qc opts: default on, nothing to persist" eq "$(unset SETUP_MARIADB_QUERY_CACHE MARIADB_QUERY_CACHE; qc_load)" "1 0"
+check "qc opts: SETUP_MARIADB_QUERY_CACHE=0 opts out and persists" eq "$(unset MARIADB_QUERY_CACHE; SETUP_MARIADB_QUERY_CACHE=0 qc_load)" "0 1"
+check "qc opts: the persisted host value is honoured" eq "$(unset SETUP_MARIADB_QUERY_CACHE; MARIADB_QUERY_CACHE=0 qc_load)" "0 0"
+check "qc opts: the environment wins over the host file" eq "$(MARIADB_QUERY_CACHE=0 SETUP_MARIADB_QUERY_CACHE=1 qc_load)" "1 1"
+for v in off OFF no false 0; do
+  check "qc opts: SETUP_MARIADB_QUERY_CACHE=$v means off" eq "$(unset MARIADB_QUERY_CACHE; SETUP_MARIADB_QUERY_CACHE=$v qc_load)" "0 1"
+done
+for v in on Yes true 1 ''; do
+  check "qc opts: SETUP_MARIADB_QUERY_CACHE='$v' means on" eq "$(unset MARIADB_QUERY_CACHE; SETUP_MARIADB_QUERY_CACHE=$v qc_load)" "1 1"
+done
+check "qc opts: the host file's off is honoured" eq "$(unset SETUP_MARIADB_QUERY_CACHE; MARIADB_QUERY_CACHE=off qc_load)" "0 0"
+check "qc opts: a valid value records nothing to refuse" \
+  eq "$( MARIADB_QUERY_CACHE_INVALID=""; SETUP_MARIADB_QUERY_CACHE=no mariadb_query_cache_opts_load; printf '%s' "$MARIADB_QUERY_CACHE_INVALID" )" ""
+check "qc opts: an unknown value is recorded for validate_all" \
+  eq "$( unset MARIADB_QUERY_CACHE; SETUP_MARIADB_QUERY_CACHE=maybe mariadb_query_cache_opts_load; printf '%s' "$MARIADB_QUERY_CACHE_INVALID" )" "maybe"
+rc=0; out=$( MARIADB_QUERY_CACHE_INVALID=maybe; validate_all 2>&1 ) || rc=$?
+check "qc opts: validate_all refuses an unknown SETUP_MARIADB_QUERY_CACHE" test "$rc" = 1
+check "qc opts: the refusal names the value and the accepted ones" \
+  has "$out" "SETUP_MARIADB_QUERY_CACHE='maybe' is invalid (use 0/off/no/false or 1/on/yes/true)"
+QCF=$TMP/qc-tuning
+: > "$QCF"
+( SETUP_TUNING_FILE=$QCF; tune_summary() { :; }; MARIADB_QUERY_CACHE=0; MARIADB_QUERY_CACHE_PERSIST=1; mariadb_query_cache_persist )
+check "qc persist: the explicit opt-out is written" grep -qx "MARIADB_QUERY_CACHE=0" "$QCF"
+( SETUP_TUNING_FILE=$QCF; tune_summary() { :; }; MARIADB_QUERY_CACHE=1; MARIADB_QUERY_CACHE_PERSIST=1; mariadb_query_cache_persist )
+check "qc persist: =1 overwrites the opt-out" grep -qx "MARIADB_QUERY_CACHE=1" "$QCF"
+: > "$QCF"
+( SETUP_TUNING_FILE=$QCF; MARIADB_QUERY_CACHE=0; MARIADB_QUERY_CACHE_PERSIST=0; mariadb_query_cache_persist )
+check "qc persist: a host opt-out lost to the profile reset is written back" grep -qx "MARIADB_QUERY_CACHE=0" "$QCF"
+: > "$QCF"
+( SETUP_TUNING_FILE=$QCF; MARIADB_QUERY_CACHE=1; MARIADB_QUERY_CACHE_PERSIST=0; mariadb_query_cache_persist )
+check "qc persist: the default is not written" eq "$(cat "$QCF")" ""
+check "qc: the profile reset keeps MARIADB_QUERY_CACHE" has " ${RESET_KEEP_PINS[*]} " " MARIADB_QUERY_CACHE "
+check "qc: --optimize persists the choice" has "$(declare -f optimize_mariadb)" 'mariadb_query_cache_persist'
+check "qc: install persists the choice" has "$(declare -f configure_mariadb)" 'mariadb_query_cache_persist'
+
+# Online apply: limit, size and type are dynamic and follow the existing keys;
+# the size comes before the type (MariaDB 11.8 started with type=0 enables
+# the cache only in that order).
+qc_index() { local i; for i in "${!MARIADB_ONLINE_ORDER[@]}"; do [[ ${MARIADB_ONLINE_ORDER[$i]} == "$1" ]] && { printf '%s' "$i"; return 0; }; done; printf '%s' -1; }
+check "qc order: size and type follow the existing online keys" \
+  bash -c '(( $1 > $3 && $2 > $3 ))' _ "$(qc_index query_cache_size)" "$(qc_index query_cache_type)" "$(qc_index innodb_flush_neighbors)"
+check "qc order: query_cache_size before query_cache_type" \
+  bash -c '(( $1 >= 0 && $1 < $2 ))' _ "$(qc_index query_cache_size)" "$(qc_index query_cache_type)"
+check "qc order: query_cache_limit is applied online too" ge "$(qc_index query_cache_limit)" 0
+printf '[mysqld]\nquery_cache_type = 1\nquery_cache_size = 64M\nquery_cache_limit = 1M\nquery_cache_off = 0\n' > "$TMP/qc-bytes.cnf"
+check "qc: cnf_key_bytes reads 64M, 1M and a plain 1" \
+  eq "$(cnf_key_bytes "$TMP/qc-bytes.cnf" query_cache_size):$(cnf_key_bytes "$TMP/qc-bytes.cnf" query_cache_limit):$(cnf_key_bytes "$TMP/qc-bytes.cnf" query_cache_type)" "67108864:1048576:1"
+printf '[mysqld]\nquery_cache_size = 0\nquery_cache_type = 0\n' > "$TMP/qc-zero.cnf"
+check "qc: cnf_key_bytes reads a plain 0" \
+  eq "$(cnf_key_bytes "$TMP/qc-zero.cnf" query_cache_size):$(cnf_key_bytes "$TMP/qc-zero.cnf" query_cache_type)" "0:0"
+printf '[mysqld]\ninnodb_buffer_pool_size = 1G\ninnodb_flush_method = fsync\n' > "$TMP/qc-old.cnf"
+printf '[mysqld]\ninnodb_buffer_pool_size = 1G\ninnodb_flush_method = fsync\nquery_cache_type = 1\nquery_cache_size = 64M\nquery_cache_limit = 1M\n' > "$TMP/qc-new.cnf"
+printf '[mysqld]\ninnodb_buffer_pool_size = 1G\ninnodb_flush_method = fsync\nquery_cache_size = 0\nquery_cache_type = 0\n' > "$TMP/qc-off.cnf"
+check "qc: adding the query cache needs no restart" cnf_only_pool_changed "$TMP/qc-old.cnf" "$TMP/qc-new.cnf"
+check "qc: the opt-out needs no restart" cnf_only_pool_changed "$TMP/qc-new.cnf" "$TMP/qc-off.cnf"
+check "qc read-back: ON/OFF/DEMAND map to 1/0/2, numbers pass through" \
+  eq "$(mariadb_live_numeric ON):$(mariadb_live_numeric OFF):$(mariadb_live_numeric DEMAND):$(mariadb_live_numeric off):$(mariadb_live_numeric 67108864)" "1:0:2:0:67108864"
+# Stubbed server: SET stores the value, SELECT reads it back the way MariaDB
+# does (query_cache_type as ON/OFF/DEMAND).  QC_REFUSE=key makes the SET of
+# that key fail; QC_STUCK=key accepts it but keeps the old value (a type SET
+# that reads back OFF).
+qc_apply() { # old new -> rc, SET log in $TMP/qc-sets, report in $TMP/qc-report
+  (
+    # The server started with the cache off.
+    qc_stub_server 'query_cache_size=0\nquery_cache_type=0\n'
+    mariadb_apply_online_keys "$1" "$2"
+  )
+}
+# qc_stub_server VARS: the stubbed server (call it inside a subshell) with
+# VARS as its live variables.
+qc_stub_server() {
+    : > "$TMP/qc-sets"; : > "$TMP/qc-report"
+    printf '%b' "$1" > "$TMP/qc-vars"
+    opt_report() { printf '%s\n' "$*" >> "$TMP/qc-report"; }
+    mariadb() {
+      local sql=${*: -1} k v
+      if [[ $sql =~ ^SET\ GLOBAL\ ([a-z_]+)\ =\ ([0-9]+)$ ]]; then
+        k=${BASH_REMATCH[1]}; v=${BASH_REMATCH[2]}
+        printf '%s=%s\n' "$k" "$v" >> "$TMP/qc-sets"
+        [[ $k == "${QC_REFUSE:-}" ]] && return 1
+        [[ $k == "${QC_STUCK:-}" ]] && return 0
+        printf '%s=%s\n' "$k" "$v" >> "$TMP/qc-vars"
+        return 0
+      fi
+      if [[ $sql =~ ^SELECT\ @@([a-z_]+)$ ]]; then
+        k=${BASH_REMATCH[1]}
+        v=$(sed -n "s/^${k}=//p" "$TMP/qc-vars" | tail -n1)
+        if [[ $k == query_cache_type ]]; then
+          case $v in 0) v=OFF ;; 1) v=ON ;; 2) v=DEMAND ;; esac
+        fi
+        printf '%s\n' "$v"
+        return 0
+      fi
+      return 1
+    }
+}
+qc_apply "$TMP/qc-old.cnf" "$TMP/qc-new.cnf"; rc=$?
+check "qc apply: enabling succeeds online (ON read back is a match)" eq "$rc" 0
+check "qc apply: SETs limit, size, then type" \
+  eq "$(paste -sd' ' - < "$TMP/qc-sets")" "query_cache_limit=1048576 query_cache_size=67108864 query_cache_type=1"
+qc_apply "$TMP/qc-new.cnf" "$TMP/qc-off.cnf"; rc=$?
+check "qc apply: the opt-out succeeds online (OFF read back is a match)" eq "$rc" 0
+check "qc apply: opt-out SETs size 0 before type 0" \
+  eq "$(paste -sd' ' - < "$TMP/qc-sets")" "query_cache_size=0 query_cache_type=0"
+# Re-enable on an opted-out host (old file 0/0): size before type again.
+qc_apply "$TMP/qc-off.cnf" "$TMP/qc-new.cnf"; rc=$?
+check "qc apply: re-enabling an opted-out host succeeds online" eq "$rc" 0
+check "qc apply: re-enable SETs limit, size, then type" \
+  eq "$(paste -sd' ' - < "$TMP/qc-sets")" "query_cache_limit=1048576 query_cache_size=67108864 query_cache_type=1"
+# A refused or ineffective query cache SET is deferred, never a restart
+# (performance-only key; the live enable is measured on 11.8 only).
+QC_REFUSE=query_cache_size qc_apply "$TMP/qc-old.cnf" "$TMP/qc-new.cnf"; rc=$?
+check "qc apply: a refused query_cache_size SET does not ask for a restart" eq "$rc" 0
+check "qc apply: after a refused size, the type is not SET" \
+  eq "$(paste -sd' ' - < "$TMP/qc-sets")" "query_cache_limit=1048576 query_cache_size=67108864"
+check "qc apply: the refusal is reported as applying at the next restart" \
+  has "$(cat "$TMP/qc-report")" "query_cache_size=67108864 did not take online; the query cache settings apply at the next MariaDB restart (no restart now)"
+QC_STUCK=query_cache_type qc_apply "$TMP/qc-old.cnf" "$TMP/qc-new.cnf"; rc=$?
+check "qc apply: a type SET that reads back OFF does not ask for a restart" eq "$rc" 0
+check "qc apply: ... and is reported, not claimed as applied" \
+  bash -c '[[ $1 == *"query_cache_type=1 did not take online"* && $1 != *"Applied query_cache_type"* ]]' _ "$(cat "$TMP/qc-report")"
+# Only a refusal stops the live check's retry: a run whose online SETs took
+# (for example only the size moved) leaves MARIADB_QC_ONLINE_TRIED at 0.
+printf '[mysqld]\nquery_cache_type = 1\nquery_cache_size = 48M\nquery_cache_limit = 1M\n' > "$TMP/qc-48.cnf"
+check "qc apply: a size-only change that takes leaves the live retry armed" \
+  eq "$( ( qc_stub_server 'query_cache_size=0\nquery_cache_type=0\n'; MARIADB_QC_ONLINE_TRIED=0
+          mariadb_apply_online_keys "$TMP/qc-48.cnf" "$TMP/qc-new.cnf" >/dev/null; printf '%s' "$MARIADB_QC_ONLINE_TRIED" ) )" 0
+check "qc apply: a refused query cache SET disarms the live retry" \
+  eq "$( ( qc_stub_server 'query_cache_size=0\nquery_cache_type=0\n'; MARIADB_QC_ONLINE_TRIED=0; QC_STUCK=query_cache_type
+          mariadb_apply_online_keys "$TMP/qc-old.cnf" "$TMP/qc-new.cnf" >/dev/null; printf '%s' "$MARIADB_QC_ONLINE_TRIED" ) )" 1
+# Other keys keep the strict rule: a refused SET still falls back to a restart.
+printf '[mysqld]\ntable_open_cache = 4000\n' > "$TMP/qc-toc-old.cnf"
+printf '[mysqld]\ntable_open_cache = 8000\nquery_cache_type = 1\nquery_cache_size = 64M\nquery_cache_limit = 1M\n' > "$TMP/qc-toc-new.cnf"
+QC_REFUSE=table_open_cache qc_apply "$TMP/qc-toc-old.cnf" "$TMP/qc-toc-new.cnf"; rc=$?
+check "qc apply: a refused non-query-cache SET still returns 1 (restart)" eq "$rc" 1
+# The drop-in against the running server on a run without a restart
+# (mariadb_query_cache_live_check): a server that refused the enable once,
+# or never got it, is retried online every run; still off, the summary line
+# stops claiming it is on and one line names the next restart.
+qc_live() { # VARS [tried] -> SET log in $TMP/qc-sets, report and summary in $TMP/qc-report
+  (
+    qc_stub_server "$1"
+    OPT_REPORT=("- query_cache=64M (type 1, limit 1M)")
+    OPT_MARIADB_QC_LINE=0
+    MARIADB_QC_ONLINE_TRIED=${2:-0}
+    mariadb_query_cache_live_check "$TMP/qc-new.cnf"
+    printf 'SUMMARY %s\n' "${OPT_REPORT[0]}" >> "$TMP/qc-report"
+  )
+}
+qc_live 'query_cache_size=0\nquery_cache_type=0\n'
+check "qc live: an off server is retried online with limit, size, then type" \
+  eq "$(paste -sd' ' - < "$TMP/qc-sets")" "query_cache_limit=1048576 query_cache_size=67108864 query_cache_type=1"
+check "qc live: a retry that takes reports no restart line" lacks "$(cat "$TMP/qc-report")" "OFF on the running server"
+check "qc live: ... and keeps the summary" has "$(cat "$TMP/qc-report")" "SUMMARY - query_cache=64M (type 1, limit 1M)"
+QC_STUCK=query_cache_type qc_live 'query_cache_size=0\nquery_cache_type=0\n'
+check "qc live: a server that stays off gets the next-restart line" \
+  has "$(cat "$TMP/qc-report")" "- MariaDB: query cache configured (64M) but OFF on the running server; it applies at the next MariaDB restart (no restart forced)"
+check "qc live: the summary no longer claims the cache is on" \
+  has "$(cat "$TMP/qc-report")" "SUMMARY - query_cache=64M (type 1, limit 1M) in the drop-in; OFF on the running server until the next restart"
+qc_live 'query_cache_size=67108864\nquery_cache_type=1\n'
+check "qc live: a server that matches the drop-in gets no SET" test ! -s "$TMP/qc-sets"
+check "qc live: ... and no extra line" eq "$(cat "$TMP/qc-report")" "SUMMARY - query_cache=64M (type 1, limit 1M)"
+QC_STUCK=query_cache_type qc_live 'query_cache_limit=1048576\nquery_cache_size=67108864\nquery_cache_type=0\n'
+check "qc live: only the key that differs is SET again (no Applied line for unchanged keys)" \
+  eq "$(paste -sd' ' - < "$TMP/qc-sets")" "query_cache_type=1"
+check "qc live: ... and unchanged keys are not reported as applied" \
+  lacks "$(cat "$TMP/qc-report")" "Applied query_cache_size"
+qc_live 'query_cache_size=0\nquery_cache_type=0\n' 1
+check "qc live: no second SET in a run where the server refused the keys" test ! -s "$TMP/qc-sets"
+check "qc live: ... the difference is still reported" has "$(cat "$TMP/qc-report")" "OFF on the running server; it applies at the next MariaDB restart"
+qc_live 'query_cache_type=0\n'
+check "qc live: an unreadable server is left alone" test ! -s "$TMP/qc-sets"
+om_body=$(declare -f optimize_mariadb)
+check "qc live: every no-restart exit of optimize_mariadb checks the live server" \
+  test "$(grep -c 'mariadb_query_cache_live_check' <<<"$om_body")" -ge 4
+check "qc: the plan names the query cache" has "$so_src" "printf '  MariaDB: %s\n' \"\$(mariadb_query_cache_summary)\""
+# ... from the profile computed for the planned pool (MARIADB_PROFILE_QC_MB).
+plan_body=$(declare -f optimize_plan)
+check "qc: the plan line follows the planned profile" \
+  bash -c '[[ $1 == *"size_mb=\$OPT_MARIADB_BUDGET_MB"*"mariadb_compute_profile \"\$size_mb\""*"mariadb_query_cache_summary"* ]]' _ "$plan_body"
+check "qc summary: on" eq "$(MARIADB_PROFILE_QC_MB=64 mariadb_query_cache_summary)" "query_cache=64M (type 1, limit 1M)"
+check "qc summary: off" eq "$(MARIADB_PROFILE_QC_MB=0 mariadb_query_cache_summary)" "query_cache=off (SETUP_MARIADB_QUERY_CACHE=0)"
+
 printf '\nTOTAL: %d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

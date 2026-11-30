@@ -29,12 +29,9 @@ BOLT=$(pick llvm-bolt); P2B=$(pick perf2bolt)
 readelf -S "/opt/php-$SRC/sbin/php-fpm" | grep -q '\.rela\.text' \
   || { echo "/opt/php-$SRC/sbin/php-fpm has no relocations: build it with BOLT=1" >&2; exit 1; }
 
-# A drop-in arm (build-php-dropin.sh: no /etc/php-src tree) runs under the
-# packaged unit; only its binary is copied.
-KIND=src; [[ -d /etc/php-src/$SRC ]] || KIND=dropin
+[[ -d /etc/php-src/$SRC ]] || { echo "no /etc/php-src/$SRC; build the arm with build-php-max.sh" >&2; exit 1; }
 rm -rf "/opt/php-$DST" "/etc/php-src/$DST"
 cp -a "/opt/php-$SRC" "/opt/php-$DST"
-if [[ $KIND == src ]]; then
 cp -a "/etc/php-src/$SRC" "/etc/php-src/$DST"
 sed -i -e "s#php-src-$SRC#php-src-$DST#g" "/etc/php-src/$DST/php-fpm.conf"
 sed -e "s#/opt/php-$SRC/#/opt/php-$DST/#g" -e "s#/etc/php-src/$SRC/#/etc/php-src/$DST/#g" \
@@ -44,11 +41,10 @@ systemctl daemon-reload
 # The copied extension .so files embed nothing path-specific, but the ini
 # lines name the source prefix; point them at the copy.
 sed -i "s#/opt/php-$SRC/#/opt/php-$DST/#g" "/etc/php-src/$DST"/ext/*.ini 2>/dev/null || true
-fi
 
 W=/root/work/bolt-$DST
 rm -rf "$W"; mkdir -p "$W"
-"$HERE/switch-php-arm.sh" "$KIND-$SRC" >/dev/null
+"$HERE/switch-php-arm.sh" "src-$SRC" >/dev/null
 perf record -e cycles:u -j any,u -a -o "$W/perf.data" -- sleep 75 >"$W/perf.log" 2>&1 &
 perf_pid=$!
 sleep 1
@@ -62,5 +58,5 @@ wait "$perf_pid"
   >"$W/bolt.log" 2>&1 || { tail -20 "$W/bolt.log" >&2; exit 1; }
 install -m 0755 "$W/php-fpm.bolt" "/opt/php-$DST/sbin/php-fpm"
 grep -E 'BOLT-INFO: (basic block reordering|.*functions? (have|with) profile)' "$W/bolt.log" | head -5 || true
-"$HERE/switch-php-arm.sh" "$KIND-$DST" >/dev/null
+"$HERE/switch-php-arm.sh" "src-$DST" >/dev/null
 echo "installed: /opt/php-$DST (BOLT of $SRC)"

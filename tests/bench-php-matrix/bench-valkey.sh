@@ -3,9 +3,10 @@
 #
 # Usage: bench-valkey.sh ROUNDS ARM [ARM...]     (arms: see switch-valkey-arm.sh)
 #
-# One client binary for every arm (the package's valkey-benchmark), over the
-# unix socket the applications use, in database 9 (flushed afterwards) so the
-# applications' cache databases are left alone.  Each round runs, per arm:
+# One client binary for every arm (the installed build's valkey-benchmark),
+# over the unix socket the applications use, in database 9 (flushed
+# afterwards) so the applications' cache databases are left alone.  Each
+# round runs, per arm:
 # GET/SET/HSET/LPUSH/MSET at 50 connections without pipelining (the shape of
 # PHP's cache calls) and GET/SET pipelined 16 deep.  Prints the median req/s
 # per test and arm, and the delta against the first arm.  Pin the clock first
@@ -16,7 +17,7 @@ HERE=$(dirname "$(readlink -f "$0")")
 ROUNDS=${1:?usage: bench-valkey.sh ROUNDS ARM [ARM...]}; shift
 ARMS=("$@"); (( ${#ARMS[@]} >= 1 )) || { echo "no arms" >&2; exit 1; }
 SOCK=/run/valkey/valkey.sock
-CLIENT=${CLIENT:-/usr/bin/valkey-benchmark}
+CLIENT=${CLIENT:-/usr/local/lib/setup-valkey/bin/valkey-benchmark}
 N=${N:-1000000}
 RAW=${RAW:-/root/audit/valkey-bench.tsv}
 : > "$RAW"

@@ -145,12 +145,9 @@ echo "Deployed: $(grep -m1 '^readonly SCRIPT_VERSION=' "${WORKDIR}/setup.sh" || 
 cd "$WORKDIR"
 
 say "Optimize dry run"
-# The dry run prints the 1.22 migration plan (parts, refusals, cutover
-# windows) and the build plan; it changes nothing.
+# The dry run prints the build plan and refuses a host still in a 1.21
+# state; it changes nothing.
 bash setup.sh --optimize --dry-run 2>&1 | tee "$DRY_LOG"
-if [[ ! -f /usr/local/lib/setup-nginx/build/build.info ]]; then
-  echo "Note: no compiled nginx yet: the first 1.22 --optimize builds LLVM, nginx, PHP and Valkey from source (typically 20-60 min); the sites keep serving until each cutover."
-fi
 if (( DRY_RUN_ONLY == 1 )); then
   say "DRY_RUN_ONLY=1: stopping after the dry run"
   echo "Review ${DRY_LOG}, then run again without DRY_RUN_ONLY (SKIP_APT=1)."

@@ -21,23 +21,9 @@ OPT_CUTOVER=0
 OPT_WEB_PAUSED_NGINX=0
 OPT_WEB_PAUSED_PHP=()
 # 1.22: services are detected from our builds, never from dpkg.
-# OPT_WEB_LEGACY=1 while Angie still serves (web_server_state angie-legacy:
-# the migration's nginx part is refused or pending).  The web tier (nginx
-# and PHP-FPM) is then left alone: no code path may apply nginx-tree logic
-# to /etc/angie (R19/R51).  OPT_DETECT_NOTES holds the report lines for what
-# was found but is not tuned (legacy packages, the small-host gate).
-# OPT_DETECT_LEGACY=1 makes detection also count the package services the
-# migration is about to replace, so the memory plan the migration renders
-# with (nginx_apply_profile, the cache budget) already books them.
-OPT_WEB_LEGACY=0
+# OPT_DETECT_NOTES holds the report lines for what was found but is not
+# tuned (leftover packages, the small-host gate).
 OPT_DETECT_NOTES=()
-OPT_DETECT_LEGACY=0
-# migrate_run's status in this run: 0 done or nothing to do, 1 a part
-# failed or rolled back, 2 legacy-Angie mode.
-OPT_MIGRATE_RC=0
-# 1 once optimize_migration_step ran migrate_run in this run (the caller
-# re-primes what depends on the vhost trees).
-OPT_MIGRATE_RAN=0
 
 opt_report() { OPT_REPORT+=("$*"); }
 
@@ -46,13 +32,8 @@ opt_report() { OPT_REPORT+=("$*"); }
 # has not sourced them (tests, the dry run) still never reaches a dpkg path.
 opt_nginx_bin() { printf '%s' "${NGINX_BIN:-/usr/local/lib/setup-nginx/sbin/nginx}"; }
 opt_valkey_server_bin() { printf '%s' "${VALKEY_SERVER_BIN:-/usr/local/lib/setup-valkey/bin/valkey-server}"; }
-# Our valkey-cli when the build is installed; otherwise the one on PATH (a
-# package Valkey the migration has not replaced yet, read by the planner).
-opt_valkey_cli() {
-  local cli=${VALKEY_CLI_BIN:-/usr/local/lib/setup-valkey/bin/valkey-cli}
-  if [[ -x $cli ]]; then printf '%s' "$cli"; return 0; fi
-  command -v valkey-cli 2>/dev/null || printf '%s' "$cli"
-}
+# Our valkey-cli.
+opt_valkey_cli() { printf '%s' "${VALKEY_CLI_BIN:-/usr/local/lib/setup-valkey/bin/valkey-cli}"; }
 
 opt_backup() {
   local path=$1 name=$2
@@ -108,7 +89,7 @@ opt_restore() {
 
 # Undo a failed service tune: restore its configuration tree and systemd
 # drop-in from the optimize backup, reload systemd and start it again on the
-# previous files.  Shared by the MariaDB, Valkey/Redis and Elasticsearch paths.
+# previous files.  Shared by the MariaDB, Valkey and Elasticsearch paths.
 opt_rollback_restart() {
   local unit=$1 conf_dir=$2 conf_name=$3 dropin_name=$4
   opt_restore "$conf_dir" "$conf_name"
@@ -120,7 +101,7 @@ opt_rollback_restart() {
 # Restart UNIT and run PROBE (a command; it may set OPT_RESTART_FAIL_NOTE).
 # A failed restart or probe is reported and rolled back to the --optimize
 # snapshot (CONF_DIR plus the unit drop-in); the caller only adds its own
-# service-specific follow-up.  Shared by the MariaDB, Valkey/Redis and
+# service-specific follow-up.  Shared by the MariaDB, Valkey and
 # Elasticsearch tuners so the three restart paths cannot drift apart.
 opt_restart_service() {
   local unit=$1 conf_dir=$2 conf_name=$3 dropin_name=$4
@@ -219,8 +200,7 @@ elasticsearch_restart_probe() {
 
 # 0 when PHP X.Y is served by our build: the compiled php-fpm and its
 # build.info under the build root, and (with lib/php-build.sh loaded) our
-# phpX.Y-fpm unit.  A Sury unit that still serves beside a build left by a
-# rolled-back migration is not ours.  Never runs the binary (R60).
+# phpX.Y-fpm unit.  Never runs the binary (R60).
 php_fpm_is_ours() {
   local ver=$1 bin
   if declare -F php_fpm_bin >/dev/null 2>&1; then
@@ -235,21 +215,6 @@ php_fpm_is_ours() {
   return 0
 }
 
-# Versions that still run from a php-fpm package (Sury/Ubuntu) and have a
-# pool: the migration's PHP part (or the small-host refusal) owns them.
-php_fpm_legacy_versions() {
-  local d ver
-  for d in /etc/php/*/fpm; do
-    [[ -d $d ]] || continue
-    ver=$(basename "$(dirname "$d")")
-    [[ $ver =~ ^[0-9]+\.[0-9]+$ ]] || continue
-    compgen -G "${d}/pool.d/*.conf" >/dev/null 2>&1 || continue
-    php_fpm_is_ours "$ver" && continue
-    [[ -x /usr/sbin/php-fpm${ver} ]] || continue
-    printf '%s\n' "$ver"
-  done | sort -V
-}
-
 # 0 when Valkey is our build: the binary, its config and (with
 # lib/valkey-build.sh loaded) our valkey-server.service.
 valkey_is_ours() {
@@ -260,50 +225,56 @@ valkey_is_ours() {
   return 0
 }
 
-# detect_installed_services [migrate]
+# 0 when the redis-server package unit is up (a masked unit, as the
+# migration leaves it after the Valkey switch, is not).
+redis_package_serving() {
+  systemctl is-active --quiet redis-server.service 2>/dev/null
+}
+
+# The live maxmemory in MB of a serving redis-server, read-only through
+# redis-cli (its socket from redis.conf or the Debian defaults, else
+# 127.0.0.1:6379) with a short timeout; fails when nothing answers or no
+# limit is set.
+redis_live_maxmemory_mb() {
+  local cli out bytes sock="" s
+  cli=$(command -v redis-cli 2>/dev/null) || return 1
+  s=$(awk '$1 == "unixsocket" { print $2; exit }' /etc/redis/redis.conf 2>/dev/null || true)
+  for s in "$s" /run/redis/redis-server.sock /run/redis/redis.sock; do
+    if [[ -n $s && -S $s ]]; then sock=$s; break; fi
+  done
+  if [[ -n $sock ]]; then
+    out=$(timeout 3 "$cli" -s "$sock" config get maxmemory 2>/dev/null || true)
+  else
+    out=$(timeout 3 "$cli" -h 127.0.0.1 -p 6379 config get maxmemory 2>/dev/null || true)
+  fi
+  bytes=${out##*$'\n'}
+  [[ $bytes =~ ^[0-9]+$ ]] && (( bytes > 0 )) || return 1
+  printf '%s' $(( bytes / 1048576 ))
+}
+
+# detect_installed_services
 # Fills OPT_DETECTED with what --optimize tunes: nginx, php:X.Y, mariadb,
-# valkey, redis, elastic (the tags the planner, the cache budget and the
-# restart code match).  nginx, PHP and Valkey count only as our builds; a
-# package left over from 1.21 is reported in OPT_DETECT_NOTES, not tuned.
-# With "migrate", the package services the 1.22 migration will replace are
-# counted as well (planning only; nothing is tuned from that list).
+# valkey, elastic (the tags the planner, the cache budget and the
+# restart code match).  nginx, PHP and Valkey count only as our builds.
+# "redis" (a redis-server package still serving) is never tuned: it only
+# reserves the cache budget.
 detect_installed_services() {
-  local mode=${1:-} ver state="" legacy=""
+  local ver legacy=""
   OPT_DETECTED=()
   OPT_DETECT_NOTES=()
-  OPT_WEB_LEGACY=0
-  OPT_DETECT_LEGACY=0
-  [[ $mode == migrate ]] && OPT_DETECT_LEGACY=1
-  if declare -F web_server_state >/dev/null 2>&1; then
-    state=$(web_server_state 2>/dev/null || true)
-  fi
-  if [[ $state == angie-legacy ]]; then
-    if (( OPT_DETECT_LEGACY )); then
-      OPT_DETECTED+=(nginx)
-    else
-      OPT_WEB_LEGACY=1
-      OPT_DETECT_NOTES+=("Web server: Angie still serves (legacy mode: the 1.22 migration's nginx part is not done); nginx and PHP-FPM tuning skipped, /etc/angie left as it is")
-    fi
-  elif [[ -x $(opt_nginx_bin) && -f /etc/nginx/nginx.conf ]]; then
+  if [[ -x $(opt_nginx_bin) && -f /etc/nginx/nginx.conf ]]; then
     OPT_DETECTED+=(nginx)
   fi
   # A stale /etc/php/<ver>/fpm directory survives a purge on some hosts.  Only
   # treat a version as installed when it still has a pool config; otherwise
   # --optimize would create systemd drop-ins for a service that does not exist.
-  if (( OPT_WEB_LEGACY )); then
-    legacy=$( { php_fpm_versions; php_fpm_legacy_versions; } | sort -uV | paste -sd' ' - || true)
-    [[ -n $legacy ]] && OPT_DETECT_NOTES+=("PHP-FPM ${legacy}: not tuned while Angie serves (web tier left alone in legacy mode)")
-  elif ! mem_gate_allows php; then
-    legacy=$( { php_fpm_versions; php_fpm_legacy_versions; } | sort -uV | paste -sd' ' - || true)
+  if ! mem_gate_allows php; then
+    legacy=$(php_fpm_versions | paste -sd' ' - || true)
     [[ -n $legacy ]] && OPT_DETECT_NOTES+=("PHP-FPM ${legacy}: not tuned or migrated (under the 4 GB class this host runs nginx only)")
   else
     while IFS= read -r ver; do
       [[ -n $ver ]] && OPT_DETECTED+=("php:${ver}")
     done < <(php_fpm_versions)
-    if (( ! OPT_DETECT_LEGACY )); then
-      legacy=$(php_fpm_legacy_versions | paste -sd' ' - || true)
-      [[ -n $legacy ]] && OPT_DETECT_NOTES+=("PHP-FPM ${legacy}: still the php-fpm package, not tuned (the 1.22 migration moves it to the compiled build; see its report lines)")
-    fi
   fi
   # The server binary, not the client: a web node with mariadb-client and a
   # remote database is not a local MariaDB host (it was planned a buffer pool,
@@ -312,8 +283,7 @@ detect_installed_services() {
     [[ -d /etc/mysql ]] && OPT_DETECTED+=(mariadb)
   fi
   # A valkey.conf with no Valkey server left (`--purge valkey` keeps the
-  # configuration) is not a Valkey host: a redis-server installed afterwards
-  # was never tuned because the stale file took precedence.
+  # configuration) is not a Valkey host.
   local valkey_present=0
   if [[ -f /etc/valkey/valkey.conf ]]; then
     if command -v valkey-server >/dev/null 2>&1 || [[ -x $(opt_valkey_server_bin) ]] \
@@ -326,109 +296,19 @@ detect_installed_services() {
       OPT_DETECT_NOTES+=("Valkey: not tuned or migrated (under the 4 GB class this host runs nginx only)")
     elif valkey_is_ours; then
       OPT_DETECTED+=(valkey)
-    elif (( OPT_DETECT_LEGACY )); then
-      # The package server the migration replaces keeps its dataset and
-      # maxmemory: plan its cache budget now.
-      OPT_DETECTED+=(valkey)
     else
-      OPT_DETECT_NOTES+=("Valkey: still the valkey-server package (or a server that is not the 1.22 build), not tuned; the 1.22 migration moves it to the compiled build")
+      OPT_DETECT_NOTES+=("Valkey: the server is not the 1.22 build (compiled binary and our valkey-server.service), not tuned")
     fi
   fi
-  # Valkey takes precedence.  Tuning both would apply the same shared cache
-  # budget twice and could overcommit RAM; Redis-only hosts still get the
-  # complete Valkey tuning profile.
-  if (( ! valkey_present )) && [[ -f /etc/redis/redis.conf ]]; then
-    # As the migration leaves the host (1.22.17): a Redis package it will
-    # replace is planned as the Valkey build.
-    if (( OPT_DETECT_LEGACY )) && declare -F migrate_redis_will_replace >/dev/null 2>&1 \
-       && migrate_redis_will_replace; then
-      OPT_DETECTED+=(valkey)
-    else
-      OPT_DETECTED+=(redis)
-    fi
+  # A redis-server package a finished migration left serving (refused or
+  # deferred) is never tuned, but its memory is real: the "redis" tag only
+  # reserves its cache budget (plan_memory_budget).
+  if [[ " ${OPT_DETECTED[*]} " != *" valkey "* ]] && redis_package_serving; then
+    OPT_DETECTED+=(redis)
+    OPT_DETECT_NOTES+=("Redis: the redis-server package still serves; not tuned, its memory is reserved")
   fi
   [[ -f /etc/elasticsearch/elasticsearch.yml ]] && OPT_DETECTED+=(elastic)
   return 0
-}
-
-# The 1.22 one-time migration (lib/migrate.sh: Angie -> nginx, Sury PHP and
-# the valkey-server package -> our builds), as the first service step of
-# --optimize.  run_optimize calls it once, right after plan_memory_budget and
-# before run_os_tuning or any tuner:
-#     optimize_migration_step || rc=1
-# When a migration is pending (or running in its unit) it re-plans as the
-# migration will leave the host (the render's nginx_apply_profile and cache
-# budget need the PHP and Valkey it moves), runs migrate_run with opt_report
-# as OUT (the unit's report lines land in this run's report), then detects
-# again from the builds and re-plans, so every later step tunes what now
-# serves.  Legacy-Angie mode (migrate_run rc 2, or web_server_state
-# angie-legacy) leaves OPT_WEB_LEGACY=1: run_optimize then skips the web
-# tier (optimize_nginx and optimize_php_services refuse on their own too).
-# What was found but is not tuned is reported under "Not tuned".
-# Returns 1 when a migration part failed or rolled back (the run must report
-# a failure; the remaining services are still tuned).  Never runs under
-# --dry-run (optimize_plan prints migrate_plan instead).  OPT_SKIP_MIGRATION=1
-# (the closing pass after --domain) only detects and reports: the migration
-# belongs to an explicit --optimize, not to a domain install.
-# Reload PHP_EXT_EXTRA from the tuning file (sourced in a subshell: the file
-# is the one every run sources at startup).  Unchanged when the file is
-# missing or does not set it.
-optimize_reload_php_ext_extra() {
-  local f=${SETUP_TUNING_FILE:-/etc/default/setup-tuning} v
-  [[ -r $f ]] && grep -q '^PHP_EXT_EXTRA=' "$f" 2>/dev/null || return 0
-  # shellcheck disable=SC1090
-  v=$( set +u; unset PHP_EXT_EXTRA; . "$f" >/dev/null 2>&1; printf '%s' "${PHP_EXT_EXTRA-}" ) || return 0
-  PHP_EXT_EXTRA=$v
-  export PHP_EXT_EXTRA
-}
-
-optimize_migration_step() {
-  local need=0 note
-  OPT_MIGRATE_RC=0
-  OPT_MIGRATE_RAN=0
-  if declare -F migrate_run >/dev/null 2>&1 && (( ! ${DRY_RUN:-0} )) \
-     && [[ ${OPT_SKIP_MIGRATION:-0} != 1 ]]; then
-    if declare -F migrate_running >/dev/null 2>&1 && migrate_running; then
-      need=1
-    elif declare -F migrate_needed >/dev/null 2>&1 && migrate_needed; then
-      need=1
-    fi
-  fi
-  if (( need )); then
-    step "1.22 migration (nginx, compiled PHP and Valkey replace Angie and the packages)"
-    OPT_MIGRATE_RAN=1
-    detect_installed_services migrate
-    plan_memory_budget
-    opt_report "## Migration 1.22"
-    # Plain call with the status captured: migrate_run's own error handling
-    # decides what rolls back; a failed part must not stop the tuners of the
-    # services that already serve.
-    migrate_run opt_report || OPT_MIGRATE_RC=$?
-    case $OPT_MIGRATE_RC in
-      0) opt_report "- Migration: finished for this run" ;;
-      2) opt_report "- Migration: the nginx part is not done; Angie keeps serving (legacy mode)" ;;
-      *) opt_report "- **FAILED** Migration: a part failed or was rolled back (see the lines above and ${MIGRATE_LOG:-/var/log/setup-migrate-1.22.log})" ;;
-    esac
-    # The migration (often a detached unit) persisted the modules it kept
-    # in PHP_EXT_EXTRA; this shell still holds the value from before it.
-    # Without the reload a same-run ext=-NAME (PHP_BUILD_EXT_RESET=1) would
-    # rebuild PHP below without them (1.22.13).
-    optimize_reload_php_ext_extra
-    detect_installed_services
-    (( OPT_MIGRATE_RC == 2 )) && OPT_WEB_LEGACY=1
-    # The new services own memory the first plan did not see (or the old
-    # ones are gone): plan once more from what serves now.
-    plan_memory_budget
-  fi
-  if (( ${#OPT_DETECT_NOTES[@]} > 0 )); then
-    opt_report "## Not tuned"
-    for note in "${OPT_DETECT_NOTES[@]}"; do
-      opt_report "- ${note}"
-    done
-  fi
-  # Any status but 0 (done) and 2 (legacy mode) is a failure of this run.
-  case $OPT_MIGRATE_RC in 0|2) return 0 ;; esac
-  return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -865,7 +745,15 @@ plan_memory_budget() {
 
   [[ " ${OPT_DETECTED[*]} " == *" php:"* ]] && has_php=1
   [[ " ${OPT_DETECTED[*]} " == *" mariadb "* ]] && has_maria=1
-  [[ " ${OPT_DETECTED[*]} " == *" valkey "* || " ${OPT_DETECTED[*]} " == *" redis "* ]] && has_cache=1
+  [[ " ${OPT_DETECTED[*]} " == *" valkey "* ]] && has_cache=1
+  # A redis-server package still serving (detect_installed_services) is
+  # reserved read-only: its live maxmemory, else the Valkey floor, kept
+  # verbatim like an explicit size.  It is never tuned.
+  local redis_reserve=0
+  if (( ! has_cache )) && [[ " ${OPT_DETECTED[*]} " == *" redis "* ]]; then
+    has_cache=1
+    redis_reserve=1
+  fi
   [[ " ${OPT_DETECTED[*]} " == *" elastic "* ]] && has_es=1
   cpu=$(effective_cpus)
   (( cpu > 0 )) || cpu=1
@@ -877,7 +765,7 @@ plan_memory_budget() {
       local ver php_allowance
       ver=$(php_primary_version 2>/dev/null || true)
       if [[ -n $ver ]]; then
-        php_allowance=$(php_worker_allowance_mb "$ver" 2>/dev/null || true)
+        php_allowance=$(php_worker_allowance_mb 2>/dev/null || true)
         [[ $php_allowance =~ ^[0-9]+$ ]] && allowance=$php_allowance
       fi
     fi
@@ -995,7 +883,11 @@ plan_memory_budget() {
   # 128 MB minimum; see valkey_guard_maxmemory_mb for full and
   # non-evicting caches.  The RAM-proportional floor only when no maxmemory
   # is in force and nothing can be measured.
-  if (( has_cache )); then
+  if (( redis_reserve )); then
+    valkey_target=$(redis_live_maxmemory_mb 2>/dev/null || true)
+    [[ $valkey_target =~ ^[0-9]+$ ]] && (( valkey_target > 0 )) || valkey_target=$(valkey_floor_mb "$total")
+    valkey_fixed=1
+  elif (( has_cache )); then
     explicit=$(plan_explicit_option valkey_mb 2>/dev/null || true)
     if [[ $explicit =~ ^[0-9]+$ ]] && (( explicit >= 1 )); then
       # An explicit --valkey ram= is the operator's decision: the live-data
@@ -1043,7 +935,7 @@ plan_memory_budget() {
       # minimum, so an idle cache no longer holds RAM/64 it does not use.
       # A cache that cannot be measured, or started less than a day ago,
       # keeps its current maxmemory (it may still be raised); with no
-      # maxmemory in force (nothing installed yet, or an unlimited Redis) it
+      # maxmemory in force (nothing installed yet) it
       # gets the RAM-proportional floor, which gives it room before the
       # operator has to size it.
       local floor_mb=128
@@ -1868,7 +1760,7 @@ nofile_present_services() {
   read -r -a dirs <<< "${NOFILE_UNIT_DIRS:-/etc/systemd/system /lib/systemd/system /usr/lib/systemd/system}"
   for d in "${dirs[@]}"; do
     [[ -d $d ]] || continue
-    for f in "$d"/nginx.service "$d"/php*-fpm.service "$d"/valkey-server.service "$d"/redis-server.service \
+    for f in "$d"/nginx.service "$d"/php*-fpm.service "$d"/valkey-server.service \
              "$d"/mariadb.service "$d"/elasticsearch.service; do
       [[ -f $f && ! -L $f ]] && printf '%s\n' "${f##*/}"
     done
@@ -1876,7 +1768,7 @@ nofile_present_services() {
     case $f in
       nginx.service) printf 'nginx\n' ;;
       php*-fpm.service) printf 'php\n' ;;
-      valkey-server.service|redis-server.service) printf 'valkey\n' ;;
+      valkey-server.service) printf 'valkey\n' ;;
       mariadb.service) printf 'mariadb\n' ;;
       elasticsearch.service) printf 'elastic\n' ;;
     esac
@@ -2004,7 +1896,7 @@ service_mem_mb() {
       # Stand-alone fallback (no plan): use the planner's own floor so a
       # helper call cannot size the pool differently from an install.
       (( mb > 0 )) || mb=$(mariadb_floor_mb "$ram") ;;
-    valkey|redis)
+    valkey)
       mb=${OPT_VALKEY_BUDGET_MB:-0}
       (( mb > 0 )) || mb=$(valkey_floor_mb "$ram") ;;
     elastic)
@@ -2123,9 +2015,7 @@ memory_plan_summary() {
 # PHP versions --optimize tunes: a pool under /etc/php/X.Y/fpm/pool.d and
 # our compiled build for X.Y (php_fpm_is_ours).  A leftover directory with
 # no pool (common after `--purge --php ver=X`) is not an installed service,
-# and a Sury/Ubuntu php-fpm package is never counted (1.22 is source-only;
-# the migration owns those).  Under OPT_DETECT_LEGACY=1 (planning for the
-# migration) the running package versions it will move count as well.
+# and a php-fpm package is never counted (1.22 is source-only).
 php_fpm_versions() {
   local d ver
   for d in /etc/php/*/fpm; do
@@ -2134,9 +2024,6 @@ php_fpm_versions() {
     [[ $ver =~ ^[0-9]+\.[0-9]+$ ]] || continue
     compgen -G "${d}/pool.d/*.conf" >/dev/null 2>&1 || continue
     if php_fpm_is_ours "$ver"; then
-      printf '%s\n' "$ver"
-    elif (( ${OPT_DETECT_LEGACY:-0} )) && [[ -x /usr/sbin/php-fpm${ver} ]] \
-         && systemctl is-active --quiet "php${ver}-fpm" 2>/dev/null; then
       printf '%s\n' "$ver"
     fi
   done | sort -V
@@ -2220,13 +2107,9 @@ php_pool_max_children() {
 # new pool measures.  It used to be 96 MB here, so --optimize on a host with
 # PHP-FPM stopped planned a smaller buffer pool than the install had written.
 php_worker_allowance_mb() {
-  local ver=${1:-} out="" avg=0 n=0 allowance=64
-  # Our build's processes are named php-fpm (ROOT/X.Y/sbin/php-fpm); only a
-  # package server the migration is about to replace runs as php-fpmX.Y.
+  local out="" avg=0 n=0 allowance=64
+  # Our build's processes are named php-fpm (ROOT/X.Y/sbin/php-fpm).
   out=$(ps -o rss= -C php-fpm 2>/dev/null || true)
-  if [[ -z $out && -n $ver ]]; then
-    out=$(ps -o rss= -C "php-fpm${ver}" 2>/dev/null || true)
-  fi
   if [[ -n ${out:-} ]]; then
     read -r avg n < <(printf '%s\n' "$out" | awk '
       { sum += $1; n++ }
@@ -2961,24 +2844,18 @@ ensure_xf_guest_cache() {
 # wp-config.php and XenForo's src/config.php, so the report gives the exact
 # settings needed for persistent MariaDB connections and the local Valkey
 # socket.
-# The configured unixsocket of valkey.conf (else redis.conf) comes first
+# The configured unixsocket of valkey.conf comes first
 # (1.22.5): an operator socket such as /run/valkey/cache.sock was flagged as
 # "not the local socket" and the report pointed at a path that did not
 # exist.  APP_CACHE_CONFS is a test hook.
-APP_CACHE_CONFS=${APP_CACHE_CONFS:-/etc/valkey/valkey.conf /etc/redis/redis.conf}
+APP_CACHE_CONFS=${APP_CACHE_CONFS:-/etc/valkey/valkey.conf}
 app_cache_socket_hint() {
   local conf s
   for conf in $APP_CACHE_CONFS; do
     s=$(valkey_conf_get "$conf" unixsocket 2>/dev/null || true)
     if [[ $s == /* ]]; then printf '%s' "$s"; return 0; fi
   done
-  if [[ -f /etc/valkey/valkey.conf || -S /run/valkey/valkey.sock ]]; then
-    printf '/run/valkey/valkey.sock'
-  elif [[ -f /etc/redis/redis.conf || -S /run/redis/redis.sock ]]; then
-    printf '/run/redis/redis.sock'
-  else
-    printf '/run/valkey/valkey.sock'
-  fi
+  printf '/run/valkey/valkey.sock'
 }
 
 # The default socket names, the configured socket (app_cache_socket_hint)
@@ -3067,10 +2944,6 @@ app_config_scan_walk() {
 app_config_scan_prime() {
   APP_CONFIG_SCAN_LIST=$(app_config_scan_walk)
   APP_CONFIG_SCAN_PRIMED=1
-}
-app_config_scan_reset() {
-  APP_CONFIG_SCAN_LIST=""
-  APP_CONFIG_SCAN_PRIMED=0
 }
 app_config_scan() {
   if (( APP_CONFIG_SCAN_PRIMED )); then

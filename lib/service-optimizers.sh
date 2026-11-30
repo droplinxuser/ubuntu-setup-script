@@ -125,14 +125,6 @@ optimize_nginx() {
   local active=0 change version rc=0
   local nginx_bin
   nginx_bin=$(opt_nginx_bin)
-  # Legacy-Angie mode (R19/R51): /etc/nginx is not the live tree and no
-  # nginx-tree logic may touch /etc/angie.  detect_installed_services already
-  # leaves nginx out; this guards a direct caller.
-  if (( ${OPT_WEB_LEGACY:-0} )); then
-    opt_report "## nginx"
-    opt_report "- Skipped: Angie still serves (legacy mode); the 1.22 migration retries on the next --optimize"
-    return 0
-  fi
   systemctl is-active --quiet nginx 2>/dev/null && active=1
   version=$("$nginx_bin" -v 2>&1 | head -n1 || true)
   opt_report "## nginx"
@@ -218,13 +210,6 @@ optimize_nginx() {
   else
     opt_report "- Restart: skipped (service was not active)"
   fi
-  # zstd (1.21.58) module: only after the pass committed, so a rollback above
-  # never restores a tree that loads a purged module.
-  if (( rc == 0 && NGINX_ZSTD_PURGE_PENDING )) && "$nginx_bin" -t >/dev/null 2>&1; then
-    nginx_purge_zstd_module /etc/nginx
-    [[ -n $NGINX_ZSTD_PURGE_RESULT ]] && opt_report "- ${NGINX_ZSTD_PURGE_RESULT}"
-  fi
-  NGINX_ZSTD_PURGE_PENDING=0
   # Through-Cloudflare check of the migrated vhosts, then certbot retirement.
   # Both need the reloaded, running nginx; a stopped one keeps certbot.
   if (( rc == 0 && active )); then
@@ -410,14 +395,6 @@ migrate_php_pool_to_socket() {
 }
 optimize_php_services() {
   local primary ver active listen_path rc=0 build_ver="" build_rc=0
-  # Legacy-Angie mode: the web tier is left alone (R19/R51); the PHP
-  # [PATH=] sections are computed from /etc/nginx, which is not live yet.
-  if (( ${OPT_WEB_LEGACY:-0} )); then
-    OPT_PHP_OK=0
-    opt_report "## PHP"
-    opt_report "- Skipped: Angie still serves (legacy mode); PHP-FPM is tuned once the 1.22 migration moved the web tier to nginx"
-    return 0
-  fi
   primary=$(php_primary_version)
   if [[ -z $primary ]]; then
     # No pool we can safely identify: leave nginx's FastCGI upstream alone
@@ -585,11 +562,17 @@ mariadb_server_version() {
 # each non-pool SET is verified by reading the variable back, so a server that
 # refuses one falls back to the restart path.  When only these differ between
 # the old and the new file, --optimize applies them online instead of
-# restarting a busy database with the web tiers paused.
+# restarting a busy database with the web tiers paused.  The query cache
+# (1.22.36) is dynamic too: on MariaDB 11.8 started with size=0/type=0,
+# SET GLOBAL query_cache_size then query_cache_type = 1 enabled it live
+# (the size must come first), so the size precedes the type here.  A query
+# cache SET the server refuses is deferred to the next restart, never a
+# restart now (mariadb_apply_online_keys).
 MARIADB_ONLINE_ORDER=(innodb_buffer_pool_size innodb_log_file_size tmp_table_size
                       max_heap_table_size innodb_io_capacity innodb_io_capacity_max
                       table_open_cache table_definition_cache max_connections
-                      thread_pool_size innodb_flush_neighbors)
+                      thread_pool_size innodb_flush_neighbors
+                      query_cache_limit query_cache_size query_cache_type)
 # One list, two views: the array drives the SET order and the ERE used to
 # ignore those keys when deciding whether a restart is needed.  Keeping a
 # separate regex string here let the two drift apart.
@@ -631,12 +614,29 @@ cnf_key_bytes() {
   esac
 }
 
+# A read-back value as a number: an enum variable (query_cache_type) reads
+# back as OFF/ON/DEMAND although the drop-in writes 0/1/2, and a SET that
+# took must not count as a mismatch (that would restart the server).
+mariadb_live_numeric() {
+  case ${1^^} in
+    OFF) printf '0' ;;
+    ON) printf '1' ;;
+    DEMAND) printf '2' ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
 # Apply the online-capable keys that changed between OLD and NEW with SET
 # GLOBAL; the buffer pool first (it bounds tmp_table_size), then the rest.
 # Every non-pool key is read back after the SET, and the first rejection or
-# mismatch returns 1 so the caller falls back to a restart.
+# mismatch returns 1 so the caller falls back to a restart.  The query cache
+# keys are the exception: performance-only, and the live enable is measured
+# on 11.8 only, so a refused SET there must not restart a busy server with
+# the web tier paused.  The first one that does not take is reported, the
+# rest of the query cache keys are skipped, and the drop-in applies at the
+# next restart.
 mariadb_apply_online_keys() {
-  local old=$1 new=$2 key before after live
+  local old=$1 new=$2 key before after qc_skip=0
   for key in "${MARIADB_ONLINE_ORDER[@]}"; do
     before=$(cnf_key_bytes "$old" "$key")
     after=$(cnf_key_bytes "$new" "$key")
@@ -645,16 +645,32 @@ mariadb_apply_online_keys() {
     # SET while 10.11/11.4 still resize in the background is rejected and
     # would turn an online resize into a restart.
     [[ $key == innodb_buffer_pool_size ]] && continue
-    mariadb -e "SET GLOBAL ${key} = ${after}" 2>/dev/null || return 1
-    if [[ $key != innodb_buffer_pool_size ]]; then
-      # The pool rounds to its chunk granularity, so it is reported by the
-      # caller instead of compared here; everything else must take exactly.
-      live=$(mariadb -N -B -e "SELECT @@${key}" 2>/dev/null || true)
-      [[ $live =~ ^[0-9]+$ ]] && (( live == after )) || return 1
-      opt_report "- Applied ${key}=${after} online"
+    if [[ $key == query_cache_* ]]; then
+      (( qc_skip )) && continue
+      if ! mariadb_set_global_verified "$key" "$after"; then
+        qc_skip=1
+        # The server refused the query cache this run: the live check
+        # (mariadb_query_cache_live_check) does not SET it a second time.
+        MARIADB_QC_ONLINE_TRIED=1
+        opt_report "- ${key}=${after} did not take online; the query cache settings apply at the next MariaDB restart (no restart now)"
+      fi
+      continue
     fi
+    mariadb_set_global_verified "$key" "$after" || return 1
   done
   return 0
+}
+
+# SET GLOBAL KEY = VALUE and read it back; 1 when the server refuses it or
+# reports another value.  (The pool rounds to its chunk granularity, so the
+# caller reports it instead of comparing here.)
+mariadb_set_global_verified() {
+  local key=$1 value=$2 live
+  mariadb -e "SET GLOBAL ${key} = ${value}" 2>/dev/null || return 1
+  live=$(mariadb -N -B -e "SELECT @@${key}" 2>/dev/null || true)
+  live=$(mariadb_live_numeric "$live")
+  [[ $live =~ ^[0-9]+$ ]] && (( live == value )) || return 1
+  opt_report "- Applied ${key}=${value} online"
 }
 
 # True when the live pool (LIVE_MB, read back after an online SET) is more
@@ -847,10 +863,70 @@ mariadb_innodb_convert() { # [dry]  dry=1 prints the plan
   return 0
 }
 
+# Query cache drop-in against the running server (1.22.36).  The drop-in
+# only rewrites when a value changes, so a server that refused the online
+# enable once (or was never asked: the drop-in already carried the keys)
+# would stay off until a restart while every later run reports the cache
+# as on.  On each run that ends without a restart, when the live
+# @@query_cache_type/@@query_cache_size differ from CNF, the query_cache_*
+# keys whose live value differs are SET once more (only those, so the report
+# never claims an unchanged key as applied and a live cache is not resized;
+# skipped when mariadb_apply_online_keys saw the server refuse one this run,
+# MARIADB_QC_ONLINE_TRIED=1; never a restart), and when they still differ the summary line (index
+# OPT_MARIADB_QC_LINE in OPT_REPORT) stops claiming the cache is on and one
+# report line says it applies at the next restart.  A server that cannot
+# be read is left alone.
+MARIADB_QC_ONLINE_TRIED=0
+OPT_MARIADB_QC_LINE=""
+mariadb_query_cache_live_differs() {
+  local cnf=$1 key want live
+  for key in query_cache_size query_cache_type; do
+    want=$(cnf_key_bytes "$cnf" "$key")
+    [[ -n $want ]] || continue
+    live=$(mariadb -N -B -e "SELECT @@${key}" 2>/dev/null || true)
+    live=$(mariadb_live_numeric "$live")
+    [[ $live =~ ^[0-9]+$ ]] || return 1
+    (( live == want )) || return 0
+  done
+  return 1
+}
+mariadb_query_cache_live_check() {
+  local cnf=$1 key want live live_type live_size mb size
+  [[ -f $cnf ]] || return 0
+  mariadb_query_cache_live_differs "$cnf" || return 0
+  if (( ! ${MARIADB_QC_ONLINE_TRIED:-0} )); then
+    MARIADB_QC_ONLINE_TRIED=1
+    for key in query_cache_limit query_cache_size query_cache_type; do
+      want=$(cnf_key_bytes "$cnf" "$key")
+      [[ -n $want ]] || continue
+      live=$(mariadb_live_numeric "$(mariadb -N -B -e "SELECT @@${key}" 2>/dev/null || true)")
+      [[ $live =~ ^[0-9]+$ ]] && (( live == want )) && continue
+      mariadb_set_global_verified "$key" "$want" || break
+    done
+    mariadb_query_cache_live_differs "$cnf" || return 0
+  fi
+  want=$(cnf_key_bytes "$cnf" query_cache_type)
+  size=$(cnf_key_bytes "$cnf" query_cache_size)
+  mb=$(( ${size:-0} / 1048576 ))
+  live_type=$(mariadb_live_numeric "$(mariadb -N -B -e 'SELECT @@query_cache_type' 2>/dev/null || true)")
+  live_size=$(mariadb -N -B -e 'SELECT @@query_cache_size' 2>/dev/null || true)
+  if [[ ${want:-0} != 0 ]] && [[ $live_type == 0 || $live_size == 0 ]]; then
+    if [[ $OPT_MARIADB_QC_LINE =~ ^[0-9]+$ ]]; then
+      OPT_REPORT[OPT_MARIADB_QC_LINE]="- query_cache=${mb}M (type 1, limit 1M) in the drop-in; OFF on the running server until the next restart"
+    fi
+    opt_report "- MariaDB: query cache configured (${mb}M) but OFF on the running server; it applies at the next MariaDB restart (no restart forced)"
+  else
+    opt_report "- MariaDB: the running server's query cache (type ${live_type:-?}, size ${live_size:-?}) differs from the drop-in; it applies at the next MariaDB restart (no restart forced)"
+  fi
+  return 0
+}
+
 optimize_mariadb() {
   local active=0 ver size_mb buffer open_cache aria_mb
   local threads max_conn io_read io_write cnf_dir cnf backlog cnf_before cnf_after
   local unit_changed=0 limit_before="" i live_slow="" live_err=""
+  MARIADB_QC_ONLINE_TRIED=0
+  OPT_MARIADB_QC_LINE=""
   systemctl is-active --quiet mariadb 2>/dev/null && active=1
   ver=$(mariadb_server_version)
   opt_report "## MariaDB"
@@ -929,8 +1005,11 @@ optimize_mariadb() {
   fi
 
   write_mariadb_tuning_dropin "$size_mb" "$max_conn" "$cnf"
+  mariadb_query_cache_persist
   cnf_after=$(file_md5 "$cnf")
   opt_report "- Wrote \`${cnf}\` (buffer=${buffer}, max_connections=${max_conn}, back_log=${backlog})"
+  OPT_MARIADB_QC_LINE=${#OPT_REPORT[@]}
+  opt_report "- $(mariadb_query_cache_summary)"
   if (( ${MARIADB_PROFILE_PERSISTENT_APPS:-0} > 0 )); then
     opt_report "- max_connections allows one persistent connection per PHP worker for ${MARIADB_PROFILE_PERSISTENT_APPS} application(s) plus a transient one"
   fi
@@ -981,10 +1060,12 @@ optimize_mariadb() {
       else
         opt_report "- Applied buffer pool online: ${online_mb:-$size_mb}MB (no restart)"
         if (( unit_changed == 0 )); then
+          mariadb_query_cache_live_check "$cnf"
           return 0
         fi
         if [[ $limit_before =~ ^[0-9]+$ ]] && (( limit_before >= 65536 )); then
           opt_report "- Restart: deferred (LimitNOFILE=${limit_before} is already sufficient; the drop-in applies on the next restart)"
+          mariadb_query_cache_live_check "$cnf"
           return 0
         fi
         # The fd drop-in still needs a restart; fall through to apply it.
@@ -996,6 +1077,7 @@ optimize_mariadb() {
   if [[ -n $cnf_before && $cnf_before == "$cnf_after" ]] && (( base_changed == 0 )); then
     if (( unit_changed == 0 )); then
       opt_report "- Restart: skipped (configuration already optimized)"
+      if (( active )); then mariadb_query_cache_live_check "$cnf"; fi
       return 0
     fi
     # Only the systemd fd drop-in changed.  Restarting a live database cuts
@@ -1004,6 +1086,7 @@ optimize_mariadb() {
     # let the drop-in apply on the next planned restart.
     if [[ $limit_before =~ ^[0-9]+$ ]] && (( limit_before >= 65536 )); then
       opt_report "- Restart: deferred (LimitNOFILE=${limit_before} is already sufficient; the drop-in applies on the next restart)"
+      if (( active )); then mariadb_query_cache_live_check "$cnf"; fi
       return 0
     fi
   fi
@@ -1053,35 +1136,23 @@ optimize_mariadb() {
   return 0
 }
 
-# Live cache working set in MB, read from the running Valkey/Redis.  Used by
+# Live cache working set in MB, read from the running Valkey.  Used by
 # the planner so maxmemory can never be sized below data that is already
 # stored (or its 20% headroom).  Returns non-zero when no server is reachable.
-# Run a command against the local Valkey/Redis, preferring the Unix socket.
+# Run a command against the local Valkey, preferring the Unix socket.
 # Returns non-zero when no client is installed or the server is unreachable.
 valkey_live_cli() {
-  local cli="" sock="" conf_sock vcli
-  # Our build's valkey-cli by absolute path (a package copy on PATH only
-  # while the migration has not replaced the package server yet).
-  vcli=$(opt_valkey_cli)
-  [[ -x $vcli ]] || vcli=""
+  local cli sock="" conf_sock
+  # Our build's valkey-cli by absolute path.
+  cli=$(opt_valkey_cli)
+  [[ -x $cli ]] || return 1
   # An operator's custom unixsocket (kept by valkey_apply_config) first, then
-  # the default paths, then TCP.
+  # the default path, then TCP.
   conf_sock=$(valkey_conf_get /etc/valkey/valkey.conf unixsocket 2>/dev/null || true)
-  if [[ -n $conf_sock && -S $conf_sock && -n $vcli ]]; then
-    cli=$vcli; sock=$conf_sock
-  elif conf_sock=$(valkey_conf_get /etc/redis/redis.conf unixsocket 2>/dev/null || true) \
-       && [[ -n $conf_sock && -S $conf_sock ]] && command -v redis-cli >/dev/null 2>&1; then
-    cli=redis-cli; sock=$conf_sock
-  elif [[ -S /run/valkey/valkey.sock && -n $vcli ]]; then
-    cli=$vcli; sock=/run/valkey/valkey.sock
-  elif [[ -S /run/redis/redis.sock ]] && command -v redis-cli >/dev/null 2>&1; then
-    cli=redis-cli; sock=/run/redis/redis.sock
-  elif [[ -n $vcli ]]; then
-    cli=$vcli
-  elif command -v redis-cli >/dev/null 2>&1; then
-    cli=redis-cli
-  else
-    return 1
+  if [[ -n $conf_sock && -S $conf_sock ]]; then
+    sock=$conf_sock
+  elif [[ -S /run/valkey/valkey.sock ]]; then
+    sock=/run/valkey/valkey.sock
   fi
   if [[ -n $sock ]]; then
     "$cli" -s "$sock" "$@" 2>/dev/null
@@ -1120,13 +1191,10 @@ valkey_live_uptime_s() {
   printf '%s' "$up"
 }
 
-# The managed cache configuration: Valkey's, else a pre-existing Redis's.
+# The managed cache configuration, when there is one.
 valkey_active_conf() {
-  if [[ -f /etc/valkey/valkey.conf ]]; then
-    printf '/etc/valkey/valkey.conf'
-  elif [[ -f /etc/redis/redis.conf ]]; then
-    printf '/etc/redis/redis.conf'
-  fi
+  [[ -f /etc/valkey/valkey.conf ]] && printf '/etc/valkey/valkey.conf'
+  return 0
 }
 
 # A maxmemory value as written in valkey.conf ("512mb", "1gb", plain bytes)
@@ -1308,8 +1376,7 @@ restart_php_workers_for_group() {
 }
 
 # The compiled Valkey (lib/valkey-build.sh) is brought to its build after
-# the tuning, only for our Valkey (never an adopted Redis, which is tuned as
-# Redis) and only when the tune succeeded: rebuild when `check` finds it
+# the tuning, only when the tune succeeded: rebuild when `check` finds it
 # stale, swap it in (a restart only when a new build was staged), BOLT.
 # A failed build keeps the running build serving and fails the run, like
 # nginx and PHP.
@@ -1320,8 +1387,7 @@ restart_php_workers_for_group() {
 # BOLT swap, or the tool's "restart" when the swap does not happen, applies
 # configuration, build and BOLT in one go.  Whatever the build step did not
 # settle is restarted here; when that one restart fails, the configuration
-# goes back before any binary (valkey_restart_recover).  Redis never
-# defers.
+# goes back before any binary (valkey_restart_recover).
 VALKEY_RESTART_DEFER=0
 VALKEY_RESTART_ARGS=()   # unit conf_dir conf_name dropin_name (opt_restart_service)
 VALKEY_RESTART_PROBE=()  # probe command and its arguments
@@ -1329,10 +1395,10 @@ optimize_valkey() {
   local rc=0 VALKEY_BUILD_CONFIG_FLAG=0
   VALKEY_RESTART_DEFER=0 VALKEY_RESTART_PENDING=0 VALKEY_RESTART_BY_BUILD=0
   VALKEY_RESTART_ARGS=() VALKEY_RESTART_PROBE=() VALKEY_BUILD_CHECK_CACHE=""
-  [[ ${1:-valkey} == valkey ]] && VALKEY_RESTART_DEFER=1
-  optimize_valkey_tune "$@" || rc=$?
+  VALKEY_RESTART_DEFER=1
+  optimize_valkey_tune || rc=$?
   VALKEY_RESTART_DEFER=0
-  if [[ ${1:-valkey} == valkey ]] && (( rc == 0 )) && ! valkey_build_ensure full optimize opt_report; then
+  if (( rc == 0 )) && ! valkey_build_ensure full optimize opt_report; then
     if (( VALKEY_RESTART_BY_BUILD == 2 )); then
       warn "Valkey: the restart of the build step failed (see the report)"
     else
@@ -1375,7 +1441,7 @@ optimize_valkey() {
 # fallback, this probe and this rollback.  The marker keeps the deferral
 # on disk for a run that is interrupted before it.
 valkey_tune_restart() { # unit conf_dir conf_name dropin_name probe [args]
-  if [[ $3 == valkey && ${VALKEY_RESTART_DEFER:-0} == 1 ]] && valkey_build_restart_deferrable; then
+  if [[ ${VALKEY_RESTART_DEFER:-0} == 1 ]] && valkey_build_restart_deferrable; then
     VALKEY_RESTART_PENDING=1
     VALKEY_RESTART_ARGS=("$1" "$2" "$3" "$4")
     VALKEY_RESTART_PROBE=("${@:5}")
@@ -1412,7 +1478,7 @@ valkey_restart_recover() {
 }
 
 # --optimize report: Chevereto sites still on file sessions are shown the
-# two env.php lines that move them to this Valkey/Redis socket.  Advice only;
+# two env.php lines that move them to this Valkey socket.  Advice only;
 # application files are never edited.  Sessions in Valkey survive restarts
 # through the RDB snapshot (a crash or power loss starts the cache empty,
 # F4) and allkeys-lru may evict them under memory pressure, so
@@ -1862,11 +1928,10 @@ valkey_socket_restore() { # file
 # Dry-run preview of valkey_socket_migrate_apps: socket only, and the TCP
 # users the run would move or leave (read-only; the real run's checks still
 # decide).
-valkey_socket_plan() { # label
-  local label=${1:-Valkey} conf=/etc/valkey/valkey.conf port app file t flags any=0
-  [[ $label == Redis ]] && conf=/etc/redis/redis.conf
-  port=$(valkey_conf_tcp_port "$conf" 2>/dev/null)
-  printf '  %s: socket only (port 0); loopback-TCP users this run moves to the socket first:\n' "$label"
+valkey_socket_plan() {
+  local port app file t flags any=0
+  port=$(valkey_conf_tcp_port /etc/valkey/valkey.conf 2>/dev/null)
+  printf '  Valkey: socket only (port 0); loopback-TCP users this run moves to the socket first:\n'
   while IFS=$'\t' read -r app file t flags; do
     [[ $t == tcp ]] || continue
     any=1
@@ -2214,7 +2279,7 @@ valkey_socket_migrate_apps() { # kind socket cli our_port
 # VALKEY_TCP_SAMPLES (3) times VALKEY_TCP_SAMPLE_SLEEP (2) s apart; the
 # first hit ends the sampling, and so does a port nothing listens on (no
 # TCP client can appear).  The server is asked on its socket; a server whose
-# socket is not live yet (an adopted Redis that had none: every client it
+# socket is not live yet (an adopted cache that had none: every client it
 # has is a TCP client) is asked on loopback PORT, and that CLIENT LIST
 # connection itself is left out of the list (its flow may still show in ss:
 # such a server keeps TCP, and the next --optimize asks over the socket).
@@ -2352,9 +2417,9 @@ valkey_tcp_decide() { # conf kind cli socket [tcp-option] [active]
 }
 
 # Bring the live TCP listener in line with the file (`port 0` = socket
-# only) without a restart (1.22.5).  Valkey 7.2+ and Redis 7 accept CONFIG
-# SET port (port 0 closes the listener; connected clients stay); Redis 6
-# refuses it, and then the restart applies it (non-zero).
+# only) without a restart (1.22.5).  Valkey 7.2+ accepts CONFIG SET port
+# (port 0 closes the listener; connected clients stay); when it is refused
+# the restart applies it (non-zero).
 valkey_online_port() { # cli conf [endpoint args...]
   local cli=$1 conf=$2 want live
   shift 2
@@ -2418,23 +2483,18 @@ valkey_app_cache_report() { # socket
 }
 
 optimize_valkey_tune() {
-  local kind=${1:-valkey}
-  local label=Valkey conf=/etc/valkey/valkey.conf conf_dir=/etc/valkey
-  # Our build's client by absolute path (R2.1); valkey-cli on PATH may be a
-  # leftover package copy or missing (/usr/local/bin is not in every PATH).
+  local kind=valkey conf=/etc/valkey/valkey.conf conf_dir=/etc/valkey
+  # Our build's client by absolute path (R2.1); valkey-cli on PATH may be
+  # missing (/usr/local/bin is not in every PATH).
   local unit=valkey-server cli
   cli=$(opt_valkey_cli)
-  if [[ $kind == redis ]]; then
-    label=Redis conf=/etc/redis/redis.conf conf_dir=/etc/redis
-    unit=redis-server cli=redis-cli
-  fi
   local active=0 max_mb policy backlog file_io i
-  local conf_before conf_after dropin unit_changed=0
+  local conf_before conf_after
   local online_ok=0 live_io="" live_backlog="" k v
   local socket_path group socket_before perm_before perm_after socket_changed=0 group_changed=0
   [[ -f $conf ]] || return 0
   systemctl is-active --quiet "$unit" 2>/dev/null && active=1
-  opt_report "## ${label}"
+  opt_report "## Valkey"
   opt_report "- Active: ${active}; config: \`${conf}\`"
   opt_backup "$conf_dir" "$kind"
   # Reset the shared change tracker so a previous service's restart does not
@@ -2584,31 +2644,14 @@ optimize_valkey_tune() {
   conf_after=$(file_md5 "$conf")
   opt_report "- maxmemory=${max_mb}mb, policy=${policy}, maxclients=$(valkey_maxclients), tcp-backlog=${backlog}"
 
-  # A large maxclients is unusable if systemd still caps the unit at 1024
-  # fds.  Same drop-in as the installer (name, comment and ReadWritePaths
-  # included) so a fresh install and --optimize converge.
-  # Our valkey-server.service (lib/valkey-build.sh) already carries
-  # LimitNOFILE=524288, LimitCORE=0 and the log tree in ReadWritePaths (with
-  # the '-' prefix a missing directory needs), so the drop-in is written
-  # only for an adopted redis-server package unit.
-  dropin="/etc/systemd/system/${unit}.service.d/limits.conf"
-  opt_backup "$(dirname "$dropin")" "${kind}-systemd"
-  if { [[ $kind == redis ]] || ! valkey_is_ours; } && valkey_write_systemd_limits "$unit" "$kind"; then
-    unit_changed=1
-    systemctl daemon-reload || true
-    opt_report "- systemd limits: LimitNOFILE=$(nofile_unit valkey 2>/dev/null || printf 524288), ReadWritePaths=${LOG_ROOT}/${kind}"
-  fi
-  # The adopted redis-server gets the clean-stop guard and the finite stop
-  # timeout our valkey-server.service carries (F4/F5).
-  if [[ $kind == redis ]] && valkey_write_rdb_guard "$unit" "$conf" redis; then
-    unit_changed=1
-    systemctl daemon-reload || true
-    opt_report "- systemd: \`$(dirname "$dropin")/${VALKEY_RDB_GUARD_DROPIN}\` (snapshot loaded only after a clean stop; TimeoutStopSec=300)"
-  fi
+  # Our valkey-server.service (lib/valkey-build.sh) carries
+  # LimitNOFILE=524288, LimitCORE=0 and the log tree in ReadWritePaths, so no
+  # limits drop-in is written; its drop-in directory is backed up for the
+  # restart's rollback.
+  opt_backup "/etc/systemd/system/${unit}.service.d" "${kind}-systemd"
 
   if (( active )) && (( TUNE_DIRTY == 0 )) \
-     && [[ $conf_before == "$conf_after" ]] && (( unit_changed == 0 )) \
-     && (( socket_changed == 0 )); then
+     && [[ $conf_before == "$conf_after" ]] && (( socket_changed == 0 )); then
     if (( group_changed )); then
       restart_php_workers_for_group "$group"
       opt_report "- PHP-FPM restarted to inherit the ${group} group"
@@ -2637,28 +2680,24 @@ optimize_valkey_tune() {
         opt_report "- Online \`CONFIG SET ${k} ${v}\` failed; a restart is required"
         break
       fi
-    done < <(valkey_runtime_settings "$max_mb" "$policy" "$kind"; (( keep_persist )) || valkey_persist_runtime_settings "$kind")
+    done < <(valkey_runtime_settings "$max_mb" "$policy"; (( keep_persist )) || valkey_persist_runtime_settings)
     # The running server gets the snapshot schedule before any port change,
     # so a restart that follows still saves on shutdown (F22).
-    if (( ! keep_persist )) && ! valkey_live_persist_on "$cli" --kind="$kind" "${live_ep[@]}"; then
+    if (( ! keep_persist )) && ! valkey_live_persist_on "$cli" "${live_ep[@]}"; then
       opt_report "- **WARNING**: the running ${kind} refused the snapshot settings (CONFIG SET save); a restart may not save the cache first"
     fi
-    # The port changes online only when no restart is forced (a socket or
-    # unit change applies port 0 together with the new socket) and this
+    # The port changes online only when no restart is forced (a socket
+    # change applies port 0 together with the new socket) and this
     # session talks to a live Unix socket: closing TCP from a TCP session
     # leaves the server with no listener until the restart (F22/F32).
-    if (( ${#live_ep[@]} )) && (( ! socket_changed && ! unit_changed )); then
+    if (( ${#live_ep[@]} )) && (( ! socket_changed )); then
       valkey_online_port "$cli" "$conf" "${live_ep[@]}" || online_ok=0
     fi
-    # io-threads is fixed at startup.  A systemd fd drop-in also needs a new
-    # process before maxclients can exceed the old limit.
+    # io-threads is fixed at startup.
     live_io=$("$cli" "${live_ep[@]}" CONFIG GET io-threads 2>/dev/null | tail -n1 || true)
     if [[ $live_io =~ ^[0-9]+$ ]] && [[ $live_io != 1 ]]; then
       online_ok=0
       opt_report "- io-threads=1 differs from live ${live_io}; a restart is required"
-    fi
-    if (( unit_changed )); then
-      online_ok=0
     fi
     if (( socket_changed )); then
       online_ok=0
@@ -2681,7 +2720,7 @@ optimize_valkey_tune() {
   if (( active )); then
     # The running server gets the snapshot schedule first, so its shutdown
     # writes dump.rdb and the restarted one reloads the cache and sessions.
-    if (( ! keep_persist )) && ! valkey_live_persist_on "$cli" --kind="$kind" "${live_ep[@]}"; then
+    if (( ! keep_persist )) && ! valkey_live_persist_on "$cli" "${live_ep[@]}"; then
       opt_report "- **WARNING**: the running ${kind} did not take the snapshot settings before the restart; its shutdown may not save the cache (it then restarts empty)"
     fi
     valkey_tune_restart "$unit" "$conf_dir" "$kind" "${kind}-systemd" valkey_restart_probe "$cli" "$socket_path" \
@@ -3077,15 +3116,7 @@ verify_optimized_services() {
   nginx_bin=$(opt_nginx_bin)
   opt_report "## Verification"
 
-  if (( ${OPT_WEB_LEGACY:-0} )); then
-    # Legacy-Angie mode: nothing in the web tier was changed; only say
-    # whether the server that still owns :80/:443 is up.
-    if systemctl is-active --quiet angie 2>/dev/null; then
-      opt_report "- Angie (legacy mode): active; not tuned or verified by --optimize"
-    else
-      opt_report "- Angie (legacy mode): **not active**; check \`systemctl status angie\`"
-    fi
-  elif [[ -x $nginx_bin ]] && systemctl is-active --quiet nginx; then
+  if [[ -x $nginx_bin ]] && systemctl is-active --quiet nginx; then
     if "$nginx_bin" -t >/dev/null 2>&1; then
       local ports
       ports=$(opt_listen_ports nginx)
@@ -3137,15 +3168,6 @@ verify_optimized_services() {
       rc=1
     fi
     opt_log_errors valkey-server Valkey
-  fi
-  if [[ " ${OPT_DETECTED[*]} " == *" redis "* ]] && systemctl is-active --quiet redis-server; then
-    if valkey_endpoint_pong redis-cli "$(valkey_conf_get /etc/redis/redis.conf unixsocket)"; then
-      opt_report "- Redis: active and responding to PING"
-    else
-      opt_report "- Redis: **FAILED** active but PING failed"
-      rc=1
-    fi
-    opt_log_errors redis-server Redis
   fi
   if [[ " ${OPT_DETECTED[*]} " == *" elastic "* ]] && systemctl is-active --quiet elasticsearch; then
     es_url=$(elasticsearch_http_url)
@@ -3238,16 +3260,8 @@ optimize_plan() {
   nproc=$(effective_cpus)
   ram_mb=$(mem_total_mb)
   backlog=$(effective_backlog)
-  # A pending 1.22 migration runs first in the real run (optimize_migration_step):
-  # plan the tuning for the host it leaves behind (nginx instead of Angie,
-  # the compiled PHP and Valkey instead of the packages).
-  local migrate_pending=0 note
-  if declare -F migrate_needed >/dev/null 2>&1 && migrate_needed; then
-    migrate_pending=1
-    detect_installed_services migrate
-  else
-    detect_installed_services
-  fi
+  local note
+  detect_installed_services
   plan_memory_budget
   # Same decision as configure_cpu_governor: a guest never touches the
   # governor, even when nested virtualisation exposes a cpufreq interface.
@@ -3283,9 +3297,6 @@ optimize_plan() {
     [[ -n $ext_set && ( -n ${OPT[php.ext]:-} || -n $ext_prune ) ]] \
       && printf '  PHP extensions: the next build of the active version would carry: %s\n' "$ext_set"
   fi
-  if declare -F migrate_plan >/dev/null 2>&1; then
-    migrate_plan || true
-  fi
   if (( ${#OPT_DETECT_NOTES[@]} > 0 )); then
     printf '  Not tuned:\n'
     for note in "${OPT_DETECT_NOTES[@]}"; do printf '    %s\n' "$note"; done
@@ -3294,11 +3305,7 @@ optimize_plan() {
     printf 'No supported installed services detected.\n'
     return 0
   fi
-  if (( migrate_pending )); then
-    printf 'Detected (as the migration leaves the host): %s\n' "${OPT_DETECTED[*]}"
-  else
-    printf 'Detected: %s\n' "${OPT_DETECTED[*]}"
-  fi
+  printf 'Detected: %s\n' "${OPT_DETECTED[*]}"
   printf '  %s\n' "$(memory_plan_summary Memory)"
   if [[ -n ${CPU_MITIGATIONS:-} ]]; then
     printf '  CPU mitigations: %s\n' "$(cpu_mitigations_plan_text)"
@@ -3316,9 +3323,6 @@ optimize_plan() {
     local nginx_plan
     nginx_plan=$(nginx_build_plan)
     [[ -n $nginx_plan ]] && printf '  nginx: %s\n' "$nginx_plan"
-    if pkg_ok nginx-module-zstd 2>/dev/null; then
-      printf '  nginx zstd: retired in 1.21.59; managed stanzas moved away and nginx-module-zstd purged unless a configuration still uses it\n'
-    fi
     printf '  XenForo jobs: managed xf:run-jobs crontab %s for every XenForo root (SETUP_XF_JOB_CRON)\n' \
       "$( (( XF_JOB_CRON )) && printf on || printf off )"
     printf '  nginx repository: sync %s (%s), then apply the hardware profile\n' \
@@ -3341,7 +3345,7 @@ optimize_plan() {
     explicit_children=$(plan_explicit_option php_children 2>/dev/null || true)
     explicit_requests=$(plan_explicit_option php_max_requests 2>/dev/null || true)
     local plan_allowance
-    plan_allowance=$(php_worker_allowance_mb "$(php_primary_version 2>/dev/null || true)" 2>/dev/null || true)
+    plan_allowance=$(php_worker_allowance_mb 2>/dev/null || true)
     [[ $plan_allowance =~ ^[0-9]+$ ]] && (( plan_allowance > 0 )) || plan_allowance=64
     max_children=$(php_plan_max_children "$nproc" "$ram_mb" "$live_children" "$explicit_children" "${OPT_PHP_BUDGET_MB:-0}" "$plan_allowance")
     # tune_php_fpm_version splits the planned pool across running FPM versions
@@ -3384,19 +3388,17 @@ optimize_plan() {
     fi
     printf '  MariaDB: buffer_pool=%sMB max_connections=%s back_log=%s%s\n' \
       "$size_mb" "$max_conn" "$backlog" "$db_fit"
+    printf '  MariaDB: %s\n' "$(mariadb_query_cache_summary)"
     local nonpool_line
     nonpool_line=$(mariadb_nonpool_summary)
     if [[ -n $nonpool_line ]]; then printf "  MariaDB: %s\n" "$nonpool_line"; fi
     mariadb_innodb_convert 1
   fi
-  if [[ " ${OPT_DETECTED[*]} " == *" valkey "* || " ${OPT_DETECTED[*]} " == *" redis "* ]]; then
+  if [[ " ${OPT_DETECTED[*]} " == *" valkey "* ]]; then
     # The plan's value is final (live-data guard included), so this is the
     # number the run writes.
     max_mb=$OPT_VALKEY_BUDGET_MB
-    local cache_label=Valkey cache_note=""
-    if [[ " ${OPT_DETECTED[*]} " == *" redis "* ]]; then
-      cache_label=Redis
-    fi
+    local cache_note=""
     case ${OPT_VALKEY_GUARD:-} in
       full)   cache_note=" (cache is full; kept, --valkey ram=<size> grows it)" ;;
       raised) cache_note=" (raised to keep live data)" ;;
@@ -3405,11 +3407,11 @@ optimize_plan() {
       young)  cache_note=" (kept: started less than a day ago)" ;;
       unmeasured) cache_note=" (kept: not measurable)" ;;
     esac
-    printf '  %s: maxmemory=%sMB backlog=%s%s\n' "$cache_label" "$max_mb" "$backlog" "$cache_note"
+    printf '  Valkey: maxmemory=%sMB backlog=%s%s\n' "$max_mb" "$backlog" "$cache_note"
     local valkey_plan
     valkey_plan=$(valkey_build_plan)
-    [[ -n $valkey_plan && $cache_label == Valkey ]] && printf '  Valkey: %s\n' "$valkey_plan"
-    valkey_socket_plan "$cache_label"
+    [[ -n $valkey_plan ]] && printf '  Valkey: %s\n' "$valkey_plan"
+    valkey_socket_plan
   fi
   if [[ " ${OPT_DETECTED[*]} " == *" elastic "* ]]; then
     heap_mb=$(service_mem_mb elastic)

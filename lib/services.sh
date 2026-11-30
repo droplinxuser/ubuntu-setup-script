@@ -9,10 +9,8 @@
 # in prepare_repositories().  The service installers only install packages.
 #
 # 1.22.0: nginx, PHP and Valkey are compiled from source (lib/nginx-build.sh,
-# lib/php-build.sh, lib/valkey-build.sh), so neither the Angie repository nor
-# the Sury repository is configured any more.  Hosts that still have them get
-# them retired by the one-time migration in --optimize (lib/migrate.sh), only
-# after the compiled builds serve.  Elasticsearch and NodeSource stay apt.
+# lib/php-build.sh, lib/valkey-build.sh), so no repository is configured
+# for them.  Elasticsearch and NodeSource stay apt.
 configure_elastic_repo() {
   refresh_blob_key_dearmor /usr/share/keyrings/elasticsearch-keyring.gpg blob_elastic_key \
     || return 1
@@ -124,42 +122,18 @@ prepare_repositories() {
 # ---------------------------------------------------------------------------
 # Shared guards of the compiled-service installers (1.22.0)
 # ---------------------------------------------------------------------------
-# --nginx, --php and --valkey install on a fresh host only.  A host that still
-# runs Angie, a Sury/Ubuntu php-fpm package or the valkey-server package is
-# moved to the compiled builds once, by the migration that only --optimize
-# runs (design REVISION 3, legacy-Angie mode; R19/R51): it builds first,
-# switches each service with a verified cutover and rollback, and purges the
-# packages last.  An installer that wrote our units next to a serving package
-# would race it for the ports and the shared PHP socket, so it refuses
-# instead, before anything changes.
+# --php and --valkey install next to no package service.  An installer that
+# wrote our units next to a serving package would race it for the ports and
+# the shared PHP socket, so it refuses instead, before anything changes (a
+# host still in a 1.21 state is refused earlier by validate_all,
+# legacy_121_reason).
 #
-# services_legacy_block PART: prints why PART (nginx|php|valkey) must not be
+# services_legacy_block PART: prints why PART (php|valkey) must not be
 # installed here and returns 0; returns 1 (prints nothing) when the install
 # may go ahead.
 services_legacy_block() {
   local part=$1 u v
-  if declare -F migrate_running >/dev/null && migrate_running; then
-    printf 'the 1.22 migration is running right now (setup-migrate-1.22.service; follow /var/log/setup-migrate-1.22.log)'
-    return 0
-  fi
-  if declare -F migrate_needed >/dev/null && migrate_needed "$part"; then
-    printf 'the one-time 1.22 migration of %s has not finished on this host' "$part"
-    return 0
-  fi
   case $part in
-    nginx)
-      # A refused or blocked nginx part leaves Angie serving (migrate_needed
-      # then says "nothing to retry"); the ports are still Angie's.
-      if declare -F web_server_state >/dev/null; then
-        if [[ $(web_server_state) == angie-legacy ]]; then
-          printf 'Angie still serves this host (its 1.22 migration is pending or was refused; the --optimize report names the blocker)'
-          return 0
-        fi
-      elif pkg_ok angie; then
-        printf 'the Angie package is installed'
-        return 0
-      fi
-      ;;
     php)
       # Any running package php-fpm (Sury, Ubuntu) owns /run/php/php-fpm.sock
       # or a pool of its own; ours would start next to it.
@@ -175,12 +149,7 @@ services_legacy_block() {
                  | awk '{ print $1 }' || true)
       ;;
     valkey)
-      if declare -F valkey_pkg_installed >/dev/null; then
-        if valkey_pkg_installed valkey-server && ! valkey_unit_is_ours; then
-          printf 'the valkey-server package is installed'
-          return 0
-        fi
-      elif pkg_ok valkey-server; then
+      if pkg_ok valkey-server && ! valkey_unit_is_ours; then
         printf 'the valkey-server package is installed'
         return 0
       fi
@@ -199,12 +168,12 @@ services_mem_allows() { # php|valkey
 
 # Keep apt from installing the packages whose paths and unit names the source
 # builds own (R71: an unattended upgrade of nginx-core or a php8.x package
-# would put its binary and maintainer scripts back under our units).  Same
-# file and format as the migration's pin (lib/migrate.sh), merged, so either
-# writer keeps the other's families.  Installed packages are not touched by a
+# would put its binary and maintainer scripts back under our units).  Merged
+# with what the file already lists (1.21 -> 1.22 migrated hosts carry the
+# migration's families there).  Installed packages are not touched by a
 # -1 pin; --purge drops a purged component's patterns (and the file when
 # none is left: lib/purge.sh purge_apt_pin_remove).
-SERVICES_APT_PIN=${MIGRATE_APT_PIN:-/etc/apt/preferences.d/setup-source-builds}
+SERVICES_APT_PIN=/etc/apt/preferences.d/setup-source-builds
 services_apt_pin_add() { # "pattern ..."
   local add=$1 old="" tmp
   [[ -n $add ]] || return 0
@@ -231,6 +200,41 @@ services_apt_pin_add() { # "pattern ..."
 # ---------------------------------------------------------------------------
 # nginx (compiled from nginx.org mainline source)
 # ---------------------------------------------------------------------------
+# Exact distro nginx package list, installed or config-files ("rc"), names
+# without :arch (R30, R71; never a glob handed to apt): nginx,
+# nginx-common/core/full/light/extras, libnginx-mod-* and
+# python3-certbot-nginx.
+services_pkg_list_distro_nginx() {
+  dpkg-query -W -f='${db:Status-Abbrev}\t${binary:Package}\n' 2>/dev/null \
+    | awk -F'\t' '$1 ~ /^(ii|rc|hi|iU|iF|iH|hU|hF)/ { n = $2; sub(/:.*/, "", n); print n }' | sort -u \
+    | grep -xE 'nginx|nginx-(common|core|full|light|extras)|libnginx-mod-[a-z0-9.+-]+|python3-certbot-nginx' || true
+}
+
+# Simulate ACTION (purge|remove) of PKGS.  Fills SERVICES_SIM_COLLATERAL with
+# the removed packages outside the list.  Returns 2 when apt refuses (held
+# package, broken dependency), 0 otherwise.
+SERVICES_SIM_COLLATERAL=()
+services_purge_sim() {
+  local action=$1 sim rc=0 p
+  shift
+  SERVICES_SIM_COLLATERAL=()
+  (( $# > 0 )) || return 0
+  local -a opts=() removed=()
+  declare -p APT_OPTS >/dev/null 2>&1 && opts=("${APT_OPTS[@]}")
+  sim=$(apt-get -s "$action" "${opts[@]}" "$@" 2>&1) || rc=$?
+  if (( rc != 0 )); then
+    printf '%s\n' "$sim" | tail -n 5 >&2 || true
+    return 2
+  fi
+  mapfile -t removed < <(printf '%s\n' "$sim" | awk '/^(Remv|Purg) / { n = $2; sub(/:.*/, "", n); print n }' | sort -u)
+  local -A want=()
+  for p in "$@"; do want[$p]=1; done
+  for p in "${removed[@]}"; do
+    [[ -n ${want[$p]:-} ]] || SERVICES_SIM_COLLATERAL+=("$p")
+  done
+  return 0
+}
+
 # A distro nginx (Ubuntu's nginx-core/-full/..., an ondrej PPA build) owns
 # /usr/sbin/nginx, /lib/systemd/system/nginx.service and conffiles at the
 # same paths as the server-configs-nginx tree.  Purging it AFTER our tree is
@@ -239,25 +243,20 @@ services_apt_pin_add() { # "pattern ..."
 # collateral guard, daemon-reload, and only then build and deploy.  A distro
 # nginx that is serving, or one next to an existing compiled nginx, is left
 # alone and the install refuses: taking a running web server down is not
-# something --nginx does without being asked.  Uses lib/migrate.sh's exact
-# package list and apt simulation (never a glob handed to apt).
+# something --nginx does without being asked.
 services_distro_nginx_clear() {
   local -a pkgs=()
   local dest="" stamp owner
-  if declare -F migrate_pkg_list >/dev/null; then
-    mapfile -t pkgs < <(migrate_pkg_list distro-nginx)
-  elif pkg_ok nginx || pkg_ok nginx-common || pkg_ok nginx-core; then
-    die "nginx: a distro nginx package is installed and the package guard (lib/migrate.sh) is not loaded; remove the distro nginx packages first. Nothing was changed"
-  fi
+  mapfile -t pkgs < <(services_pkg_list_distro_nginx)
   (( ${#pkgs[@]} > 0 )) || return 0
   if systemctl is-active --quiet nginx 2>/dev/null || [[ -x $NGINX_BIN ]]; then
-    die "nginx: the distro nginx packages (${pkgs[*]}) are installed on a host that already runs an nginx; --nginx does not replace a serving web server. Stop relying on the distro nginx and purge it (apt-get purge ${pkgs[*]}), then re-run, or run --optimize on a host that the 1.22 migration manages. Nothing was changed"
+    die "nginx: the distro nginx packages (${pkgs[*]}) are installed on a host that already runs an nginx; --nginx does not replace a serving web server. Stop relying on the distro nginx and purge it (apt-get purge ${pkgs[*]}), then re-run. Nothing was changed"
   fi
-  if ! migrate_purge_sim purge "${pkgs[@]}"; then
+  if ! services_purge_sim purge "${pkgs[@]}"; then
     die "nginx: apt refuses to purge the distro nginx packages (${pkgs[*]}; see the lines above). Nothing was changed"
   fi
-  if (( ${#MIGRATE_SIM_COLLATERAL[@]} > 0 )); then
-    die "nginx: purging the distro nginx packages (${pkgs[*]}) would also remove ${MIGRATE_SIM_COLLATERAL[*]}. Re-home or remove those first. Nothing was changed"
+  if (( ${#SERVICES_SIM_COLLATERAL[@]} > 0 )); then
+    die "nginx: purging the distro nginx packages (${pkgs[*]}) would also remove ${SERVICES_SIM_COLLATERAL[*]}. Re-home or remove those first. Nothing was changed"
   fi
   # Backups live in the 1.22 backup root (R37: 0700 root, trees moved whole).
   if [[ -e /etc/nginx ]]; then
@@ -292,10 +291,7 @@ services_distro_nginx_clear() {
 # and nothing serves until a re-run succeeds (design section 5).
 install_nginx() {
   step "nginx web server (compiled from source)"
-  local nginx_backup="" why cand fresh=1
-  if why=$(services_legacy_block nginx); then
-    die "nginx: ${why}. --nginx installs on a fresh host only; run setup.sh --optimize, which moves this host to the compiled nginx once. Nothing was changed"
-  fi
+  local nginx_backup="" cand fresh=1
   declare -F nginx_build_ensure >/dev/null \
     || die "nginx: lib/nginx-build.sh is not loaded; 1.22 builds nginx from source and needs the full checkout"
   # Fetch, deploy and TLS helpers (the build tools install their own
@@ -384,11 +380,6 @@ install_nginx() {
     rollback_nginx_tree "$nginx_backup"
     return 1
   fi
-  # Angie's module packages (zstd, the dynamic Brotli module) belong to the
-  # migration's Angie purge; a fresh compiled nginx has static Brotli and no
-  # module package to retire.
-  NGINX_ZSTD_PURGE_PENDING=0
-
   if ! /etc/nginx/scripts/cloudflare.sh; then
     warn "Cloudflare IP update failed; keeping the existing cloudflare.conf"
     "$NGINX_BIN" -t && systemctl reload nginx || true
@@ -425,7 +416,7 @@ services_php_build_apps() {
 
 # --php: build PHP X.Y (FPM + CLI, this host's extension set) from source,
 # lay out /etc/php/X.Y, write and start our phpX.Y-fpm.service, then size the
-# pool for the hardware exactly as --optimize does.  No apt, no Sury.
+# pool for the hardware exactly as --optimize does.  No apt.
 install_php() {
   local ver=${OPT[php.ver]:-}
   # The php.ini timezone follows --basic time=; a --php-only run keeps the
@@ -437,7 +428,7 @@ install_php() {
   step "PHP ${ver:-auto} (compiled from source)"
 
   if why=$(services_legacy_block php); then
-    die "PHP: ${why}. --php installs on a fresh host only; run setup.sh --optimize, which moves this host to the compiled PHP once. Nothing was changed"
+    die "PHP: ${why}. This script installs its own PHP build; remove the package first. Nothing was changed"
   fi
   services_mem_allows php \
     || die "PHP is not installed on hosts under the 4 GB class (nginx only). Nothing was changed"
@@ -712,7 +703,81 @@ MARIADB_PROFILE_FLUSH_NEIGHBORS=""
 MARIADB_PROFILE_LRU_DEPTH=""
 MARIADB_PROFILE_THREAD_CACHE=""
 MARIADB_PROFILE_TMP_MB=""
+MARIADB_PROFILE_QC_MB=""
 MARIADB_PROFILE_BACKLOG=""
+
+# Query cache (default on since 1.22.36).  Xeon E-2236, XenForo 2.3 with
+# 100k posts, MariaDB 11.8, 6 interleaved rounds: query_cache_type=1 with
+# 64M/1M limit against size=0/type=0 gave guest home +10.8 %, guest thread
+# +9.6 %, member home +11.2 %, member thread +10.0 %; +9.2..11.9 % with a
+# writer posting 2 replies/s, +7.5..10.3 % at 48 workers/200 connections
+# plus the writer; no tier slower.  About 35 distinct queries were cached
+# (node list, permissions, data registry), under 1 MB.
+#   SETUP_MARIADB_QUERY_CACHE=0|1 (MARIADB_QUERY_CACHE in
+#     /etc/default/setup-tuning): 0 writes query_cache_size = 0 and
+#     query_cache_type = 0.
+# The environment wins over the host file.  off|no|false|0 mean 0,
+# on|yes|true|1 or empty mean 1 (any case).  Any other environment value is
+# recorded in MARIADB_QUERY_CACHE_INVALID and refused by validate_all
+# before anything changes (this runs while setup.sh is sourced); an
+# unknown value in the host file means the default.
+MARIADB_QUERY_CACHE_PERSIST=0
+MARIADB_QUERY_CACHE_INVALID=""
+mariadb_query_cache_opts_load() {
+  local v
+  if [[ -n ${SETUP_MARIADB_QUERY_CACHE+x} ]]; then
+    MARIADB_QUERY_CACHE_PERSIST=1
+    case ${SETUP_MARIADB_QUERY_CACHE,,} in
+      off|no|false|0) MARIADB_QUERY_CACHE=0 ;;
+      on|yes|true|1|'') MARIADB_QUERY_CACHE=1 ;;
+      *) MARIADB_QUERY_CACHE_INVALID=$SETUP_MARIADB_QUERY_CACHE
+         MARIADB_QUERY_CACHE=1 MARIADB_QUERY_CACHE_PERSIST=0 ;;
+    esac
+    return 0
+  fi
+  v=${MARIADB_QUERY_CACHE:-1}
+  case ${v,,} in
+    off|no|false|0) MARIADB_QUERY_CACHE=0 ;;
+    *) MARIADB_QUERY_CACHE=1 ;;
+  esac
+  return 0
+}
+mariadb_query_cache_opts_load
+
+# Persist the query-cache choice: always when the environment set it this
+# run; otherwise re-write the opt-out read from the host file when the file
+# no longer carries it, so the choice survives.
+mariadb_query_cache_persist() {
+  local value=${MARIADB_QUERY_CACHE:-1} f=${SETUP_TUNING_FILE:-/etc/default/setup-tuning}
+  if (( ${MARIADB_QUERY_CACHE_PERSIST:-0} )); then
+    persist_tuning_var MARIADB_QUERY_CACHE "$value"
+    tune_summary "MariaDB: MARIADB_QUERY_CACHE=${value} persisted in /etc/default/setup-tuning"
+  elif [[ $value != 1 ]] && ! grep -qx "MARIADB_QUERY_CACHE=${value}" "$f" 2>/dev/null; then
+    persist_tuning_var MARIADB_QUERY_CACHE "$value"
+  fi
+  return 0
+}
+
+# query_cache_size: RAM/1024 rounded down to 8 MB, 16..64 MB (0 when opted
+# out).  The 8 MB step keeps a kernel update that moves MemTotal by a few MB
+# from rewriting the drop-in (each online SET flushes the cache).
+mariadb_query_cache_mb() {
+  local ram=${1:-0} mb
+  [[ ${MARIADB_QUERY_CACHE:-1} == 0 ]] && { printf '0'; return 0; }
+  mb=$(( ram / 1024 / 8 * 8 ))
+  (( mb < 16 )) && mb=16
+  (( mb > 64 )) && mb=64
+  printf '%s' "$mb"
+}
+
+# One line for the install log, the --optimize report and the dry run.
+mariadb_query_cache_summary() {
+  if (( ${MARIADB_PROFILE_QC_MB:-0} > 0 )); then
+    printf 'query_cache=%sM (type 1, limit 1M)' "$MARIADB_PROFILE_QC_MB"
+  else
+    printf 'query_cache=off (SETUP_MARIADB_QUERY_CACHE=0)'
+  fi
+}
 
 # Remove the performance/logging directives from 50-server.cnf once the
 # optimize drop-in exists.  Older releases wrote these keys bare (without the
@@ -799,10 +864,11 @@ mariadb_tmp_table_mb() {
   fi
   printf '%s' "$mb"
 }
-# Fixed non-pool memory: log buffer + Aria page cache + key_buffer (32 MB).
+# Fixed non-pool memory: log buffer + Aria page cache + key_buffer (32 MB)
+# + query_cache_size (allocated in full when set; 0 when opted out).
 mariadb_fixed_nonpool_mb() {
   local ram=${1:-0}
-  printf '%s' $(( $(mariadb_log_buffer_mb "$ram") + $(mariadb_aria_mb "$ram") + 32 ))
+  printf '%s' $(( $(mariadb_log_buffer_mb "$ram") + $(mariadb_aria_mb "$ram") + 32 + $(mariadb_query_cache_mb "$ram") ))
 }
 # Non-pool memory of a busy server: the fixed buffers plus, per active
 # query (thread_pool_size of them run at once under pool-of-threads), the
@@ -944,6 +1010,7 @@ mariadb_compute_profile() {
   MARIADB_PROFILE_LRU_DEPTH=$lru_depth
   MARIADB_PROFILE_THREAD_CACHE=$thread_cache
   MARIADB_PROFILE_TMP_MB=$tmp_mb
+  MARIADB_PROFILE_QC_MB=$(mariadb_query_cache_mb "$ram_mb")
   MARIADB_PROFILE_BACKLOG=$(effective_backlog)
 }
 
@@ -1037,6 +1104,20 @@ innodb_open_files = ${MARIADB_PROFILE_OPEN_CACHE}
 key_buffer_size = 32M
 aria_pagecache_buffer_size = ${MARIADB_PROFILE_ARIA_MB}M
 EOF
+  # Query cache (1.22.36 default; see mariadb_query_cache_opts_load): XenForo
+  # pages +7.5..11.9 % on the Intel host, no tier slower.
+  if (( ${MARIADB_PROFILE_QC_MB:-0} > 0 )); then
+    cat <<EOF
+query_cache_type = 1
+query_cache_size = ${MARIADB_PROFILE_QC_MB}M
+query_cache_limit = 1M
+EOF
+  else
+    cat <<'EOF'
+query_cache_size = 0
+query_cache_type = 0
+EOF
+  fi
 }
 
 # The performance and logging directives have exactly one owner: this drop-in.
@@ -1063,7 +1144,9 @@ EOF
 }
 
 # Base (non-performance) settings in 50-server.cnf: charset, name resolution,
-# query cache off, secure_file_priv, local_infile=0 and the bind address.
+# secure_file_priv, local_infile=0 and the bind address.  The query cache
+# moved to the tuning drop-in in 1.22.36 (mariadb_performance_settings);
+# mariadb_strip_install_block removes the old size=0/type=0 lines here.
 # Shared by the installer and --optimize so a host adopted by --optimize gets
 # the same security-relevant defaults as a fresh install.  Performance keys
 # live only in the 99-setup-optimize.cnf drop-in (write_mariadb_tuning_dropin).
@@ -1106,8 +1189,6 @@ character-set-server = utf8mb4
 # override this when an application is written for the stricter behaviour.
 innodb_snapshot_isolation = 0
 skip_name_resolve = 1
-query_cache_size = 0
-query_cache_type = 0
 open_files_limit = $(nofile_internal mariadb 2>/dev/null || printf 524288)
 secure_file_priv = /var/lib/mysql-files
 local_infile = 0
@@ -1143,6 +1224,7 @@ configure_mariadb() {
   [[ -f $cnf ]] || die "MariaDB config ${cnf} not found"
   mariadb_write_base_block "$cnf" "$bind"
   write_mariadb_tuning_dropin "$size_mb"
+  mariadb_query_cache_persist
   # A re-install on an old host must land in the same state as --optimize:
   # 99-setup-optimize.cnf is the only owner of the performance keys, so any
   # copy the packaged 50-server.cnf (or an old managed block) still carries is
@@ -1212,7 +1294,7 @@ install_mariadb() {
   configure_mariadb "$size_mb" "$bind"
   # Same audit trail as the optimizer report, so the install log records the
   # values a later --optimize would reproduce.
-  info "MariaDB profile: buffer_pool=${MARIADB_PROFILE_BUFFER} redo_log=${MARIADB_PROFILE_LOG_SIZE} max_connections=${MARIADB_PROFILE_MAX_CONN} table_open_cache=${MARIADB_PROFILE_OPEN_CACHE} io_capacity=${MARIADB_PROFILE_IO_READ}/${MARIADB_PROFILE_IO_WRITE} thread_pool=${MARIADB_PROFILE_THREADS}"
+  info "MariaDB profile: buffer_pool=${MARIADB_PROFILE_BUFFER} redo_log=${MARIADB_PROFILE_LOG_SIZE} max_connections=${MARIADB_PROFILE_MAX_CONN} table_open_cache=${MARIADB_PROFILE_OPEN_CACHE} io_capacity=${MARIADB_PROFILE_IO_READ}/${MARIADB_PROFILE_IO_WRITE} thread_pool=${MARIADB_PROFILE_THREADS} $(mariadb_query_cache_summary)"
 
   ensure_log_dirs
   systemctl daemon-reload
@@ -1352,17 +1434,13 @@ install_mariadb() {
 # Valkey
 # ---------------------------------------------------------------------------
 # The live-tuning keys are shared so a fresh install and --optimize cannot
-# disagree about maxmemory, backlog, lazy-free or I/O settings.  KIND
-# (valkey|redis, optional) drops the directives an adopted Redis older
-# than 6.2 does not know (1.22.5): Ubuntu 22.04's redis-server 6.0 refused
-# lazyfree-lazy-user-flush with "Bad directive", so every --optimize tune
-# failed, restarted twice and rolled back.
+# disagree about maxmemory, backlog, lazy-free or I/O settings.
 #
 # io-threads is pinned to 1 (1.22.5): the io_threads opt-in was removed after
 # io-threads 1 -> 4 measured no gain and 8 threads cost 430% CPU for lower
 # full-page throughput.
 valkey_tuning_lines() {
-  local max_mb=$1 policy=$2 kind=${3:-valkey}
+  local max_mb=$1 policy=$2
   cat <<EOF
 maxmemory ${max_mb}mb
 maxmemory-policy ${policy}
@@ -1378,69 +1456,30 @@ lazyfree-lazy-eviction yes
 lazyfree-lazy-expire yes
 lazyfree-lazy-server-del yes
 lazyfree-lazy-user-del yes
+lazyfree-lazy-user-flush yes
 EOF
-  valkey_redis_pre62 "$kind" || printf '%s\n' 'lazyfree-lazy-user-flush yes'
-}
-
-# Version of the adopted redis-server ("6.0.16"), read once per run; empty
-# when it cannot be read.  REDIS_SERVER_BIN is a test hook.
-VALKEY_REDIS_VERSION_CACHE=""
-valkey_redis_version() {
-  if [[ -z $VALKEY_REDIS_VERSION_CACHE ]]; then
-    VALKEY_REDIS_VERSION_CACHE=$("${REDIS_SERVER_BIN:-redis-server}" --version 2>/dev/null \
-      | sed -nE 's/.* v=([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | sed -n 1p || true)
-    [[ -n $VALKEY_REDIS_VERSION_CACHE ]] || VALKEY_REDIS_VERSION_CACHE=none
-  fi
-  [[ $VALKEY_REDIS_VERSION_CACHE == none ]] || printf '%s' "$VALKEY_REDIS_VERSION_CACHE"
-}
-
-# 0 when KIND is an adopted Redis older than 6.2: no '-' prefix for an
-# optional bind address and no lazyfree-lazy-user-flush.  Every other line
-# the writer emits (port, save, appendonly, dir, dbfilename, rdbcompression,
-# rdb-save-incremental-fsync, stop-writes-on-bgsave-error, unixsocket,
-# unixsocketperm, io-threads, io-threads-do-reads, lazyfree-lazy-user-del,
-# maxmemory-*, tcp-*, timeout, hz, supervised, logfile, protected-mode)
-# exists in Redis 6.0.  An unreadable version counts as current.
-valkey_redis_pre62() {
-  local kind=${1:-valkey} v major minor
-  [[ $kind == redis ]] || return 1
-  v=$(valkey_redis_version)
-  [[ $v =~ ^([0-9]+)\.([0-9]+)\. ]] || return 1
-  major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]}
-  (( major < 6 || (major == 6 && minor < 2) ))
 }
 
 # RDB snapshots (1.22.5, the new default): a snapshot every 5 minutes when
 # at least one key changed, plus the one a clean shutdown or restart writes,
 # so sessions and the warm cache survive restarts, the daily rebuilds and
 # BOLT.  After a crash or power loss the cache starts empty (the snapshot
-# loads only after a clean stop, see valkey_rdb_guard_sh).  No AOF.  A failed
-# snapshot (disk full, a fork refused) must never stop cache writes, hence
-# stop-writes-on-bgsave-error no.  Every key exists in Valkey 7.2+ and in
-# Redis 6.0+ and is CONFIG SET-able (appendonly is left to the file).
+# loads only after a clean stop, see tools/valkey-build.sh pre).  No AOF.
+# A failed snapshot (disk full, a fork refused) must never stop cache
+# writes, hence stop-writes-on-bgsave-error no.  Every key exists in Valkey
+# 7.2+ and is CONFIG SET-able (appendonly is left to the file).
 VALKEY_SAVE_SCHEDULE="300 1"
-# KIND (valkey|redis, optional; 1.22.5 F5): on Valkey and on Redis 7+ the
-# shutdown save may fail (disk full) without blocking the exit
-# (`shutdown-on-sigterm default force`): a stop or reboot then never hangs on
-# a cache; the clean-stop guard (valkey_rdb_guard_sh, tools/valkey-build.sh
-# post) sees the stale snapshot and the next start begins empty.  Redis 6.x
-# does not know the key (and an unreadable Redis version does not get it).
+# 1.22.5 F5: the shutdown save may fail (disk full) without blocking the
+# exit (`shutdown-on-sigterm default force`): a stop or reboot then never
+# hangs on a cache; the clean-stop guard (tools/valkey-build.sh post) sees
+# the stale snapshot and the next start begins empty.
 valkey_persist_lines() {
   printf '%s\n' "save ${VALKEY_SAVE_SCHEDULE}" 'appendonly no' 'rdbcompression yes' \
-    'rdb-save-incremental-fsync yes' 'stop-writes-on-bgsave-error no'
-  valkey_shutdown_force_ok "${1:-valkey}" && printf '%s\n' 'shutdown-on-sigterm default force'
-  return 0
-}
-# 0 when KIND accepts shutdown-on-sigterm: every Valkey (7.2+), Redis 7+.
-valkey_shutdown_force_ok() {
-  local v
-  [[ ${1:-valkey} == redis ]] || return 0
-  v=$(valkey_redis_version)
-  [[ $v =~ ^([0-9]+)\. ]] && (( BASH_REMATCH[1] >= 7 ))
+    'rdb-save-incremental-fsync yes' 'stop-writes-on-bgsave-error no' 'shutdown-on-sigterm default force'
 }
 # The runtime-settable part, for CONFIG SET before a restart or instead of one.
-valkey_persist_runtime_settings() { # [kind]
-  valkey_persist_lines "${1:-valkey}" | grep -v '^appendonly '
+valkey_persist_runtime_settings() {
+  valkey_persist_lines | grep -v '^appendonly '
 }
 
 # 0 when the operator's persistence of an adopted cache is kept (1.22.5
@@ -1483,13 +1522,13 @@ install_valkey() {
   local why
   if pkg_ok redis-server; then
     warn "redis-server is installed; leaving it untouched because setup.sh never removes packages."
-    warn "Valkey was not installed. Run --optimize to tune the existing Redis server with the same cache profile."
-    # A pre-existing Redis is not a failed install: the requested service was
-    # already covered by a compatible cache and --optimize handles it.
+    warn "Valkey was not installed (remove the redis-server package first; this script installs its own Valkey build)."
+    # A pre-existing Redis is not a failed install: the requested service is
+    # already covered by a compatible cache.
     return 0
   fi
   if why=$(services_legacy_block valkey); then
-    die "Valkey: ${why}. --valkey installs on a fresh host only; run setup.sh --optimize, which moves this host to the compiled Valkey once (dataset kept). Nothing was changed"
+    die "Valkey: ${why}. This script installs its own Valkey build; remove the package first. Nothing was changed"
   fi
   services_mem_allows valkey \
     || die "Valkey is not installed on hosts under the 4 GB class (nginx only). Nothing was changed"
@@ -1580,8 +1619,7 @@ install_valkey() {
   tail -24 "$conf"
 
   # Our unit already carries LimitNOFILE/LimitCORE and the log directory in
-  # ReadWritePaths, so no limits drop-in is written for valkey-server (an
-  # adopted redis-server still gets one from --optimize).
+  # ReadWritePaths, so no limits drop-in is written for valkey-server.
   "$VALKEY_SERVER_BIN" -v
   # One restart loads the written file.  A re-run that changed nothing does
   # not restart.  Since 1.22.5 the running server gets the snapshot
@@ -1619,7 +1657,7 @@ install_valkey() {
   ok "Valkey installed and running (compiled)"
 }
 
-# Base and tuning directives for Valkey/Redis.  Active copies of every
+# Base and tuning directives for Valkey.  Active copies of every
 # managed key are removed and the canonical block appended once, so a fresh
 # install and --optimize write byte-identical files and an old profile with
 # "protected-mode no" is upgraded without contradictory duplicates.
@@ -1645,7 +1683,7 @@ install_valkey() {
 # bind always keeps TCP.
 valkey_apply_config() {
   local conf=$1 kind=$2 max_mb=$3 policy=$4 socket=${5:-} adopt=${6:-} tcp=${7:-}
-  local keep_persist="" keep_bind="" dir dbfile port port_re="" bind_default='bind 127.0.0.1 -::1'
+  local keep_persist="" keep_bind="" dir dbfile port port_re=""
   [[ -n $socket ]] || socket="/run/${kind}/${kind}.sock"
   if [[ $adopt == adopt ]]; then
     if valkey_conf_keeps_persist "$conf"; then
@@ -1660,7 +1698,6 @@ valkey_apply_config() {
   [[ -n $dbfile ]] || dbfile=dump.rdb
   port=$(valkey_conf_tcp_port "$conf")
   [[ -n $tcp ]] && port_re='|port'
-  valkey_redis_pre62 "$kind" && bind_default='bind 127.0.0.1 ::1'
   sed_in_place -E '/^# setup\.sh (kept operator (persistence|bind)|valkey tcp=on|socket-only: tcp port [0-9]+)$/d' "$conf"
   sed_in_place -E "/^[[:space:]]*(bind|protected-mode|save|maxmemory|maxmemory-policy|maxmemory-samples|supervised|io-threads|io-threads-do-reads|tcp-backlog|tcp-keepalive|timeout|maxclients|hz|appendonly|lazyfree-[a-z-]+|unixsocket|unixsocketperm|logfile|dir|dbfilename|rdbcompression|rdb-save-incremental-fsync|stop-writes-on-bgsave-error|shutdown-on-sigterm${port_re})[[:space:]]/d" "$conf"
   sed_in_place -E '/^# setup\.sh managed valkey$/d' "$conf"
@@ -1671,7 +1708,7 @@ valkey_apply_config() {
     if [[ -n $keep_persist ]]; then
       printf '%s\n' '# setup.sh kept operator persistence' "$keep_persist"
     else
-      valkey_persist_lines "$kind"
+      valkey_persist_lines
     fi
     printf '%s\n' "dir ${dir}" "dbfilename ${dbfile}"
     case $tcp in
@@ -1681,12 +1718,12 @@ valkey_apply_config() {
     if [[ -n $keep_bind ]]; then
       printf '%s\n' '# setup.sh kept operator bind' "$keep_bind"
     else
-      printf '%s\n' "$bind_default"
+      printf '%s\n' 'bind 127.0.0.1 -::1'
     fi
     printf '%s\n' 'protected-mode yes' \
       "unixsocket ${socket}" \
       'unixsocketperm 770'
-    valkey_tuning_lines "$max_mb" "$policy" "$kind"
+    valkey_tuning_lines "$max_mb" "$policy"
   } >> "$conf"
 }
 
@@ -1718,11 +1755,6 @@ valkey_conf_tcp_port() {
   printf '%s' "$p"
 }
 
-# 0 when the file runs the cache socket-only (`port 0`).
-valkey_conf_socket_only() {
-  [[ -f ${1:-} ]] && [[ $(awk '$1 == "port" { v = $2 } END { print v }' "$1" 2>/dev/null) == 0 ]]
-}
-
 # True when FILE already carries the block setup.sh wrote, i.e. the values in
 # it are this tool's output (and may be preserved) rather than distro defaults.
 valkey_conf_managed() {
@@ -1746,16 +1778,6 @@ valkey_runtime_settings() {
   # Valkey 8+ (measured: "Unknown option" on 9.0.4); sending it made every
   # online tune fail and forced a cache-wiping restart.
   valkey_tuning_lines "$@" | grep -vE '^(tcp-backlog|io-threads|io-threads-do-reads) '
-}
-
-valkey_write_systemd_limits() {
-  local unit=$1 kind=$2
-  write_service_limits_dropin "/etc/systemd/system/${unit}.service.d/limits.conf" \
-"[Service]
-LimitNOFILE=$(nofile_unit valkey 2>/dev/null || printf 524288)
-LimitCORE=0
-# The packaged unit uses ProtectSystem=strict; allow the central log tree.
-ReadWritePaths=${LOG_ROOT}/${kind}"
 }
 
 # Add www-data to the cache's group for the Unix socket.  Returns 0 only when
@@ -1782,85 +1804,28 @@ valkey_pong() { local cli=$1; shift; "$cli" "$@" ping 2>/dev/null | grep -qE "^(
 # CONFIG SET the snapshot schedule on the running server (CLI [ARGS...]),
 # so the shutdown of the restart that follows writes dump.rdb and the new
 # process reloads it.  Non-zero when one setting was refused.
-valkey_live_persist_on() { # cli [--kind=valkey|redis] [endpoint args...]
-  local cli=$1 k v kind=valkey; shift
-  if [[ ${1:-} == --kind=* ]]; then kind=${1#--kind=}; shift; fi
+valkey_live_persist_on() { # cli [endpoint args...]
+  local cli=$1 k v; shift
   while read -r k v; do
     [[ -n $k ]] || continue
     "$cli" "$@" CONFIG SET "$k" "$v" 2>/dev/null | grep -qx OK || return 1
-  done < <(valkey_persist_runtime_settings "$kind")
+  done < <(valkey_persist_runtime_settings)
   return 0
 }
 
-# Load the RDB snapshot only after a clean stop (1.22.5 F4).  A snapshot
-# left by a crash, an OOM or SIGKILL, a stop timeout or a power loss is up
-# to 5 minutes old: the database writes of those minutes were mirrored into
-# the cache, and reloading it would serve values that contradict MariaDB
-# (WordPress alloptions, the XenForo registry) until each key is rewritten.
-# MODE pre (ExecStartPre, root): when the previous run started under this
-# guard (.setup-started) and did not stop cleanly (no .setup-clean-stop),
-# DIR/DBFILE is moved aside to DBFILE.unclean-<UTC stamp> (the 2 newest
-# kept) and the server starts empty.  MODE post (ExecStopPost, root): a stop
-# with SERVICE_RESULT=success, EXIT_CODE=exited and a snapshot written in the
-# last 120 s (the shutdown save; with `shutdown-on-sigterm force` a failed
-# save still exits 0) writes .setup-clean-stop.  A first start under the
-# guard keeps the snapshot (a migration or an upgrade from a release without
-# it); an AOF store (appendonly yes, operator persistence) is never touched.
-# Prints one POSIX sh line without single quotes or backslashes (tools/
-# valkey-build.sh pre/post is the same logic for our own unit).
-valkey_rdb_guard_sh() { # pre|post dir dbfile conf
-  local d=$2 f=$3 c=$4
-  if [[ $1 == pre ]]; then
-    printf '%s' "d=\"${d}\"; f=\"\$d/${f}\"; grep -qiE \"^[[:space:]]*appendonly[[:space:]]+yes\" \"${c}\" && exit 0; " \
-      "if [ -e \"\$d/.setup-started\" ] && [ ! -e \"\$d/.setup-clean-stop\" ] && [ -e \"\$f\" ]; then " \
-      "n=\"\$f.unclean-\$(date -u +%Y%m%dT%H%M%SZ)\"; mv -f \"\$f\" \"\$n\" && echo \"setup.sh: \$f was not written by a clean stop: moved aside to \$n (the cache starts empty)\" >&2; " \
-      "ls -1d \"\$f\".unclean-* 2>/dev/null | sort -r | tail -n +3 | while read -r o; do rm -f \"\$o\"; done; fi; " \
-      "rm -f \"\$d/.setup-clean-stop\"; : > \"\$d/.setup-started\""
-  else
-    printf '%s' "d=\"${d}\"; f=\"\$d/${f}\"; [ \"\$SERVICE_RESULT\" = success ] && [ \"\$EXIT_CODE\" = exited ] || exit 0; " \
-      "if [ -e \"\$f\" ]; then t=\$(stat -c %Y \"\$f\") || exit 0; [ \$(( \$(date +%s) - t )) -le 120 ] || exit 0; fi; " \
-      ": > \"\$d/.setup-clean-stop\""
-  fi
-}
-# systemd Exec* lines expand \$VAR and %x: double both.
-valkey_systemd_escape() { sed -e 's/\$/$$/g' -e 's/%/%%/g'; }
-
-# The adopted redis-server's guard drop-in (F4) with a finite stop timeout
-# (F5: a shutdown save that cannot finish never hangs a restart or a
-# reboot; 300 s covers a cache-sized final save).  0 when written/changed.
-VALKEY_RDB_GUARD_DROPIN=zz-setup-rdb.conf
-valkey_write_rdb_guard() { # unit conf kind
-  local unit=$1 conf=$2 kind=${3:-redis} dir dbfile sd=${VALKEY_SYSTEMD_DIR:-/etc/systemd/system}
-  dir=$(valkey_conf_get "$conf" dir); [[ -n $dir ]] || dir=/var/lib/${kind}
-  dbfile=$(valkey_conf_get "$conf" dbfilename); [[ -n $dbfile ]] || dbfile=dump.rdb
-  [[ $dir$dbfile$conf =~ ^[A-Za-z0-9._/@+-]+$ ]] || return 1
-  write_service_limits_dropin "${sd}/${unit}.service.d/${VALKEY_RDB_GUARD_DROPIN}" \
-"# setup.sh (1.22.5): the RDB snapshot loads only after a clean stop; a stop
-# never waits longer than 300 s for the final save.  --purge valkey removes it.
-[Service]
-TimeoutStopSec=300
-ExecStartPre=-+/bin/sh -c '$(valkey_rdb_guard_sh pre "$dir" "$dbfile" "$conf" | valkey_systemd_escape)'
-ExecStopPost=-+/bin/sh -c '$(valkey_rdb_guard_sh post "$dir" "$dbfile" "$conf" | valkey_systemd_escape)'"
-}
-
 # --purge valkey, once the units are stopped (F15/F30): put back the TCP port
-# the socket-only marker remembers, drop the tcp=on marker, the clean-stop
-# guard's state files and the redis-server guard drop-in.  When a snapshot
+# the socket-only marker remembers and drop the clean-stop guard's state
+# files.  When a snapshot
 # written by the source build (VERSION, from build.info) is left, say that a
 # packaged valkey-server older than it cannot load it.  Data stays.
 valkey_purge_cache_conf() { # conf kind [source-build version]
-  local conf=$1 kind=$2 ver=${3:-} p dir dbf dump sd=${VALKEY_SYSTEMD_DIR:-/etc/systemd/system}
-  if [[ $kind == redis && -f $sd/redis-server.service.d/${VALKEY_RDB_GUARD_DROPIN} ]]; then
-    rm -f "$sd/redis-server.service.d/${VALKEY_RDB_GUARD_DROPIN}"
-    info "Redis: clean-stop guard drop-in removed"
-  fi
+  local conf=$1 kind=$2 ver=${3:-} p dir dbf dump
   [[ -f $conf ]] || return 0
   p=$(sed -nE 's/^# setup\.sh socket-only: tcp port ([1-9][0-9]*)$/\1/p' "$conf" | tail -n1 || true)
   if [[ -n $p ]]; then
     sed_in_place -E "s/^port 0\$/port ${p}/; /^# setup\\.sh socket-only: tcp port [0-9]+\$/d" "$conf"
     info "${kind^}: TCP port ${p} restored in ${conf} (was socket-only)"
   fi
-  grep -qx '# setup.sh valkey tcp=on' "$conf" && sed_in_place -E '/^# setup\.sh valkey tcp=on$/d' "$conf"
   dir=$(valkey_conf_get "$conf" dir); [[ -n $dir ]] || dir=/var/lib/${kind}
   dbf=$(valkey_conf_get "$conf" dbfilename); [[ -n $dbf ]] || dbf=dump.rdb
   rm -f "$dir/.setup-started" "$dir/.setup-clean-stop"
@@ -2432,10 +2397,10 @@ reoptimize_mariadb_after_import() {
   # only come out of the cache/search shares, so apply those too (both are
   # idempotent and report "Restart: skipped" when nothing changed).
   local svc
-  for svc in valkey redis elastic; do
+  for svc in valkey elastic; do
     [[ " ${OPT_DETECTED[*]} " == *" ${svc} "* ]] || continue
     case $svc in
-      valkey|redis) optimize_valkey "$svc" || warn "${svc} re-sizing after the import reported a problem" ;;
+      valkey) optimize_valkey || warn "valkey re-sizing after the import reported a problem" ;;
       elastic) optimize_elastic || warn "Elasticsearch re-sizing after the import reported a problem" ;;
     esac
   done
@@ -2496,12 +2461,6 @@ create_domains() {
   step "Domains"
   (( ${#DOMAINS[@]} > 0 )) || return 0
 
-  # A host still served by Angie (its 1.22 migration pending or refused) has
-  # no live /etc/nginx; a vhost written there would never be served, and
-  # /etc/angie is not touched by 1.22 code (legacy-Angie mode).
-  if declare -F web_server_state >/dev/null && [[ $(web_server_state) == angie-legacy ]]; then
-    die "Angie still serves this host (the 1.22 migration is pending or was refused); run --optimize to finish it before adding domains. Nothing was changed"
-  fi
   [[ -d /etc/nginx/conf.d ]] \
     || die "nginx is not installed (/etc/nginx/conf.d missing). Install with --nginx first."
   local d need_db=0

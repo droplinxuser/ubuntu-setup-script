@@ -175,8 +175,7 @@ if [[ -n $RATE_LIMITED_SCENARIOS ]]; then
     echo "$RATE_LIMITED_SCENARIOS"
     echo '```'
     echo
-    echo "Update the host (setup.sh 1.21.71+ --optimize drops the generic per-IP"
-    echo "limits) or keep scenarios off the login/registration endpoints."
+    echo "Keep scenarios off the login/registration endpoints."
   } >> "$REPORT"
   echo "ERROR: rate-limited by nginx; results are not valid (see the WARNING section)" >&2
 fi

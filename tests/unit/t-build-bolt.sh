@@ -7,10 +7,11 @@
 #     failure, and no sampling at all is noperf;
 #   - bolt_retry_due and the --optimize gates: nolbr / noperf are not retried
 #     until the next build;
-#   - conf_opt / info_put;
+#   - info_put;
 #   - 1.22.5 removal of BOLT_NOLBR (the plain-cycles perf2bolt -nl profile,
-#     1-3 % slower than no BOLT): a conf or env that still sets it only
-#     warns, the gates ignore it, and a build BOLTed that way is stale.
+#     1-3 % slower than no BOLT): nginx warns about a conf or env that still
+#     sets it, PHP no longer reads it, the gates ignore it, and a build
+#     BOLTed that way is stale.
 # No root, no network, no perf: perf is a fake script driven by FAKE_PERF.
 # Usage: bash tests/unit/t-build-bolt.sh
 # shellcheck disable=SC2016,SC2034,SC2317,SC2329
@@ -102,13 +103,7 @@ check "bolt_retry_due: bolt=nolbr is not" not rd nolbr
 check "bolt_retry_due: bolt=nolbr is not, even with the removed BOLT_NOLBR=1 as a second argument" not rd nolbr 1
 check "bolt_retry_due: bolt=noperf never is" not rd noperf
 
-# conf_opt / info_put
-printf 'TLS_LIB=aws-lc\nPHP_BUILD_MALLOC="mimalloc"  # a comment\r\nKEY=1\nKEY=0\n' > "$TMP/conf"
-co() { bash -c '. "$1/tools/build-common.sh"; set +eE; trap - ERR; conf_opt "$2" "$3" "$4"' _ "$ROOT" "$@"; }
-check "conf_opt: quotes, comment and CR stripped" test "$(co PHP_BUILD_MALLOC glibc "$TMP/conf")" = mimalloc
-check "conf_opt: the last assignment wins" test "$(co KEY 9 "$TMP/conf")" = 0
-check "conf_opt: a missing key gives the default" test "$(co NOPE dflt "$TMP/conf")" = dflt
-check "conf_opt: a missing file gives the default" test "$(co PHP_BUILD_MALLOC glibc "$TMP/none")" = glibc
+# info_put
 printf 'a=1\nbolt=0\nz=2\n' > "$TMP/info"; chmod 640 "$TMP/info"
 bash -c '. "$1/tools/build-common.sh"; set +eE; trap - ERR; info_put "$2" bolt nolbr; info_put "$2" extra lbr' _ "$ROOT" "$TMP/info"
 check "info_put: replaces in place and appends a new key" test "$(cat "$TMP/info")" = $'a=1\nbolt=nolbr\nz=2\nextra=lbr'
@@ -136,9 +131,14 @@ for t in nginx php; do
   check "$t cmd_bolt: bolt_record gets no BOLT_NOLBR option" \
     bash -c 'grep -qF "bolt_record \"\$perf\" \"\$work/perf.data\" \"\$work/perf.log\" \"\$secs\" || rc=\$?" <<<"$1"' _ "$b"
   check "$t cmd_bolt: perf2bolt has no -nl mode (no P2B_MODE)" bash -c 'grep -qF "\"\$p2b\" -p \"\$work/perf.data\"" <<<"$1" && ! grep -q "P2B_MODE\|-nl" <<<"$1"' _ "$b"
-  check "$t cmd_bolt: a successful pass drops a leftover bolt_mode= (no BOLT_MODE)" \
-    bash -c 'grep -qF "/^bolt_mode=/d" <<<"$1" && ! grep -q "BOLT_MODE" <<<"$1"' _ "$b"
+  check "$t cmd_bolt: no BOLT_MODE" bash -c '! grep -q "BOLT_MODE" <<<"$1"' _ "$b"
   check "$t cmd_bolt: the GNU_STACK check stays" bash -c 'grep -q bolt_stack_check <<<"$1"' _ "$b"
+  if [[ $t == nginx ]]; then
+    check "nginx cmd_bolt: a successful pass drops a leftover bolt_mode=" bash -c 'grep -qF "/^bolt_mode=/d" <<<"$1"' _ "$b"
+  else
+    # 1.22.36: no PHP build on any live host records bolt_mode= any more.
+    check "php: no bolt_mode= handling is left in the tool" bash -c '! grep -q "bolt_mode" "$1"' _ "$f"
+  fi
   check "$t refresh: retries only when bolt_retry_due (one argument)" \
     bash -c 'sed -n "/^cmd_refresh() {/,/^}/p" "$1" | grep -qE "bolt_retry_due \"\\\$\(info_get .*bolt\)\" &&"' _ "$f"
 done
@@ -247,7 +247,6 @@ nbe() { # check-exit -> report lines
     NGINX_ROOT=$2 NGINX_BIN=$2/sbin/nginx NGINX_BUILD_TOOL=$2/tool
     for f in nginx_build_install_tools _nginx_build_lock _nginx_build_report_disabled nginx_build_install_units \
       _nginx_build_enable_if_running _nginx_build_disabled_seen _nginx_build_unlock _nginx_build_bolt; do eval "$f() { :; }"; done
-    _nginx_build_resolve_out() { NGINX_BUILD_OUT=$1; }
     _nginx_build_ensure_running() { :; }
     _nginx_build_stage() { echo "report STAGE"; }
     rep() { echo "report $*"; }
@@ -258,71 +257,6 @@ check "lib nginx_build_ensure: a failing check is reported as FAILED with the to
   bash -c '[[ $1 == *"FAILED: nginx: the build check failed (exit 1: nginx-build.conf: TLS_LIB=libressl"* && $1 != *STAGE* ]]' _ "$out"
 check "lib nginx_build_ensure: a current build (check 0) reports no failure" \
   bash -c '[[ $1 != *FAILED* && $1 == *"build is current"* ]]' _ "$(nbe 0)"
-
-# ---------------------------------------------------------------------------
-# F34: the PHP library cache built under this host's 1.22.4 fingerprint is
-# renamed to the 1.22.5 key once, not recompiled.
-# ---------------------------------------------------------------------------
-lcm() { # cpuinfo legacy-extra(V1 force) -> "new=.. old=.." after the migration
-  local d=$TMP/lcm-$RANDOM
-  mkdir -p "$d/cache"
-  PHP_BUILD_SOURCE_ONLY=1 PHP_BUILD_CACHE="$d/cache" PHP_BUILD_ROOT="$d/root" SETUP_CPUINFO=$1 bash -c 'source "$1"; set +eE; trap - ERR
-    say() { echo "say $*"; }
-    BASE_FLAGS="-O3 -march=native";
-    n=20; LIBS=(openssl icu); declare -A VERS=([openssl]=3.5.1 [icu]=77.1)
-    old=$SRC_CACHE/deps-$(lib_cache_key "$(cpu_fingerprint "$2" "$CPU_ISA_FLAGS_V1")")
-    mkdir -p "$old/lib/pkgconfig" "$old/bin"; echo obj > "$old/libssl.a"; touch "$old/.done"
-    printf "prefix=%s\nlibdir=\${prefix}/lib\n" "$old" > "$old/lib/pkgconfig/libxml-2.0.pc"
-    printf "a\0%s/lib/engines\0b" "$old" > "$old/bin/tool"; chmod 755 "$old/bin/tool"
-    new=$SRC_CACHE/deps-$(lib_cache_key "$(cpu_fingerprint)")
-    lib_cache_migrate "$new"
-    printf "new=%s old=%s same=%s\n" "$([[ -f $new/.done && -f $new/libssl.a ]] && echo yes || echo no)" "$([[ -d $old ]] && echo yes || echo no)" "$([[ $old == "$new" ]] && echo yes || echo no)"
-    if [[ $old != "$new" && -d $new ]]; then
-      printf "pc=%s stale=%s bin=%s exec=%s\n" "$(sed -n "s/^prefix=//p" "$new/lib/pkgconfig/libxml-2.0.pc")" \
-        "$(grep -rlF "${old##*/}" "$new" | wc -l)" "$(cmp -s "$new/bin/tool" <(printf "a\0%s/lib/engines\0b" "$new") && echo same || echo diff)" \
-        "$([[ -x $new/bin/tool ]] && echo yes || echo no)"
-      [[ $(sed -n "s/^prefix=//p" "$new/lib/pkgconfig/libxml-2.0.pc") == "$new" ]] && echo "pc-ok"
-    fi' _ "$ROOT/tools/php-build.sh" "$2" 2>&1
-}
-sed -E '/^flags/ s/$/ avx512_fp16 rdrand rdseed/' "$ROOT/tests/fixtures/cpuinfo/x86-a" > "$TMP/lcm-cpu"
-check "php lib cache: a 1.22.4 (V1) cache of this CPU is renamed to the new key" \
-  bash -c '[[ $1 == *"new=yes old=no same=no"* && $1 == *"reused as"* ]]' _ "$(lcm "$TMP/lcm-cpu" "")"
-check "php lib cache: the renamed cache's .pc prefix and binaries point at the new directory" \
-  bash -c '[[ $1 == *"pc-ok"* && $1 == *"stale=0 bin=same exec=yes"* ]]' _ "$(lcm "$TMP/lcm-cpu" "")"
-check "php lib cache: a 1.22.0-1.22.3 cache (V1 + rdrnd/rdseed) is renamed too" \
-  bash -c '[[ $1 == *"new=yes old=no"* ]]' _ "$(lcm "$TMP/lcm-cpu" "rdrnd rdseed")"
-check "php lib cache: another CPU's cache is never adopted" \
-  bash -c 'PHP_BUILD_SOURCE_ONLY=1 PHP_BUILD_CACHE="$3" SETUP_CPUINFO=$2 bash -c "source \"\$1\"; set +eE; trap - ERR
-    BASE_FLAGS=-O3;    n=20; LIBS=(openssl); declare -A VERS=([openssl]=3.5.1)
-    old=\$(SETUP_CPUINFO=\$2 lib_cache_key \"\$(SETUP_CPUINFO=\$4 cpu_fingerprint \"\" \"\$CPU_ISA_FLAGS_V1\")\"); mkdir -p \"\$SRC_CACHE/deps-\$old\"; touch \"\$SRC_CACHE/deps-\$old/.done\"
-    new=\$SRC_CACHE/deps-\$(lib_cache_key \"\$(cpu_fingerprint)\"); lib_cache_migrate \"\$new\"; [[ ! -e \$new && -d \$SRC_CACHE/deps-\$old ]]" _ "$1/tools/php-build.sh" "$2" "$3" "$1/tests/fixtures/cpuinfo/x86-d"' _ "$ROOT" "$TMP/lcm-cpu" "$TMP/lcm-other"
-lcm_malloc() { # BUILD_RC -> "new=.. old=.. built=.." for a 1.22.4 cache keyed without mimalloc
-  local d=$TMP/lcmm-$RANDOM
-  mkdir -p "$d/cache"
-  PHP_BUILD_SOURCE_ONLY=1 PHP_BUILD_CACHE="$d/cache" PHP_BUILD_ROOT="$d/root" SETUP_CPUINFO=$1 bash -c 'source "$1"; set +eE; trap - ERR
-    say() { echo "say $*"; }
-    rc=$2
-    build_libs() { echo "build_libs ${*:5}"; [[ $rc == kill ]] && { echo "marked-while-building=$([[ -f $1/.done ]] && echo yes || echo no)"; kill -9 $$; }; [[ $rc == 0 ]] || return 1; mkdir -p "$1/lib"; echo o > "$1/lib/mimalloc.o"; }
-    BASE_FLAGS="-O3 -march=native"; n=20; MALLOC_IMPL=mimalloc; work=$SRC_CACHE; j=1; log=/dev/null
-    LIBS=(openssl icu); declare -A VERS=([openssl]=3.5.1 [icu]=77.1 [mimalloc]=3.1.5)
-    old=$SRC_CACHE/deps-$(lib_cache_key "$(cpu_fingerprint "" "$CPU_ISA_FLAGS_V1")")
-    mkdir -p "$old/lib"; echo obj > "$old/libssl.a"; touch "$old/.done"
-    LIBS=(openssl icu mimalloc)
-    new=$SRC_CACHE/deps-$(lib_cache_key "$(cpu_fingerprint)")
-    lib_cache_migrate "$new"
-    printf "new=%s old=%s built=%s\n" "$([[ -f $new/.done && -f $new/libssl.a ]] && echo yes || echo no)" "$([[ -d $old ]] && echo yes || echo no)" "$([[ -s $new/lib/mimalloc.o ]] && echo yes || echo no)"' _ "$ROOT/tools/php-build.sh" "$2" 2>&1
-  local x
-  for x in "$d"/cache/deps-*; do [[ -d $x ]] && echo "left=$([[ -f $x/.done ]] && echo marked || echo unmarked)"; done
-}
-check "php lib cache: a 1.22.4 cache (no allocator) is reused and only mimalloc is built into it" \
-  bash -c '[[ $1 == *"new=yes old=no built=yes"* && $1 == *"build_libs mimalloc"* && $1 != *"build_libs openssl"* ]]' _ "$(lcm_malloc "$TMP/lcm-cpu" 0)"
-check "php lib cache: a failed mimalloc build drops the reused cache (cmd_build builds everything)" \
-  bash -c '[[ $1 == *"new=no old=no"* && $1 == *"building every library"* ]]' _ "$(lcm_malloc "$TMP/lcm-cpu" 1)"
-check "php lib cache: a run killed during the reuse leaves the cache unmarked (rebuilt next time, never trusted)" \
-  bash -c '[[ $1 == *"marked-while-building=no"* && $1 == *"left=unmarked"* && $1 != *"left=marked"* && $1 != *"new="* ]]' _ "$(lcm_malloc "$TMP/lcm-cpu" kill)"
-check "php cmd_build: the migration runs only on a cache miss, before the libraries are built" \
-  bash -c 'b=$(sed -n "/^cmd_build() {/,/^}/p" "$1"); grep -q "\[\[ -f \$deps/.done \]\] || lib_cache_migrate \"\$deps\"" <<<"$b" \
-    && (( $(grep -n lib_cache_migrate <<<"$b" | cut -d: -f1) < $(grep -n "build_libs " <<<"$b" | cut -d: -f1) ))' _ "$ROOT/tools/php-build.sh"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

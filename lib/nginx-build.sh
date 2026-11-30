@@ -15,7 +15,7 @@
 #
 # Interfaces (design 1.22.0, REVISION 3):
 #   nginx_build_ensure MODE CONTEXT OUT  MODE build-only|activate|full,
-#                                        CONTEXT install|optimize|migrate; 1 on failure
+#                                        CONTEXT install|optimize; 1 on failure
 #   nginx_build_fit OUT [BIN [CONF]]     comment out directives of left-out modules (reported;
 #                                        OUT a FILE: "path:line directive" lines)
 #   nginx_build_plan                     one dry-run line
@@ -24,7 +24,7 @@
 #   nginx_unit_text, nginx_tmpfiles_text, nginx_build_unit_text,
 #   setup_build_cpu_unit_text, setup_build_refresh_unit_text, setup_build_refresh_timer_text
 #   setup_build_install_shared_units, setup_build_remove_shared_units_if_last [COMPONENT]
-#   NGINX_BUILD_STAGING, NGINX_BUILD_DROPPABLE_RE, NGINX_BUILD_UNBUILT_RE (for lib/migrate.sh)
+#   NGINX_BUILD_STAGING (the candidate install_nginx tests on a fresh host)
 #   NGINX_ROOT, NGINX_BIN (the binary every caller runs), NGINX_LINK (operators' shell link)
 
 NGINX_ROOT=${NGINX_ROOT:-${NGINX_BUILD_ROOT:-/usr/local/lib/setup-nginx}}
@@ -35,8 +35,8 @@ NGINX_BUILD_TOOL="${NGINX_ROOT}/nginx-build.sh"
 NGINX_BUILD_COMMON_FILE="${NGINX_ROOT}/build-common.sh"
 NGINX_BUILD_CONF_FILE="${NGINX_ROOT}/nginx-build.conf"
 NGINX_BUILD_CACHE=${NGINX_BUILD_CACHE:-/var/cache/setup-nginx-build}
-# Where `build` / build-only leaves the verified candidate (lib/migrate.sh
-# reads it for its step-7 test and fit).
+# Where `build` / build-only leaves the verified candidate (install_nginx
+# tests and fits the fresh tree with it).
 NGINX_BUILD_STAGING=${NGINX_BUILD_STAGING:-${NGINX_ROOT}/staging}
 # The fit's record of what it commented out in /etc/nginx, and the part of
 # it already shown in a setup.sh report (the refresh timer and nginx's
@@ -57,26 +57,6 @@ SETUP_BUILD_LOCK_FILE=${SETUP_BUILD_LOCK:-/run/setup-build.lock}
 SETUP_BUILD_COMMON_COPIES="${NGINX_ROOT}/build-common.sh /usr/local/lib/setup-php/build-common.sh /usr/local/lib/setup-valkey/build-common.sh"
 SETUP_BUILD_PHP_ROOT=${PHP_BUILD_ROOT:-/usr/local/lib/setup-php}
 SETUP_BUILD_VALKEY_ROOT=${VALKEY_BUILD_ROOT:-/usr/local/lib/setup-valkey}
-
-# The directive classes of the lean configure line, for lib/migrate.sh's
-# pre-flight scan (droppable: commented out with a report; unbuilt: a
-# blocker).  Read from the tool itself (DROPPABLE_RE / UNBUILT_RE), so the
-# scan and the fit can never disagree; an exported value wins (tests).
-_nginx_build_directive_res() {
-  local src="${SCRIPT_DIR:-}/tools/nginx-build.sh" v
-  [[ -f $src ]] || src=$NGINX_BUILD_TOOL
-  [[ -f $src ]] || return 0
-  if [[ -z ${NGINX_BUILD_DROPPABLE_RE:-} ]]; then
-    v=$(sed -n "s/^DROPPABLE_RE='\(.*\)'\$/\1/p" "$src" 2>/dev/null | sed -n 1p)
-    [[ -n $v ]] && export NGINX_BUILD_DROPPABLE_RE=$v
-  fi
-  if [[ -z ${NGINX_BUILD_UNBUILT_RE:-} ]]; then
-    v=$(sed -n "s/^UNBUILT_RE='\(.*\)'\$/\1/p" "$src" 2>/dev/null | sed -n 1p)
-    [[ -n $v ]] && export NGINX_BUILD_UNBUILT_RE=$v
-  fi
-  return 0
-}
-_nginx_build_directive_res
 
 # ------------------------------------------------------------------ texts
 # PIDFile, --pid-path and server-configs-nginx's `pid` are all /run/nginx.pid.
@@ -299,11 +279,11 @@ nginx_build_tmpfiles_apply() {
 
 # nginx.service, the rebuild unit and the shared units.  Writing the unit
 # never enables it: nginx_build_ensure enables nginx.service only once it is
-# actually running (_nginx_build_enable_if_running), so a host where Angie or
-# a distro nginx still holds :80/:443 does not get two servers racing for the
-# ports at the next boot.  The migration's cutover enables it there.  Sets
-# NGINX_UNIT_RESTART=1 when a running nginx needs a restart to pick up a
-# changed limit or type.  CONTEXT is kept for the callers' signature.
+# actually running (_nginx_build_enable_if_running), so a host where a distro
+# nginx still holds :80/:443 does not get two servers racing for the
+# ports at the next boot.  Sets NGINX_UNIT_RESTART=1 when a running nginx
+# needs a restart to pick up a changed limit or type.  CONTEXT is kept for
+# the callers' signature.
 NGINX_UNIT_RESTART=0
 nginx_build_install_units() { # context
   local old="" new changed=0
@@ -325,10 +305,9 @@ nginx_build_install_units() { # context
   return 0
 }
 
-# Enable nginx.service once our nginx serves (never in the migration, whose
-# cutover owns that step).  A unit that is not running stays as it is.
-_nginx_build_enable_if_running() { # context
-  [[ ${1:-optimize} == migrate ]] && return 0
+# Enable nginx.service once our nginx serves.  A unit that is not running
+# stays as it is.
+_nginx_build_enable_if_running() {
   systemctl is-active -q nginx.service 2>/dev/null || return 0
   [[ $(systemctl is-enabled nginx.service 2>/dev/null || true) == enabled ]] && return 0
   systemctl enable nginx.service >/dev/null 2>&1 || true
@@ -360,20 +339,6 @@ _nginx_build_disabled_seen() {
   else rm -f "$NGINX_DISABLED_SEEN"
   fi
   return 0
-}
-
-# OUT may be a report function (info, opt_report, ...) or, as lib/migrate.sh
-# passes it, an absolute path to a file that collects the report lines.
-# Sets NGINX_BUILD_OUT to the function to call.
-NGINX_BUILD_OUT=info
-NGINX_BUILD_OUT_FILE=""
-_nginx_build_out_file() { printf '%s\n' "$*" >> "$NGINX_BUILD_OUT_FILE"; }
-_nginx_build_resolve_out() { # out
-  NGINX_BUILD_OUT=${1:-info}
-  if [[ $NGINX_BUILD_OUT == /* ]] && ! declare -F -- "$NGINX_BUILD_OUT" >/dev/null; then
-    NGINX_BUILD_OUT_FILE=$NGINX_BUILD_OUT
-    NGINX_BUILD_OUT=_nginx_build_out_file
-  fi
 }
 
 # ------------------------------------------------------------------ running
@@ -415,7 +380,7 @@ nginx_build_bolted() { grep -qx 'bolt=1' "${NGINX_ROOT}/build/build.info" 2>/dev
 
 # Hold /run/setup-build.lock in THIS shell for the whole ensure (report
 # functions must keep writing the caller's state, so no subshell).  A caller
-# that already holds it (migration controller: SETUP_BUILD_LOCK_HELD=1)
+# that already holds it (SETUP_BUILD_LOCK_HELD=1)
 # passes straight through; the tool calls inherit the fd and the flag.
 NGINX_BUILD_LOCK_FD=""
 _nginx_build_lock() {
@@ -451,7 +416,8 @@ _nginx_build_stage() { # context out
 }
 
 # activate: swap the staged build in (in-place upgrade when nginx runs, a
-# start on a fresh host, nothing started while Angie holds the ports).
+# start on a fresh host, nothing started while another server holds the
+# ports).
 _nginx_build_activate() { # context out
   local context=$1 out=$2
   if nginx_build_run_tool "$context" activate; then
@@ -470,24 +436,21 @@ _nginx_build_activate() { # context out
 
 # The interface F and E call (REVISION 3):
 #   MODE    build-only  build + verify into staging; no unit enabled, nothing
-#                       started, no BOLT (migration step 4)
+#                       started, no BOLT (install_nginx on a fresh host)
 #           activate    write the units, swap the staged build in
 #           full        build when there is none or `check` says stale, then
 #                       activate; on a current build make sure nginx runs;
 #                       CONTEXT optimize adds BOLT under traffic
-#   CONTEXT install | optimize | migrate (migrate never starts or enables nginx,
-#           never tests /etc/nginx: the migration renders and tests it later)
-#   OUT     report function (info, opt_report, ...), or an absolute file path
-#           that collects the report lines
-#   nginx.service is enabled only once it runs (never in migrate context).
+#   CONTEXT install | optimize
+#   OUT     report function (info, opt_report, ...)
+#   nginx.service is enabled only once it runs.
 nginx_build_ensure() {
-  local mode=${1:-full} context=${2:-optimize} out rc=0 chk="" need=0 st
-  _nginx_build_resolve_out "${3:-info}"; out=$NGINX_BUILD_OUT
+  local mode=${1:-full} context=${2:-optimize} out=${3:-info} rc=0 chk="" need=0 st
   case $mode in build-only|activate|full) ;; *) "$out" "- **nginx: unknown build mode '$mode'**"; return 1 ;; esac
-  case $context in install|optimize|migrate) ;; *) context=optimize ;; esac
+  case $context in install|optimize) ;; *) context=optimize ;; esac
   nginx_build_install_tools || { "$out" "- **FAILED: nginx: the build tool is missing from this checkout**"; return 1; }
   _nginx_build_lock || { "$out" "- **FAILED: nginx: timed out waiting for the build lock ($SETUP_BUILD_LOCK_FILE)**"; return 1; }
-  [[ $context == migrate ]] || _nginx_build_report_disabled "$out"
+  _nginx_build_report_disabled "$out"
   case $mode in
     build-only)
       _nginx_build_stage "$context" "$out" || rc=1 ;;
@@ -517,8 +480,8 @@ nginx_build_ensure() {
         rc=0
       fi
       nginx_build_install_units "$context"
-      # A staging left behind (an aborted migration's build-only, a failed
-      # earlier activate) is swapped in only when `check` finds it current:
+      # A staging left behind (an aborted build-only, a failed earlier
+      # activate) is swapped in only when `check` finds it current:
       # same recipe, this CPU, the versions wanted now.  Anything else could
       # be a downgrade or a binary for another CPU, so it is discarded.
       if (( ! need )) && [[ -f ${NGINX_ROOT}/staging/build.info ]]; then
@@ -533,32 +496,27 @@ nginx_build_ensure() {
         _nginx_build_activate "$context" "$out" || rc=1
       else
         "$out" "- nginx: build is current ($("$NGINX_BUILD_TOOL" status 2>/dev/null | sed -n 1p | sed 's/^nginx: //'))"
-        _nginx_build_ensure_running "$context" "$out" || rc=1
+        _nginx_build_ensure_running "$out" || rc=1
       fi
       if (( rc == 0 )) && [[ $context == optimize ]]; then
         _nginx_build_bolt "$out"
       fi ;;
   esac
-  if (( rc == 0 )) && [[ $mode != build-only ]]; then _nginx_build_enable_if_running "$context"; fi
+  if (( rc == 0 )) && [[ $mode != build-only ]]; then _nginx_build_enable_if_running; fi
   _nginx_build_disabled_seen
   _nginx_build_unlock
   return "$rc"
 }
 
 # A current build whose nginx is down (or whose unit changed a process limit).
-_nginx_build_ensure_running() { # context out
-  local context=$1 out=$2
-  [[ $context == migrate ]] && return 0
+_nginx_build_ensure_running() { # out
+  local out=$1
   if systemctl is-active -q nginx.service; then
     if (( NGINX_UNIT_RESTART )); then
       if systemctl restart nginx.service; then "$out" "- nginx: restarted for the changed unit limits"
       else "$out" "- **FAILED: nginx did not restart after the unit change** (systemctl status nginx)"; return 1
       fi
     fi
-    return 0
-  fi
-  if systemctl is-active -q angie.service 2>/dev/null; then
-    "$out" "- nginx: not started: angie.service still serves (the migration's cutover starts nginx)"
     return 0
   fi
   if systemctl start nginx.service; then "$out" "- nginx: started"; return 0; fi
@@ -599,46 +557,35 @@ _nginx_build_bolt() { # out
 # prominently, as a removed security control: operator rule 1.21.71);
 # anything else is a blocker reported with nginx's error.  Status 1 on a
 # blocker.
-#   OUT   report function, or an absolute FILE path: then exactly one line
-#         'path:line directive' per commented directive is appended to FILE
-#         and nothing else is reported (lib/migrate.sh step 7 reads them)
+#   OUT   report function
 #   BIN   the binary to test with (default: the active $NGINX_BIN; with none
 #         installed and no BIN there is nothing to fit, status 0).  The
-#         migration passes the staged candidate.
+#         fresh install (deploy_nginx_tree) passes the staged candidate.
 #   CONF  the main file of the tree to fit (default /etc/nginx/nginx.conf);
 #         only files under its directory are ever edited.
 nginx_build_fit() { # out [bin [conf]]
-  local out=${1:-info} bin=${2:-} conf=${3:-} file="" why dir line rc=0 ctx=optimize
-  local re='nginx build: commented out ([a-z0-9_]+) in ([^[:space:]]+):([0-9]+) '
-  if [[ $out == /* ]] && ! declare -F -- "$out" >/dev/null; then file=$out; fi
+  local out=${1:-info} bin=${2:-} conf=${3:-} why rc=0 ctx=optimize
   NGINX_BUILD_LAST_OUT=""
   if [[ -z $bin ]]; then
     [[ -x $NGINX_BIN ]] || return 0
     bin=$NGINX_BIN
   fi
   conf=${conf:-${NGINX_BUILD_NGINX_CONF:-/etc/nginx/nginx.conf}}
-  dir=$(dirname "$conf")
   if [[ ! -x $bin ]]; then
     why="no nginx binary at $bin"
   elif [[ ! -x $NGINX_BUILD_TOOL ]] && ! nginx_build_install_tools; then
     why="the build tool is missing from this checkout"
   else
-    # A candidate other than the active binary is the migration's (step 7):
-    # its fit lines are reported by the caller, not recorded for --optimize.
+    # A candidate other than the active binary (the staged build of a fresh
+    # install): its fit lines are reported by the caller, not recorded for
+    # --optimize.  The tool keys that on its CONTEXT=migrate.
     if [[ $bin != "$NGINX_BIN" ]]; then ctx=migrate; fi
     nginx_build_run_tool "$ctx" fit "$conf" "$bin" || rc=$?
     (( rc == 0 )) || why=$(grep -m1 -E 'emerg|error' <<<"$NGINX_BUILD_LAST_OUT" || true)
   fi
   [[ -n ${why:-} ]] && rc=1
-  if [[ -n $file ]]; then
-    while IFS= read -r line; do
-      [[ $line =~ $re ]] && printf '%s/%s:%s %s\n' "$dir" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[1]}" >> "$file"
-    done <<<"$NGINX_BUILD_LAST_OUT"
-    (( rc == 0 )) || printf 'nginx: fit of %s failed: %s\n' "$conf" "${why:-nginx -t failed}" >&2
-  else
-    _nginx_build_report_notes "$out"
-    (( rc == 0 )) || "$out" "- **nginx: the configuration needs a module the lean build leaves out** (${why:-nginx -t failed}); nginx keeps its current configuration"
-  fi
+  _nginx_build_report_notes "$out"
+  (( rc == 0 )) || "$out" "- **nginx: the configuration needs a module the lean build leaves out** (${why:-nginx -t failed}); nginx keeps its current configuration"
   # The caller reported these; the next ensure must not repeat them.
   _nginx_build_disabled_seen
   return "$rc"

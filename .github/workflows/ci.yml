@@ -28,8 +28,8 @@ jobs:
           bash tools/check-public-ips.sh
           bash tools/check-public-ips.sh server-configs-nginx
 
-      # lib/*.sh includes lib/migrate.sh, lib/nginx-build.sh,
-      # lib/php-build.sh, lib/php-upgrade.sh and lib/valkey-build.sh.
+      # lib/*.sh includes lib/nginx-build.sh, lib/php-build.sh,
+      # lib/php-upgrade.sh and lib/valkey-build.sh.
       - name: Bash syntax
         run: |
           bash -n setup.sh
@@ -43,17 +43,16 @@ jobs:
           bash -n tests/stress-site/collect-metrics.sh
           bash -n tests/stress-site/webserver-shootout.sh
           bash -n tests/stress-site/php-server-shootout.sh
-          for f in tests/bench-php-matrix/build-php-source.sh tests/bench-php-matrix/extract-php-debs.sh \
-                   tests/bench-php-matrix/switch-php-arm.sh tests/bench-php-matrix/bench-php-sources.sh \
+          for f in tests/bench-php-matrix/build-php-source.sh tests/bench-php-matrix/switch-php-arm.sh \
+                   tests/bench-php-matrix/bench-php-sources.sh \
                    tests/bench-php-matrix/bench-php-probe.sh tests/bench-php-matrix/build-php-max.sh \
                    tests/bench-php-matrix/train-php-pgo.sh; do bash -n "$f"; done
           bash -n tools/diff_configs.sh
-          bash -n tools/remove-anubis.sh
           bash -n tools/fleet-update.sh
           bash -n tools/php-build.sh tools/build-common.sh tools/nginx-build.sh tools/valkey-build.sh
           bash -n tests/bench-php-matrix/switch-nginx-arm.sh
           for f in tests/bench-php-matrix/switch-valkey-arm.sh tests/bench-php-matrix/bench-valkey.sh; do bash -n "$f"; done
-          for f in tests/bench-php-matrix/build-php-dropin.sh tests/bench-php-matrix/bolt-php.sh; do bash -n "$f"; done
+          bash -n tests/bench-php-matrix/bolt-php.sh
 
       - name: ShellCheck
         run: |
@@ -76,10 +75,10 @@ jobs:
               tests/stress-site/setup-stress-site.sh tests/stress-site/run-stress.sh \
               tests/stress-site/run-stress-remote.sh tests/stress-site/collect-metrics.sh tools/diff_configs.sh \
               tests/stress-site/webserver-shootout.sh tests/stress-site/php-server-shootout.sh \
-              tests/bench-php-matrix/build-php-source.sh tests/bench-php-matrix/extract-php-debs.sh \
-              tests/bench-php-matrix/switch-php-arm.sh tests/bench-php-matrix/bench-php-sources.sh \
-              tests/bench-php-matrix/bench-php-probe.sh tools/remove-anubis.sh tools/fleet-update.sh \
-              tests/bench-php-matrix/build-php-dropin.sh tests/bench-php-matrix/bolt-php.sh \
+              tests/bench-php-matrix/build-php-source.sh tests/bench-php-matrix/switch-php-arm.sh \
+              tests/bench-php-matrix/bench-php-sources.sh \
+              tests/bench-php-matrix/bench-php-probe.sh tools/fleet-update.sh \
+              tests/bench-php-matrix/bolt-php.sh \
               tests/bench-php-matrix/switch-nginx-arm.sh tests/bench-php-matrix/switch-valkey-arm.sh \
               tests/bench-php-matrix/bench-valkey.sh; do echo "$f"; done
           } | xargs -P "$(nproc)" -I{} sh -c 'shellcheck -S warning {}'

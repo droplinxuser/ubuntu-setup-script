@@ -40,6 +40,8 @@ export SETUP_STATE_DIR="$TMP/state"
 # override every stubbed lsblk classification below.  (setup.sh skips
 # /etc/default/setup-tuning itself in source-only mode.)
 unset SETUP_STORAGE_CLASS STORAGE_CLASS
+# The query cache opt-out changes the booked MariaDB non-pool memory.
+unset SETUP_MARIADB_QUERY_CACHE MARIADB_QUERY_CACHE
 # Pin the PHP-FPM pool factor for the sizing arithmetic.  The default is
 # hardware-derived (1.0 worker per core on a local-DB flash host); the tests
 # that exercise the derivation clear this variable themselves.
@@ -276,23 +278,16 @@ migrate_body=$(sed -n '/^migrate_php_pool_to_socket()/,/^}/p' "$ALL_SRC")
 check "socket migration restarts PHP when reload cannot apply it" \
   grep -qF 'systemctl restart "php${ver}-fpm"' <<<"$migrate_body"
 
-# Cron ownership repair.  Releases before 1.8.34 wrote a nightly
-# `chown -R /var/www/` that also flattened the shared log tree; the managed
-# block must replace it without touching unrelated operator entries.
+# Cron ownership job: it must leave the shared log tree, the backups and
+# wp-config.php alone, and the strip must not touch unrelated operator entries.
 check "safe cron chown excludes backups and log files" \
   cron_contains "$CRON_WWW_CHOWN" '/var/www/mysql_database'
 check "safe cron chown excludes log files" \
   cron_contains "$CRON_WWW_CHOWN" '*.log'
 stripped_cron=$(printf '%s\n' \
-  '0 0 * * * /usr/bin/mysqlcheck -Aos --auto-repair' \
-  '1 1 * * * /etc/angie/scripts/cloudflare.sh' \
   '1 2 * * * /etc/nginx/scripts/cloudflare.sh' \
   '2 2 * * * /bin/true' | cron_strip_legacy_jobs)
-check "legacy mysqlcheck cron is stripped" \
-  cron_not_contains "$stripped_cron" '/usr/bin/mysqlcheck'
-check "legacy Angie cloudflare cron is stripped" \
-  cron_not_contains "$stripped_cron" '/etc/angie/scripts/cloudflare.sh'
-# Since 1.22 /etc/nginx is the live tree again, not a pre-Angie leftover.
+# /etc/nginx is the live tree.
 check "an unmanaged /etc/nginx cloudflare cron line is kept" \
   cron_contains "$stripped_cron" '/etc/nginx/scripts/cloudflare.sh'
 check "cron strip preserves unrelated entries" \
@@ -407,7 +402,6 @@ fake_crontab() {
 : > "$CRON_IN"
 (
   cron_nginx_configured() { return 0; }
-  web_server_state() { printf none; }
   cron_mariadb_configured() { return 0; }
   crontab() { fake_crontab "$@"; }
   write_cron
@@ -430,7 +424,6 @@ check "basic-only cron run restores the log-safe chown" \
   # shellcheck disable=SC2034,SC2154
   ENABLED[mariadb]=1
   cron_nginx_configured() { return 1; }
-  web_server_state() { printf none; }
   cron_mariadb_configured() { return 1; }
   crontab() { fake_crontab "$@"; }
   write_cron
@@ -441,31 +434,24 @@ check "selected-but-uninstalled nginx gets no cron entry" \
   cron_not_contains "$(cat "$CRON_OUT")" '/etc/nginx/'
 
 cat > "$CRON_IN" <<'EOF'
-0 0 * * * /usr/bin/chown www-data:www-data -R /var/www/ >/dev/null 2>&1
-1 1 * * * /etc/angie/scripts/cloudflare.sh
-4 4 4 * * /usr/bin/mysqlcheck -Aos --auto-repair
+0 0 * * * /usr/bin/find /var/www -mindepth 1 -exec /usr/bin/chown -h www-data:www-data {} +
+4 4 4 * * /usr/bin/mariadb-check -Aas
 1 1 * * * /bin/true
 EOF
 (
   cron_nginx_configured() { return 0; }
-  web_server_state() { printf none; }
   cron_mariadb_configured() { return 1; }
   crontab() { fake_crontab "$@"; }
   write_cron
 ) >/dev/null 2>&1
-check "bare legacy chown is removed" \
-  cron_not_contains "$(cat "$CRON_OUT")" 'chown www-data:www-data -R /var/www'
-check "bare legacy Angie cloudflare path is removed" \
-  cron_not_contains "$(cat "$CRON_OUT")" '/etc/angie/scripts/cloudflare.sh'
-# The managed web jobs follow the tree that serves: /etc/nginx once the
-# compiled nginx is configured, never /etc/nginx while Angie still serves.
+check "a bare chown job outside the block is removed" \
+  cron_not_contains "$(cat "$CRON_OUT")" '-mindepth 1 -exec /usr/bin/chown'
+# The managed web jobs name /etc/nginx once the compiled nginx is configured.
 check "cron_web_etc: a configured compiled nginx serves /etc/nginx" \
-  test "$( web_server_state() { printf nginx; }; cron_nginx_configured() { return 0; }; cron_web_etc )" = /etc/nginx
-check "cron_web_etc: legacy-Angie mode never names /etc/nginx" \
-  test "$( web_server_state() { printf angie-legacy; }; cron_nginx_configured() { return 0; }; cron_web_etc || true )" != /etc/nginx
+  test "$( cron_nginx_configured() { return 0; }; cron_web_etc )" = /etc/nginx
 cwe_none_fails() {
   local out rc=0
-  out=$( web_server_state() { printf none; }; cron_nginx_configured() { return 1; }; cron_web_etc ) || rc=$?
+  out=$( cron_nginx_configured() { return 1; }; cron_web_etc ) || rc=$?
   [[ $rc -ne 0 && -z $out ]]
 }
 check "cron_web_etc: no configured web server prints nothing and fails" cwe_none_fails
@@ -474,9 +460,9 @@ check "cron_php_command: /usr/bin/php leaves the managed string unchanged" \
 check "cron_php_command: a host with only /usr/local/bin/php gets that absolute path" \
   bash -c '[[ $0 == *"-- /usr/local/bin/php "* && $0 != *"/usr/bin/php "* ]]' \
   "$( php_cli_path() { printf /usr/local/bin/php; }; cron_php_command "$CRON_XF_JOBS" )"
-check "bare legacy mysqlcheck path is removed" \
-  cron_not_contains "$(cat "$CRON_OUT")" '/usr/bin/mysqlcheck'
-check "bare legacy chown is replaced by the safe managed line" \
+check "a bare mariadb-check outside the block is removed" \
+  cron_not_contains "$(cat "$CRON_OUT")" 'mariadb-check'
+check "the bare chown is replaced by the safe managed line" \
   cron_contains "$(cat "$CRON_OUT")" "$CRON_WWW_CHOWN"
 check "unrelated cron entry is preserved" \
   cron_contains "$(cat "$CRON_OUT")" '/bin/true'
@@ -490,7 +476,6 @@ cat > "$CRON_IN" <<'EOF'
 EOF
 (
   cron_nginx_configured() { return 1; }
-  web_server_state() { printf none; }
   cron_mariadb_configured() { return 1; }
   app_find_xenforo_configs() { printf '%s\n' /var/www/xf.example/public/src/config.php; }
   php_cli_path() { printf '/usr/bin/php'; }
@@ -506,7 +491,6 @@ check "stale xf:run-jobs entry is replaced, not duplicated" \
   test "$(grep -c 'xf:run-jobs' "$CRON_OUT")" = 1
 (
   cron_nginx_configured() { return 1; }
-  web_server_state() { printf none; }
   cron_mariadb_configured() { return 1; }
   app_find_xenforo_configs() { printf '%s\n' /var/www/xf.example/public/src/config.php; }
   php_cli_path() { printf '/usr/bin/php'; }
@@ -518,7 +502,6 @@ check "XF_JOB_CRON=0 drops the xf:run-jobs entry" \
   cron_not_contains "$(cat "$CRON_OUT")" 'xf:run-jobs'
 (
   cron_nginx_configured() { return 1; }
-  web_server_state() { printf none; }
   cron_mariadb_configured() { return 1; }
   app_find_xenforo_configs() { :; }
   XF_JOB_CRON=1
@@ -548,7 +531,6 @@ cat > "$CRON_IN" <<'EOF'
 EOF
 (
   cron_nginx_configured() { return 1; }
-  web_server_state() { printf none; }
   cron_mariadb_configured() { return 0; }
   crontab() { fake_crontab "$@"; }
   write_cron
@@ -565,7 +547,6 @@ cp "$CRON_OUT" "$CRON_IN"
 : > "$CRON_OUT"
 (
   cron_nginx_configured() { return 1; }
-  web_server_state() { printf none; }
   cron_mariadb_configured() { return 0; }
   crontab() { fake_crontab "$@"; }
   write_cron
@@ -574,20 +555,19 @@ check "unchanged managed crontab is not reinstalled" \
   test ! -s "$CRON_OUT"
 
 # A host with no root crontab at all is the common fresh-install case.  The
-# legacy-cron repair must not read an unset `backup` under `set -u`; that
+# optimize cron step must not read an unset `backup` under `set -u`; that
 # aborted --optimize before any service was tuned.
 : > "$CRON_IN"
 empty_cron_repair_ok() {
   (
     cron_nginx_configured() { return 0; }
-    web_server_state() { printf none; }
     cron_mariadb_configured() { return 1; }
     crontab() { fake_crontab "$@"; }
-    repair_optimize_legacy_cron
+    optimize_cron
   ) >/dev/null 2>&1
 }
-check "optimize cron repair handles an empty crontab" empty_cron_repair_ok
-check "empty-crontab repair still writes the managed block" \
+check "optimize cron step handles an empty crontab" empty_cron_repair_ok
+check "empty-crontab run still writes the managed block" \
   grep -qF "$CRON_BEGIN" "$CRON_OUT"
 
 # Network profile selection (BBR can regress some proxy hosts).
@@ -938,45 +918,6 @@ check "dry-run preview reads ours from the profile it would write" \
 check "the shipped profile sets rp_filter 2 (Ubuntu's own value)" \
   test "$(sysctl_file_value "$ROOT/configs/system/sysctl.conf" net.ipv4.conf.all.rp_filter)" = 2
 
-# The compiled nginx has no ACME module (1.22): an http.d/*.conf that only
-# defines acme_client (one line, several lines or a block) is retired, while
-# any vhost still using acme/$acme_cert_* keeps everything (the migration
-# moves such vhosts to the self-signed certificate first).
-acme_case() { # setup -> "kept" or "retired"
-  local t=$TMP/acme-$1
-  rm -rf "$t"; mkdir -p "$t/http.d" "$t/conf.d" "$t/snippets"
-  printf 'acme_client letsencrypt https://acme-v02.api.letsencrypt.org/directory;\n' > "$t/http.d/letsencrypt_conf"
-  cp "$t/http.d/letsencrypt_conf" "$t/http.d/letsencrypt.conf"
-  printf 'server {\n    server_name a.test;\n}\n' > "$t/conf.d/a.test.conf"
-  case $1 in
-    used)      printf 'server {\n    acme letsencrypt;\n}\n' > "$t/conf.d/b.test.conf" ;;
-    certvar)   printf 'server {\n    ssl_certificate $acme_cert_letsencrypt;\n}\n' > "$t/conf.d/b.test.conf" ;;
-    commented) printf '# operator note\n' >> "$t/http.d/letsencrypt.conf" ;;
-    mixed)     printf 'resolver 127.0.0.53;\n' >> "$t/http.d/letsencrypt.conf" ;;
-    multiline) printf 'acme_client le\n    https://acme-v02.api.letsencrypt.org/directory;\n' > "$t/http.d/letsencrypt.conf" ;;
-    block)     printf 'acme_client le https://acme.test/dir {\n    email a@b.test;\n}\n' > "$t/http.d/letsencrypt.conf" ;;
-  esac
-  ( tune_reset_changes; tune_retire_unused_acme_client "$t" ) >/dev/null 2>&1
-  [[ -f $t/http.d/letsencrypt.conf ]] && echo kept || echo retired
-}
-check "ACME: an unused acme_client-only letsencrypt.conf is retired" test "$(acme_case unused)" = retired
-check "ACME: a vhost with 'acme letsencrypt' keeps it" test "$(acme_case used)" = kept
-check "ACME: a vhost using \$acme_cert_* keeps it" test "$(acme_case certvar)" = kept
-check "ACME: comments do not count as other directives" test "$(acme_case commented)" = retired
-check "ACME: a file with another active directive is kept" test "$(acme_case mixed)" = kept
-check "ACME: a multi-line acme_client definition is retired" test "$(acme_case multiline)" = retired
-check "ACME: an acme_client block is retired" test "$(acme_case block)" = retired
-check "ACME: the inactive letsencrypt_conf template stays" \
-  test -f "$TMP/acme-unused/http.d/letsencrypt_conf"
-# The sync tests the tree before the tuner runs; the retirement must come
-# first or the run that retires it still fails its first nginx -t.
-acme_before_test() {
-  sed -n '/^deploy_nginx_tree()/,/^}/p' "$ROOT/lib/web.sh" \
-    | grep -nE 'tune_retire_unused_acme_client|nginx_test_tree ' | head -n 1 \
-    | grep -q tune_retire_unused_acme_client
-}
-check "ACME: the sync retires the stale file before its first nginx -t" acme_before_test
-
 # Superseded legacy zz-setup-*_conf files (live host: zz-setup-wordpress-
 # cache_conf redefined keys_zone=fastcgicache and map $nocacheuri).
 ls_t=$TMP/legacy-zz; mkdir -p "$ls_t/http.d"
@@ -1037,8 +978,6 @@ check "optimize supports Ubuntu 24.04" optimize_os_supported 24.04
 check "optimize supports Ubuntu 26.04" optimize_os_supported 26.04
 # 1.22.4: --purge was refused below 26.04, so a 24.04 host that --optimize
 # had migrated could not be purged.
-check "--optimize cancels a queued post-migration BOLT pass that is still waiting, and waits for one already running" \
-  bash -c 'b=$(sed -n "/^run_optimize() {/,/optimize_migration_step || rc=1/p" "$1"); grep -q "systemctl stop setup-migrate-bolt-1.22.service" <<<"$b" && grep -q "qchild##\*/} == sleep" <<<"$b" && grep -q "waited < 900" <<<"$b"' _ "$ROOT/lib/restart.sh"
 check "--purge passes the same OS gate as --optimize (22.04-26.04), not the fresh-install gate" \
   grep -qF 'if (( OPTIMIZE || RESTART_ALL || PURGE )) || [[ -n ${UPGRADE_PHP:-} ]]; then' "$ROOT/lib/restart.sh"
 if optimize_os_supported 20.04; then
@@ -1351,8 +1290,6 @@ check "1-2 CPU hosts use conservative tracing thresholds" \
 opcache.jit_hot_func = 255
 opcache.jit_hot_return = 32
 opcache.jit_hot_side_exit = 128"
-check "SETUP_PHP_JIT_HOT_* no longer overrides a threshold (removed in 1.22.5)" \
-  test "$(SETUP_PHP_JIT_HOT_LOOP=8 php_jit_threshold_lines 16 | head -n1)" = "opcache.jit_hot_loop = 64"
 check "php_jit_threshold_lines reads no SETUP_PHP_JIT_HOT_* variable" \
   bash -c '! sed -n "/^php_jit_threshold_lines()/,/^}/p" "$1" | grep -q SETUP_PHP_JIT_HOT' _ "$ALL_SRC"
 check "the managed ini writes the thresholds" \
@@ -1854,43 +1791,12 @@ check "removing the retired pin is reported" \
   grep -q 'PHP_SESSION_HARDENING removed' <<<"$hard_persist_out"
 check "the --optimize profile reset no longer keeps PHP_SESSION_HARDENING" \
   bash -c '! printf "%s\n" "$@" | grep -qx PHP_SESSION_HARDENING' _ "${RESET_KEEP_PINS[@]}"
-check "an exported SETUP_PHP_SESSION_HARDENING is reported as ignored" \
-  grep -q 'RETIRED_SESSION_HARDENING_ENV' "$ROOT/lib/validate.sh"
 
-# 1.22.5: SETUP_PHP_JIT_HOT_*, SETUP_GZIP_LEVEL and
-# SETUP_MARIADB_MONTHLY_OPTIMIZE were removed.  setup.sh remembers an
-# exported value for the validate_all warning and drops it from the
-# environment (never fatal); a persisted MARIADB_MONTHLY_OPTIMIZE is dropped
-# from memory.
-retired_perf_out=$(
-  env SETUP_PHP_JIT_HOT_LOOP=8 SETUP_PHP_JIT_HOT_SIDE_EXIT=4 SETUP_GZIP_LEVEL=7 \
-    SETUP_MARIADB_MONTHLY_OPTIMIZE=1 MARIADB_MONTHLY_OPTIMIZE=1 \
-    SETUP_TEST_SOURCE_ONLY=1 SETUP_STATE_DIR="$TMP/retired-perf-state" \
-    bash -c 'source "$1" >/dev/null 2>&1
-             printf "perf=%s\n" "${RETIRED_PERF_ENV[*]}"
-             printf "monthly=%s\n" "$RETIRED_MONTHLY_OPTIMIZE_ENV"
-             printf "env=%s%s%s\n" "${SETUP_PHP_JIT_HOT_LOOP+loop}" "${SETUP_GZIP_LEVEL+gzip}" "${SETUP_MARIADB_MONTHLY_OPTIMIZE+monthly}"
-             printf "mem=%s\n" "${MARIADB_MONTHLY_OPTIMIZE+set}"' _ "$ROOT/setup.sh" 2>&1
-) || true
-check "an exported SETUP_PHP_JIT_HOT_* is recorded as removed" \
-  grep -q '^perf=.*SETUP_PHP_JIT_HOT_LOOP=8.*SETUP_PHP_JIT_HOT_SIDE_EXIT=4' <<<"$retired_perf_out"
-check "an exported SETUP_GZIP_LEVEL is recorded as removed" \
-  grep -q '^perf=.*SETUP_GZIP_LEVEL=7' <<<"$retired_perf_out"
-check "an exported SETUP_MARIADB_MONTHLY_OPTIMIZE is recorded as removed" \
-  grep -qx 'monthly=SETUP_MARIADB_MONTHLY_OPTIMIZE=1' <<<"$retired_perf_out"
-check "the removed knobs are dropped from the environment" \
-  grep -qx 'env=' <<<"$retired_perf_out"
-check "a persisted MARIADB_MONTHLY_OPTIMIZE is dropped from memory" \
-  grep -qx 'mem=' <<<"$retired_perf_out"
-check "validate_all warns that the JIT/gzip overrides are ignored (removed in 1.22.5)" \
-  grep -q 'Ignored (removed in 1.22.5; no other value measured faster.*RETIRED_PERF_ENV' "$ROOT/lib/validate.sh"
-check "validate_all warns that SETUP_MARIADB_MONTHLY_OPTIMIZE is ignored (removed in 1.22.5)" \
-  grep -q 'Ignored (removed in 1.22.5; the monthly mariadb-check always runs ANALYZE): ${RETIRED_MONTHLY_OPTIMIZE_ENV}' "$ROOT/lib/validate.sh"
+# 1.22.5: SETUP_PHP_JIT_HOT_* and SETUP_GZIP_LEVEL were removed.
 check "--optimize no longer lists the removed knobs as tuning overrides" \
   bash -c '! sed -n "/^optimize_ignore_tuning_env()/,/^}/p" "$1" | grep -qE "SETUP_PHP_JIT_HOT|SETUP_GZIP_LEVEL"' _ "$ALL_SRC"
 check "--optimize still ignores SETUP_BROTLI_LEVEL (kept)" \
   bash -c 'sed -n "/^optimize_ignore_tuning_env()/,/^}/p" "$1" | grep -q SETUP_BROTLI_LEVEL' _ "$ALL_SRC"
-unset retired_perf_out
 
 # --optimize refreshes a stale managed php.ini from the repo template while
 # keeping the host's existing timezone.
@@ -2104,18 +2010,45 @@ check "service budgets stay under 95% of RAM" \
 check "all fixed budgets are positive" \
   test "$OPT_MARIADB_BUDGET_MB" -gt 0 -a "$OPT_VALKEY_BUDGET_MB" -gt 0 -a "$OPT_ES_BUDGET_MB" -gt 0
 
+# A redis-server package left serving (the "redis" tag) is never tuned, but
+# its memory is reserved read-only: its live maxmemory verbatim, else the
+# Valkey floor.  No tag, no reservation.
+OPT_DETECTED=(nginx php:8.4 mariadb redis)
+out=$( redis_live_maxmemory_mb() { printf '777'; }; plan_memory_budget >/dev/null 2>&1; printf '%s' "$OPT_VALKEY_BUDGET_MB" )
+check "a serving redis-server reserves its live maxmemory" test "$out" = 777
+out=$( redis_live_maxmemory_mb() { return 1; }; plan_memory_budget >/dev/null 2>&1; printf '%s' "$OPT_VALKEY_BUDGET_MB" )
+check "an unreadable redis-server maxmemory reserves the Valkey floor" \
+  test "$out" = "$(valkey_floor_mb 131072)"
+OPT_DETECTED=(nginx php:8.4 mariadb)
+out=$( redis_live_maxmemory_mb() { printf '777'; }; plan_memory_budget >/dev/null 2>&1; printf '%s' "$OPT_VALKEY_BUDGET_MB" )
+check "no cache tag, no cache reservation" test "$out" = 0
+OPT_DETECTED=(nginx php:8.4)
+nc_php=$(nginx_cache_budget_mb 3815 57000)
+OPT_DETECTED=(nginx php:8.4 valkey)
+nc_valkey=$(nginx_cache_budget_mb 3815 57000)
+OPT_DETECTED=(nginx php:8.4 redis)
+nc_redis=$(nginx_cache_budget_mb 3815 57000)
+check "the redis tag counts as a cache for the nginx cache budget (same as valkey)" \
+  test "$nc_redis" = "$nc_valkey" -a "$nc_redis" = 768
+check "... and differs from nginx+PHP without a cache" \
+  test "$nc_redis" != "$nc_php"
+OPT_DETECTED=(nginx redis)
+check "nginx with only a serving redis-server is not nginx-only (25%, not 50%)" \
+  test "$(nginx_cache_budget_mb 3815 57000)" = 768
+OPT_DETECTED=(nginx php:8.4 mariadb valkey elastic)
+
 # A live pool no longer overrides the plan: every host gets 2 workers per
 # logical CPU, which is what makes the install and --optimize results
 # identical on a host whose pool was sized by hand.
 mem_total_mb() { printf '65536'; }
 php_pool_max_children() { printf '128'; }
-OPT_DETECTED=(nginx php:8.3 mariadb redis elastic)
+OPT_DETECTED=(nginx php:8.3 mariadb valkey elastic)
 plan_memory_budget
 check "PHP budget follows 2 workers per CPU, not the live pool" \
   test "$OPT_PHP_BUDGET_MB" -eq $(( 32 * 96 ))
 check "PHP budget is still capped at 50% of RAM" \
   test "$OPT_PHP_BUDGET_MB" -le $(( 65536 * 50 / 100 ))
-check "Redis enables the shared cache budget" \
+check "Valkey enables the shared cache budget" \
   test "$OPT_VALKEY_BUDGET_MB" -gt 0
 check "PHP-first plan stays inside the 80% budget" \
   test $(( OPT_PHP_BUDGET_MB + OPT_MARIADB_BUDGET_MB + OPT_VALKEY_BUDGET_MB + OPT_ES_BUDGET_MB + OPT_ES_DIRECT_BOOKED_MB + OPT_HUGEPAGES_MB )) \
@@ -2134,7 +2067,7 @@ check "MariaDB gets the remaining budget after the PHP floor" \
 
 # Restore the 128-worker context used by the database/index cases below.
 php_pool_max_children() { printf '128'; }
-OPT_DETECTED=(nginx php:8.3 mariadb redis elastic)
+OPT_DETECTED=(nginx php:8.3 mariadb valkey elastic)
 
 # The buffer pool is sized from the live data+index size plus 5% for growth
 # (a working-set cache, not a mirror of the database).  Since 1.22.22 the
@@ -2185,18 +2118,18 @@ check "tiny database floor stays inside the 80% budget" \
 mem_total_mb() { printf '65536'; }
 mariadb_current_pool_mb() { printf '0'; }
 php_pool_max_children() { printf '128'; }
-OPT_DETECTED=(nginx php:8.3 mariadb redis elastic)
+OPT_DETECTED=(nginx php:8.3 mariadb valkey elastic)
 # The database/heap assertions below are about the data tiers, so pin a small
 # CPU count: the PHP pool now reserves 2 workers per logical CPU, and a large
 # PHP floor would legitimately trim the database share on this 64 GB host.
 effective_cpus() { printf '2'; }
 
-# A 40 GB database on a 64 GB host with PHP, Redis and Elasticsearch: the
+# A 40 GB database on a 64 GB host with PHP, Valkey and Elasticsearch: the
 # budget has room, so the whole database fits (1.22.22: it was capped at
 # half of RAM, 32768 MB).
 mariadb_data_size_mb() { printf '40960'; }
 plan_memory_budget
-check "a 40 GB database fits its pool beside PHP, Redis and Elasticsearch (40960 + 5% = 43008 MB)" \
+check "a 40 GB database fits its pool beside PHP, Valkey and Elasticsearch (40960 + 5% = 43008 MB)" \
   test "$OPT_MARIADB_BUDGET_MB" -eq 43008
 check "the fitted pool keeps the plan inside the 80% budget" \
   test $(( OPT_PHP_BUDGET_MB + OPT_MARIADB_BUDGET_MB + OPT_VALKEY_BUDGET_MB + OPT_ES_BUDGET_MB + OPT_ES_DIRECT_BOOKED_MB + OPT_HUGEPAGES_MB )) \
@@ -2247,8 +2180,10 @@ check "capped pool is not marked as preserved" \
 mariadb_current_pool_mb() { printf '0'; }
 mariadb_data_size_mb() { printf '300000'; }
 plan_memory_budget
-check "a database larger than the shared budget gets all the budget leaves beside its non-pool memory (207698 MB, not half of RAM)" \
-  test "$OPT_MARIADB_BUDGET_MB" -eq 207698
+# 207634 = 207698 before 1.22.36 minus the 64 MB query cache, now booked
+# with the other non-pool memory.
+check "a database larger than the shared budget gets all the budget leaves beside its non-pool memory (207634 MB, not half of RAM)" \
+  test "$OPT_MARIADB_BUDGET_MB" -eq 207634
 check "capped data-sized plan still fits the 80% budget" \
   test $(( OPT_PHP_BUDGET_MB + OPT_MARIADB_BUDGET_MB + OPT_VALKEY_BUDGET_MB + OPT_ES_BUDGET_MB + OPT_ES_DIRECT_BOOKED_MB + OPT_HUGEPAGES_MB )) \
        -le $(( 262144 * 80 / 100 ))
@@ -2336,7 +2271,7 @@ mariadb_current_pool_mb() { printf '0'; }
 mariadb_data_size_mb() { printf '20000'; }
 php_pool_max_children() { printf '128'; }
 mem_total_mb() { printf '65536'; }
-OPT_DETECTED=(nginx php:8.3 mariadb redis elastic)
+OPT_DETECTED=(nginx php:8.3 mariadb valkey elastic)
 
 # Elasticsearch heap follows a quarter of the live index store (the page
 # cache serves the index), rounded up to 512 MB, within 25% of RAM.
@@ -2397,7 +2332,7 @@ check "Elasticsearch statistics drift keeps the live heap" \
 
 # A heap that would exceed the shared budget is capped.
 mem_total_mb() { printf '65536'; }
-OPT_DETECTED=(nginx php:8.3 mariadb redis elastic)
+OPT_DETECTED=(nginx php:8.3 mariadb valkey elastic)
 mariadb_data_size_mb() { printf '40000'; }
 elasticsearch_data_size_mb() { printf '4096'; }
 elasticsearch_current_heap_mb() { printf '30000'; }
@@ -2410,7 +2345,7 @@ effective_cpus() { printf '16'; }
 elasticsearch_current_heap_mb() { printf '0'; }
 elasticsearch_data_size_mb() { printf '0'; }
 mariadb_data_size_mb() { printf '20000'; }
-OPT_DETECTED=(nginx php:8.3 mariadb redis elastic)
+OPT_DETECTED=(nginx php:8.3 mariadb valkey elastic)
 
 # ---------------------------------------------------------------------------
 # Install / --optimize parity
@@ -3438,21 +3373,33 @@ check "Elasticsearch strip removes only the optimize block" \
 check "Elasticsearch strip removes the old performance key" \
   bash -c "! grep -q '^bootstrap.memory_lock' '$TMP/es-strip.yml'"
 
-# --optimize must not create/resize swap, and Valkey must take precedence over
-# Redis so one cache budget is not applied twice.
+# --optimize must not create/resize swap.
 check "optimize leaves swap untouched" \
   bash -c '! grep -q "configure_swap_auto" <<< "$1"' _ "$tuning_body"
 detect_body=$(sed -n '/^detect_installed_services()/,/^}/p' "$ALL_SRC")
-check "Valkey takes precedence over Redis in service detection" \
-  grep -qF '(( ! valkey_present )) && [[ -f /etc/redis/redis.conf ]]' <<<"$detect_body"
-check "a valkey.conf left without a Valkey server does not hide Redis" \
+check "a serving redis-server is only reserved, never tuned" \
+  bash -c 'grep -q "OPT_DETECTED+=(redis)" <<<"$1" && grep -qF "not tuned, its memory is reserved" <<<"$1"' _ "$detect_body"
+check "no tuner runs for the redis tag" \
+  bash -c '! grep -qE "^OPTIMIZE_ORDER=.*redis" "$1"' _ "$ROOT/lib/cli.sh"
+out=$( valkey_is_ours() { return 1; }; redis_package_serving() { return 0; }
+       detect_installed_services >/dev/null 2>&1
+       printf '%s|%s' "${OPT_DETECTED[*]}" "${OPT_DETECT_NOTES[*]}" )
+check "a serving redis-server package is detected as the redis tag" \
+  grep -qF " redis " <<<" ${out%%|*} "
+check "the redis-server package gets the not-tuned note" \
+  grep -qF "Redis: the redis-server package still serves; not tuned, its memory is reserved" <<<"$out"
+out=$( redis_package_serving() { return 1; }
+       detect_installed_services >/dev/null 2>&1
+       printf '%s' "${OPT_DETECTED[*]}" )
+check "no redis tag without a serving redis-server" not grep -qF " redis " <<<" $out "
+check "a valkey.conf left without a Valkey server is not a Valkey host" \
   grep -qF 'systemctl cat valkey-server.service' <<<"$detect_body"
 
 # Diagnostics must not present absent services as connection failures.
 diag_body=$(sed -n '/^run_diagnostics()/,/^}/p' "$ALL_SRC")
-check "diagnostics reports absent Valkey/Redis as not installed" \
-  grep -q 'Valkey/Redis is not installed' <<<"$diag_body"
-check "diagnostics does not call the Redis client when none is reachable" \
+check "diagnostics reports absent Valkey as not installed" \
+  grep -q 'Valkey is not installed' <<<"$diag_body"
+check "diagnostics does not call the Valkey client when none is reachable" \
   grep -q 'diag_redis_cli' <<<"$diag_body"
 check "diagnostics skips allocation explain when no shards are unassigned" \
   grep -q 'No unassigned shards; allocation explain is not needed' "$ALL_SRC"
@@ -3951,10 +3898,10 @@ check "hostname validation rejects empty labels, bad labels and >64 chars" hostn
 # substitution must stay data.
 tune_file="$TMP/host-tuning"
 inject_marker="$TMP/inject-ran"
-SETUP_TUNING_FILE=$tune_file persist_tuning_var LIMIT_REQ_EXEMPT \
+SETUP_TUNING_FILE=$tune_file persist_tuning_var XF_MEMBER_GZIP \
   '192.0.2.50"; touch '"$inject_marker"'; echo "'
 check "a persisted tuning value is shell-quoted, not executed when sourced" \
-  bash -c '. "$1"; [[ ! -e $2 ]] && [[ $LIMIT_REQ_EXEMPT == *"touch "* ]]' \
+  bash -c '. "$1"; [[ ! -e $2 ]] && [[ $XF_MEMBER_GZIP == *"touch "* ]]' \
     _ "$tune_file" "$inject_marker"
 cf_file="$TMP/cf-tuning"
 ( CF_SELF_SIGNED=0 CF_SELF_SIGNED_PERSIST=1 SETUP_TUNING_FILE="$cf_file" \
@@ -4017,47 +3964,13 @@ effective_cpus() { printf 2; }
 check "nginx_brotli_level is 1 on a 2 CPU host too" \
   test "$(nginx_brotli_level)" = 1
 effective_cpus() { printf 16; }
-# zstd (1.21.58) is retired in 1.21.59: Cloudflare asks origins for
-# "br, gzip" only.  The managed stanzas go, an operator's own stay, and the
-# module is purged only when nothing uses it and apt removes nothing else.
-zt="$TMP/zstd-tree"
-mkdir -p "$zt/modules-enabled" "$zt/http.d"
-printf '# Managed by setup.sh: dynamic Zstandard for clients that accept it.\nload_module modules/ngx_http_zstd_filter_module.so;\n' > "$zt/modules-enabled/60-zstd.conf"
-printf '# Managed by setup.sh: dynamic Zstandard from http.d/zstd_conf.\nzstd on;\nzstd_comp_level 3;\n' > "$zt/http.d/zstd.conf"
-printf '# Managed by setup.sh: dynamic Brotli compression.\nload_module modules/ngx_http_brotli_filter_module.so;\n' > "$zt/modules-enabled/50-brotli.conf"
-printf 'zstd on;\nzstd_comp_level 9;\n' > "$zt/http.d/zstd_conf"    # repository template, never included
-nginx_retire_zstd "$zt" >/dev/null 2>&1
-check "zstd retirement moves the managed module stanza" test ! -e "$zt/modules-enabled/60-zstd.conf"
-check "zstd retirement moves the managed http stanza" test ! -e "$zt/http.d/zstd.conf"
-check "zstd retirement keeps the Brotli stanza" test -e "$zt/modules-enabled/50-brotli.conf"
-check "zstd retirement reports the change" test "$NGINX_ZSTD_RETIRED" = 1
-zt_in_use() { nginx_zstd_in_use "$zt"; }
-zt_unused() { ! nginx_zstd_in_use "$zt"; }
-check "after retirement nothing in the tree uses zstd (the zstd_conf template is not included)" zt_unused
-printf 'load_module modules/ngx_http_zstd_filter_module.so;\n' > "$zt/modules-enabled/70-own-zstd.conf"
-nginx_retire_zstd "$zt" >/dev/null 2>&1
-check "an operator's own zstd stanza is kept" test -e "$zt/modules-enabled/70-own-zstd.conf"
-# 1.22: SCN's nginx.conf no longer includes modules-enabled (R69), so a
-# stanza there is not live; zstd directives in an included file are.
-check "an operator's own zstd stanza counts as zstd in use only where nginx reads it (not modules-enabled)" zt_unused
-check "a second retirement pass changes nothing" test "$NGINX_ZSTD_RETIRED" = 0
-printf 'zstd on;\n' > "$zt/http.d/own-zstd.conf"
-check "an operator's own zstd stanza counts as zstd in use" zt_in_use
-rm -f "$zt/modules-enabled/70-own-zstd.conf" "$zt/http.d/own-zstd.conf"
 # 1.22: nginx is compiled with Brotli as a static module and without zstd.
-# Compression installs nothing and writes no load_module; there is no zstd
-# package left to purge (nginx_purge_zstd_module is an always-empty stub).
+# Compression installs nothing and writes no load_module.
 zt_no_install() {
   local b; b=$(declare -f ensure_nginx_compression)
   [[ $b != *apt_install* && $b != *load_module* ]]
 }
 check "ensure_nginx_compression installs nothing and writes no load_module" zt_no_install
-zt_stub_empty() {
-  NGINX_ZSTD_PURGE_PENDING=1 NGINX_ZSTD_PURGE_RESULT=x
-  nginx_purge_zstd_module "$zt"
-  [[ $NGINX_ZSTD_PURGE_PENDING == 0 && -z $NGINX_ZSTD_PURGE_RESULT ]]
-}
-check "the zstd module purge is a no-op stub (no package to purge)" zt_stub_empty
 # nginx_static_brotli: a static ngx_brotli in nginx -V is 0, a dynamic or no
 # Brotli is 1, a missing binary is 2.
 nb_static()  { printf 'nginx version: nginx/1.29.4\nconfigure arguments: --prefix=/x --add-module=/build/ngx_brotli --with-threads\n' >&2; }
@@ -4084,41 +3997,7 @@ rm -f "$bt/http.d/brotli_conf"
 check "brotli.conf without a template has no brotli_static" not grep -q 'brotli_static' "$bt/http.d/brotli.conf"
 check "brotli.conf without a template still turns dynamic Brotli on" grep -qx 'brotli on;' "$bt/http.d/brotli.conf"
 unset bt; unset -f nb_filter
-# A load_module of Brotli/zstd (left by a packaged server) is commented out
-# with the static-build marker; the managed 50-brotli.conf stanza moves away.
-ml=$TMP/modload; mkdir -p "$ml/modules-enabled" "$ml/custom.d"
-printf 'load_module modules/ngx_http_brotli_filter_module.so;\nload_module modules/ngx_http_brotli_static_module.so;\nload_module modules/ngx_http_geoip2_module.so;\nuser www-data;\n' > "$ml/nginx.conf"
-printf 'load_module modules/ngx_http_zstd_filter_module.so;\n' > "$ml/custom.d/zstd.conf"
-printf '# Managed by setup.sh: dynamic Brotli compression.\nload_module modules/ngx_http_brotli_filter_module.so;\n' > "$ml/modules-enabled/50-brotli.conf"
-( tune_reset_changes; nginx_retire_module_loads "$ml"; printf '%s' "$NGINX_MODULE_LOADS_RETIRED" > "$TMP/modload.rc" ) >/dev/null 2>&1
-check "module loads: the Brotli load_module lines in nginx.conf are commented out" \
-  test "$(grep -c "^${NGINX_LOAD_MODULE_OFF}load_module modules/ngx_http_brotli" "$ml/nginx.conf")" -eq 2
-check "module loads: a zstd load_module in custom.d is commented out" \
-  grep -qx "${NGINX_LOAD_MODULE_OFF}load_module modules/ngx_http_zstd_filter_module.so;" "$ml/custom.d/zstd.conf"
-check "module loads: another module's load_module and other lines stay" \
-  bash -c 'grep -qx "load_module modules/ngx_http_geoip2_module.so;" "$1" && grep -qx "user www-data;" "$1"' _ "$ml/nginx.conf"
-check "module loads: the managed 50-brotli.conf stanza is moved away" test ! -e "$ml/modules-enabled/50-brotli.conf"
-check "module loads: the retirement is reported" test "$(cat "$TMP/modload.rc")" = 1
-( tune_reset_changes; nginx_retire_module_loads "$ml"; printf '%s' "$NGINX_MODULE_LOADS_RETIRED" > "$TMP/modload.rc" ) >/dev/null 2>&1
-check "module loads: a second pass changes nothing" test "$(cat "$TMP/modload.rc")" = 0
-unset ml
-# 1.22: the compiled nginx has no zstd module, so keeping the managed
-# load_module for an operator file cannot help (nginx -t rejects the zstd
-# directives either way).  The managed stanza is retired and the operator
-# file is named so the operator removes the directives there.
-zo="$TMP/zstd-own"; mkdir -p "$zo/modules-enabled" "$zo/http.d" "$zo/conf.d"
-printf '# Managed by setup.sh: dynamic Zstandard for clients that accept it.\nload_module modules/ngx_http_zstd_filter_module.so;\n' > "$zo/modules-enabled/60-zstd.conf"
-printf 'server {\n    zstd off;\n}\n' > "$zo/conf.d/site.conf"
-check "the operator file is named as the zstd user" test "$(nginx_zstd_users "$zo" "$zo/modules-enabled/60-zstd.conf")" = "$zo/conf.d/site.conf"
-( tune_reset_changes; nginx_retire_zstd "$zo"
-  printf '%s\n' "$NGINX_ZSTD_RETIRED" "${TUNE_MISSES[@]}" > "$TMP/zstd-own.out" ) >/dev/null 2>&1 || true
-check "the managed zstd stanza is retired even while an operator file uses zstd (no zstd module in 1.22)" test ! -e "$zo/modules-enabled/60-zstd.conf"
-check "that case reports the retirement" test "$(head -1 "$TMP/zstd-own.out")" = 1
-check "that case still reports the operator file as a miss" grep -qF "zstd: this nginx is built without zstd, but $zo/conf.d/site.conf" "$TMP/zstd-own.out"
-unset zo
-unset -f zt_in_use zt_unused zt_no_install zt_stub_empty nb_static nb_dynamic nb_rc; unset zt
-check "SETUP_PRECOMPRESS_ASSETS / PRECOMPRESS_ASSETS are gone from memory (removed in 1.22.1)" \
-  bash -c '[[ -z ${1} && -z ${2} ]]' _ "${PRECOMPRESS_ASSETS:-}" "${SETUP_PRECOMPRESS_ASSETS:-}"
+unset -f zt_no_install nb_static nb_dynamic nb_rc
 
 # --basic server= is persisted and honoured by host_server_type.
 # ENABLED is "declare -A" in lib/cli.sh (sourced at run time): the keys are
@@ -4201,11 +4080,6 @@ check "min_free_kbytes floor scales below 4 GB" \
 # ---------------------------------------------------------------------------
 # App-aware worker cap and asset precompression (1.11.0)
 # ---------------------------------------------------------------------------
-check "app_db_host_is_local: localhost" app_db_host_is_local localhost
-check "app_db_host_is_local: persistent loopback" app_db_host_is_local p:127.0.0.1
-check "app_db_host_is_local: socket path" app_db_host_is_local /run/mysqld/mysqld.sock
-not_local() { ! app_db_host_is_local db.internal.example; }
-check "app_db_host_is_local rejects a remote host" not_local
 mkdir -p "$TMP/capsite/conf.d" "$TMP/capsite/xf/src" "$TMP/capsite/wp" "$TMP/capsite/other"
 printf 'server {\n    root %s;\n    include h5bp/php_xf.conf;\n}\n' "$TMP/capsite/xf" > "$TMP/capsite/conf.d/xf.conf"
 : > "$TMP/capsite/xf/src/XF.php"
@@ -5003,16 +4877,15 @@ check "the profile reset sets bbr without honouring SETUP_TCP_CC" \
 check "the profile reset sets fq without honouring SETUP_QDISC" \
   bash -c '! grep -q "SETUP_QDISC+x" <<< "$1"' _ "$reset_body"
 ignored_env=$( (
-  export SETUP_TCP_CC=cubic SETUP_PHP_WORKERS_PER_CPU=2.0 SETUP_LIMIT_REQ_EXEMPT=10.0.0.1 \
+  export SETUP_TCP_CC=cubic SETUP_PHP_WORKERS_PER_CPU=2.0 \
          SETUP_XF_JOB_CRON=0 SETUP_PHP_JIT_WORDPRESS=0
   optimize_ignore_tuning_env >/dev/null 2>&1
-  printf '%s;%s;%s;%s;%s\n' \
+  printf '%s;%s;%s;%s\n' \
     "${SETUP_TCP_CC-none}" "${SETUP_PHP_WORKERS_PER_CPU-none}" \
-    "${SETUP_LIMIT_REQ_EXEMPT-none}" \
     "${SETUP_XF_JOB_CRON-none}" "${SETUP_PHP_JIT_WORDPRESS-none}"
 ) )
 check "optimize ignores tuning environment overrides but keeps feature choices" \
-  test "$ignored_env" = "none;none;none;0;none"
+  test "$ignored_env" = "none;none;0;none"
 optimize_body=$(sed -n '/^run_optimize()/,/^}/p' "$ALL_SRC")
 # 1.21.67: the reset is skipped only for the closing pass of an install that
 # also added a domain (OPT_KEEP_EXPLICIT, set by run_post_domain_optimize).
@@ -5121,22 +4994,19 @@ check "backup user is written quoted" grep -qxF 'user="admin"' "$TMP/mysqlbkup.c
 # ---------------------------------------------------------------------------
 # 1.21.3: an adopted cache keeps AOF persistence and a non-loopback bind
 # ---------------------------------------------------------------------------
-# The writer reads redis-server --version (1.22.5, Redis 6.0 directives):
-# a test host's own redis-server must not change these expectations.
-VALKEY_REDIS_VERSION_CACHE=none
-vk_adopt="$TMP/redis-adopt.conf"
+vk_adopt="$TMP/adopt.conf"
 printf 'bind 10.0.0.5 127.0.0.1\nappendonly yes\nsave 900 1\nmaxmemory 1gb\n' > "$vk_adopt"
-valkey_apply_config "$vk_adopt" redis 512 allkeys-lru /run/redis/redis.sock adopt
+valkey_apply_config "$vk_adopt" valkey 512 allkeys-lru /run/valkey/valkey.sock adopt
 check "adopted cache: appendonly yes is kept" grep -qx 'appendonly yes' "$vk_adopt"
 check "adopted cache: the save schedule is kept" grep -qx 'save 900 1' "$vk_adopt"
 check "adopted cache: persistence is not switched off" not grep -qx 'appendonly no' "$vk_adopt"
 check "adopted cache: the private bind address is kept" grep -qx 'bind 10.0.0.5 127.0.0.1' "$vk_adopt"
 cp "$vk_adopt" "$vk_adopt.first"
-valkey_apply_config "$vk_adopt" redis 512 allkeys-lru /run/redis/redis.sock adopt
+valkey_apply_config "$vk_adopt" valkey 512 allkeys-lru /run/valkey/valkey.sock adopt
 check "adopted cache: the second run writes the same file" cmp -s "$vk_adopt" "$vk_adopt.first"
-vk_plain="$TMP/redis-plain.conf"
+vk_plain="$TMP/plain.conf"
 printf 'bind 127.0.0.1 -::1\nappendonly no\n' > "$vk_plain"
-valkey_apply_config "$vk_plain" redis 512 allkeys-lru /run/redis/redis.sock adopt
+valkey_apply_config "$vk_plain" valkey 512 allkeys-lru /run/valkey/valkey.sock adopt
 check "a default cache gets the 5-minute RDB snapshot (1.22.5)" grep -qx 'save 300 1' "$vk_plain"
 check "a default cache keeps the loopback bind" grep -qx 'bind 127.0.0.1 -::1' "$vk_plain"
 vk_inst="$TMP/valkey-install.conf"
@@ -5151,18 +5021,9 @@ check "a fresh --valkey install writes the cache profile" \
 validate_body=$(sed -n '/^validate_all()/,/^}/p' "$ALL_SRC")
 check "validation does not write a default policy back" \
   bash -c '! grep -q "valkey.policy\]:-allkeys-lru" <<<"$1"' _ "$validate_body"
-# 1.22.5: --valkey io_threads=N was removed; a passed value is ignored with
-# a warning (never fatal) and never reaches OPT.
-vk_io_ignored() (
-  RETIRED_VALKEY_IO_THREADS=""
-  kv_set valkey io_threads 4 || exit 1
-  [[ $RETIRED_VALKEY_IO_THREADS == "--valkey io_threads=4" && -z ${OPT[valkey.io_threads]:-} ]]
-)
-check "--valkey io_threads=4 is recorded as retired, not stored (1.22.5)" vk_io_ignored
-check "validate_all warns 'Ignored (removed in 1.22.5' for --valkey io_threads=" \
-  bash -c 'grep -q "RETIRED_VALKEY_IO_THREADS" <<<"$1" && grep -q "Ignored (removed in 1.22.5; io-threads above 1" <<<"$1"' _ "$validate_body"
-check "validation no longer refuses or clamps io_threads" \
-  bash -c '! grep -qE "io_threads=.*(is invalid|exceeds)" <<<"$1"' _ "$validate_body"
+# 1.22.5: --valkey io_threads=N was removed: an unknown option.
+vk_io_refused() ( kv_set valkey io_threads 4 ) >/dev/null 2>&1
+check "--valkey io_threads=4 is refused as an unknown option" not vk_io_refused
 
 # ---------------------------------------------------------------------------
 # 1.21.3: generated vhosts get anchored route locations
@@ -5460,8 +5321,8 @@ check "an extension the old PHP loads still blocks when the target lacks it" \
 pf_out=$(pf_run "")
 check "an unknown module list keeps every requirement (conservative)" \
   bash -c 'test "$(grep "^B:" <<<"$1" | grep -o "|redis" | wc -l | tr -d " ")" -eq 3' _ "$pf_out"
-# php_upgrade_loaded_modules reads our compiled php-fpm (never a Sury binary
-# once the version is ours): -m up to the Zend section, lower-cased.
+# php_upgrade_loaded_modules reads our compiled php-fpm: -m up to the Zend
+# section, lower-cased.
 lm_bin=$TMP/lm-bin; mkdir -p "$lm_bin"
 printf '#!/bin/sh\nprintf "[PHP Modules]\\nCore\\nredis\\nZend OPcache\\n\\n[Zend Modules]\\nZend OPcache\\n"\n' > "$lm_bin/php-fpm-ok"
 printf '#!/bin/sh\nprintf "[PHP Modules]\\nCore\\n"\nexit 141\n' > "$lm_bin/php-fpm-bad"
@@ -5470,7 +5331,6 @@ lm_run() { # fpm-binary -> "rc|modules"
   ( LM_FPM=$1
     php_upgrade_fpm_bin() { printf '%s' "$LM_FPM"; }
     php_upgrade_cli_bin() { printf '%s' "$TMP/no-such-php"; }
-    php_upgrade_sury_window() { return 1; }
     out=$(php_upgrade_loaded_modules 8.5); rc=$?
     printf '%s|%s' "$rc" "$(paste -sd' ' - <<<"$out")" )
 }
@@ -5478,7 +5338,7 @@ check "the module list reads php-fpm -m up to the Zend section, lower-cased" \
   test "$(lm_run "$lm_bin/php-fpm-ok")" = "0|core redis zend_opcache"
 check "a php -m that fails reads as unknown (empty), never as a partial list or an error" \
   test "$(lm_run "$lm_bin/php-fpm-bad")" = "0|"
-check "a missing compiled php-fpm outside the Sury window reads as unknown" \
+check "a missing compiled php-fpm reads as unknown" \
   test "$(lm_run "$TMP/no-such-fpm")" = "0|"
 check "the dry run and the real run read the same module list (no list passed in)" \
   bash -c 'for f in php_upgrade_plan run_php_upgrade; do sed -n "/^${f}()/,/^}/p" "$1" | grep -qE "^[[:space:]]*php_upgrade_preflight_apps \"\\\$target\"\$" || exit 1; done' _ "$ROOT/lib/php-upgrade.sh"
@@ -5487,41 +5347,6 @@ check "the waiver line names the site, the extension and the version read" \
   grep -qF 'xenforo at /var/www/f: the redis extension is not loaded by the current PHP-FPM (8.5) either' <<<"$waived_desc"
 check "--php installs no PHP package (extensions are built in)" \
   bash -c '! sed -n "/^install_php() {/,/^}/p" "$1" | grep -qE "^[^#]*apt_install[^#]*php"' _ "$ALL_SRC"
-# php_ensure_app_extensions rebuilds the version (refresh context, never
-# BOLT) when the app needs a module the running build lacks; nothing is
-# installed from a package.
-pe_run() { # app root loaded-before loaded-after -> "builds|warnings"
-  (
-    PE_N=0; PE_BEFORE=$3; PE_AFTER=$4; : > "$TMP/pe.log"
-    php_upgrade_loaded_modules() { if [[ -s $TMP/pe.built ]]; then printf '%s\n' $PE_AFTER; else printf '%s\n' $PE_BEFORE; fi; }
-    php_build_ensure() { printf 'build %s\n' "$*" >> "$TMP/pe.log"; printf x > "$TMP/pe.built"; return 0; }
-    apt_install() { printf 'APT %s\n' "$*" >> "$TMP/pe.log"; }
-    systemctl() { :; }; info() { :; }; warn() { printf 'WARN %s\n' "$*" >> "$TMP/pe.log"; }
-    rm -f "$TMP/pe.built"
-    php_ensure_app_extensions "$1" "$2" 8.5
-    paste -sd'|' - < "$TMP/pe.log"
-  )
-}
-# The 1.22 requirement table (R2.9): Chevereto needs all of these; redis is
-# the one the build below lacks.
-pe_chev="pdo_mysql pdo mysqli igbinary gd curl mbstring exif fileinfo xmlwriter zip"
-check "a new Chevereto site whose build lacks redis gets a refresh rebuild of that version" \
-  test "$(pe_run chevereto "$TMP/apps/chev/public" "$pe_chev" "$pe_chev redis")" = "build 8.5 full refresh info"
-check "a rebuild that still lacks the module warns with the ext= remedy" \
-  bash -c '[[ $1 == "build 8.5 full refresh info|WARN "*"still does not load redis"*"--php ext=redis"* ]]' _ \
-  "$(pe_run chevereto "$TMP/apps/chev/public" "$pe_chev" "$pe_chev")"
-check "a Chevereto site whose FPM already loads redis gets nothing" \
-  test "$(pe_run chevereto "$TMP/apps/chev/public" "$pe_chev redis imagick" "")" = ""
-printf "\$config['cache']['provider'] = 'SV\\\\RedisCache\\\\Redis';\n" > "$TMP/apps/xf/public/src/config.php"
-check "a XenForo site with SV RedisCache whose FPM loads redis gets no rebuild" \
-  test "$(pe_run xenforo "$TMP/apps/xf/public" "mysqli gd curl mbstring xml zip exif gmp sodium redis igbinary" "")" = ""
-check "a XenForo site with SV RedisCache whose build lacks redis gets a refresh rebuild (1.22.13)" \
-  test "$(pe_run xenforo "$TMP/apps/xf/public" "mysqli gd curl mbstring xml zip exif gmp sodium" "mysqli gd curl mbstring xml zip exif gmp sodium redis igbinary")" = "build 8.5 full refresh info"
-printf "\$config['db']['host'] = 'localhost';\n" > "$TMP/apps/xf/public/src/config.php"
-check "a XenForo site with no cache gets no rebuild" \
-  test "$(pe_run xenforo "$TMP/apps/xf/public" "mysqli gd curl mbstring xml zip exif gmp sodium" "")" = ""
-check "an unknown module list rebuilds nothing (no guessing)" \
-  test "$(pe_run chevereto "$TMP/apps/chev/public" "" "")" = ""
 # 1.22: create_domains hands the new sites' app types to one rebuild
 # (domain_php_extensions -> PHP_BUILD_APPS), named as the requirement table
 # names them.
@@ -5855,15 +5680,9 @@ rm -f "$tp/custom.d/https_trusted_peers.map"
 check "TLS reject guard: the shipped https_map key is not an address comparison" \
   test -z "$(tls_proxies_for 'map "$realip_remote_addr:$http_x_forwarded_proto" $app_https { default ""; }')"
 printf 'geo $limit_req_whitelist {\n  default 0;\n  127.0.0.1 1;\n  203.0.113.23 1; # setup.sh exempt\n}\n' > "$tp/http.d/limit_req.conf"
-check "TLS reject guard: a rate-limit exemption (LIMIT_REQ_EXEMPT) counts, loopback does not" \
+check "TLS reject guard: a pre-1.21.71 rate-limit exemption counts, loopback does not" \
   test "$(tls_proxies_for 'server { }')" = "limit_req.conf:203.0.113.23"
 rm -f "$tp/http.d/limit_req.conf"
-# 1.21.71: the tree has no exemption list any more; a value an older release
-# persisted still marks a proxy in front (loopback never does).
-check "TLS reject guard: a persisted LIMIT_REQ_EXEMPT counts after the 1.6.61 tree drops the list" \
-  test "$(LIMIT_REQ_EXEMPT='127.0.0.1, 198.51.100.40' tls_proxies_for 'server { }')" = "setup-tuning:198.51.100.40"
-check "TLS reject guard: an empty LIMIT_REQ_EXEMPT adds nothing" \
-  test -z "$(LIMIT_REQ_EXEMPT='' tls_proxies_for 'server { }')"
 check "TLS reject guard: loopback and allow all are not proxies" \
   test -z "$(tls_proxies_for 'server { allow 127.0.0.1; allow ::1; set_real_ip_from 127.0.0.1; allow all; }')"
 check "TLS reject guard: a CIDR wider than the Cloudflare range it starts in counts" \
@@ -6146,9 +5965,7 @@ check "the mitigations drop-in works on an empty default line" \
 mit_run() { # want -> "<file present 0/1> <update-grub calls>"
   (
     CPU_MITIGATIONS_DROPIN=$TMP/mit/grub.d/zz-setup-mitigations.cfg
-    CPU_MITIGATIONS_LEGACY_DROPIN=$TMP/mit/grub.d/99-setup-mitigations.cfg
-    CPU_MITIGATIONS=$1 CPU_MITIGATIONS_SETTING="" CPU_MITIGATIONS_RETIRED_ON=0
-    # A persisted on is rewritten through persist_tuning_var: never the host file.
+    CPU_MITIGATIONS=$1 CPU_MITIGATIONS_SETTING=""
     SETUP_TUNING_FILE=$TMP/mit/setup-tuning
     host_is_container() { return 1; }
     harden_note() { printf 'NOTE %s\n' "$*" >> "$TMP/mit/report"; }
@@ -6174,16 +5991,9 @@ mit_run() { # want -> "<file present 0/1> <update-grub calls>"
 }
 if [[ -f /etc/default/grub ]]; then
   mkdir -p "$TMP/mit"; : > "$TMP/mit/calls"
-  # 1.22.5: mitigations=off is the default; an unset choice applies it and a
-  # persisted CPU_MITIGATIONS=on moves to off (mitigations=on was removed).
+  # 1.22.5: mitigations=off is the default; an unset choice applies it.
   check "an unset choice writes the default mitigations=off drop-in and runs update-grub once" test "$(mit_run '')" = "1 1"
   check "mitigations=off then changes nothing (no update-grub)" test "$(mit_run off)" = "1 1"
-  : > "$TMP/mit/report"
-  check "a persisted CPU_MITIGATIONS=on keeps the drop-in (no update-grub)" test "$(mit_run on)" = "1 1"
-  check "a persisted CPU_MITIGATIONS=on is reported as moved to off" \
-    grep -q "^NOTE .*CPU_MITIGATIONS=on was removed in 1.22.5" "$TMP/mit/report"
-  check "a persisted CPU_MITIGATIONS=on is rewritten to off" \
-    grep -qx "CPU_MITIGATIONS=off" "$TMP/mit/setup-tuning"
   # The drop-in is present but the boot menu lacks mitigations=off (an earlier
   # update-grub failed): the next run regenerates it.
   mit_run off >/dev/null; echo "	linux /vmlinuz root=x ro" > "$TMP/mit/grub.cfg"
@@ -6191,12 +6001,6 @@ if [[ -f /etc/default/grub ]]; then
   check "a boot menu without mitigations=off is regenerated on the next run" test "$(mit_run off)" = "1 1"
   rm -f "$TMP/mit/grub.d/zz-setup-mitigations.cfg"; : > "$TMP/mit/calls"
   check "a failing update-grub never fails the run" test "$(MIT_GRUB_FAIL=1 mit_run off)" = "1 1"
-  # Pre-1.21.44 name: retired, the new drop-in written, the menu regenerated.
-  rm -f "$TMP/mit/grub.d/"*; echo 'GRUB_CMDLINE_LINUX_DEFAULT="x mitigations=off"' > "$TMP/mit/grub.d/99-setup-mitigations.cfg"
-  : > "$TMP/mit/calls"
-  mit_legacy_out=$(mit_run off)
-  check "the old 99-setup-mitigations.cfg is replaced by zz-setup-mitigations.cfg" \
-    bash -c 'test "$1" = "1 1" && test ! -e "$2/99-setup-mitigations.cfg" && test -f "$2/zz-setup-mitigations.cfg"' _ "$mit_legacy_out" "$TMP/mit/grub.d"
   # A provider drop-in sorted after ours erases the option: the run warns
   # and names it instead of reporting "off at the next reboot" (Hetzner).
   printf 'GRUB_CMDLINE_LINUX_DEFAULT="consoleblank=0"\n' > "$TMP/mit/grub.d/zzz-provider.cfg"
@@ -6495,7 +6299,7 @@ mkdir -p "$aw/www/wp.test/public" "$aw/www/xf.test/public/src" "$aw/www/nox.test
 : > "$aw/www/nox.test/src/config.php"
 appscan_run() {
   (
-    eval "$(sed -n '/^app_config_scan_walk()/,/^}/p;/^app_config_scan_prime()/,/^}/p;/^app_config_scan_reset()/,/^}/p;/^app_config_scan()/,/^}/p;/^app_find_wordpress_configs()/,/^}/p;/^app_find_xenforo_configs()/,/^}/p' "$ROOT/lib/optimize.sh")"
+    eval "$(sed -n '/^app_config_scan_walk()/,/^}/p;/^app_config_scan_prime()/,/^}/p;/^app_config_scan()/,/^}/p;/^app_find_wordpress_configs()/,/^}/p;/^app_find_xenforo_configs()/,/^}/p' "$ROOT/lib/optimize.sh")"
     eval "$(declare -f app_config_scan_walk | sed '1s/app_config_scan_walk/appscan_real_walk/')"
     app_config_scan_walk() { printf 'x\n' >> "$aw/walks"; appscan_real_walk; }
     SETUP_WWW_ROOT="$aw/www"; APP_CONFIG_SCAN_PRIMED=0; APP_CONFIG_SCAN_LIST=""
@@ -6514,14 +6318,6 @@ appscan_unprimed() {
   app_find_wordpress_configs >/dev/null; app_find_xenforo_configs >/dev/null
   printf 'walks=%s\n' "$(wc -l < "$aw/walks")"
 }
-appscan_reset() {
-  app_config_scan_prime
-  mkdir -p "$aw/www/wp2.test"; : > "$aw/www/wp2.test/wp-config.php"
-  printf 'before=%s\n' "$(app_find_wordpress_configs | wc -l)"
-  app_config_scan_reset
-  printf 'after=%s\n' "$(app_find_wordpress_configs | wc -l)"
-  rm -rf "$aw/www/wp2.test"
-}
 appscan_empty() {
   SETUP_WWW_ROOT="$aw/none"; app_config_scan_prime
   printf 'wp=[%s] xf=[%s] walks=%s\n' "$(app_find_wordpress_configs)" "$(app_find_xenforo_configs)" "$(wc -l < "$aw/walks")"
@@ -6538,9 +6334,6 @@ check "app scan: the WordPress list holds no XenForo config (and back)" \
   test "$(grep -c '/' <<<"$out")" = 2
 out=$(appscan_run appscan_unprimed)
 check "app scan: unprimed (install path) still walks live on every call" grep -qx 'walks=2' <<<"$out"
-out=$(appscan_run appscan_reset)
-check "app scan: reset drops the primed list so a new site is found" \
-  bash -c 'grep -qx before=1 <<<"$1" && grep -qx after=2 <<<"$1"' _ "$out"
 out=$(appscan_run appscan_empty)
 check "app scan: a missing web root primes an empty list (no blank entries)" \
   grep -qx 'wp=\[\] xf=\[\] walks=1' <<<"$out"
@@ -7170,38 +6963,10 @@ check_tree "proxy guest cache: every proxy_no_cache/proxy_cache_bypass carries t
   bash -c 'bad=$(grep -rhE "^[[:space:]]*proxy_(no_cache|cache_bypass)[[:space:]]" "$1/h5bp" "$1/conf.d" | grep -v guest_cookie_unlisted || true); [[ -z $bad ]] || { printf "%s\n" "$bad"; exit 1; }' _ "$NGINX_TREE"
 
 # ---------------------------------------------------------------------------
-# Anubis removal (1.21.62)
+# Anubis removal (1.21.62; the host guard and teardown tool went in 1.22.36)
 # ---------------------------------------------------------------------------
-# The feature is gone; the only traces left must be the guard that explains it
-# and the one-shot teardown tool.  An argument or environment variable that
-# asks for it stops the run instead of silently deploying without a bot filter.
-# Each call runs from $TMP (every invocation writes setup_<stamp>.log to the
-# current directory) and without SETUP_TEST_SOURCE_ONLY, which this suite
-# exports so that sourcing setup.sh here does not run main().
-anubis_msg() {
-  local out
-  out=$(cd "$TMP" && env -u SETUP_TEST_SOURCE_ONLY "$@" 2>&1 || true)
-  grep -q "Anubis support was removed" <<<"$out"
-}
-check "anubis= is rejected with an explanation" \
-  anubis_msg bash "$ROOT/setup.sh" --dry-run --optimize anubis=yes
-check "anubis= is rejected for a fresh install too" \
-  anubis_msg bash "$ROOT/setup.sh" --dry-run --basic --nginx anubis=yes
-check "anubis= is rejected after another flag" \
-  anubis_msg bash "$ROOT/setup.sh" --optimize --dry-run anubis=no
-check "SETUP_ANUBIS in the environment is rejected" \
-  anubis_msg env SETUP_ANUBIS=1 bash "$ROOT/setup.sh" --dry-run --optimize
 check "the lib module is gone" test ! -e "$ROOT/lib/anubis.sh"
-check "the teardown tool parses" bash -n "$ROOT/tools/remove-anubis.sh"
-# 1.22.32: leftovers of a teardown without --purge go only with --purge, and
-# never while the unit runs or is enabled or a live config line names Anubis
-# (behaviour verified on a test host: report, dry run, enabled, config line,
-# comment only, nothing left).
-check "the teardown tool purges leftovers only when nothing can use them" \
-  bash -c 'f=$1; grep -q "is-active --quiet anubis.service" "$f" && grep -q "is-enabled --quiet anubis.service" "$f" \
-    && grep -qF "grep -rhsiE '\''^[^#]*anubis'\''" "$f" && grep -q "setup-anubis-leftover-" "$f"' _ "$ROOT/tools/remove-anubis.sh"
-check "the teardown tool refuses to run unprivileged" \
-  grep -q 'EUID == 0' "$ROOT/tools/remove-anubis.sh"
+check "the teardown tool is gone" test ! -e "$ROOT/tools/remove-anubis.sh"
 
 # ---------------------------------------------------------------------------
 # nginx tree: no per-request PCRE hidden in an `if`
@@ -7266,43 +7031,6 @@ check_tree "WooCommerce and EDD protected downloads are internal-only" \
 check_tree "no proxy path forwards the client's own X-Forwarded-For" \
   bash -c '! grep -rnE "X-Forwarded-For[[:space:]]+\\\$proxy_add_x_forwarded_for" "$1/h5bp" "$1/conf.d" && grep -qE "^map \\\$trusted_forwarder \\\$proxy_x_forwarded_for" "$1/http.d/https_map.conf"' _ "$NGINX_TREE"
 unset -f xf_guest_cookie_hits xf_ck_all
-
-# A host still behind the filter is detected from the files only the old
-# release generated, and only from those: a hand-installed Anubis never
-# touched the nginx tree and needs no migration.
-rm -rf "$SETUP_STATE_DIR/anubis"
-check "anubis_host_present: a clean host is not detected" not anubis_host_present
-mkdir -p "$SETUP_STATE_DIR/anubis"
-: > "$SETUP_STATE_DIR/anubis/enabled"
-check "anubis_host_present: a managed marker is detected" anubis_host_present
-rm -rf "$SETUP_STATE_DIR/anubis"
-# 1.22.32: the unit file alone counts only while the unit runs or is enabled.
-ANUBIS_UNIT_FILE_SAVED=$ANUBIS_UNIT_FILE
-ANUBIS_UNIT_FILE="$TMP/anubis.service"; : > "$ANUBIS_UNIT_FILE"
-anubis_unit_case() ( # active enabled -> host present / leftover
-  systemctl() {
-    case "$1" in
-      is-active) [[ $ANUBIS_T_ACTIVE == 1 ]] ;;
-      is-enabled) [[ $ANUBIS_T_ENABLED == 1 ]] ;;
-      *) return 0 ;;
-    esac
-  }
-  ANUBIS_T_ACTIVE=$1 ANUBIS_T_ENABLED=$2
-  anubis_host_present && printf 'present ' || printf 'absent '
-  anubis_leftover_present && printf 'leftover' || printf 'clean'
-)
-check "anubis: a disabled, inactive unit file left by remove-anubis.sh is a leftover, not a running filter" \
-  test "$(anubis_unit_case 0 0)" = "absent leftover"
-check "anubis: an enabled unit is still a filter host" test "$(anubis_unit_case 0 1)" = "present clean"
-check "anubis: a running unit is still a filter host" test "$(anubis_unit_case 1 0)" = "present clean"
-rm -f "$ANUBIS_UNIT_FILE"
-check "anubis: no unit file, nothing" test "$(anubis_unit_case 0 0)" = "absent clean"
-ANUBIS_UNIT_FILE=$ANUBIS_UNIT_FILE_SAVED
-check "--optimize refuses on an Anubis-managed host" \
-  bash -c 'mkdir -p "$2/anubis" && : > "$2/anubis/enabled"; out=$(cd "$3" && env -u SETUP_TEST_SOURCE_ONLY SETUP_STATE_DIR="$2" bash "$1" --dry-run --optimize 2>&1 || true); rm -rf "$2/anubis"; grep -q "tools/remove-anubis.sh" <<<"$out"' _ "$ROOT/setup.sh" "$SETUP_STATE_DIR" "$TMP"
-check "--diagnostics still runs on an Anubis-managed host" \
-  grep -q "! PURGE && ! DIAGNOSTICS" "$ROOT/lib/validate.sh"
-
 
 # 1.21.67: the closing --optimize pass of --domain ran inside run_service's
 # subshell (paused web tier invisible to on_exit, set -e suspended by
@@ -7545,9 +7273,9 @@ check ".gitignore covers the in-progress diagnostics report" \
 # the package drop-ins) are gone: every host runs the compiled builds.  The
 # per-module behaviour is covered in tests/unit/; what follows checks the
 # wiring and the recipes.
-check "the 1.21 build-mode pins are retired, never kept as tuning pins" \
-  bash -c 'for p in PHP_BUILD NGINX_BUILD VALKEY_BUILD PHP_FPM_MODULES; do printf "%s\n" "${@:2}" | grep -qx "$p" || exit 1; printf "%s\n" "$1" | tr " " "\n" | grep -qx "$p" && exit 1; done; exit 0' \
-  _ "${RESET_KEEP_PINS[*]}" "${RESET_RETIRED_PINS[@]}"
+check "the 1.21 build-mode pins are never kept as tuning pins" \
+  bash -c 'for p in PHP_BUILD NGINX_BUILD VALKEY_BUILD PHP_FPM_MODULES; do [[ " $1 " == *" $p "* ]] && exit 1; done; exit 0' \
+  _ "${RESET_KEEP_PINS[*]}"
 check "no 1.21 build-mode function is left (php/nginx/valkey _build_mode, _validate, _apply, _persist)" \
   bash -c 'for f in php_build_mode php_build_validate php_build_apply php_build_persist nginx_build_mode nginx_build_validate nginx_build_apply valkey_build_mode valkey_build_validate valkey_build_apply php_fpm_modules_apply php_fpm_modules_persist; do grep -qE "^$f\(\)" "$1" && { echo "$f"; exit 1; }; done; exit 0' _ "$ALL_SRC"
 check "no module writes an APT hook (DPkg::Post-Invoke) or calls phpenmod/phpdismod" \
@@ -7596,9 +7324,6 @@ pb_tool_body() {
     case $1 in
       version) stub_fpm 8.5.13; printf '%s' "$(bin_version "$T/root/8.5/sbin/php-fpm")" ;;
       nobuild) rc=0; out=$(cmd_check 8.5) || rc=$?; printf '%s rc=%s' "$out" "$rc" ;;
-      oldmode)
-        printf 'mode=clang\nversion=8.5.13\n' > "$T/root/8.5/build.info"
-        rc=0; out=$(cmd_check 8.5) || rc=$?; printf '%s rc=%s' "$out" "$rc" ;;
       cpusame|cpumoved)
         stub_fpm 8.5.13
         if [[ $1 == cpusame ]]; then printf 'version=8.5.13\ncpu=thiscpu\n' > "$T/root/8.5/build.info"
@@ -7627,8 +7352,6 @@ check "php-build: reads the PHP version from php-fpm -n -v" \
   test "$(pb_tool_case version)" = "8.5.13"
 check "php-build check: no build is stale (rc 10)" \
   test "$(pb_tool_case nobuild)" = "no build rc=10"
-check "php-build check: a 1.21 build (mode=clang) is replaced by the 1.22 layout" \
-  test "$(pb_tool_case oldmode)" = "1.21 build (replaced by the 1.22 layout) rc=10"
 check "php-build pre: a build made on this CPU passes" \
   test "$(pb_tool_case cpusame)" = "rc=0 0"
 check "php-build pre: a build made on another CPU stays down and starts setup-build-cpu.service" \
@@ -7640,7 +7363,7 @@ check "php-build.conf: pins, quotes and comments parse; unset keys mean latest; 
 check "php-build.conf: a value that is neither latest nor a version is refused" \
   test "$(pb_tool_case confbad)" = "refused"
 check "php-build.conf ships beside setup.sh with every component the tool builds" \
-  bash -c 'for k in PHP LLVM REDIS IGBINARY IMAGICK OPENSSL PCRE2 ZLIB_NG LIBXML2 LIBSODIUM GMP CURL LIBJPEG_TURBO LIBPNG LIBWEBP LIBZIP LIBICONV SQLITE ICU IMAGEMAGICK MIMALLOC; do grep -qx "${k}_VERSION=latest" "$1/php-build.conf" || { echo "no $k"; exit 1; }; done; grep -qx "PHP_BUILD_MALLOC=mimalloc" "$1/php-build.conf"' _ "$ROOT"
+  bash -c 'for k in PHP LLVM REDIS IGBINARY IMAGICK OPENSSL PCRE2 ZLIB_NG LIBXML2 LIBSODIUM GMP CURL LIBJPEG_TURBO LIBPNG LIBWEBP LIBZIP LIBICONV SQLITE ICU IMAGEMAGICK MIMALLOC; do grep -qx "${k}_VERSION=latest" "$1/php-build.conf" || { echo "no $k"; exit 1; }; done' _ "$ROOT"
 lean_set_ok() {
   local f
   f=$(sed -n '/^cmd_build()/,/^}/p' "$ROOT/tools/php-build.sh")
@@ -7841,8 +7564,6 @@ lr_tuned() {
     && ! grep -q 'setup.sh exempt' "$T/http.d/limit_req.conf"
 }
 check "nginx tuner: the login zone keeps its size, rejections log at info, no exemption list is written" lr_tuned
-check "SETUP_LIMIT_REQ_EXEMPT is ignored with a warning (validate_all)" \
-  bash -c 'sed -n "/^validate_all()/,/^}/p" "$1" | grep -q "SETUP_LIMIT_REQ_EXEMPT is ignored"' _ "$ALL_SRC"
 
 # Auto-commented directives: a stub nginx that rejects the first directive of
 # its "unknown" list it meets in conf.d/*.conf, reporting the line it ends on
@@ -7953,8 +7674,8 @@ check "nginx_build_fit runs the tool's fit and reports each commented directive"
   bash -c 'sed -n "/^nginx_build_fit()/,/^}/p" "$1" | grep -qE "nginx_build_run_tool [^#]*fit"' _ "$ALL_SRC"
 
 # ---- Valkey compiled from source (lib/valkey-build.sh, tools/valkey-build.sh)
-check "install_valkey and optimize_valkey run valkey_build_ensure (Valkey only, never Redis); --purge valkey runs valkey_build_purge" \
-  bash -c 'sed -n "/^install_valkey()/,/^}/p" "$1" | grep -q "valkey_build_ensure full install" && sed -n "/^optimize_valkey()/,/^}/p" "$1" | grep -q "== valkey ]] && (( rc == 0 )) && ! valkey_build_ensure full optimize" && sed -n "/^purge_valkey()/,/^}/p" "$1" | grep -q valkey_build_purge' _ "$ALL_SRC"
+check "install_valkey and optimize_valkey run valkey_build_ensure; --purge valkey runs valkey_build_purge" \
+  bash -c 'sed -n "/^install_valkey()/,/^}/p" "$1" | grep -q "valkey_build_ensure full install" && sed -n "/^optimize_valkey()/,/^}/p" "$1" | grep -q "if (( rc == 0 )) && ! valkey_build_ensure full optimize" && sed -n "/^purge_valkey()/,/^}/p" "$1" | grep -q valkey_build_purge' _ "$ALL_SRC"
 check "install_valkey installs no valkey-server package" \
   bash -c '! sed -n "/^install_valkey()/,/^}/p" "$1" | grep -qE "^[^#]*apt_install[^#]*valkey"' _ "$ALL_SRC"
 check "valkey-build.conf ships with VALKEY and LLVM" \
@@ -7982,36 +7703,30 @@ check "valkey-build: the sprintf re-declaration is skipped where glibc made spri
 check "valkey-build: the guard runs right after the source is unpacked" \
   bash -c 'sed -n "/^cmd_build()/,/^}/p" "$1" | grep -A1 "unpack \"\$arc\" \"\$src\"" | grep -q "fortify_sprintf_guard \"\$src/src/fmacros.h\""' _ "$ROOT/tools/valkey-build.sh"
 unset -f vk_fortify_case; unset VK_FG
-# nginx -t trials of the migration and the build tool log to stderr only:
+# nginx -t trials of the build tool log to stderr only:
 # without -e they also wrote their expected [emerg] lines (a module the
 # trial build lacks, a directive about to be commented) into the live
 # /var/www/logs/nginx/error.log (1.22.3 migration test).
-check "nginx: every migration and build-tool config test passes -e stderr" \
-  bash -c '! grep -nE "\"\\\$(cand|1)\" +-t -q" "$1/lib/migrate.sh" "$1/tools/nginx-build.sh" && grep -qE "\"\\\$cand\" -e stderr -t -q" "$1/lib/migrate.sh" && grep -qE "\"\\\$1\" -e stderr -t -q" "$1/tools/nginx-build.sh"' _ "$ROOT"
+check "nginx: every build-tool config test passes -e stderr" \
+  bash -c '! grep -nE "\"\\\$(cand|1)\" +-t -q" "$1/tools/nginx-build.sh" && grep -qE "\"\\\$1\" -e stderr -t -q" "$1/tools/nginx-build.sh"' _ "$ROOT"
 vk_tool_case() { # case -> result
   (
     T="$TMP/vkt"; rm -rf "$T"; mkdir -p "$T/units" "$T/root/bin" "$T/etc" "$T/data" "$T/log"
     export VALKEY_BUILD_ROOT="$T/root" VALKEY_BUILD_UNIT_DIR="$T/units" VALKEY_BUILD_SOURCE_ONLY=1 \
            VALKEY_BUILD_VALKEY_CONF="$T/etc/valkey.conf" VALKEY_BUILD_CACHE="$T/cache" \
            VALKEY_BUILD_DATA_DIR="$T/data" VALKEY_BUILD_SERVER_LOG_DIR="$T/log" \
-           VALKEY_BUILD_LINK_DIR="$T/links" VALKEY_BUILD_LEGACY_APT_HOOK="$T/99setup-valkey-build"
+           VALKEY_BUILD_LINK_DIR="$T/links"
     # shellcheck disable=SC1090,SC1091
     source "$ROOT/tools/valkey-build.sh"
     set +eE; trap - ERR
     systemctl() { printf '%s\n' "$*" >> "$T/systemctl.log"; return 0; }
     systemd-run() { printf 'run %s\n' "$*" >> "$T/systemctl.log"; return 0; }
     logger() { :; }; say() { :; }
-    # Never ask the host's dpkg: a test host may have a valkey-server package.
-    pkg_version() { printf '%s' "${VK_PKG:-}"; }
     cpu_fingerprint() { printf 'thiscpu'; }
     case $1 in
       cache)   printf 'valkey=9.2.0\n' > "$T/root/build.info"; printf 'save ""\nappendonly no\n' > "$T/etc/valkey.conf"; printf '[%s]' "$(series)" ;;
       rdb)     printf 'valkey=9.0.6\n' > "$T/root/build.info"; printf 'save 900 1\nappendonly no\n' > "$T/etc/valkey.conf"; printf '[%s]' "$(series)" ;;
       aof)     printf 'valkey=9.0.6\n' > "$T/root/build.info"; printf 'save ""\nappendonly yes\n' > "$T/etc/valkey.conf"; printf '[%s]' "$(series)" ;;
-      pkg)     printf 'appendonly yes\n' > "$T/etc/valkey.conf"; printf '[%s]' "$(VK_PKG=8.1.4; series)" ;;
-      legacy)
-        mkdir -p "$T/root/build"; printf 'valkey=9.0.6\n' > "$T/root/build/build.info"
-        printf 'appendonly yes\n' > "$T/etc/valkey.conf"; printf '[%s]' "$(VK_PKG=8.1.4; series)" ;;
       resolve)
         printf 'valkey=9.0.6\n' > "$T/root/build.info"; printf 'appendonly yes\n' > "$T/etc/valkey.conf"
         latest_of() { case $1 in valkey) [[ -n ${2:-} ]] && printf '%s.8' "$2" || printf '9.2.0' ;; llvm) printf 23 ;; esac; }
@@ -8024,9 +7739,6 @@ vk_tool_case() { # case -> result
         else printf 'valkey=9.2.0\ncpu=thiscpu\n' > "$T/root/build.info"; fi
         ( cmd_pre ) >/dev/null 2>&1; rc=$?
         printf 'rc=%s %s' "$rc" "$(cat "$T/systemctl.log" 2>/dev/null | grep -c 'start --no-block setup-build-cpu.service')" ;;
-      apthook)
-        : > "$T/99setup-valkey-build"; cmd_apt_hook; rc=$?
-        printf 'rc=%s %s' "$rc" "$([[ -e $T/99setup-valkey-build ]] && echo kept || echo removed)" ;;
     esac
   )
 }
@@ -8034,10 +7746,6 @@ check "valkey-build: a cache-only valkey.conf may run the newest release (no ser
   test "$(vk_tool_case cache)" = "[]"
 check "valkey-build: AOF pins the build to the series of the server that wrote the data; RDB snapshots do not (1.22.5: a newer Valkey loads an older RDB)" \
   test "$(vk_tool_case rdb),$(vk_tool_case aof)" = "[],[9.0]"
-check "valkey-build: before the first build, the valkey-server package's series is the data writer (AOF)" \
-  test "$(vk_tool_case pkg)" = "[8.1]"
-check "valkey-build: a 1.21 build newer than the package is the data writer" \
-  test "$(vk_tool_case legacy)" = "[9.0]"
 check "valkey-build: with AOF, 'latest' resolves within that series" \
   test "$(vk_tool_case resolve)" = "valkey=9.0.8 llvm=23 "
 check "valkey-build pre: a build made on this CPU passes" \
@@ -8046,8 +7754,6 @@ check "valkey-build pre: a build made on another CPU stays down and starts setup
   test "$(vk_tool_case cpumoved)" = "rc=1 1"
 check "valkey-build pre: a unit that is not ours is left alone" \
   test "$(vk_tool_case notours)" = "rc=0 0"
-check "valkey-build apt-hook: only removes the 1.21 hook file (no package to follow)" \
-  test "$(vk_tool_case apthook)" = "rc=0 removed"
 check "switch-valkey-arm: the bench drop-in adds the binary to ExecPaths (the unit's NoExecPaths=/)" \
   grep -qF 'ExecPaths=%s' "$ROOT/tests/bench-php-matrix/switch-valkey-arm.sh"
 unset -f af_case vk_tool_case lr_tuned

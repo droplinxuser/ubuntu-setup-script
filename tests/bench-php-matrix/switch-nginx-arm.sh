@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Put one nginx binary in front of the sites and prove it is serving.
 #
-# Usage: switch-nginx-arm.sh pkg|build|src-TAG
-#   pkg      the packaged /usr/sbin/nginx with its dynamic Brotli module
-#   build    the SETUP_NGINX_BUILD=clang build setup.sh installed (nginx-build.sh)
+# Usage: switch-nginx-arm.sh build|src-TAG|nginx-TAG|ngtree-TAG
+#   build    the nginx build setup.sh installed (tools/nginx-build.sh)
 #   src-TAG  /opt/nginx-TAG/sbin/nginx (Brotli compiled in), started with
 #            a copy of nginx.conf that skips modules-enabled/
 #   nginx-TAG /opt/nginx-TAG/sbin/nginx (built with the same flags, libraries
@@ -16,27 +15,19 @@
 #            nginx vs nginx A/B compares binaries on identical files (1.21.71)
 #
 # The switch is a runtime drop-in (/run/systemd/system/nginx.service.d), so
-# a reboot always returns to the package.  For the PHP side see
+# a reboot always returns to the installed build.  For the PHP side see
 # switch-php-arm.sh; bench-php-sources.sh takes either (SWITCH=).
 set -Eeuo pipefail
 export LC_ALL=C
 
-ARM=${1:?usage: switch-nginx-arm.sh pkg|build|src-TAG|nginx-TAG|ngtree-TAG}
+ARM=${1:?usage: switch-nginx-arm.sh build|src-TAG|nginx-TAG|ngtree-TAG}
 DROPIN_DIR=/run/systemd/system/nginx.service.d
 DROPIN=$DROPIN_DIR/zz-bench-nginx.conf
 SRC_CONF=/etc/nginx/nginx-bench-src.conf
 
-TOOL=/usr/local/lib/setup-nginx/nginx-build.sh
 case $ARM in
-  pkg)
-    rm -f "$DROPIN" "$SRC_CONF"
-    # The installed NGINX_BUILD (if any) steps aside too.
-    [[ -f /etc/systemd/system/nginx.service.d/zz-setup-build.conf && -x $TOOL ]] && "$TOOL" deactivate >/dev/null 2>&1 ;;
   build)
-    # SETUP_NGINX_BUILD=clang as installed by setup.sh (BOLT included).
-    rm -f "$DROPIN" "$SRC_CONF"
-    [[ -x $TOOL ]] || { echo "no $TOOL" >&2; exit 1; }
-    [[ -f /etc/systemd/system/nginx.service.d/zz-setup-build.conf ]] || "$TOOL" activate >/dev/null ;;
+    rm -f "$DROPIN" "$SRC_CONF" ;;
   nginx-*|ngtree-*)
     TAG=${ARM#*-}
     BIN=/opt/nginx-$TAG/sbin/nginx

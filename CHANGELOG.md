@@ -8,6 +8,93 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.36 (2026-11-30)
+
+- **The MariaDB query cache is on by default.**  `query_cache_type = 1`,
+  `query_cache_size` = RAM/1024 rounded down to 8 MB and clamped to
+  16-64 MB, `query_cache_limit = 1M`.  On XenForo 2.3 with 100k posts it
+  measured 9.6-11.2 % faster on guest and member pages, 9.2-11.9 % with a
+  writer posting 2 replies a second, and 7.5-10.3 % with 48 PHP workers,
+  200 connections and the writer; no tier was slower.  About 35 distinct
+  queries are cached, in under 1 MB.  Against 1.22.35 on the same host
+  and data (5 rounds): guest home uncached 368 -> 407 req/s, guest thread
+  385 -> 419, member home 329 -> 364, member thread 298 -> 325, p99 5-15 %
+  lower; the nginx-cached tier is unchanged.  `--optimize` applies it with
+  `SET GLOBAL` (no MariaDB restart); a value the server refuses waits for
+  the next restart instead of forcing one.  Every later `--optimize` that
+  does not restart MariaDB compares the drop-in with the running server
+  and retries the `SET` once; a server still off is reported as such
+  ("configured ... but OFF on the running server; it applies at the next
+  MariaDB restart") instead of being shown as on.
+  `SETUP_MARIADB_QUERY_CACHE=0` (or `off`/`no`/`false`; `1`/`on`/`yes`/
+  `true` or empty mean on, anything else is refused) turns it off
+  (persisted as `MARIADB_QUERY_CACHE`).  Measured on one Intel host
+  (Xeon E-2236) only.
+- **The 1.21 -> 1.22 migration is removed.**  Every managed host now runs
+  1.22, so the code that moved Angie to nginx, Sury PHP packages to the
+  source build and `valkey-server`/`redis-server` packages to the Valkey
+  build is gone: `lib/migrate.sh`, its unit and queued BOLT pass, the
+  Angie branches in install, purge, restart, diagnostics and tuning, the
+  Sury paths in the PHP build and `--upgrade-php`, the 1.21 Valkey layout
+  and the adopted-Redis tuning kind (with the clean-ups below, about
+  14,200 lines removed and 2,300 added).  What a 1.22 host still uses
+  stays: the `setup-source-builds` apt pin, the Redis-compatibility
+  socket link and `redis-cli` link, the carried-over Valkey persistence
+  and bind markers, the Cloudflare self-signed conversion and the
+  operator-vhost repairs.
+- **Leftover clean-ups that no live host needs any more are removed.**  A
+  read-only check of every live host (2026-11-30) found none of what they
+  look for, so these go too: the Anubis host guard and
+  `tools/remove-anubis.sh` (`anubis=` is now an unknown argument and
+  `SETUP_ANUBIS` is ignored); the retirement of the 1.21.58 zstd stanzas
+  and of Brotli/zstd `load_module` lines; the retirement of an
+  `http.d/*.conf` holding only `acme_client`; the 1.21 Angie comment-out
+  marker in `tools/nginx-build.sh restore`; the deletion of a persisted
+  `MARIADB_MONTHLY_OPTIMIZE`; the PHP `alternatives` reconcile and the Sury
+  CLI un-diversion on purge; the `gd-avif`/`redis-zstd` leftovers filter;
+  and the PHP build's glibc/jemalloc and `bolt_mode=nolbr` compatibility.
+  A PHP `build.info` without `malloc=` is now stale (`malloc none ->
+  mimalloc`) and a CPU rebuild of it asks for a full rebuild.  Kept:
+  `php_ext_prune_leftovers` and the `PHP_EXT_DROP` filter (some hosts
+  still need them) and the CPU fingerprint V1 acceptance (not checked on
+  the fleet).
+- **A host still in a 1.21 state is refused.**  setup.sh checks before any
+  mode runs (`--purge` and `--diagnostics` still run): an unfinished
+  migration, the migration's `policy-rc.d`, a 1.21 build trigger, Angie
+  still serving, or a package php-fpm, `valkey-server` or `redis-server`
+  serving on a host with no finished migration and real 1.21 evidence (a
+  Sury package version, the Sury apt source or keyring, or `/etc/angie`).
+  The message says to run `--optimize` with v1.22.35 first.  A package
+  serving on a host without that evidence (a fresh 1.22 install, or a
+  host first adopted by `--optimize` whose PHP does not come from Sury)
+  is not refused: the installers decide, and setup-managed hosts get one
+  warning that it is not tuned.  A host first adopted by `--optimize`
+  while a Sury PHP-FPM serves passes that first run, but from the next
+  run (it is then setup-managed) the Sury package counts as 1.21
+  evidence and every mode is refused until it is removed.  A finished
+  migration that left a package serving on purpose (below the 4 GB
+  class, or refused) passes with one warning.  A `redis-server` package
+  still serving (and no Valkey build) keeps its memory reserved in the
+  `--optimize` plan (its live `maxmemory`, else the Valkey floor) but is
+  not tuned.  Packages left installed but inert pass with a warning that
+  does not advise purging them (their configuration and data are still
+  in use).  The check is
+  read-only, so `--dry-run` shows it, except an unfinished migration: its
+  state file is root-only, so only a root run (or a root `--dry-run`)
+  sees that one.
+- **Removed options now fail:** `--angie`, `--source=`,
+  `--migrate-1.22-unit` and `--valkey tcp=` are unknown arguments;
+  `mitigations=on` and `--valkey policy=noeviction` are refused as invalid
+  values (the noeviction refusal names why).  The retired
+  `SETUP_*_BUILD` and performance environment variables are ignored
+  without a warning.
+- **Measured and rejected** (interleaved A/B, 6 rounds, clock pinned at
+  3.6 GHz, on top of the query cache): `zend.enable_gc=0` -0.3 to -0.9 %;
+  InnoDB adaptive hash index +0.3 to +0.6 %; jemalloc for mariadbd 0.0 to
+  +0.3 %; PHP-FPM workers on `SCHED_BATCH` -0.3 to +0.7 %; multi-size
+  transparent huge pages (`always`) +0.5 to +0.7 %; MariaDB
+  one-thread-per-connection instead of the thread pool -2.5 to -5.2 %.
+
 ## 1.22.35 (2026-11-30)
 
 - **The BOLT pass queued by the 1.22 migration no longer BOLTs twice.**

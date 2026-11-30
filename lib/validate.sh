@@ -21,55 +21,6 @@ validate_timezone() {
   [[ -e "/usr/share/zoneinfo/${tz}" ]]
 }
 
-# 1 when this host was put behind the Anubis bot filter by an older release.
-# Such a host has every vhost listening on a Unix socket and a generated TLS
-# terminator in front of it; this release neither generates nor manages those
-# files, so a run must stop before it changes anything.  A hand-installed
-# Anubis that never touched the nginx tree is not detected (and needs no
-# migration).  A 1.21.x host that has not run the 1.22 migration keeps the
-# generated files in /etc/angie, so both trees are checked: the migration
-# copies operator files from /etc/angie and must never carry them over.
-# The unit file alone counts only while the unit runs or is enabled: a
-# filter taken off the vhosts without --purge (tools/remove-anubis.sh) leaves
-# it disabled and inactive next to its binary and user, and serves nothing
-# (1.22.32: such a leftover refused every run on a live host).
-ANUBIS_UNIT_FILE=${SETUP_ANUBIS_UNIT_FILE:-/etc/systemd/system/anubis.service}
-anubis_host_present() {
-  local f
-  for f in /etc/nginx/conf.d/00-anubis-terminators.conf \
-           /etc/nginx/conf.d/00-anubis-common.conf \
-           /etc/nginx/snippets/anubis-location.conf \
-           /etc/angie/conf.d/00-anubis-terminators.conf \
-           /etc/angie/conf.d/00-anubis-common.conf \
-           /etc/angie/snippets/anubis-location.conf \
-           "${STATE_DIR:-/var/lib/setup.sh}/anubis/enabled"; do
-    [[ -e $f ]] && return 0
-  done
-  if [[ -e $ANUBIS_UNIT_FILE ]]; then
-    systemctl is-active --quiet anubis.service 2>/dev/null && return 0
-    systemctl is-enabled --quiet anubis.service 2>/dev/null && return 0
-  fi
-  return 1
-}
-# 0 when only the remains of a filter taken off the vhosts are left: the
-# unit file, disabled and inactive (anubis_host_present is false).
-anubis_leftover_present() {
-  [[ -e $ANUBIS_UNIT_FILE ]] && ! anubis_host_present
-}
-
-# 0 when the Anubis files sit in the Angie tree.  This checkout's
-# tools/remove-anubis.sh detects that tree (/etc/angie, angie.service) and
-# tears it down; the refusal names the tree so the operator knows which.
-anubis_in_angie_tree() {
-  local f
-  for f in /etc/angie/conf.d/00-anubis-terminators.conf \
-           /etc/angie/conf.d/00-anubis-common.conf \
-           /etc/angie/snippets/anubis-location.conf; do
-    [[ -e $f ]] && return 0
-  done
-  return 1
-}
-
 validate_hostname() {
   local h=$1
   # systemd/hostnamectl accept a DNS name of up to 64 characters; every
@@ -300,23 +251,6 @@ detect_server_type() {
     printf 'vps'; return 0
   fi
   printf 'dedi'
-}
-
-detect_ram_gb() {
-  local total_kb=0
-  if command -v dmidecode >/dev/null 2>&1; then
-    total_kb=$(dmidecode -t memory 2>/dev/null | awk '
-      /^[[:space:]]*Size:/ && $2 ~ /^[0-9]+$/ {
-        if ($3 == "GB") sum += $2 * 1024 * 1024;
-        else if ($3 == "MB") sum += $2 * 1024;
-        else if ($3 == "TB") sum += $2 * 1024 * 1024 * 1024;
-      }
-      END { print sum + 0 }')
-  fi
-  if (( total_kb <= 0 )); then
-    total_kb=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
-  fi
-  awk -v kb="$total_kb" 'BEGIN { printf "%.0f", kb / 1024 / 1024 }'
 }
 
 # CPUs available to this host, honouring a cgroup quota.  nproc reports the
@@ -620,8 +554,8 @@ mariadb_reserved_db() {
 # newest build.  Versions come from the build layout
 # (php_upgrade_installed_versions reads /usr/local/lib/setup-php and never
 # runs a binary), so no dpkg is involved.  Prints nothing on a host without
-# a PHP build; a host still on Sury packages is refused earlier (it must run
-# the --optimize migration first).
+# a PHP build; a host still on Sury packages is refused earlier
+# (legacy_121_reason).
 php_installed_version() {
   local primary=""
   local -a versions=()
@@ -636,123 +570,194 @@ php_installed_version() {
   return 0
 }
 
-# The 1.22 migration owns a host that still serves through Angie, Sury PHP
-# or the valkey-server package (R19/R51): an install step on such a host
-# would write our nginx/phpX.Y-fpm/valkey-server units over the packaged
-# ones outside the migration's snapshot and rollback.  Prints one refusal
-# line per selected service that has to wait for --optimize; empty when
-# lib/migrate.sh is not loaded.  Read-only (state file, dpkg, systemctl).
-legacy_stack_refusals() {
-  local state=""
-  declare -F web_server_state >/dev/null || return 0
-  state=$(web_server_state 2>/dev/null || true)
-  if [[ $state == angie-legacy ]]; then
-    if (( ${ENABLED[nginx]:-0} )); then
-      printf '%s\n' "--nginx: this host still serves through Angie; run --optimize first (the one-time 1.22 migration moves it to nginx)"
-    fi
-    if (( ${#DOMAINS[@]} > 0 )); then
-      printf '%s\n' "--domain: this host still serves through Angie (vhosts live in /etc/angie); run --optimize first (the one-time 1.22 migration moves it to nginx)"
+# A host that is still in a setup.sh 1.21 state must not be changed by this
+# release: v1.22.35 carries the one-time 1.22 migration and is
+# the release that finishes it.  Sets REPLY to the first reason found,
+# cheapest check first (no subshell: the ERR trap would fire on the status),
+# and returns
+#   0  the host is in a 1.21 state (an unfinished migration, its policy-rc.d,
+#      a 1.21 build trigger, Angie still serving, or a package php-fpm,
+#      valkey-server or redis-server that serves on a host with no finished
+#      migration and real 1.21 evidence: a Sury package version, the Sury
+#      apt source or keyring, or /etc/angie);
+#   2  a host setup.sh never managed serves through a packaged Angie
+#      (REPLY is the whole refusal; validate_all applies it to --nginx and
+#      --domain only);
+#   1  the host is clean.
+# A finished migration (complete=1) can leave a package serving on purpose
+# (refused-mem below the 4 GB class, refused:*, a deferred removal): that
+# host passes with one warning, as v1.22.35 cannot change it either.
+# Packages left installed but inert pass with one warning.  The trigger
+# files and the warnings apply to setup-managed hosts
+# (/etc/default/setup-tuning or STATE_DIR exists).  Every run creates
+# STATE_DIR, so "managed" alone is no 1.21 evidence: a packaged php-fpm,
+# valkey-server or redis-server serving on an unmanaged host, or on a
+# managed one with no migration state file and no 1.21 evidence (a fresh
+# 1.22 install), is left to the installers (services_legacy_block,
+# install_valkey), with one "not tuned" warning on a managed host.
+# Read-only and no root, so --dry-run shows the same refusal, except an
+# unfinished migration (its state file is root-only).  Test hooks: SETUP_LEGACY_121_CHECK=0
+# skips every check (a CI runner image may serve php-fpm),
+# SETUP_LEGACY_121_DPKG and SETUP_LEGACY_121_SYSTEMCTL name stand-ins for
+# dpkg-query and systemctl, SETUP_LEGACY_121_ROOT prefixes the host paths.
+legacy_121_reason() {
+  local r=${SETUP_LEGACY_121_ROOT:-} state="${STATE_DIR}/migrate-1.22"
+  local dpkg=${SETUP_LEGACY_121_DPKG:-dpkg-query} sctl=${SETUP_LEGACY_121_SYSTEMCTL:-systemctl}
+  local f managed=0 finished=0 angie=0 sury=0 out st pkg ver line act="" frag="" seen=0 i=0
+  local -a pkgs=() units=() serving=() inert=()
+  REPLY=""
+  [[ ${SETUP_LEGACY_121_CHECK:-1} == 0 ]] && return 1
+  # The state file is root-only (0600): an unprivileged dry run cannot read
+  # it and leaves the check to the real run.
+  if [[ -f $state ]]; then
+    finished=1
+    if [[ -r $state ]] && { ! grep -qx 'complete=1' "$state" 2>/dev/null || grep -qE '^inflight=.' "$state" 2>/dev/null; }; then
+      REPLY="unfinished 1.22 migration (${state})"
+      return 0
     fi
   fi
-  declare -F migrate_needed >/dev/null || return 0
-  local d php_domain=""
-  for d in "${DOMAINS[@]}"; do
-    if domain_app_needs_php "${DOMAIN_APP[$d]:-basic}"; then php_domain=$d; break; fi
-  done
-  if (( ${ENABLED[php]:-0} )) || [[ -n $php_domain ]]; then
-    if migrate_needed php 2>/dev/null; then
-      if (( ${ENABLED[php]:-0} )); then
-        printf '%s\n' "--php: the Sury PHP packages on this host have not been migrated yet; run --optimize first (it builds PHP from source and retires Sury)"
-      else
-        printf '%s\n' "--domain '${php_domain}' needs PHP, and the Sury PHP packages on this host have not been migrated yet; run --optimize first"
+  f="${r}/usr/sbin/policy-rc.d"
+  if [[ -f $f ]] && grep -qF '# setup.sh-1.22 migrate policy-rc.d' "$f" 2>/dev/null; then
+    REPLY="migration policy-rc.d left in place"
+    return 0
+  fi
+  [[ -e ${r}/etc/default/setup-tuning || -d $STATE_DIR ]] && managed=1
+  if (( managed )); then
+    # An unmatched glob stays literal and fails the -e test.
+    for f in "$r"/etc/apt/apt.conf.d/99setup-{php-fpm,angie,valkey}-build \
+             "$r"/etc/systemd/system/setup-{angie-build,angie-build-refresh,php-fpm-build-refresh,valkey-build-refresh}.{service,timer} \
+             "$r"/etc/systemd/system/setup-php-fpm-build@*.service \
+             "$r"/etc/systemd/system/{nginx,valkey-server}.service.d/zz-setup-build.conf \
+             "$r"/etc/systemd/system/php*-fpm.service.d/zz-setup-build.conf \
+             "$r"/usr/bin/php*.sury; do
+      if [[ -e $f ]]; then
+        REPLY="1.21 build trigger ${f#"$r"}"
+        return 0
       fi
+    done
+    for f in "$r"/usr/local/lib/setup-php/*/build.info; do
+      if [[ -f $f ]] && grep -qx 'mode=clang' "$f" 2>/dev/null; then
+        REPLY="1.21 build trigger ${f#"$r"}"
+        return 0
+      fi
+    done
+  fi
+  # Installed package services; rc (config files only) is ignored.
+  # php-common and the Sury keyring package are 1.21 evidence only (a Sury
+  # version, or the keyring installed), never units.
+  # shellcheck disable=SC2016  # dpkg-query expands the field names
+  out=$("$dpkg" -W -f='${db:Status-Abbrev} ${binary:Package} ${Version}\n' \
+    angie valkey-server redis-server 'php[0-9]*-fpm' 'php[0-9]*-common' \
+    debsuryorg-archive-keyring 2>/dev/null || true)
+  while read -r st pkg ver; do
+    case ${st:0:2} in ii|hi|iU|iF|hU|hF) ;; *) continue ;; esac
+    pkg=${pkg%%:*}
+    [[ -n $pkg ]] || continue
+    [[ $ver == *sury* ]] && sury=1
+    case $pkg in
+      debsuryorg-archive-keyring) sury=1; continue ;;
+      php*-common) continue ;;
+    esac
+    pkgs+=("$pkg")
+    units+=("${pkg}.service")
+  done <<<"$out"
+  (( ${#pkgs[@]} > 0 )) || return 1
+  # One block per unit, in argument order, separated by a blank line.  A
+  # package unit that is up serves; our own phpX.Y-fpm and valkey-server
+  # units live in /etc/systemd/system, and a masked unit's FragmentPath is
+  # /dev/null.
+  out=$("$sctl" show -p Id,ActiveState,FragmentPath "${units[@]}" 2>/dev/null || true)
+  while IFS= read -r line; do
+    case $line in
+      ActiveState=*) act=${line#ActiveState=}; seen=1 ;;
+      FragmentPath=*) frag=${line#FragmentPath=}; seen=1 ;;
+      Id=*) seen=1 ;;
+      '')
+        if (( seen )); then
+          pkg=${pkgs[i]:-}
+          if [[ -n $pkg ]] && [[ $act == active || $act == activating ]] \
+             && { [[ $frag == /lib/systemd/system/* || $frag == /usr/lib/systemd/system/* ]] \
+                  || [[ $pkg == angie && -f ${r}/etc/angie/angie.conf ]]; }; then
+            if [[ $pkg == angie ]]; then angie=1; else serving+=("$pkg"); fi
+          elif [[ -n $pkg ]]; then
+            inert+=("$pkg")
+          fi
+          i=$(( i + 1 ))
+        fi
+        act="" frag="" seen=0 ;;
+    esac
+  done <<<"${out}"$'\n'
+  if (( ! managed )); then
+    (( angie )) || return 1
+    REPLY="a packaged angie is serving; this script installs its own nginx build, remove the package first"
+    return 2
+  fi
+  # No release after v1.22.35 runs next to Angie.
+  if (( angie )); then
+    REPLY="angie package is serving"
+    return 0
+  fi
+  if (( ${#serving[@]} )) && (( ! finished )); then
+    # 1.21 evidence beyond the triggers above: Sury (1.21 installed PHP
+    # from it: a version, the keyring or the apt source) or Angie's tree.
+    if [[ -e ${r}/usr/share/keyrings/debsuryorg-archive-keyring.gpg ]] \
+       || grep -rqsF 'packages.sury.org' "$r"/etc/apt/sources.list "$r"/etc/apt/sources.list.d 2>/dev/null; then
+      sury=1
     fi
+    if (( sury )) || [[ -d ${r}/etc/angie ]]; then
+      REPLY="${serving[0]} package is serving"
+      return 0
+    fi
+    warn "package(s) ${serving[*]} serve on a host with no 1.21 state; setup.sh leaves them to its installers and does not tune them"
+    serving=()
   fi
-  if (( ${ENABLED[valkey]:-0} )) && migrate_needed valkey 2>/dev/null; then
-    printf '%s\n' "--valkey: the valkey-server package on this host has not been migrated yet; run --optimize first (it builds Valkey from source)"
+  if (( ${#serving[@]} )); then
+    warn "package(s) ${serving[*]} still serve, as the finished 1.22 migration left them (refused or deferred; see /var/log/setup-migrate-1.22.log); they are not tuned"
   fi
-  return 0
+  if (( ${#inert[@]} )); then
+    warn "package(s) ${inert[*]} stay installed but do not serve (a deferred 1.22 removal); setup.sh leaves them in place: an apt-get purge would delete configuration and data the source builds still use"
+  fi
+  return 1
 }
 
 validate_all() {
   local svc
 
-  # Build-mode knobs removed in 1.22.0 (setup.sh drops them before parsing).
-  if declare -p RETIRED_BUILD_ENV >/dev/null 2>&1 && (( ${#RETIRED_BUILD_ENV[@]} > 0 )); then
-    warn "Ignored (removed in 1.22.0; nginx, PHP and Valkey are always built from source, and --php ext=LIST adds PHP extensions): ${RETIRED_BUILD_ENV[*]}"
+  # Recorded while setup.sh was sourced (mariadb_query_cache_opts_load).
+  if [[ -n ${MARIADB_QUERY_CACHE_INVALID:-} ]]; then
+    die "SETUP_MARIADB_QUERY_CACHE='${MARIADB_QUERY_CACHE_INVALID}' is invalid (use 0/off/no/false or 1/on/yes/true)"
   fi
-  # Static-asset precompression removed in 1.22.1 (setup.sh drops the knob).
-  [[ -n ${RETIRED_PRECOMPRESS_ENV:-} ]] \
-    && warn "Ignored (removed in 1.22.1; gzip_static and brotli_static are not compiled in, nginx compresses with dynamic gzip and Brotli): ${RETIRED_PRECOMPRESS_ENV}"
-  # PHP session/cgi hardening removed in 1.22.5 (setup.sh drops the knob).
-  [[ -n ${RETIRED_SESSION_HARDENING_ENV:-} ]] \
-    && warn "Ignored (removed in 1.22.5; the optional PHP session/cgi hardening block is no longer written): ${RETIRED_SESSION_HARDENING_ENV}"
-  # JIT hotness overrides and the gzip level pin removed in 1.22.5.
-  if declare -p RETIRED_PERF_ENV >/dev/null 2>&1 && (( ${#RETIRED_PERF_ENV[@]} > 0 )); then
-    warn "Ignored (removed in 1.22.5; no other value measured faster, the hardware-derived JIT thresholds and gzip level apply): ${RETIRED_PERF_ENV[*]}"
-  fi
-  # Monthly OPTIMIZE rebuild removed in 1.22.5 (setup.sh drops the knob).
-  [[ -n ${RETIRED_MONTHLY_OPTIMIZE_ENV:-} ]] \
-    && warn "Ignored (removed in 1.22.5; the monthly mariadb-check always runs ANALYZE): ${RETIRED_MONTHLY_OPTIMIZE_ENV}"
-  # Valkey io_threads removed in 1.22.5 (kv_set records it; never fatal).
-  [[ -n ${RETIRED_VALKEY_IO_THREADS:-} ]] \
-    && warn "Ignored (removed in 1.22.5; io-threads above 1 measured no gain, Valkey always runs io-threads 1): ${RETIRED_VALKEY_IO_THREADS}"
-  [[ -n ${RETIRED_VALKEY_TCP:-} ]] \
-    && warn "Ignored (removed in 1.22.28; Valkey always runs socket-only, which tcp=auto already meant): ${RETIRED_VALKEY_TCP}"
+
   # SETUP_MEM_TOTAL_MB is a dry-run/test stand-in for the host's RAM only.
   if [[ -n ${SETUP_MEM_TOTAL_MB+x} ]] && ! mem_override_allowed; then
     warn "SETUP_MEM_TOTAL_MB is ignored outside --dry-run; the memory class comes from the host (${MEM_GATE_MIN_MB} MB = 4 GB class)"
   fi
 
-  # The generic GET/POST limits SETUP_LIMIT_REQ_EXEMPT exempted from are gone
-  # (server-configs-nginx 1.6.61); the credential zone never honoured it.
-  (( ${LIMIT_REQ_EXEMPT_IGNORED:-0} )) \
-    && warn "SETUP_LIMIT_REQ_EXEMPT is ignored: the only request limit left is the login limiter, which never exempts a remote address"
-
   # mitigations=off is the default since 1.22.5 (--basic and --optimize
-  # apply it on every run); mitigations=on was removed (operator decision:
-  # single-tenant hosts, key-only SSH).  mitigations=off and
-  # SETUP_CPU_MITIGATIONS=off stay accepted and change nothing.
+  # apply it on every run).  mitigations=off and SETUP_CPU_MITIGATIONS=off
+  # are accepted and change nothing; any other value is refused.
   if (( ${CPU_MITIGATIONS_LOOSE:-0} )) && (( ! OPTIMIZE )) && (( ${ENABLED[basic]:-0} != 1 )); then
     die "mitigations= is only valid with --basic or --optimize"
   fi
   if [[ -n ${CPU_MITIGATIONS_SETTING:-} ]]; then
     case ${CPU_MITIGATIONS_SETTING,,} in
       off|no|0|false) CPU_MITIGATIONS_SETTING=off ;;
-      on|yes|1|true|auto)
-        die "mitigations=on (SETUP_CPU_MITIGATIONS=on) was removed in 1.22.5: every host setup.sh manages boots with mitigations=off; --purge basic removes it" ;;
       *) die "mitigations= accepts only off, the default (got '${CPU_MITIGATIONS_SETTING}')" ;;
     esac
   fi
-  # A CPU_MITIGATIONS=on persisted by an older release moves to off: the
-  # tuner rewrites the pin and reports it (configure_cpu_mitigations).
-  # shellcheck disable=SC2034  # read by cpu_mitigations_retired_on (lib/os.sh)
-  if [[ ${CPU_MITIGATIONS:-} == on ]]; then
-    CPU_MITIGATIONS_RETIRED_ON=1
-  fi
+  # shellcheck disable=SC2034  # read by the plan and report (runner.sh, service-optimizers.sh)
   CPU_MITIGATIONS=off
 
-  # Anubis support was removed in 1.21.62.  A leftover SETUP_ANUBIS in the
-  # environment (a stale export, a runbook) must stop the run instead of
-  # silently deploying without the bot filter it asks for.
-  if [[ -n ${SETUP_ANUBIS+x} ]]; then
-    anubis_gone
-  fi
-
-  # A host still behind the Anubis filter cannot be migrated by this release:
-  # its vhosts listen on a Unix socket behind a terminator only the old
-  # release generates.  Stop before changing anything and point at the
-  # one-shot teardown tool.  Purging is not one of those runs: --purge must
-  # still be able to remove nginx from such a host (the tool is the supported
-  # path, but a purge that refuses is a trap).
-  if (( ! PURGE && ! DIAGNOSTICS )) && anubis_in_angie_tree; then
-    die "this host still runs the Anubis bot filter in /etc/angie, which was removed in 1.21.62. Run 'sudo bash tools/remove-anubis.sh' from this checkout first (it detects the Angie tree, restores every vhost to direct TLS and removes the generated files), then re-run setup.sh."
-  fi
-  if (( ! PURGE && ! DIAGNOSTICS )) && anubis_host_present; then
-    die "this host still runs the Anubis bot filter, which was removed in 1.21.62. Run 'sudo bash tools/remove-anubis.sh' first (it restores every vhost to direct TLS and removes the generated nginx files), then re-run setup.sh."
-  fi
-  if (( ! PURGE && ! DIAGNOSTICS )) && anubis_leftover_present; then
-    warn "Anubis remains from before 1.21.62: ${ANUBIS_UNIT_FILE} (disabled, inactive; no vhost uses the filter). 'sudo bash tools/remove-anubis.sh --purge' removes the unit, the binary, /etc/anubis and the anubis user."
+  # A host still in a setup.sh 1.21 state stops here, before any mode
+  # (--optimize and --upgrade-php included) can change it.  --purge and
+  # --diagnostics still run there.
+  if (( ! PURGE && ! DIAGNOSTICS )); then
+    local legacy_rc=0
+    legacy_121_reason || legacy_rc=$?
+    case $legacy_rc in
+      0) die "This host is still in a setup.sh 1.21 state (${REPLY}). Run setup.sh v1.22.35 --optimize first (git checkout v1.22.35); that release carries the one-time migration. Nothing was changed." ;;
+      2) if (( ${ENABLED[nginx]:-0} )) || (( ${#DOMAINS[@]} > 0 )); then die "$REPLY"; fi ;;
+    esac
   fi
 
   # --upgrade-php is a standalone mode like --optimize: it works on an
@@ -834,15 +839,10 @@ validate_all() {
     if [[ ${#DOMAINS[@]} -gt 0 ]]; then
       die "--domain cannot be combined with --purge (remove domain files/database manually)"
     fi
-    local t i
-    for i in "${!PURGE_TARGETS[@]}"; do
-      t=${PURGE_TARGETS[$i]}
+    local t
+    for t in "${PURGE_TARGETS[@]}"; do
       case "$t" in
         all|basic|nginx|php|mariadb|valkey|elastic|others) ;;
-        angie)
-          # The 1.21 name of the web-server target (runbooks, old docs).
-          warn "--purge angie is deprecated: the web server is nginx since 1.22.0; purging nginx"
-          PURGE_TARGETS[i]=nginx ;;
         *) die "--purge: unknown target '${t}'" ;;
       esac
     done
@@ -958,11 +958,6 @@ validate_all() {
     done
   fi
 
-  # A host the 1.22 migration still owns waits for --optimize.
-  local refusals
-  refusals=$(legacy_stack_refusals)
-  [[ -z $refusals ]] || die "${refusals//$'\n'/; }"
-
   if [[ ${ENABLED[php]:-0} -eq 1 ]]; then
     if [[ -n ${OPT[php.ver]:-} ]]; then
       [[ ${OPT[php.ver]} =~ ^[0-9]+\.[0-9]+$ ]] \
@@ -1053,11 +1048,11 @@ validate_all() {
     # policy= stays unset so install_valkey can keep what a previous run
     # wrote (allkeys-lru on a first install); writing the default back here
     # silently reset `policy=allkeys-lfu` on the next `--valkey` run
-    # (noeviction is refused earlier, by kv_set; io_threads= was removed in
-    # 1.22.5 and is ignored by kv_set, io-threads is always 1).
+    # (noeviction, removed in 1.22.5, is not in the list).
     if [[ -n ${OPT[valkey.policy]:-} ]]; then
       case "${OPT[valkey.policy]}" in
         allkeys-lru|allkeys-lfu|volatile-lru|volatile-lfu|volatile-ttl|allkeys-random|volatile-random) ;;
+        noeviction) die "--valkey policy=noeviction is invalid: removed in 1.22.5 (a full cache failed every write); keep allkeys-lru and size --valkey ram= for sessions plus cache" ;;
         *) die "--valkey policy='${OPT[valkey.policy]}' is invalid" ;;
       esac
     fi

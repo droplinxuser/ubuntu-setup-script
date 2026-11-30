@@ -336,8 +336,7 @@ restore_tree() {
 
 # Install-time rollback of /etc/nginx.  The test uses the source build's
 # own binary (NGINX_BIN, lib/nginx-build.sh: ROOT/sbin/nginx, never a
-# dpkg-owned /usr/sbin/nginx).  The one-time migration rolls back to Angie
-# through its own path (lib/migrate.sh), not through this function.
+# dpkg-owned /usr/sbin/nginx).
 rollback_nginx_tree() {
   local backup=$1 bin=${NGINX_BIN:-/usr/local/lib/setup-nginx/sbin/nginx}
   [[ -n $backup && -d "${backup}/nginx" ]] || return 0
@@ -513,14 +512,12 @@ apt_update() {
     apt-get -o DPkg::Lock::Timeout=300 -o Acquire::Retries=3 \
       -o Acquire::http::Timeout=30 update -y 2>&1 | tee "$out" || rc=$?
     if (( rc == 0 )); then
-      APT_LISTS_FRESH=1
       return 0
     fi
     if grep -qiE 'Mirror sync in progress|Hash Sum mismatch|File has unexpected size' "$out" 2>/dev/null; then
       APT_UPDATE_REASON="mirror-sync"
       if (( i == 0 )) && apt_update_uncompressed_retry "$out"; then
         APT_UPDATE_REASON=""
-        APT_LISTS_FRESH=1
         return 0
       fi
       if (( i >= ${#delays[@]} )); then
@@ -546,14 +543,6 @@ apt_update_failure_hint() {
     mirror-sync) printf 'a package repository was still publishing a new index after ~7.5 minutes of retries (mirror sync); try again later' ;;
     *) printf 'see the apt-get output above (network, DNS or a repository error)' ;;
   esac
-}
-# Refresh the package lists at most once per run (update_system and the
-# repository setup already count); used by the few installs outside them.
-APT_LISTS_FRESH=0
-apt_update_once() {
-  (( APT_LISTS_FRESH )) && return 0
-  apt_update || warn "apt-get update failed; continuing with the existing package lists"
-  return 0
 }
 apt_install() {
   # --no-remove aborts instead of letting APT uninstall a conflicting package.

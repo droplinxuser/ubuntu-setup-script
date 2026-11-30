@@ -50,7 +50,7 @@ drop_dynamic_keys() {
 # it is rejected so a failed sweep cannot take the site down.
 apply_or_restore() {
   local bin
-  bin=$(command -v "php-fpm${VER}" || echo "/usr/sbin/php-fpm${VER}")
+  bin=$(command -v "php-fpm${VER}" || echo "/usr/local/sbin/php-fpm${VER}")
   if ! "$bin" -t >/dev/null 2>&1; then
     "$bin" -t 2>&1 | tail -3 >&2
     if [[ -f $STATE ]]; then

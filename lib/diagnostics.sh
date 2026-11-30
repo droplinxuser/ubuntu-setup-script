@@ -63,13 +63,10 @@ diag_php_fpm_status() {
 }
 
 # The binary of the web server this host runs: the compiled nginx
-# (NGINX_BIN, lib/nginx-build.sh), or Angie while the host stays in
-# legacy-Angie mode.  Prints nothing when neither is there.
+# (NGINX_BIN, lib/nginx-build.sh), else a distro /usr/sbin/nginx.  Prints
+# nothing when neither is there.
 diag_web_bin() {
   local b
-  if diag_angie_legacy; then
-    [[ -x /usr/sbin/angie ]] && { printf '/usr/sbin/angie'; return 0; }
-  fi
   for b in "${NGINX_BIN:-/usr/local/lib/setup-nginx/sbin/nginx}" /usr/sbin/nginx; do
     [[ -x $b ]] && { printf '%s' "$b"; return 0; }
   done
@@ -78,29 +75,20 @@ diag_web_bin() {
 
 # The configuration root that binary reads.
 diag_web_etc() {
-  if diag_angie_legacy; then printf '/etc/angie'; else printf '/etc/nginx'; fi
+  printf '/etc/nginx'
 }
 
-diag_angie_legacy() {
-  declare -F web_server_state >/dev/null 2>&1 || return 1
-  [[ $(web_server_state 2>/dev/null || true) == angie-legacy ]]
-}
-
-# Valkey/Redis clients in order: our build's absolute valkey-cli
-# (VALKEY_CLI_BIN, lib/valkey-build.sh), then a package client a host the
-# migration has not reached yet still has on PATH.
+# The Valkey client: our build's absolute valkey-cli (VALKEY_CLI_BIN,
+# lib/valkey-build.sh), when it is installed.
 diag_redis_clis() {
-  local c
-  c=${VALKEY_CLI_BIN:-/usr/local/lib/setup-valkey/bin/valkey-cli}
+  local c=${VALKEY_CLI_BIN:-/usr/local/lib/setup-valkey/bin/valkey-cli}
   [[ -x $c ]] && printf '%s\n' "$c"
-  for c in valkey-cli redis-cli; do
-    command -v "$c" 2>/dev/null || true
-  done
+  return 0
 }
 
 # Read-only "builds" section (R80): build.info, versions, CPU match, timers
-# and the newest build log of every compiled component, plus the migration
-# state.  Builds nothing and starts nothing.
+# and the newest build log of every compiled component.  Builds nothing and
+# starts nothing.
 diag_builds() {
   local tool
   if declare -F nginx_build_status >/dev/null 2>&1; then
@@ -125,12 +113,6 @@ diag_builds() {
   printf -- '--- PATH links\n'
   ls -l /usr/sbin/nginx /usr/bin/php /usr/local/bin/php /usr/bin/valkey-server /usr/bin/valkey-cli 2>/dev/null || true
   ls -l /usr/local/bin/php[0-9]* /usr/local/sbin/php-fpm[0-9]* 2>/dev/null || true
-  printf -- '--- migration 1.22\n'
-  if declare -F migrate_status >/dev/null 2>&1; then
-    migrate_status 2>&1 || true
-  else
-    printf 'lib/migrate.sh not loaded\n'
-  fi
   return 0
 }
 
@@ -329,7 +311,7 @@ diag_redis_log_files() {
         fi
       done
     done < <(diag_redis_clis)
-    printf '%s\n' /var/www/logs/valkey/valkey.log /var/log/redis/redis-server.log
+    printf '%s\n' /var/www/logs/valkey/valkey.log
   } | sort -u
 }
 
@@ -352,32 +334,22 @@ diag_redis_config() {
   done
 }
 
-# Return the installed Valkey/Redis service unit, if any.  A host can have the
-# client package without a server, so the unit file is the authoritative
-# "installed" signal for the diagnostics.
+# The installed Valkey service unit, if any: the unit file is the
+# authoritative "installed" signal for the diagnostics.
 diag_redis_unit() {
-  local u
-  for u in valkey-server.service redis-server.service; do
-    if systemctl cat "$u" >/dev/null 2>&1; then
-      printf '%s' "$u"
-      return 0
-    fi
-  done
-  return 1
+  systemctl cat valkey-server.service >/dev/null 2>&1 || return 1
+  printf 'valkey-server.service'
 }
 
-# Return the server binary when a package is installed without a unit file.
+# The server binary, for a build installed without its unit file.
 diag_redis_server_bin() {
   local bin=${VALKEY_SERVER_BIN:-/usr/local/lib/setup-valkey/bin/valkey-server}
-  [[ -x $bin ]] && { printf '%s' "$bin"; return 0; }
-  for bin in valkey-server redis-server; do
-    command -v "$bin" >/dev/null 2>&1 && { printf '%s' "$bin"; return 0; }
-  done
-  return 1
+  [[ -x $bin ]] || return 1
+  printf '%s' "$bin"
 }
 
 # Return a client that can actually reach the running cache.  This avoids
-# printing a connection-refused error for every Valkey/Redis section when the
+# printing a connection-refused error for every Valkey section when the
 # service is installed but stopped or protected by authentication.  Prints the
 # command one word per line: the client, then "-s" and the socket when the
 # server answers on a local unix socket (diag_valkey_sockets; Valkey is
@@ -691,26 +663,16 @@ diag_nofile_limits() {
           END { print m }' || true)
     diag_nofile_line "php${ver}-fpm.service" rlimit_files "${v:-unset}"
   done
-  if systemctl cat valkey-server.service >/dev/null 2>&1 || systemctl cat redis-server.service >/dev/null 2>&1; then
+  if systemctl cat valkey-server.service >/dev/null 2>&1; then
     mapfile -t rc < <(diag_redis_cli || true)
     v=""
     if (( ${#rc[@]} > 0 )); then
       v=$(timeout 5 "${rc[@]}" CONFIG GET maxclients 2>/dev/null | tr -d '\r' | sed -n 2p || true)
     fi
-    if [[ -z $v ]]; then
-      # One file per awk: mawk aborts on a missing operand (a Redis-only
-      # host has no valkey.conf) before it reads the next one.
-      for conf in "$etc/valkey/valkey.conf" "$etc/redis/redis.conf"; do
-        [[ -r $conf ]] || continue
-        v=$(awk '$1 == "maxclients" { print $2; exit }' "$conf" 2>/dev/null || true)
-        [[ -n $v ]] && break
-      done
+    if [[ -z $v && -r $etc/valkey/valkey.conf ]]; then
+      v=$(awk '$1 == "maxclients" { print $2; exit }' "$etc/valkey/valkey.conf" 2>/dev/null || true)
     fi
-    if systemctl cat valkey-server.service >/dev/null 2>&1; then
-      diag_nofile_line valkey-server.service maxclients "${v:-unset}"
-    else
-      diag_nofile_line redis-server.service maxclients "${v:-unset}"
-    fi
+    diag_nofile_line valkey-server.service maxclients "${v:-unset}"
   fi
   if diag_mariadb_installed; then
     v=$(timeout 5 mariadb -N -B -e 'SELECT @@open_files_limit' 2>/dev/null || true)
@@ -869,7 +831,6 @@ cert_expiry_lines() {
 }
 
 # The --optimize report blocks "Verify" and "Certificates" (report only).
-# The web lines are left out while Angie still serves (legacy mode).
 opt_report_verify() {
   local line
   declare -F opt_report >/dev/null 2>&1 || return 0
@@ -893,7 +854,7 @@ opt_report_verify() {
       fi
     done < <(nofile_plan_report_lines 2>/dev/null || true)
   fi
-  if (( ${OPT_WEB_LEGACY:-0} )) || [[ ! -d $(diag_web_etc)/conf.d ]]; then
+  if [[ ! -d $(diag_web_etc)/conf.d ]]; then
     return 0
   fi
   opt_report "## Certificates"
@@ -925,10 +886,8 @@ redact_diagnostics() {
 
 run_diagnostics() {
   local out="${SCRIPT_DIR}/diagnostics.log"
-  local u ver fpm_bin f es_url redis_unit redis_bin redis_cli redis_label web_bin web_etc php_cli
-  local -a units=(nginx mariadb valkey-server redis-server elasticsearch setup-build-cpu.service setup-build-refresh.service setup-migrate-1.22.service)
-  # A host in legacy-Angie mode still serves with Angie.
-  diag_angie_legacy && units=(angie "${units[@]}")
+  local u ver fpm_bin f es_url redis_unit redis_bin redis_cli web_bin web_etc php_cli
+  local -a units=(nginx mariadb valkey-server elasticsearch setup-build-cpu.service setup-build-refresh.service)
   web_bin=$(diag_web_bin || true)
   web_etc=$(diag_web_etc)
   php_cli=$(php_cli_path 2>/dev/null || true)
@@ -1052,7 +1011,7 @@ run_diagnostics() {
   diag "nginx certificates" diag_nginx_certificates
   diag "vhost certificate expiry" cert_expiry_lines "$web_etc"
   diag "nginx http.d include status" diag_nginx_include_status
-  diag_sh "nginx error/access log sizes" 'du -sh /var/www/logs/nginx /var/www/logs/angie 2>/dev/null || true'
+  diag_sh "nginx error/access log sizes" 'du -sh /var/www/logs/nginx 2>/dev/null || true'
 
   if [[ -n $php_cli ]]; then
     diag "PHP CLI (${php_cli}) version" "$php_cli" -v
@@ -1134,28 +1093,26 @@ run_diagnostics() {
   mapfile -t redis_cmd < <(diag_redis_cli || true)
   redis_cli=${redis_cmd[0]:-}
   if [[ -z $redis_unit && -z $redis_bin ]]; then
-    diag_sh "Valkey/Redis" 'printf "%s\n" "Valkey/Redis is not installed (no valkey-server or redis-server service unit)."'
+    diag_sh "Valkey" 'printf "%s\n" "Valkey is not installed (no valkey-server service unit)."'
   elif [[ -z $redis_unit ]]; then
-    diag_sh "Valkey/Redis" "printf 'Valkey/Redis is installed (%s) but has no systemd service unit.\\n' '${redis_bin}'"
+    diag_sh "Valkey" "printf 'Valkey is installed (%s) but has no systemd service unit.\\n' '${redis_bin}'"
   elif ! systemctl is-active --quiet "$redis_unit"; then
-    diag "Valkey/Redis status" systemctl status "$redis_unit" --no-pager -l
-    diag_sh "Valkey/Redis" "printf 'Valkey/Redis is installed (%s) but not running.\\n' '${redis_unit}'"
+    diag "Valkey status" systemctl status "$redis_unit" --no-pager -l
+    diag_sh "Valkey" "printf 'Valkey is installed (%s) but not running.\\n' '${redis_unit}'"
   elif [[ -z $redis_cli ]]; then
-    diag "Valkey/Redis status" systemctl status "$redis_unit" --no-pager -l
-    diag_sh "Valkey/Redis" "printf 'Valkey/Redis is running (%s) but no client can reach it.\\n' '${redis_unit}'"
+    diag "Valkey status" systemctl status "$redis_unit" --no-pager -l
+    diag_sh "Valkey" "printf 'Valkey is running (%s) but no client can reach it.\\n' '${redis_unit}'"
   else
-    redis_label=Valkey
-    [[ ${redis_cli##*/} == redis-cli ]] && redis_label=Redis
-    diag "${redis_label} info" "${redis_cmd[@]}" INFO all
-    diag "${redis_label} config" "${redis_cmd[@]}" CONFIG GET maxmemory
-    diag "${redis_label} selected config" diag_redis_config "${redis_cmd[@]}"
-    diag "${redis_label} clients" "${redis_cmd[@]}" CLIENT LIST
-    diag "${redis_label} slowlog" "${redis_cmd[@]}" SLOWLOG GET 100
-    diag "${redis_label} memory stats" "${redis_cmd[@]}" MEMORY STATS
-    diag "${redis_label} latency" "${redis_cmd[@]}" LATENCY LATEST
+    diag "Valkey info" "${redis_cmd[@]}" INFO all
+    diag "Valkey config" "${redis_cmd[@]}" CONFIG GET maxmemory
+    diag "Valkey selected config" diag_redis_config "${redis_cmd[@]}"
+    diag "Valkey clients" "${redis_cmd[@]}" CLIENT LIST
+    diag "Valkey slowlog" "${redis_cmd[@]}" SLOWLOG GET 100
+    diag "Valkey memory stats" "${redis_cmd[@]}" MEMORY STATS
+    diag "Valkey latency" "${redis_cmd[@]}" LATENCY LATEST
   fi
-  diag "Valkey/Redis resolved log files" diag_redis_log_files
-  diag "Valkey/Redis instances (INFO per local socket)" diag_valkey_instances
+  diag "Valkey resolved log files" diag_redis_log_files
+  diag "Valkey instances (INFO per local socket)" diag_valkey_instances
 
   if ! diag_elasticsearch_installed; then
     diag_sh "Elasticsearch" 'printf "%s\n" "Elasticsearch is not installed."'
@@ -1223,7 +1180,7 @@ run_diagnostics() {
   mapfile -t log_files < <(find /var/www/logs -type f \( -name '*.log' -o -name '*.json' \) 2>/dev/null | sort)
   diag_tail_files 200 "${log_files[@]:0:120}"
 
-  diag_sh "log sizes" 'du -sh /var/www/logs/* /var/log/php* /var/log/mysql /var/log/redis* /var/www/*/error.log /var/www/*/access.log 2>/dev/null | 2>/dev/null | sort -h || true'
+  diag_sh "log sizes" 'du -sh /var/www/logs/* /var/log/php* /var/log/mysql /var/www/*/error.log /var/www/*/access.log 2>/dev/null | 2>/dev/null | sort -h || true'
   diag_sh "web root ownership" 'ls -ld /var/www /var/www/logs /var/www/logs/* /var/www/mysql_database 2>/dev/null || true'
   diag_sh "log tree ownership" 'find /var/www/logs -maxdepth 2 -printf "%M %u:%g %p\n" 2>/dev/null | sort || true'
   diag_sh "logrotate debug" 'if command -v logrotate >/dev/null 2>&1 && [ -f /etc/logrotate.d/setup-logs ]; then logrotate -d /etc/logrotate.d/setup-logs; else echo "logrotate or /etc/logrotate.d/setup-logs is not installed"; fi'
@@ -1235,8 +1192,8 @@ run_diagnostics() {
   diag "who" who
   diag "apt upgradable" bash -c 'apt list --upgradable 2>/dev/null | head -100'
   # Package names only: the compiled nginx, PHP and Valkey are not packages.
-  # Anything angie/php/valkey listed here is a leftover the 1.22 migration
-  # has not removed yet (or refused to; see the builds section).
+  # Anything angie/php/valkey listed here is a leftover package (a deferred
+  # 1.22 removal; validate_all warns about it).
   diag_sh "installed service packages" 'dpkg -l | awk "\$1==\"ii\" && (\$2 ~ /^(angie|nginx|php|libapache2-mod-php|mariadb|valkey|redis|elasticsearch|nodejs)/){print \$2, \$3}"'
   diag_sh "setup state" 'find /var/lib/setup.sh -maxdepth 2 -type f -printf "%p %s bytes\n" 2>/dev/null | sort'
   diag_sh "cache and data sizes" 'du -sh /var/lib/mysql /var/lib/mariadb /var/lib/elasticsearch /var/cache/nginx /home/nginx_cache* /var/cache/php/opcache 2>/dev/null | sort -h || true'

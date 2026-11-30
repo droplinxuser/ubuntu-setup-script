@@ -106,8 +106,7 @@ cpu_performance_governor_available() {
 # appending to GRUB_CMDLINE_LINUX_DEFAULT keeps the provider's own options
 # (console, iommu, nomodeset).  Since 1.22.5 mitigations=off is the default
 # on every host setup.sh manages (operator decision: single-tenant hosts,
-# key-only SSH); mitigations=on was removed, and a persisted
-# CPU_MITIGATIONS=on moves to off.  --purge basic still removes the drop-in.
+# key-only SSH); there is no "on".  --purge basic removes the drop-in.
 # The kernel applies the change at the next boot; the run says so instead
 # of rebooting.
 #
@@ -115,10 +114,9 @@ cpu_performance_governor_available() {
 # digits, so the old 99-setup-mitigations.cfg ran BEFORE a provider file such
 # as Hetzner's hetzner.cfg, whose plain GRUB_CMDLINE_LINUX_DEFAULT="..."
 # assignment then erased mitigations=off while the run reported "off at the
-# next reboot" (live host, 2026-11-20).  zz- sorts after both; the old name
-# is migrated, and the boot menu is checked after update-grub.
+# next reboot" (live host, 2026-11-20).  zz- sorts after both, and the boot
+# menu is checked after update-grub.
 CPU_MITIGATIONS_DROPIN=/etc/default/grub.d/zz-setup-mitigations.cfg
-CPU_MITIGATIONS_LEGACY_DROPIN=/etc/default/grub.d/99-setup-mitigations.cfg
 cpu_mitigations_dropin_text() {
   cat <<'EOF'
 # Managed by setup.sh (mitigations=off is its default since 1.22.5).
@@ -133,31 +131,21 @@ cpu_mitigations_live_off() {
   grep -qw 'mitigations=off' /proc/cmdline 2>/dev/null
 }
 
-# 1 when the run must move a persisted CPU_MITIGATIONS=on to off (the value
-# sourced from /etc/default/setup-tuning; validate_all records it in
-# CPU_MITIGATIONS_RETIRED_ON before it normalises CPU_MITIGATIONS to off).
-cpu_mitigations_retired_on() {
-  (( ${CPU_MITIGATIONS_RETIRED_ON:-0} )) || [[ ${CPU_MITIGATIONS:-} == on ]]
-}
-
 # One dry-run line for the planned boot-loader change.
 cpu_mitigations_plan_text() {
-  local moved="" grub_default=${CPU_MITIGATIONS_GRUB_DEFAULT:-/etc/default/grub}
-  if cpu_mitigations_retired_on; then
-    moved='; the persisted CPU_MITIGATIONS=on moves to off (on was removed in 1.22.5)'
-  fi
+  local grub_default=${CPU_MITIGATIONS_GRUB_DEFAULT:-/etc/default/grub}
   if host_is_container; then
-    printf 'mitigations=off ignored (container)%s' "$moved"
+    printf 'mitigations=off ignored (container)'
   elif [[ ! -f $grub_default ]] || ! command -v update-grub >/dev/null 2>&1; then
-    printf 'mitigations=off not applied (no GRUB)%s' "$moved"
+    printf 'mitigations=off not applied (no GRUB)'
   elif cpu_mitigations_grubcfg_off && [[ -f $CPU_MITIGATIONS_DROPIN ]]; then
     if cpu_mitigations_live_off; then
-      printf 'mitigations=off (default; already in %s and active)%s' "$CPU_MITIGATIONS_DROPIN" "$moved"
+      printf 'mitigations=off (default; already in %s and active)' "$CPU_MITIGATIONS_DROPIN"
     else
-      printf 'mitigations=off (default; already in %s, reboot needed to apply)%s' "$CPU_MITIGATIONS_DROPIN" "$moved"
+      printf 'mitigations=off (default; already in %s, reboot needed to apply)' "$CPU_MITIGATIONS_DROPIN"
     fi
   else
-    printf 'would add mitigations=off (default; %s + update-grub; reboot to apply)%s' "$CPU_MITIGATIONS_DROPIN" "$moved"
+    printf 'would add mitigations=off (default; %s + update-grub; reboot to apply)' "$CPU_MITIGATIONS_DROPIN"
   fi
 }
 
@@ -191,14 +179,7 @@ cpu_mitigations_overriders() {
 # (1.22.5 default); there is no "on" any more.
 configure_cpu_mitigations() {
   local tmp changed=0 state regen=0 grub_default=${CPU_MITIGATIONS_GRUB_DEFAULT:-/etc/default/grub}
-  # A host pinned to CPU_MITIGATIONS=on by an older release moves to off:
-  # the pin is rewritten first, so it moves even where the boot loader is
-  # not managed (container, no GRUB).
-  if cpu_mitigations_retired_on; then
-    harden_note "- CPU mitigations: the persisted CPU_MITIGATIONS=on was removed in 1.22.5; this host moves to mitigations=off (the default)"
-    persist_tuning_var CPU_MITIGATIONS off
-    CPU_MITIGATIONS_RETIRED_ON=0
-  fi
+  # shellcheck disable=SC2034  # read by the plan and report (runner.sh, service-optimizers.sh)
   CPU_MITIGATIONS=off
   if host_is_container; then
     harden_note "- CPU mitigations: mitigations=off ignored in a container (the host kernel decides)"
@@ -207,12 +188,6 @@ configure_cpu_mitigations() {
   if [[ ! -f $grub_default ]] || ! command -v update-grub >/dev/null 2>&1; then
     harden_warn "- CPU mitigations: mitigations=off needs GRUB (/etc/default/grub and update-grub); this boot loader is not managed"
     return 0
-  fi
-  # Releases 1.21.36-1.21.43 wrote the drop-in under a name a provider file
-  # can override (see CPU_MITIGATIONS_DROPIN); it is retired.
-  if [[ -e $CPU_MITIGATIONS_LEGACY_DROPIN && $CPU_MITIGATIONS_LEGACY_DROPIN != "$CPU_MITIGATIONS_DROPIN" ]]; then
-    rm -f "$CPU_MITIGATIONS_LEGACY_DROPIN"
-    changed=1
   fi
   tmp=$(tmp_file) || return 0
   cpu_mitigations_dropin_text > "$tmp"
@@ -328,14 +303,6 @@ EOF
   systemctl start setup-cpu-governor.service \
     || warn "Could not start setup-cpu-governor.service"
   info "CPU governor: $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || printf unknown) (setup-cpu-governor.service)"
-
-  # Hosts provisioned by 1.20.6 or older: this script installed cpufrequtils
-  # there.  Stop its SysV services so only the native unit sets the governor;
-  # the package itself stays (packages are never purged by setup.sh).
-  if [[ -f "${STATE_DIR}/cpufrequtils-installed" ]] && pkg_ok cpufrequtils; then
-    systemctl disable --now cpufrequtils loadcpufreq >/dev/null 2>&1 || true
-    info "cpufrequtils is superseded by setup-cpu-governor.service; its SysV services are disabled. Remove the package with 'apt-get purge cpufrequtils' to silence systemd's SysV deprecation notices."
-  fi
 }
 
 # Set the 127.0.1.1 line of a hosts file in place: the first such line is

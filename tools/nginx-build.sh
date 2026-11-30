@@ -99,7 +99,9 @@ LINK=${NGINX_BUILD_LINK:-/usr/local/sbin/nginx}
 LOG_TAG=setup-nginx-build
 BOLT_MIN_FUNCS=${NGINX_BUILD_BOLT_MIN_FUNCS:-150}
 # install | optimize | migrate | refresh | cpu: what may happen around a build
-# (migrate: never start nginx, never test /etc/nginx; refresh: never fall back).
+# (migrate: the fit of a staged candidate, whose caller reports its lines and
+# tests the tree; never start nginx, never test /etc/nginx; refresh: never
+# fall back).
 CONTEXT=${NGINX_BUILD_CONTEXT:-install}
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 BUILD_COMMON=${NGINX_BUILD_COMMON:-$(dirname "$SELF")/build-common.sh}
@@ -135,14 +137,9 @@ LOG_FILE=""
 DROPPABLE_RE='^(gzip_static|brotli_static|sub_filter(_once|_types|_last_modified)?|ssi(_[a-z_]+)?|addition_types|add_before_body|add_after_body|limit_conn(_zone|_status|_log_level|_dry_run)?|userid(_[a-z_]+)?|autoindex(_[a-z_]+)?|random_index|gunzip(_buffers)?|mp4(_[a-z_]+)?|flv)$'
 # Directives of modules this build does not have that are NOT droppable
 # (access control, content handlers, left-out modules nginx never builds by
-# default): a configuration using one blocks the activation.  lib/nginx-build.sh
-# exports both lists (NGINX_BUILD_DROPPABLE_RE / NGINX_BUILD_UNBUILT_RE) for
-# the migration's pre-flight scan, so it matches this configure line.
+# default): a configuration using one blocks the activation.
 UNBUILT_RE='^(valid_referers|referer_hash_(max|bucket)_size|auth_request(_set)?|secure_link(_md5|_secret)?|slice|dav_(methods|access)|create_full_put_path|min_delete_depth|uwsgi_[a-z_]+|scgi_[a-z_]+|grpc_[a-z_]+|memcached_[a-z_]+|empty_gif|mirror(_request_body)?|split_clients|image_filter(_[a-z_]+)?|xslt_[a-z_]+|perl(_[a-z_]+)?|geoip_[a-z_]+|ancient_browser(_value)?|modern_browser(_value)?)$'
 OFF_MARK='# setup-nginx-build-off: '
-# 1.21.70-1.21.71 builds marked their comments this way (in /etc/angie, which
-# the migration copies to /etc/nginx); restore_config recognises both.
-OLD_OFF_MARK='# setup-angie-build-off: '
 conf_dir() { dirname "$NGINX_CONF"; }
 
 # ------------------------------------------------------------------ helpers
@@ -256,7 +253,7 @@ conf_test() { # binary [conf]: nginx -t output, status of the test
 }
 
 # The live configuration is tested only on a host that has one and outside
-# the migration (whose tree is rendered later and tested by migrate.sh).
+# a candidate fit (CONTEXT=migrate: its caller tests the rendered tree).
 live_test_enabled() {
   host_mode && [[ $CONTEXT != migrate && ${NGINX_BUILD_LIVE_TEST:-1} == 1 && -f $NGINX_CONF ]]
 }
@@ -290,7 +287,8 @@ fit_config() { # binary [conf]
       d=${BASH_REMATCH[1]}; f=${BASH_REMATCH[2]}; n=${BASH_REMATCH[3]}
       if [[ $d =~ $DROPPABLE_RE && $f == "$dir"/* && -f $f && ! -L $f ]] && comment_directive "$f" "$n" "$d"; then
         # disabled.list feeds lib/nginx-build.sh's report of comment-outs made
-        # outside a setup.sh run; the migration reports its own fit lines.
+        # outside a setup.sh run; a candidate fit (CONTEXT=migrate) reports its
+        # own lines.
         if host_mode && [[ $conf == "$NGINX_CONF" && $CONTEXT != migrate ]]; then
           install -d -m 755 "$STATE"
           printf '%s:%s %s\n' "${f#"$dir"/}" "$n" "$d" >> "$STATE/disabled.list"
@@ -307,16 +305,15 @@ fit_config() { # binary [conf]
   return 1
 }
 
-# Undo fit_config everywhere under the configuration directory (also the
-# marker of the 1.21 Angie builds, carried over by the migration).
+# Undo fit_config everywhere under the configuration directory.
 restore_config() {
   local dir f n=0
   dir=$(conf_dir)
   [[ -d $dir ]] || return 0
   while IFS= read -r f; do
     [[ -f $f && ! -L $f ]] || continue
-    sed -i -E 's/^([[:space:]]*)# setup-(nginx|angie)-build-off: /\1/' "$f" && n=$(( n + 1 ))
-  done < <(grep -rlE -- "^[[:space:]]*(${OFF_MARK}|${OLD_OFF_MARK})" "$dir" 2>/dev/null || true)
+    sed -i -E 's/^([[:space:]]*)# setup-nginx-build-off: /\1/' "$f" && n=$(( n + 1 ))
+  done < <(grep -rlE -- "^[[:space:]]*${OFF_MARK}" "$dir" 2>/dev/null || true)
   rm -f "$STATE/disabled.list"
   (( n == 0 )) || say "nginx: restored the directives the build had commented out (${n} file(s))"
   return 0
@@ -350,10 +347,9 @@ serving_probe() {
   return 1
 }
 
-# The web ports are held by another server (Angie, a distro nginx) that the
-# migration's cutover has not stopped yet: install the build, do not start it.
+# The web ports are held by another server (a distro nginx): install the
+# build, do not start it.
 ports_taken() {
-  systemctl is-active -q angie.service 2>/dev/null && { printf 'angie.service'; return 0; }
   local who
   who=$(ss -ltnpH '( sport = :80 or sport = :443 )' 2>/dev/null | grep -oE 'users:\(\("[^"]+"' | sed -n '1s/users:(("//p')
   [[ -n $who ]] && { printf '%s' "$who"; return 0; }
@@ -742,10 +738,6 @@ cmd_build() { # [normal|cpu]
     install -m 755 "$src/objs/nginx" "$STAGING/sbin/nginx"
   fi
   write_html "$STAGING/html"
-  # The migration's path map points `root /usr/share/angie/html` at
-  # ROOT/html before anything is activated; seed it once (unbranded, nothing
-  # serves from it yet) so the rendered tree finds it.  activate replaces it.
-  if host_mode && [[ ! -d $ROOT/html ]]; then write_html "$ROOT/html"; fi
   {
     printf 'recipe=%s\n' "$BUILD_RECIPE"
     for line in "${COMPONENTS[@]}"; do printf '%s=%s\n' "$line" "${VERS[$line]}"; done
@@ -1154,8 +1146,7 @@ cmd_refresh() {
   local rc=0 out
   [[ -f $STATE/build.info ]] || return 0
   # Same gates as the chain driver (build-common.sh build_chain_refresh), for
-  # a `refresh` started by hand: never during the migration or a setup.sh run.
-  if migration_pending; then say "nginx refresh skipped: the 1.22 migration is not finished"; return 0; fi
+  # a `refresh` started by hand: never during a setup.sh run.
   if setup_run_active; then say "nginx refresh skipped: a setup.sh run is in progress"; return 0; fi
   CONTEXT=refresh
   cache_ensure
@@ -1253,8 +1244,8 @@ main() {
     status)         cmd_status ;;
     pre)            cmd_pre ;;
     fit)
-      # fit [CONF [BIN]]: the live tree with the active binary, or (migration
-      # pre-flight) a rendered copy with the staged one; prints what it
+      # fit [CONF [BIN]]: the live tree with the active binary, or (a fresh
+      # install) the rendered tree with the staged one; prints what it
       # comments out, status 1 on a directive it cannot comment out.
       need_root
       local conf=${2:-$NGINX_CONF} bin=${3:-}

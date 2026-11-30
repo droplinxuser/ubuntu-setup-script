@@ -7,16 +7,7 @@
 # components setup.sh compiles (nginx, PHP, Valkey) it removes what it built:
 # the units, the build roots, the PATH links, tmpfiles entries and build
 # units, through each module's own purge (R81).  Configuration, data, logs
-# and /var/backups/setup-1.22 always stay.  The one-time removal of the Angie,
-# Sury and valkey-server packages is the 1.22 migration's (lib/migrate.sh),
-# never this file's.
-
-# True while the host stays in legacy-Angie mode (the nginx part of the 1.22
-# migration refused or pending): Angie is the web server this script manages.
-purge_angie_legacy() {
-  declare -F web_server_state >/dev/null 2>&1 || return 1
-  [[ $(web_server_state 2>/dev/null || true) == angie-legacy ]]
-}
+# and /var/backups/setup-1.22 always stay.
 
 apt_purge_pkgs() {
   # Disabled by design: package purging permanently deletes files and can
@@ -35,25 +26,28 @@ purge_service_stop() {
 
 # The apt pin that keeps the packaged nginx, PHP and Valkey out while our
 # source builds own their paths (lib/services.sh services_apt_pin_add and
-# lib/migrate.sh migrate_write_apt_pin write it: a header, one 'Package:'
+# the 1.21 -> 1.22 migration wrote it: a header, one 'Package:'
 # line, Pin and Pin-Priority -1).  A purged component's patterns leave the
 # Package: line, so an operator who removed the source build can install the
 # packaged one again; the file goes when no pattern is left.
-PURGE_APT_PIN=${MIGRATE_APT_PIN:-/etc/apt/preferences.d/setup-source-builds}
+PURGE_APT_PIN=/etc/apt/preferences.d/setup-source-builds
 # After `--purge valkey` on a host whose Valkey replaced Ubuntu's Redis
 # (1.22.17): the redis pin, the mask the cutover set, the old socket path's
 # tmpfiles link and the redis-cli link into the build.  Each only when it is
 # ours; /etc/redis and /var/lib/redis (kept by the package removal) stay.
-PURGE_REDIS_TMPFILES=${SETUP_MIGRATE_REDIS_TMPFILES:-/etc/tmpfiles.d/setup-redis-socket.conf}
-PURGE_REDIS_CLI_LINK=${SETUP_MIGRATE_REDIS_CLI_LINK:-/usr/local/bin/redis-cli}
+PURGE_REDIS_TMPFILES=${SETUP_PURGE_REDIS_TMPFILES:-/etc/tmpfiles.d/setup-redis-socket.conf}
+PURGE_REDIS_CLI_LINK=${SETUP_PURGE_REDIS_CLI_LINK:-/usr/local/bin/redis-cli}
 purge_redis_replacement_leftovers() {
-  local old unit=${SETUP_MIGRATE_UNIT_DIR:-/etc/systemd/system}/redis-server.service
+  local old unit=${SETUP_PURGE_UNIT_DIR:-/etc/systemd/system}/redis-server.service
   if [[ -f $PURGE_APT_PIN ]] && grep -qE '^Package:.*(^|[[:space:]])redis-server([[:space:]]|$)' "$PURGE_APT_PIN"; then
     purge_apt_pin_remove "redis redis-server redis-tools"
   fi
   if [[ -L $unit && $(readlink "$unit") == /dev/null ]]; then
     systemctl unmask redis-server >/dev/null 2>&1 || rm -f -- "$unit"
     info "redis-server unmasked (the Valkey that replaced it is purged)"
+    # A redis-server package whose removal was deferred stays stopped and
+    # disabled: --purge leaves no cache server enabled.
+    purge_service_stop redis-server
   fi
   if [[ -f $PURGE_REDIS_TMPFILES ]]; then
     old=$(awk '$1 == "L+" { print $2; exit }' "$PURGE_REDIS_TMPFILES")
@@ -266,10 +260,9 @@ purge_basic() {
   udevadm control --reload-rules 2>/dev/null || true
   systemctl daemon-reload || true
   apparmor_local_clear who 'who nameservice'
-  # mitigations=off drop-in (current and pre-1.21.44 name): back to the
-  # kernel default at the next boot.
-  if [[ -e $CPU_MITIGATIONS_DROPIN || -e $CPU_MITIGATIONS_LEGACY_DROPIN ]]; then
-    rm -f "$CPU_MITIGATIONS_DROPIN" "$CPU_MITIGATIONS_LEGACY_DROPIN"
+  # mitigations=off drop-in: back to the kernel default at the next boot.
+  if [[ -e $CPU_MITIGATIONS_DROPIN ]]; then
+    rm -f "$CPU_MITIGATIONS_DROPIN"
     if command -v update-grub >/dev/null 2>&1 && update-grub >/dev/null 2>&1; then
       info "CPU mitigations drop-in removed; the kernel default applies after the next reboot (a later --basic or --optimize applies mitigations=off again)"
     else
@@ -381,15 +374,6 @@ purge_basic() {
 
 purge_nginx() {
   step "Purge nginx"
-  if anubis_host_present; then
-    warn "This host still runs the Anubis bot filter; run tools/remove-anubis.sh to restore the vhosts and remove it"
-  fi
-  # Legacy-Angie mode: Angie is what serves, so it is what stops.  Its
-  # packages, /etc/angie and its data stay like every other package.
-  if purge_angie_legacy; then
-    purge_service_stop angie
-    info "Stopped and disabled angie (legacy mode); its packages, /etc/angie and /var/lib/angie stay"
-  fi
   purge_service_stop nginx
   # Our unit, the compiled build, its tool root, the /usr/sbin/nginx link,
   # tmpfiles and build units; the shared refresh/CPU units and LLVM only
@@ -404,12 +388,10 @@ purge_nginx() {
   info "Leaving nginx files under /etc/nginx and ${LOG_ROOT}/nginx, and the backups in /var/backups/setup-1.22"
   info "Leaving /root installer files in place"
   cron_remove_line '/etc/nginx/scripts/cloudflare.sh' || true
-  cron_remove_line '/etc/angie/scripts/cloudflare.sh' || true
   # Match the ownership job only: the managed wp-cron entry also starts with
   # "/usr/bin/find /var/www" and must survive an nginx-only purge (PHP keeps
   # running and DISABLE_WP_CRON stays in wp-config.php).
   cron_remove_line '/usr/bin/find /var/www -mindepth 1' || true
-  cron_remove_line "$CRON_WWW_CHOWN_LEGACY" || true
   cron_remove_line "$CRON_WWW_CHOWN" || true
   systemctl daemon-reload || true
   ok "nginx purged (files preserved)"
@@ -422,8 +404,7 @@ purge_php() {
   if [[ -n $ver ]]; then
     purge_service_stop "php${ver}-fpm"
   else
-    # Every version with a configuration tree or a compiled build: a Sury
-    # version the migration has not taken over yet is stopped like ours.
+    # Every version with a configuration tree or a compiled build.
     local -a vers=()
     for d in /etc/php/* "${PHP_BUILD_ROOT:-/usr/local/lib/setup-php}"/*; do
       [[ -d $d ]] || continue
@@ -461,11 +442,6 @@ purge_php() {
     if declare -F setup_build_remove_shared_units_if_last >/dev/null 2>&1; then
       setup_build_remove_shared_units_if_last php || true
     fi
-  fi
-  # The session GC timer is shared by every installed version; stop it only
-  # when no php-fpm unit remains enabled.
-  if ! systemctl list-unit-files 'php*-fpm.service' --state=enabled --no-legend 2>/dev/null | grep -q .; then
-    systemctl disable --now phpsessionclean.timer 2>/dev/null || true
   fi
   systemctl daemon-reload || true
   info "Leaving PHP configuration (/etc/php), logs, session data and any packages in place"
@@ -510,23 +486,6 @@ purge_valkey() {
   # installed again too, unmasked, without the old socket path linking to a
   # Valkey that is gone, and redis-cli is no longer valkey-cli.
   purge_redis_replacement_leftovers
-  # A package valkey-server the migration has not replaced yet.
-  purge_service_stop valkey-server
-  # --optimize and --restart-all treat an adopted Redis as a managed cache
-  # (a host that only had redis-server is tuned, restarted and reported on).
-  # Purge has to do the same, or `--purge`/`--purge all` leaves a Redis
-  # server enabled and holding memory after "stop everything this script
-  # manages".  Like every other target, the package and data stay.
-  local cache_unit
-  for cache_unit in valkey-server valkey redis-server redis; do
-    [[ $cache_unit == valkey-server ]] && continue
-    if systemctl is-active --quiet "$cache_unit" 2>/dev/null \
-       || systemctl is-enabled --quiet "$cache_unit" 2>/dev/null; then
-      purge_service_stop "$cache_unit"
-      info "Stopped adopted cache service ${cache_unit}"
-      break
-    fi
-  done
   # With the units stopped: the TCP port a socket-only run closed comes back,
   # the clean-stop guard goes, and a snapshot a packaged Valkey may not read
   # is named (1.22.5 F15/F30; the data and the rest of the config stay).

@@ -10,7 +10,7 @@
 #     OPcache before and from 8.5, the version policy (released only, never
 #     an RC) and `check` reporting a changed set as stale;
 #   - php_build_layout (php-fpm.conf, the managed php.ini, www.conf from the
-#     master template, conf.d with only our files, Sury entries moved or
+#     master template, conf.d with only our files, operator extension lines
 #     commented under the marker), php_fpm_test's arguments (a stub binary
 #     records argv and PHP_INI_SCAN_DIR), the unit and tmpfiles text,
 #     per-pool-user session directories and the link rules.
@@ -41,7 +41,6 @@ TMP=$(mktemp -d "${TMPDIR:-/tmp}/setup-test-php-build.XXXXXX")
 export SETUP_TEST_SOURCE_ONLY=1
 export SETUP_STATE_DIR="$TMP/state"
 export SETUP_TUNING_FILE="$TMP/setup-tuning"
-export SETUP_MIGRATE_STATE_FILE="$TMP/state/migrate-1.22"
 # Every path lib/php-build.sh reads at source time, below TMP.
 export PHP_BUILD_ROOT="$TMP/root" PHP_BUILD_CACHE="$TMP/cache" PHP_BUILD_UNIT_DIR="$TMP/units" \
   PHP_BUILD_ETC="$TMP/etc/php" PHP_BUILD_TMPFILES="$TMP/tmpfiles/setup-php.conf" \
@@ -49,11 +48,9 @@ export PHP_BUILD_ROOT="$TMP/root" PHP_BUILD_CACHE="$TMP/cache" PHP_BUILD_UNIT_DI
   PHP_BUILD_LINK_BIN="$TMP/usr/local/bin" PHP_BUILD_LINK_SBIN="$TMP/usr/local/sbin" \
   PHP_BUILD_USR_BIN="$TMP/usr/bin" PHP_BUILD_BACKUP_DIR="$TMP/backups" \
   PHP_BUILD_ALT_LINK="$TMP/alternatives/php" PHP_BUILD_SCAN_CACHE="$TMP/scan-cache" \
-  PHP_BUILD_NGINX="$TMP/nginx-empty" PHP_BUILD_WWW="$TMP/www-empty" PHP_BUILD_ANGIE_ETC="$TMP/angie"
-# Set and empty: no extra web tree (the host's /etc/angie never counts).
-export PHP_BUILD_EXTRA_WEB_TREES=""
+  PHP_BUILD_NGINX="$TMP/nginx-empty" PHP_BUILD_WWW="$TMP/www-empty"
 # A stale operator export must not change what the sourced helpers see.
-unset PHP_EXT_EXTRA PHP_BUILD_EXT_RESET PHP_BUILD_APPS PHP_EXT_DETECT_TREE PHP_BUILD_DETECT_ROOTS \
+unset PHP_EXT_EXTRA PHP_BUILD_EXT_RESET PHP_BUILD_APPS PHP_BUILD_DETECT_ROOTS \
   SETUP_PHP_ALLOW_MISSING_EXT SETUP_MEM_TOTAL_MB PHP_INI_SCAN_DIR FAKE_LOG
 mkdir -p "$TMP/state" "$TMP/nginx-empty/conf.d" "$TMP/www-empty"
 # shellcheck disable=SC1090,SC1091
@@ -496,27 +493,6 @@ check "series ceiling: redis kept only by PHP_EXT_EXTRA is left out on 8.6, the 
 check "series ceiling: ... and redis is not in it" csv_lacks "$out" redis
 check "series ceiling: ... the rest of the set stays" csv_has "$out" mysqli
 PHP_EXT_SERIES_MAX[redis]=8.6
-# Purging our build takes the migration's CLI diversion back (1.22.3).
-undivert_case() ( # with-sury-copy(yes|no) -> "link-gone renamed-back calls"
-  d=$(mktemp -d "$TMP/udv.XXXXXX"); PHP_BUILD_USR_BIN=$d; PHP_BUILD_ROOT=$d/root
-  mkdir -p "$PHP_BUILD_ROOT/8.5/bin"; : > "$PHP_BUILD_ROOT/8.5/bin/php"
-  ln -s "$PHP_BUILD_ROOT/8.5/bin/php" "$d/php8.5"
-  [[ $1 == yes ]] && printf 'sury\n' > "$d/php8.5.sury"
-  dpkg-divert() {
-    printf '%s\n' "$*" >> "$d/calls"
-    case " $* " in
-      *" --list "*) printf 'local diversion of %s to %s.sury\n' "$d/php8.5" "$d/php8.5" ;;
-      *" --remove "*) [[ -e $d/php8.5.sury ]] && mv "$d/php8.5.sury" "$d/php8.5"; return 0 ;;
-    esac
-  }
-  _pb_undivert_cli 8.5
-  printf '%s %s %s' "$([[ -L $d/php8.5 ]] && echo link || echo nolink)" \
-    "$(cat "$d/php8.5" 2>/dev/null || echo none)" "$(grep -c -- '--remove' "$d/calls")"
-)
-check "purge: our link goes and Sury's diverted CLI is renamed back" test "$(undivert_case yes)" = "nolink sury 1"
-check "purge: without a Sury copy the diversion record still goes" test "$(undivert_case no)" = "nolink none 1"
-check "purge: php_build_purge takes the diversion back before unlinking /usr/bin/phpX.Y" \
-  bash -c 'sed -n "/^php_build_purge()/,/^}/p" "$1" | grep -B1 "_pb_unlink_ours \"\${PHP_BUILD_USR_BIN}/php\${v}\"" | grep -q "_pb_undivert_cli"' _ "$ROOT/lib/php-build.sh"
 
 # ---------------------------------------------------------------------------
 # Add-only detection (R11)
@@ -661,7 +637,7 @@ mig=$TMP/migrate-log; printf '2026-11-27 15:56:36 UTC [INFO] migrate: PHP 8.3: e
 noweb=$TMP/no-nginx; mkdir -p "$noweb"
 prune() ( # TUNING-FILE EXTRA PRUNED OPT-EXT APPS [dry] [MIGRATE-LOG] [NGINX-TREE] -> "list=… extra=… drop=… reset=… pruned=…"
   SETUP_TUNING_FILE=$1; PHP_EXT_EXTRA=$2; PHP_EXT_PRUNED=$3; OPT["php.ext"]=$4
-  MIGRATE_LOG=${7:-$mig}; PHP_BUILD_NGINX=${8:-$noweb}; PHP_EXT_DETECT_TREE=""
+  MIGRATE_LOG=${7:-$mig}; PHP_BUILD_NGINX=${8:-$noweb}
   local apps=$5
   unset PHP_BUILD_EXT_RESET PHP_EXT_DROP
   php_build_detect_apps() { local a; for a in $apps; do printf '%s\t%s\n' "$a" "$X"; done; }
@@ -1178,7 +1154,7 @@ check "www.conf merge: a directive the template lacks is kept" file_line "$E/fpm
 check "www.conf merge: kept directives are labelled" file_has "$E/fpm/pool.d/www.conf" "; Kept from the previous www.conf"
 check "www.conf merge: still ours" first_line_has "$E/fpm/pool.d/www.conf" "$PHP_BUILD_MARK"
 
-# A www.conf without the marker (operator, Sury, 1.21) is adopted as it is.
+# A www.conf without the marker (an operator's) is adopted as it is.
 L2=$TMP/lay-adopt
 pre_adopt() {
   pre_84
@@ -1190,48 +1166,32 @@ out=$(LAY_PRE=pre_adopt lay "$L2" 8.4) || true
 check "adopt: succeeds" has "$out" "rc=0"
 check "adopt: an operator www.conf is left untouched" cmp -s "$L2/etc/www.conf.orig" "$L2/etc/8.4/fpm/pool.d/www.conf"
 
-# conf.d: Sury entries moved to the backups, operator .so lines commented
-# under the marker, our opcache file kept; [global] in an adopted pool off.
-L3=$TMP/lay-sury
-pre_sury() {
+# conf.d: operator .so lines commented under the marker, our opcache file
+# kept.
+L3=$TMP/lay-opini
+pre_opini() {
   pre_84
   local e=$PHP_BUILD_ETC/8.4
-  mkdir -p "$e/mods-available" "$e/fpm/conf.d" "$e/cli/conf.d" "$e/fpm/pool.d" "$L3/op-src"
-  printf 'extension=intl.so\n' > "$e/mods-available/intl.ini"
-  ln -s ../../mods-available/intl.ini "$e/fpm/conf.d/20-intl.ini"
-  ln -s /nonexistent/setup-test/gone.ini "$e/fpm/conf.d/20-gone.ini"
-  printf 'zend_extension=opcache.so\n' > "$e/cli/conf.d/10-opcache.ini"
+  mkdir -p "$e/fpm/conf.d" "$e/cli/conf.d" "$L3/op-src"
   printf 'extension=redis.so\n  zend_extension = xdebug.so\nmemory_limit = 1G\n' > "$e/fpm/conf.d/30-operator.ini"
   printf 'extension=apcu.so\n' > "$L3/op-src/40-linked.ini"
   ln -s "$L3/op-src/40-linked.ini" "$e/fpm/conf.d/40-linked.ini"
-  printf 'redis\n' > "$e/fpm/setup-disabled-modules"
-  printf '[global]\npid = /run/php/legacy.pid\n\n[legacy]\nuser = www-data\nlisten = /run/php/legacy.sock\n' > "$e/fpm/pool.d/legacy.conf"
-  STUB_DPKG_OWNED="$e/cli/conf.d/10-opcache.ini"
 }
-out=$(LAY_PRE=pre_sury lay "$L3" 8.4) || true
+out=$(LAY_PRE=pre_opini lay "$L3" 8.4) || true
 E3=$L3/etc/8.4
-bk=$(find "$L3/backups" -maxdepth 1 -type d -name 'php-8.4-confd-*' 2>/dev/null | head -n 1) || true
-check "sury: layout succeeds" has "$out" "rc=0"
-check "sury: a mods-available symlink leaves conf.d" test ! -e "$E3/fpm/conf.d/20-intl.ini" -a ! -L "$E3/fpm/conf.d/20-intl.ini"
-check "sury: the symlink is in the backups" test -L "$bk/fpm/20-intl.ini"
-check "sury: a dangling symlink is moved too" test -L "$bk/fpm/20-gone.ini"
-check "sury: a dpkg-owned conf.d file is moved" test -f "$bk/cli/10-opcache.ini"
-check "sury: 1.21's setup-disabled-modules is moved" test -f "$bk/fpm/setup-disabled-modules"
-check "sury: an operator extension= line is commented under the marker" \
+check "operator ini: layout succeeds" has "$out" "rc=0"
+check "operator ini: an operator extension= line is commented under the marker" \
   file_line "$E3/fpm/conf.d/30-operator.ini" "${PHP_BUILD_OFF_MARK}extension=redis.so"
-check "sury: an operator zend_extension= line is commented under the marker" \
+check "operator ini: an operator zend_extension= line is commented under the marker" \
   file_line "$E3/fpm/conf.d/30-operator.ini" "${PHP_BUILD_OFF_MARK}  zend_extension = xdebug.so"
-check "sury: the operator's settings stay" file_line "$E3/fpm/conf.d/30-operator.ini" "memory_limit = 1G"
-check "sury: an operator symlink becomes a regular copy" test -f "$E3/fpm/conf.d/40-linked.ini" -a ! -L "$E3/fpm/conf.d/40-linked.ini"
-check "sury: the copy is commented" file_line "$E3/fpm/conf.d/40-linked.ini" "${PHP_BUILD_OFF_MARK}extension=apcu.so"
-check "sury: the operator's linked source is never written through" file_line "$L3/op-src/40-linked.ini" "extension=apcu.so"
-check "sury: our opcache file keeps its extension line" file_line "$E3/fpm/conf.d/00-setup-opcache.ini" "zend_extension=$L3/root/8.4/lib/opcache.so"
-check "sury: an adopted pool's [global] settings are commented" file_line "$E3/fpm/pool.d/legacy.conf" "${PHP_BUILD_OFF_MARK}pid = /run/php/legacy.pid"
-check "sury: the pool section itself stays" file_line "$E3/fpm/pool.d/legacy.conf" "listen = /run/php/legacy.sock"
-check "sury: the pool file was backed up first" bash -c 'compgen -G "$1/php-8.4-pool-global-*/legacy.conf" >/dev/null' _ "$L3/backups"
+check "operator ini: the operator's settings stay" file_line "$E3/fpm/conf.d/30-operator.ini" "memory_limit = 1G"
+check "operator ini: an operator symlink becomes a regular copy" test -f "$E3/fpm/conf.d/40-linked.ini" -a ! -L "$E3/fpm/conf.d/40-linked.ini"
+check "operator ini: the copy is commented" file_line "$E3/fpm/conf.d/40-linked.ini" "${PHP_BUILD_OFF_MARK}extension=apcu.so"
+check "operator ini: the operator's linked source is never written through" file_line "$L3/op-src/40-linked.ini" "extension=apcu.so"
+check "operator ini: our opcache file keeps its extension line" file_line "$E3/fpm/conf.d/00-setup-opcache.ini" "zend_extension=$L3/root/8.4/lib/opcache.so"
 out=$(LAY_PRE=pre_84 lay "$L3" 8.4) || true
-check "sury: a second layout comments nothing twice" test "$(count_of "$E3/fpm/conf.d/30-operator.ini" "$PHP_BUILD_OFF_MARK")" = 2
-check "sury: the marker never stacks" file_lacks "$E3/fpm/conf.d/30-operator.ini" "${PHP_BUILD_OFF_MARK}${PHP_BUILD_OFF_MARK}"
+check "operator ini: a second layout comments nothing twice" test "$(count_of "$E3/fpm/conf.d/30-operator.ini" "$PHP_BUILD_OFF_MARK")" = 2
+check "operator ini: the marker never stacks" file_lacks "$E3/fpm/conf.d/30-operator.ini" "${PHP_BUILD_OFF_MARK}${PHP_BUILD_OFF_MARK}"
 
 # 8.5: OPcache is compiled in; a leftover 00-setup-opcache.ini goes.
 L4=$TMP/lay-85
@@ -1247,26 +1207,7 @@ check "8.5: no opcache.so is installed" test ! -e "$L4/root/8.5/lib/opcache.so"
 check "8.5: a leftover 00-setup-opcache.ini is removed (fpm)" test ! -e "$L4/etc/8.5/fpm/conf.d/00-setup-opcache.ini"
 check "8.5: none is written for the CLI" test ! -e "$L4/etc/8.5/cli/conf.d/00-setup-opcache.ini"
 
-# A staged tree (the migration's test before cutover): staged opcache.so,
-# no unit, no links.
-L5=$TMP/lay-staged
-pre_staged() { mk_build 8.4; mkdir -p "$PHP_BUILD_ROOT/8.4/staging/lib"; : > "$PHP_BUILD_ROOT/8.4/staging/lib/opcache.so"; }
-out=$(LAY_PRE=pre_staged lay "$L5" 8.4 auto "$L5/staging-etc") || true
-check "staged: layout succeeds" has "$out" "rc=0"
-check "staged: OPcache comes from the staged build" \
-  file_line "$L5/staging-etc/8.4/fpm/conf.d/00-setup-opcache.ini" "zend_extension=$L5/root/8.4/staging/lib/opcache.so"
-check "staged: php-fpm.conf includes the staged pool.d" file_line "$L5/staging-etc/8.4/fpm/php-fpm.conf" "include = $L5/staging-etc/8.4/fpm/pool.d/*.conf"
-check "staged: no unit is written" test ! -e "$L5/units/php8.4-fpm.service"
-check "staged: no link is written" test ! -e "$L5/lbin/php8.4"
-check "staged: the live tree is not touched" test ! -e "$L5/etc/8.4"
-
-# Refusals: a package php-fpm still serving, no build.
-L6=$TMP/lay-refuse
-pre_pkg() { mk_build 8.4; STUB_ACTIVE="php8.4-fpm"; }
-out=$(LAY_PRE=pre_pkg lay "$L6" 8.4) || true
-check "a running package php8.4-fpm refuses the layout" has "$out" "rc=1"
-check "the refusal writes nothing under /etc/php/8.4" test ! -e "$L6/etc/8.4/fpm/php.ini"
-check "the refusal says why" file_has "$L6/err" "the package php8.4-fpm still serves"
+# Refusals: no build, a bad version.
 out=$(lay "$TMP/lay-nobuild" 8.4) || true
 check "no build refuses the layout" has "$out" "rc=1"
 out=$(lay "$TMP/lay-badver" 8.4.1) || true
@@ -1277,12 +1218,12 @@ check "a bad version refuses the layout" has "$out" "rc=1"
 # ---------------------------------------------------------------------------
 F=$TMP/fpmt
 ( sandbox "$F"; mk_build 8.4 )
-fpmt() ( # [ETC_ROOT] -> output, rc=N; argv in $F/argv.log
+fpmt() ( # -> output, rc=N; argv in $F/argv.log
   sandbox "$F"
   export FAKE_LOG=$F/argv.log PHP_INI_SCAN_DIR=/operator/cli/scan
   rm -f "$FAKE_LOG"
   local rc=0
-  php_fpm_test 8.4 "$@" || rc=$?
+  php_fpm_test 8.4 || rc=$?
   printf 'rc=%s\n' "$rc"
 )
 out=$(fpmt) || true
@@ -1307,13 +1248,6 @@ mv -f "$F/root/8.4/sbin/php-fpm.mods.keep" "$F/root/8.4/sbin/php-fpm.mods"
 out=$(fpmt) || true
 check "php_fpm_test: a failing -t fails" has "$out" "rc=1"
 rm -f "$F/root/8.4/sbin/php-fpm.tfail"
-( sandbox "$F"; mk_fake_php "$PHP_BUILD_ROOT/8.4/staging/sbin/php-fpm" core date opcache )
-out=$(fpmt "$F/stg") || true
-check "php_fpm_test: a staged tree tests the staged candidate" \
-  file_line "$F/argv.log" "$F/root/8.4/staging/sbin/php-fpm|scan=$F/stg/8.4/fpm/conf.d|-t -y $F/stg/8.4/fpm/php-fpm.conf -c $F/stg/8.4/fpm/php.ini"
-out=$(fpmt "$F/etc") || true
-check "php_fpm_test: the live tree never tests the staged binary" file_has "$F/argv.log" "$F/root/8.4/sbin/php-fpm|"
-check "php_fpm_test: the live tree with the staged binary present" file_lacks "$F/argv.log" "staging"
 out=$( ( sandbox "$TMP/fpmt-none"; php_fpm_test 8.4 ) ) && st=0 || st=$?
 check "php_fpm_test: no binary fails" test "$st" = 1
 check "php_fpm_test: and names the missing binary" has "$out" "no compiled php-fpm for PHP 8.4"
@@ -1435,33 +1369,8 @@ lk_alt_pkg() {
   printf '/usr/bin/php8.3\n' > "$ALT_LIST"
 }
 out=$(LINK_PRE=lk_alt_pkg links "$K" 8.4) || true
-check "alternatives: a package's selection is left alone" not file_has "$K/stub.log" "update-alternatives --set"
+check "alternatives: a package's group is never touched" not file_has "$K/stub.log" "update-alternatives"
 check "alternatives: no plain /usr/bin/php while the group exists" test ! -e "$K/usrbin/php" -a ! -L "$K/usrbin/php"
-K=$TMP/lk-alt-ours
-lk_alt_ours() {
-  lk_base
-  mkdir -p "${PHP_BUILD_ALT_LINK%/*}"
-  ln -s "$PHP_BUILD_ROOT/8.4/bin/php" "$PHP_BUILD_ALT_LINK"
-  printf '%s\n' "$PHP_BUILD_ROOT/8.2/bin/php" "$PHP_BUILD_ROOT/8.4/bin/php" > "$ALT_LIST"
-}
-out=$(LINK_PRE=lk_alt_ours links "$K" 8.4) || true
-check "alternatives: our entry of a removed version is dropped" file_has "$K/stub.log" "update-alternatives --remove php $K/root/8.2/bin/php"
-check "alternatives: a group of only our entries is removed" file_has "$K/stub.log" "update-alternatives --remove php $K/root/8.4/bin/php"
-check "alternatives: then /usr/bin/php is a plain symlink" link_to "$K/usrbin/php" "$K/root/8.4/bin/php"
-K=$TMP/lk-alt-move
-lk_alt_move() {
-  lk_base
-  mk_build 8.3
-  mkdir -p "${PHP_BUILD_ALT_LINK%/*}"
-  ln -s "$PHP_BUILD_ROOT/8.3/bin/php" "$PHP_BUILD_ALT_LINK"
-  printf '%s\n' /usr/bin/php8.3 "$PHP_BUILD_ROOT/8.3/bin/php" > "$ALT_LIST"
-}
-out=$(LINK_PRE=lk_alt_move links "$K" 8.4) || true
-check "alternatives: our selected entry follows the active CLI (install)" \
-  file_has "$K/stub.log" "update-alternatives --install $K/usrbin/php php $K/root/8.4/bin/php 1000"
-check "alternatives: our selected entry follows the active CLI (set)" \
-  file_has "$K/stub.log" "update-alternatives --set php $K/root/8.4/bin/php"
-check "alternatives: the package entry stays registered" not file_has "$K/stub.log" "--remove php /usr/bin/php8.3"
 
 unl() ( # PATH -> gone|kept
   sandbox "$TMP/unl"
@@ -1499,12 +1408,10 @@ V=$TMP/vers
 vers() ( sandbox "$V"; [[ -n ${VERS_PRE:-} ]] && "$VERS_PRE"; printf '%s|%s' "$(php_build_installed_versions | paste -sd' ' -)" "$(php_active_version)" )
 v_pre() {
   mk_build 8.10; mk_build 8.4; mk_build 8.9
-  mkdir -p "$PHP_BUILD_ROOT/8.2"; printf 'mode=clang\n' > "$PHP_BUILD_ROOT/8.2/build.info"
-  mk_fake_php "$PHP_BUILD_ROOT/8.2/sbin/php-fpm"; mk_fake_php "$PHP_BUILD_ROOT/8.2/bin/php"
   mkdir -p "$PHP_BUILD_ROOT/8.7/sbin"
 }
 out=$(VERS_PRE=v_pre vers) || true
-check "installed versions: version-sorted, 1.21 and incomplete builds left out" test "${out%|*}" = "8.4 8.9 8.10"
+check "installed versions: version-sorted, incomplete builds left out" test "${out%|*}" = "8.4 8.9 8.10"
 check "active version: none chosen among several without a marker" test "${out#*|}" = ""
 lone() ( sandbox "$TMP/lone"; mk_build 8.4; php_active_version )
 check "active version: the only build when there is no marker" test "$(lone)" = 8.4
@@ -1605,8 +1512,8 @@ check "verify: the allocator check is in verify_candidates" \
 check "the removed build options are gone from the build tool (no AVIF, libaom, zstd or BOLT skip list)" \
   bash -c '! grep -iE "avif|libaom|aom-releases|skip-funcs|zstd" "$1" "$2" "$3" | grep -v -- "--without-zstd\|ENABLE_ZSTD=OFF"' _ "$ROOT/tools/php-build.sh" "$ROOT/tools/build-common.sh" "$ROOT/php-build.conf"
 out=$(PHP_BUILD_MALLOC=glibc tool_run 'libs_for "ctype" | tr "\n" " "')
-check "libs_for: mimalloc is always built, even with a leftover PHP_BUILD_MALLOC=glibc (warned)" bash -c '[[ $1 == *"PHP_BUILD_MALLOC=glibc was removed in 1.22.5"* && $1 == *" mimalloc "* ]]' _ "$out"
-check "PHP_BUILD_MALLOC defaults to mimalloc" test "$(tool_run 'printf %s "$MALLOC_IMPL"')" = mimalloc
+check "libs_for: mimalloc is always built, even with a leftover PHP_BUILD_MALLOC=glibc (not read)" bash -c '[[ $1 == *" mimalloc "* && $1 != *WARNING* ]]' _ "$out"
+check "the allocator is always mimalloc" test "$(tool_run 'printf %s "$MALLOC_IMPL"')" = mimalloc
 chkm() ( # MALLOC_IMPL recorded-malloc -> cmd_check output
   export CHK_ROOT=$TMP/chkm-$RANDOM CHK_M=$1 CHK_R=$2
   mkdir -p "$CHK_ROOT/8.4/sbin"
@@ -1616,37 +1523,19 @@ chkm() ( # MALLOC_IMPL recorded-malloc -> cmd_check output
 }" > "$ROOT/8.4/build.info"
     rc=0; cmd_check 8.4 || rc=$?; echo "rc=$rc"'
 )
-check "check: a pre-1.22.5 build (no malloc=: glibc) is stale on mimalloc" has "$(chkm mimalloc "")" "malloc glibc -> mimalloc"
+check "check: a build that records no malloc= is stale on mimalloc" has "$(chkm mimalloc "")" "malloc none -> mimalloc"
 check "check: a glibc build (option removed in 1.22.5) is stale on mimalloc" has "$(chkm mimalloc glibc)" "malloc glibc -> mimalloc"
 check "check: a mimalloc build is current" has "$(chkm mimalloc mimalloc)" "rc=0"
 check "check: a jemalloc build (option removed in 1.22.5) is stale on mimalloc" has "$(chkm mimalloc jemalloc)" "malloc jemalloc -> mimalloc"
 check "build: mimalloc goes into the program links only (EXTRA_LDFLAGS_PROGRAM, never opcache.so)" \
   bash -c 'grep -q "EXTRA_LDFLAGS_PROGRAM" "$1" && ! grep -q "LDFLAGS=.*mimalloc" "$1"' _ "$ROOT/tools/php-build.sh"
-check "build: a CPU rebuild builds mimalloc too (resolve_set looks up a missing mimalloc= version)" \
-  bash -c '! grep -qF "if (( exact )); then MALLOC_IMPL=" "$1" && sed -n "/^resolve_set() {/,/^}/p" "$1" | grep -qF "v=\$(resolve mimalloc \"\$ver\")"' _ "$ROOT/tools/php-build.sh"
 
-# lib/php-build.sh: the removed build options are refused on the command
-# line and dropped with a warning when a host still names them
+# lib/php-build.sh: the removed build options are refused on the command line
 check "ext option: gd-avif is refused by --php ext= (removed)" not php_build_ext_buildable gd-avif
 check "ext option: redis-zstd is refused by --php ext= (removed)" not php_build_ext_buildable redis-zstd
 out=$( (PHP_EXT_EXTRA=""; rc=0; php_build_ext_option redis-zstd || rc=$?; echo "rc=$rc") 2>&1 )
 check "--php ext=redis-zstd is refused before anything changes" bash -c '[[ $1 == *"--php ext=redis-zstd is not buildable from source"* && $1 == *rc=1* ]]' _ "$out"
 check "ext option: names with a dash are refused" not php_build_ext_buildable gd-webp
-eff() ( # PHP_EXT_EXTRA -> effective set (no app, a previous build of gd)
-  export PHP_EXT_EXTRA=$1 PHP_BUILD_EXT_RESET=0
-  _pb_prev_union() { printf 'ctype,gd'; }
-  php_build_detect_apps() { :; }
-  php_build_effective_exts 8.5 2>&1
-)
-out=$(eff "gd-avif,intl")
-check "a persisted PHP_EXT_EXTRA naming gd-avif: dropped with a warning, the rest kept" \
-  bash -c 'l=$(tail -n 1 <<<"$1"); [[ $1 == *"gd-avif is no longer a build option"* && ,$l, != *,gd-avif,* && ,$l, == *,intl,* && ,$l, == *,gd,* ]]' _ "$out"
-out=$(export PHP_EXT_EXTRA="" PHP_BUILD_EXT_RESET=0; _pb_prev_union() { printf 'ctype,gd,gd-avif'; }; php_build_detect_apps() { :; }; php_build_effective_exts 8.5 2>&1) || true
-check "a current build that has gd-avif: dropped with a warning, not a failure" \
-  bash -c 'l=$(tail -n 1 <<<"$1"); [[ $1 == *"gd-avif is no longer a build option"* && $1 != *"no source build path"* && ,$l, != *,gd-avif,* && ,$l, == *,gd,* ]]' _ "$out"
-out=$(eff "redis,redis-zstd")
-check "a persisted PHP_EXT_EXTRA naming redis-zstd: dropped with a warning, redis kept" \
-  bash -c 'l=$(tail -n 1 <<<"$1"); [[ $1 == *"redis-zstd is no longer a build option"* && $1 != *"no source build path"* && ,$l, != *,redis-zstd,* && ,$l, == *,redis,* ]]' _ "$out"
 # The daily refresh's BOLT retry (1.22.4) skips hosts without branch records
 # (1.22.5: bolt=nolbr / noperf until the next build).
 check "refresh: a current build that is due a BOLT pass gets one (bolt_retry_due)" \

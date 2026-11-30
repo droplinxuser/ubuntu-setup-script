@@ -12,8 +12,7 @@
 # /run/php/php-fpm.sock; nothing here uses apt, dpkg or the Sury repository.
 #
 # Order matters:
-#   1. refuse while the 1.22 migration still has a PHP part pending, on an
-#      Angie-legacy web tier and below the 4 GB class (nothing is touched);
+#   1. refuse below the 4 GB class (nothing is touched);
 #   2. application gate: every detected site's hard requirements must be in
 #      the extension set the target is built with;
 #   3. build X.Y (FPM + CLI) with the current effective extension set while
@@ -114,15 +113,7 @@ php_upgrade_root() { printf '%s' "${PHP_BUILD_ROOT:-/usr/local/lib/setup-php}"; 
 # by running a binary: after a CPU change a stale CLI can SIGILL until the
 # CPU chain has rebuilt it (R60).  lib/validate.sh calls this too.
 php_upgrade_installed_versions() {
-  if declare -F php_build_installed_versions >/dev/null; then
-    php_build_installed_versions 2>/dev/null | sed -nE '/^[0-9]+\.[0-9]+$/p' | sort -Vu
-    return 0
-  fi
-  local d root
-  root=$(php_upgrade_root)
-  for d in "$root"/[0-9]*.[0-9]*; do
-    [[ -f $d/build.info && -x $d/sbin/php-fpm ]] && printf '%s\n' "${d##*/}"
-  done | sort -Vu
+  php_build_installed_versions 2>/dev/null | sed -nE '/^[0-9]+\.[0-9]+$/p' | sort -Vu
   return 0
 }
 
@@ -138,35 +129,24 @@ php_upgrade_fpm_installed() {
 # The version that owns the shared socket: the active marker (B's reader),
 # else the pool nginx talks to.
 php_upgrade_current_version() {
-  local v=""
-  if declare -F php_active_version >/dev/null; then
-    v=$(php_active_version 2>/dev/null || true)
-  elif [[ -r $PHP_UPGRADE_ACTIVE_MARKER ]]; then
-    v=$(sed -n '1{s/[[:space:]]//g;p;}' "$PHP_UPGRADE_ACTIVE_MARKER" 2>/dev/null || true)
-  fi
+  local v
+  v=$(php_active_version 2>/dev/null || true)
   [[ $v =~ ^[0-9]+\.[0-9]+$ ]] || v=$(php_primary_version 2>/dev/null || true)
   [[ $v =~ ^[0-9]+\.[0-9]+$ ]] && printf '%s' "$v"
   return 0
 }
 
-php_upgrade_fpm_bin() {
-  if declare -F php_fpm_bin >/dev/null; then php_fpm_bin "$1"; return; fi
-  printf '%s/%s/sbin/php-fpm' "$(php_upgrade_root)" "$1"
-}
+php_upgrade_fpm_bin() { php_fpm_bin "$1"; }
 
-php_upgrade_cli_bin() {
-  if declare -F php_cli_bin >/dev/null; then php_cli_bin "$1"; return; fi
-  printf '%s/%s/bin/php' "$(php_upgrade_root)" "$1"
-}
+php_upgrade_cli_bin() { php_cli_bin "$1"; }
 
 # Operator .ini fragments of one version tree (ROOT=/etc/php/X.Y), printed as
 # "SAPI/conf.d/name.ini<TAB>other-conf.d-dirs-that-symlink-it".  Regular files
-# only: Sury's package entries were symlinks into mods-available (the
-# migration moves those away), and the files setup generates are skipped
-# because the target writes its own: custom_dan.ini and zz-setup-optimize.ini
-# are carried separately as managed settings, and the OPcache loader is never
-# carried (it names the version's own opcache.so, R56).  lib/migrate.sh reads
-# the same list.
+# only (a symlink is not an operator fragment), and the files setup
+# generates are skipped because the target writes its own: custom_dan.ini
+# and zz-setup-optimize.ini are carried separately as managed settings, and
+# the OPcache loader is never carried (it names the version's own
+# opcache.so, R56).
 php_upgrade_custom_inis() {
   local root=$1 base d f d2 links
   [[ -d $root ]] || return 0
@@ -228,8 +208,8 @@ php_upgrade_listen_conflicts() {
   if [[ $active == __probe__ ]]; then
     local d
     active=""
-    # Every tree under /etc/php counts, not only our builds: a leftover
-    # package unit still running would race for the socket just the same.
+    # Every tree under /etc/php counts, not only our builds: a unit that
+    # is not ours and still runs would race for the socket just the same.
     for d in "$etc"/[0-9]*.[0-9]*; do
       ver=${d##*/}
       [[ -d $d && $ver =~ ^[0-9]+\.[0-9]+$ ]] || continue
@@ -250,30 +230,9 @@ php_upgrade_listen_conflicts() {
   return 0
 }
 
-# systemd drop-in directories of PHP-FPM versions that no longer exist (no
-# setup build and no package binary).  Our unit carries its limits itself;
-# a stale phpX.Y-fpm.service.d of a retired version only confuses
-# `systemctl cat` and the diagnostics.
-php_upgrade_remove_stale_dropins() {
-  local dir ver removed=0 root
-  root=$(php_upgrade_root)
-  for dir in /etc/systemd/system/php*-fpm.service.d; do
-    [[ -d $dir ]] || continue
-    ver=${dir##*/php}; ver=${ver%-fpm.service.d}
-    [[ $ver =~ ^[0-9]+\.[0-9]+$ ]] || continue
-    [[ -x "$root/$ver/sbin/php-fpm" || -x "/usr/sbin/php-fpm${ver}" ]] && continue
-    [[ -f /etc/systemd/system/php${ver}-fpm.service ]] && continue
-    rm -f "$dir/limits.conf"
-    rmdir "$dir" 2>/dev/null || true
-    removed=1
-  done
-  if (( removed )); then systemctl daemon-reload 2>/dev/null || true; fi
-  return 0
-}
-
 # ---------------------------------------------------------------------------
-# Application requirements (the single table; B's build guard and E's
-# migration union call these two functions by name)
+# Application requirements (the single table; B's build guard calls these
+# two functions by name)
 # ---------------------------------------------------------------------------
 # Print "app<TAB>document-root" for every supported application below BASE
 # (default /var/www).  The directory argument makes this unit-testable.
@@ -292,7 +251,7 @@ php_upgrade_app_roots() {
 
 # The same detection for document roots declared in web server vhosts, which
 # may live outside /var/www (a mounted or symlinked tree).  TARGET is the tree
-# to read: /etc/nginx normally, /etc/angie while the migration runs (R58).
+# to read: /etc/nginx unless a caller passes another (R58).
 # Both walks call app_type_at_root so a site can never be recognized by one
 # path and missed by the other (a Chevereto tree needs only app/env.php).
 php_upgrade_vhost_roots() {
@@ -379,7 +338,7 @@ php_upgrade_xf_addon_exts() {
 # igbinary, which always goes with it) when the site is configured to use it.
 # MODE decides how sure that must be:
 #   install    (--domain, the build set): only a certain hard requirement;
-#   preflight  (default, --upgrade-php and the migration): anything that may
+#   preflight  (default, --upgrade-php): anything that may
 #              use it.  The preflight still waives an extension the current
 #              PHP-FPM does not load, so a broad rule only blocks where redis
 #              is actually in use.
@@ -507,47 +466,20 @@ php_upgrade_extension_available() {
   grep -qxF "$ext" <<<"$exts"
 }
 
-# 0 while X.Y is still a Sury (package) version on this host, the 1.21 ->
-# 1.22 legacy window: a package php-fpmX.Y exists and X.Y is not ours yet
-# (php_fpm_legacy_versions when lib/optimize.sh is loaded, else no setup
-# build of X.Y), or the migration state has a php-X.Y part that is not done.
-php_upgrade_sury_window() { # X.Y
-  local ver=$1 st=""
-  [[ -x /usr/sbin/php-fpm${ver} ]] || return 1
-  if declare -F migrate_state_get >/dev/null; then
-    st=$(migrate_state_get "php-${ver}" 2>/dev/null || true)
-    [[ -n $st && $st != "done" ]] && return 0
-  fi
-  if declare -F php_fpm_legacy_versions >/dev/null; then
-    st=$(php_fpm_legacy_versions 2>/dev/null || true)
-    grep -qxF -- "$ver" <<<"$st"
-    return
-  fi
-  ! php_upgrade_fpm_installed "$ver"
-}
-
 # Lower-case names of the modules the PHP-FPM of VERSION loads (the SAPI the
 # sites run on), one per line; the CLI list when no FPM binary exists.  The
-# binary is BIN when given (the migration passes the Sury php-fpmX.Y), else
-# our build; the Sury package binaries only while X.Y is still a package
-# version (php_upgrade_sury_window): once X.Y is ours, a missing compiled
-# php-fpm shows as "unknown", not as Sury's module list.  FPM reads its ini only through -c and
+# binaries are our build's; a missing compiled php-fpm and CLI show as
+# "unknown".  FPM reads its ini only through -c and
 # PHP_INI_SCAN_DIR (the unit passes them), so both are given here: without
 # them a < 8.5 build never shows "Zend OPcache" (shared, loaded by conf.d).
 # Empty output means "unknown": the caller then keeps every requirement.
 php_upgrade_loaded_modules() {
-  local ver=$1 bin=${2:-} out ini="" scan="" b
+  local ver=$1 bin="" out ini="" scan="" b
   [[ -n $ver ]] || return 0
-  if [[ -z $bin ]]; then
-    local -a cands=("$(php_upgrade_fpm_bin "$ver")" "$(php_upgrade_cli_bin "$ver")")
-    if php_upgrade_sury_window "$ver"; then
-      cands=("$(php_upgrade_fpm_bin "$ver")" "/usr/sbin/php-fpm${ver}" "$(php_upgrade_cli_bin "$ver")" "/usr/bin/php${ver}")
-    fi
-    for b in "${cands[@]}"; do
-      [[ -x $b ]] && { bin=$b; break; }
-    done
-  fi
-  [[ -n $bin && -x $bin ]] || return 0
+  for b in "$(php_upgrade_fpm_bin "$ver")" "$(php_upgrade_cli_bin "$ver")"; do
+    [[ -x $b ]] && { bin=$b; break; }
+  done
+  [[ -n $bin ]] || return 0
   case $bin in
     */php-fpm*) ini=/etc/php/${ver}/fpm/php.ini; scan=/etc/php/${ver}/fpm/conf.d ;;
     *)          ini=/etc/php/${ver}/cli/php.ini; scan=/etc/php/${ver}/cli/conf.d ;;
@@ -581,49 +513,6 @@ php_upgrade_checked() {
   pid=$!
   wait "$pid" || rc=$?
   return "$rc"
-}
-
-# Ensure the build of PHP VER carries the extensions APP (at ROOT) cannot run
-# without.  --domain calls this before it writes the vhost; the effective set
-# includes the app types of --domain app= (B), so a missing module means the
-# running build predates that set: rebuild (the old binary serves until the
-# new one passes verify).  Returns 0; a module that still is not there is a
-# warning naming the site and the explicit --php ext= remedy.
-php_ensure_app_extensions() {
-  local app=$1 root=$2 ver=$3 loaded ext
-  local -a want=()
-  [[ -n $app && -n $ver ]] || return 0
-  loaded=$(php_upgrade_loaded_modules "$ver")
-  [[ -n $loaded ]] || return 0
-  while IFS= read -r ext; do
-    [[ -n $ext ]] || continue
-    ext=$(printf '%s' "$ext" | tr '[:upper:]' '[:lower:]')
-    grep -qxF "$ext" <<<"$loaded" && continue
-    [[ " ${want[*]} " == *" ${ext} "* ]] || want+=("$ext")
-  done < <(php_upgrade_app_required_extensions "$app" "$root" install "$ver")
-  (( ${#want[@]} > 0 )) || return 0
-  if ! declare -F php_build_ensure >/dev/null; then
-    warn "${app} at ${root} needs ${want[*]}, which PHP ${ver} does not load; run --optimize to rebuild PHP"
-    return 0
-  fi
-  info "${app} at ${root} needs ${want[*]}; rebuilding PHP ${ver} with the application's extension set (the current build serves meanwhile)"
-  # CONTEXT refresh: the same build, layout and restart as optimize, but no
-  # 60 s live-traffic BOLT sample, which belongs to --optimize only.  The
-  # call goes through php_upgrade_checked so set -e and the ERR trap stay
-  # live inside the build path while its status is still captured.
-  local rc=0
-  php_upgrade_checked php_build_ensure "$ver" full refresh info || rc=$?
-  if (( rc != 0 )); then
-    warn "PHP ${ver} rebuild failed; ${app} at ${root} may not start until it succeeds (re-run --optimize, or add --php ext=$(IFS=,; printf '%s' "${want[*]}"))"
-    return 0
-  fi
-  loaded=$(php_upgrade_loaded_modules "$ver")
-  for ext in "${want[@]}"; do
-    if [[ -n $loaded ]] && ! grep -qxF "$ext" <<<"$loaded"; then
-      warn "PHP ${ver} still does not load ${ext}; ${app} at ${root} may fail (add it with --php ext=${ext})"
-    fi
-  done
-  return 0
 }
 
 # Fill PHP_UPGRADE_BLOCKERS with "app|root|ext" entries when an installed
@@ -764,72 +653,7 @@ php_upgrade_validate_target() {
 
 # Reasons the switch may not run at all; one line each on stdout, empty when
 # it may.  Shared by the dry run (prints them) and the real run (dies).
-# 0 while the 1.22 migration still owns PHP: a PHP switch or the package
-# purge is in flight, the migration unit runs, a Sury phpX.Y-fpm unit still
-# serves a version whose php-X.Y part is not done, or the Sury purge after a
-# done part has not run (it would remove dpkg conffiles under /etc/php).
-# Only the PHP parts count (R19): a plain migrate_needed answers for every
-# part, so a blocked nginx part, a deferred Angie purge, a postponed Valkey
-# part or a leftover distro nginx would lock --upgrade-php out although PHP
-# is done; `migrate_needed php` is the scoped form used here.
-# A deferred Sury purge (collateral the operator must clear) does not block:
-# nothing of it is half-done.  Without lib/migrate.sh nothing is pending.
-php_upgrade_migration_pending() {
-  local st v php_done=0
-  declare -F migrate_state_get >/dev/null || return 1
-  # A PHP-scoped query from the migration module wins when it exists:
-  # migrate_php_pending, else migrate_needed php (E's PART-scoped answer: a
-  # PHP switch or interrupted Sury purge in flight, a part not done, a
-  # refused/failed part whose cause changed, a deferred purge that can run
-  # now; a blocked nginx part or a postponed Valkey part never count).  The
-  # migration unit running owns the host either way.
-  if declare -F migrate_php_pending >/dev/null; then
-    migrate_php_pending
-    return
-  fi
-  if declare -F migrate_needed >/dev/null; then
-    if declare -F migrate_running >/dev/null && migrate_running; then return 0; fi
-    migrate_needed php
-    return
-  fi
-  st=$(migrate_state_get inflight 2>/dev/null || true)
-  [[ $st == php-* || $st == purge ]] && return 0
-  if declare -F migrate_running >/dev/null && migrate_running; then return 0; fi
-  if declare -F migrate_sury_active_versions >/dev/null && command -v dpkg-query >/dev/null 2>&1; then
-    while IFS= read -r v; do
-      [[ -n $v ]] || continue
-      [[ $(migrate_state_get "php-${v}" 2>/dev/null || true) == "done" ]] || return 0
-    done < <(migrate_sury_active_versions 2>/dev/null || true)
-  fi
-  if [[ -n ${MIGRATE_STATE_FILE:-} && -f $MIGRATE_STATE_FILE ]] \
-     && grep -qE '^php-[0-9]+\.[0-9]+=done$' "$MIGRATE_STATE_FILE" 2>/dev/null; then
-    php_done=1
-  fi
-  if (( php_done )) && declare -F migrate_pkg_list >/dev/null \
-     && command -v dpkg-query >/dev/null 2>&1 \
-     && [[ -n $(migrate_pkg_list sury 2>/dev/null || true) ]]; then
-    case $(migrate_state_get sury-purge 2>/dev/null || true) in
-      done|deferred:*) ;;
-      *) return 0 ;;
-    esac
-  fi
-  return 1
-}
-
 php_upgrade_refusals() {
-  local state
-  # The PHP part of the 1.22 migration (Sury -> our build) must be finished:
-  # until then phpX.Y-fpm is a package unit and /etc/php is Sury's.  Only the
-  # PHP part counts (R19): a blocked nginx part must not lock PHP out forever.
-  if php_upgrade_migration_pending; then
-    printf '%s\n' "the 1.22 migration of PHP is not finished; run --optimize first (it builds PHP from source and retires the Sury packages)"
-  fi
-  if declare -F web_server_state >/dev/null; then
-    state=$(web_server_state 2>/dev/null || true)
-    if [[ $state == angie-legacy ]]; then
-      printf '%s\n' "the web tier is still Angie (nginx migration refused or pending); --optimize retries it and reports the blockers"
-    fi
-  fi
   if declare -F mem_gate_allows >/dev/null && ! mem_gate_allows php >/dev/null 2>&1; then
     printf '%s\n' "below 4 GB class: PHP is not built on this host (nginx only)"
   fi
@@ -1029,34 +853,20 @@ php_upgrade_http_probe() {
 # the CPU chain and the refresh read it), then the unversioned php links.
 # B's php_build_links owns the link rules (/usr/local/bin/php always;
 # /usr/bin/php only where dpkg no longer owns it, R6; a "php" alternative
-# that points into our root, left by a deferred Sury purge, is moved to the
-# new CLI, so cron's /usr/bin/php follows the switch); the fallback applies
-# the same rules so a missing helper cannot leave php on the old version.
+# that points into our root is moved to the new CLI, so cron's /usr/bin/php
+# follows the switch).
 php_upgrade_set_active() {
-  local ver=$1 tmp root cli
+  local ver=$1 tmp
   mkdir -p "${PHP_UPGRADE_ACTIVE_MARKER%/*}"
   tmp="${PHP_UPGRADE_ACTIVE_MARKER}.tmp.$$"
   printf '%s\n' "$ver" > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$PHP_UPGRADE_ACTIVE_MARKER"
-  if declare -F php_build_links >/dev/null; then
-    php_build_links "$ver" || warn "Could not point the php links at PHP ${ver}"
-    return 0
-  fi
-  root=$(php_upgrade_root)
-  cli="$root/$ver/bin/php"
-  [[ -x $cli ]] || return 0
-  mkdir -p /usr/local/bin
-  ln -sfn "$cli" /usr/local/bin/php
-  if [[ ! -e /usr/bin/php || -L /usr/bin/php ]] && ! dpkg -S /usr/bin/php >/dev/null 2>&1; then
-    ln -sfn "$cli" /usr/bin/php
-  fi
+  php_build_links "$ver" || warn "Could not point the php links at PHP ${ver}"
   return 0
 }
 
-# Remove a leftover php-fpm.sock symlink (Debian's alternatives socket name
-# pointed at phpX.Y-fpm.sock); our pools bind the path itself.  Then make
-# sure /run/php and the session directories exist before any start (R89).
+# Make sure /run/php and the session directories exist before any start
+# (R89).
 php_upgrade_prepare_runtime() {
-  [[ -L /run/php/php-fpm.sock ]] && rm -f /run/php/php-fpm.sock
   if [[ -f /etc/tmpfiles.d/setup-php.conf ]]; then
     systemd-tmpfiles --create /etc/tmpfiles.d/setup-php.conf 2>/dev/null || true
   fi
@@ -1114,7 +924,7 @@ php_upgrade_optimize() {
   # PHP_UPGRADE_IN_FLIGHT=1; the next --optimize BOLTs the new version.
   local -x SETUP_PHP_BUILD_BOLT=0
   # The same profile reset as run_optimize (1.22.2): tuning environment
-  # (SETUP_PHP_WORKERS_PER_CPU, SETUP_PHP_JIT...) and recorded pins are
+  # (SETUP_PHP_WORKERS_PER_CPU, SETUP_PHP_JIT_WORDPRESS...) and recorded pins are
   # ignored, so the pool this switch writes is the one the next --optimize
   # computes, not one sized from overrides --optimize discards.
   RESET_ACTIONS=()
@@ -1569,13 +1379,12 @@ php_upgrade_window_end() {
 }
 
 # Every PHP version this host knows: setup builds, /etc/php trees and
-# phpX.Y-fpm unit files (ours or a leftover package unit).
+# phpX.Y-fpm unit files.
 php_upgrade_known_versions() {
   local d v
   {
     php_upgrade_installed_versions
-    for d in /etc/php/[0-9]*.[0-9]* /etc/systemd/system/php*-fpm.service \
-             /lib/systemd/system/php*-fpm.service /usr/lib/systemd/system/php*-fpm.service; do
+    for d in /etc/php/[0-9]*.[0-9]* /etc/systemd/system/php*-fpm.service; do
       [[ -e $d ]] || continue
       v=${d##*/}; v=${v#php}; v=${v%-fpm.service}
       [[ $v =~ ^[0-9]+\.[0-9]+$ ]] && printf '%s\n' "$v"
@@ -1588,8 +1397,9 @@ php_upgrade_known_versions() {
 # (R32, R61 item 7): every unit binds the shared socket, so a second enabled
 # one, even stopped now, races the target for it at boot.  Another enabled
 # unit of ours that is not running is disabled (not masked; --upgrade-php
-# can still switch to it).  One that is running, or a package unit, is left
-# alone and reported.  Returns 1 when more than one stays enabled or active.
+# can still switch to it).  One that is running, or a unit that is not ours,
+# is left alone and reported.  Returns 1 when more than one stays enabled or
+# active.
 php_upgrade_single_unit() {
   local target=$1 v rc=0 ours
   while IFS= read -r v; do
@@ -1601,11 +1411,7 @@ php_upgrade_single_unit() {
     fi
     systemctl is-enabled --quiet "php${v}-fpm" 2>/dev/null || continue
     ours=0
-    if declare -F php_build_unit_is_ours >/dev/null; then
-      php_build_unit_is_ours "$v" 2>/dev/null && ours=1
-    elif grep -qF "$(php_upgrade_root)/${v}/" "/etc/systemd/system/php${v}-fpm.service" 2>/dev/null; then
-      ours=1
-    fi
+    if php_build_unit_is_ours "$v" 2>/dev/null; then ours=1; fi
     if (( ours )) && systemctl disable "php${v}-fpm" 2>/dev/null; then
       info "Disabled php${v}-fpm (enabled but stopped; it would race PHP ${target} for the socket at boot)"
     else
@@ -1654,9 +1460,6 @@ run_php_upgrade() {
   [[ -n $cur ]] || die "No active PHP build on this host; install PHP with --php ver=${target}. Nothing was changed."
   php_upgrade_fpm_installed "$cur" \
     || die "PHP ${cur} is not a setup source build; run --optimize first. Nothing was changed."
-  # 1.21's apt flow recorded extensions Sury had not published yet; a source
-  # build has no such state.
-  rm -f "${STATE_DIR}/php-pending-extensions"
   # A --php ext= of this run is recorded before the set is planned, so the
   # plan, the build (php_build_ensure applies it again: idempotent) and the
   # binding gate all see it.
@@ -1890,7 +1693,6 @@ run_php_upgrade() {
   php_upgrade_retire_older "$target" "$cur"
   # php_build_purge may re-point the links at the newest remaining build.
   php_upgrade_set_active "$target"
-  php_upgrade_remove_stale_dropins
   # Exactly one phpX.Y-fpm enabled and active (R32): a third version left
   # enabled would race the target for the shared socket at boot.
   local units_rc=0

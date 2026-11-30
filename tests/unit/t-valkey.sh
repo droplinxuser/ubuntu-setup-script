@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Unit tests for the 1.22.5 Valkey/Redis changes: RDB snapshots by default
 # (save 300 1) and the version policy that follows from it, socket-only
-# Valkey (port 0) with its keep-TCP safety checks, the Redis 6.0 directive
-# set, the removal of maxmemory-policy noeviction, the application cache
+# Valkey (port 0) with its keep-TCP safety checks, the removal of
+# maxmemory-policy noeviction, the application cache
 # audit (custom socket, per-site prefixes, XenForo sessions) and the BOLT
 # profile on a private server.
 # No root, no services and no system changes are required: every function
@@ -61,46 +61,12 @@ effective_backlog() { printf '4096'; }
 SS_FLOWS="" SS_LISTEN=0 SS_CALLS=$TMP/ss.calls
 valkey_ss_flows() { printf 'x\n' >> "$SS_CALLS"; [[ -n $SS_FLOWS ]] && printf '%s\n' "$SS_FLOWS"; return 0; }
 valkey_ss_listening() { [[ $SS_LISTEN == 1 ]]; }
-export VALKEY_SCAN_PHP_ETC=$TMP/php VALKEY_TCP_SAMPLE_SLEEP=0 VALKEY_SYSTEMD_DIR=$TMP/systemd
-mkdir -p "$VALKEY_SCAN_PHP_ETC" "$VALKEY_SYSTEMD_DIR"
-
-# ---------------------------------------------------------------------------
-# A2: adopted Redis 6.0 gets only directives it knows
-# ---------------------------------------------------------------------------
-redis_case() { # version kind -> the writer's output for that redis-server
-  (
-    RV=$1
-    redis-server() { printf 'Redis server v=%s sha=00000000:0 malloc=jemalloc-5.2.1 bits=64 build=0\n' "$RV"; }
-    VALKEY_REDIS_VERSION_CACHE=""
-    f=$TMP/redis-$1-$2.conf
-    printf 'port 6379\n' > "$f"
-    valkey_apply_config "$f" "$2" 512 allkeys-lru "/run/$2/$2.sock" adopt socket
-    cat "$f"
-  ) 2>/dev/null
-}
-out=$(redis_case 6.0.16 redis)
-check "Redis 6.0.16: no lazyfree-lazy-user-flush (added in 6.2)" lacks "$out" "lazyfree-lazy-user-flush"
-check "Redis 6.0.16: bind without the '-' optional prefix" has "$out" $'\nbind 127.0.0.1 ::1\n'
-check "Redis 6.0.16: lazyfree-lazy-user-del is kept (6.0 has it)" has "$out" "lazyfree-lazy-user-del yes"
-check "Redis 6.0.16: the RDB snapshot keys are written (all exist in 6.0)" \
-  has "$out" $'save 300 1\nappendonly no\nrdbcompression yes\nrdb-save-incremental-fsync yes\nstop-writes-on-bgsave-error no'
-out=$(redis_case 7.2.4 redis)
-check "Redis 7.2: lazyfree-lazy-user-flush and the optional ::1 bind" \
-  bash -c '[[ $1 == *"lazyfree-lazy-user-flush yes"* && $1 == *"bind 127.0.0.1 -::1"* ]]' _ "$out"
-out=$(redis_case 6.2.0 redis)
-check "Redis 6.2.0 counts as current" has "$out" "lazyfree-lazy-user-flush yes"
-out=$(redis_case 6.0.16 valkey)
-check "kind valkey is never treated as old Redis" has "$out" "lazyfree-lazy-user-flush yes"
-out=$( ( redis-server() { printf 'Redis server v=6.0.16 sha=0\n'; }; VALKEY_REDIS_VERSION_CACHE=""; valkey_runtime_settings 512 allkeys-lru redis ) )
-check "Redis 6.0.16: the online CONFIG SET list has no lazyfree-lazy-user-flush" lacks "$out" "lazyfree-lazy-user-flush"
-out=$( ( redis-server() { return 127; }; VALKEY_REDIS_VERSION_CACHE=""; valkey_tuning_lines 512 allkeys-lru redis ) )
-check "an unreadable Redis version counts as current" has "$out" "lazyfree-lazy-user-flush yes"
+export VALKEY_SCAN_PHP_ETC=$TMP/php VALKEY_TCP_SAMPLE_SLEEP=0
+mkdir -p "$VALKEY_SCAN_PHP_ETC"
 
 # ---------------------------------------------------------------------------
 # V1: RDB snapshots every 5 minutes
 # ---------------------------------------------------------------------------
-# The rest never depends on a redis-server the test host may have.
-VALKEY_REDIS_VERSION_CACHE=none
 vf=$TMP/v1.conf
 printf 'port 6379\ndir /var/lib/valkey\nsave ""\nappendonly no\ndaemonize no\n' > "$vf"
 valkey_apply_config "$vf" valkey 512 allkeys-lru /run/valkey/valkey.sock adopt socket
@@ -115,20 +81,22 @@ check "V1: dump.rdb in the existing persistent dir" \
 cp "$vf" "$vf.1"
 valkey_apply_config "$vf" valkey 512 allkeys-lru /run/valkey/valkey.sock adopt socket
 check "V1: the writer is idempotent" cmp -s "$vf" "$vf.1"
-vf=$TMP/v1-redis.conf
+check "V1: lazyfree-lazy-user-flush and the optional ::1 bind are written" \
+  bash -c 'grep -qx "lazyfree-lazy-user-flush yes" "$1" && grep -qx "bind 127.0.0.1 -::1" "$1"' _ "$vf"
+vf=$TMP/v1-adopt.conf
 printf 'dir /srv/redis-data\ndbfilename cache.rdb\nsave 900 1\nsave 300 10\n' > "$vf"
-valkey_apply_config "$vf" redis 512 allkeys-lru /run/redis/redis.sock adopt socket
+valkey_apply_config "$vf" valkey 512 allkeys-lru /run/valkey/valkey.sock adopt socket
 check "V1 adopt: an adopted server keeps its own dir and dbfilename (data kept)" \
   bash -c 'grep -qx "dir /srv/redis-data" "$1" && grep -qx "dbfilename cache.rdb" "$1"' _ "$vf"
 check "V1 adopt: an adopted RDB schedule becomes the 5-minute snapshot, not save \"\"" \
   bash -c 'grep -qx "save 300 1" "$1" && ! grep -qE "^save (900|300 10|\"\")" "$1"' _ "$vf"
 vf=$TMP/v1-nodir.conf
 printf 'port 6379\n' > "$vf"
-valkey_apply_config "$vf" redis 512 allkeys-lru /run/redis/redis.sock adopt socket
-check "V1: a conf without dir gets /var/lib/KIND" line_in "$vf" 'dir /var/lib/redis'
+valkey_apply_config "$vf" valkey 512 allkeys-lru /run/valkey/valkey.sock adopt socket
+check "V1: a conf without dir gets /var/lib/KIND" line_in "$vf" 'dir /var/lib/valkey'
 vf=$TMP/v1-aof.conf
 printf 'appendonly yes\nsave 900 1\nstop-writes-on-bgsave-error yes\n' > "$vf"
-valkey_apply_config "$vf" redis 512 allkeys-lru /run/redis/redis.sock adopt socket
+valkey_apply_config "$vf" valkey 512 allkeys-lru /run/valkey/valkey.sock adopt socket
 check "V1: an operator AOF setup is still kept as it is" \
   bash -c 'grep -qx "appendonly yes" "$1" && grep -qx "save 900 1" "$1" && grep -qx "stop-writes-on-bgsave-error yes" "$1" && ! grep -qx "save 300 1" "$1"' _ "$vf"
 out=$(valkey_persist_runtime_settings)
@@ -140,7 +108,7 @@ fake_live_cli() { printf '%s\n' "$*" >> "$live_log"; printf 'OK\n'; }
 check "V1: valkey_live_persist_on sends every snapshot setting" valkey_live_persist_on fake_live_cli -s /run/x.sock
 check "V1: CONFIG SET save carries the schedule as one argument" line_in "$live_log" '-s /run/x.sock CONFIG SET save 300 1'
 check "V1: the restart paths set the schedule on the live server first" \
-  bash -c 'sed -n "/^optimize_valkey_tune()/,/^}/p" "$1" | grep -q "valkey_live_persist_on \"\$cli\" --kind=\"\$kind\" \"\${live_ep\[@\]}\"" && sed -n "/^install_valkey()/,/^}/p" "$1" | grep -q "valkey_live_persist_on"' _ "$ALL_SRC_FILE"
+  bash -c 'sed -n "/^optimize_valkey_tune()/,/^}/p" "$1" | grep -q "valkey_live_persist_on \"\$cli\" \"\${live_ep\[@\]}\"" && sed -n "/^install_valkey()/,/^}/p" "$1" | grep -q "valkey_live_persist_on"' _ "$ALL_SRC_FILE"
 fake_loading_cli() { printf 'LOADING Valkey is loading the dataset in memory\n'; }
 check "V1: a server loading its snapshot counts as up for the restart probe" valkey_pong fake_loading_cli -s /run/x.sock
 fake_err_cli() { printf 'ERR unknown\n'; }
@@ -168,11 +136,10 @@ vk_tool() { # conf-text [build.info valkey] -> "persists:series"
     export VALKEY_BUILD_ROOT="$T/root" VALKEY_BUILD_UNIT_DIR="$T/units" VALKEY_BUILD_SOURCE_ONLY=1 \
            VALKEY_BUILD_VALKEY_CONF="$T/etc/valkey.conf" VALKEY_BUILD_CACHE="$T/cache" \
            VALKEY_BUILD_DATA_DIR="$T/data" VALKEY_BUILD_SERVER_LOG_DIR="$T/log" \
-           VALKEY_BUILD_LINK_DIR="$T/links" VALKEY_BUILD_LEGACY_APT_HOOK="$T/none"
+           VALKEY_BUILD_LINK_DIR="$T/links"
     # shellcheck disable=SC1090,SC1091
     source "$ROOT/tools/valkey-build.sh"
     set +eE; trap - ERR
-    pkg_version() { :; }
     printf 'valkey=%s\n' "${2:-9.0.6}" > "$T/root/build.info"
     printf '%b' "$1" > "$T/etc/valkey.conf"
     printf '%s:%s' "$(persists && echo 1 || echo 0)" "$(series)"
@@ -218,7 +185,6 @@ valkey_apply_config "$vf" valkey 512 allkeys-lru /run/valkey/valkey.sock adopt s
 check "C23: socket mode writes port 0" bash -c '[[ $(grep -c "^port " "$1") == 1 ]] && grep -qx "port 0" "$1"' _ "$vf"
 check "C23: socket mode remembers the TCP port" line_in "$vf" '# setup.sh socket-only: tcp port 6380'
 check "C23: the remembered port is read back" test "$(valkey_conf_tcp_port "$vf")" = 6380
-check "C23: valkey_conf_socket_only" valkey_conf_socket_only "$vf"
 cp "$vf" "$vf.1"
 valkey_apply_config "$vf" valkey 512 allkeys-lru /run/valkey/valkey.sock adopt socket
 check "C23: socket mode is idempotent" cmp -s "$vf" "$vf.1"
@@ -231,7 +197,7 @@ check "1.22.28: an old tcp=on marker is dropped and socket mode closes TCP" \
   bash -c '! grep -q "tcp=on" "$1" && grep -qx "port 0" "$1"' _ "$vf"
 vf=$TMP/c23-bind.conf
 printf 'bind 10.0.0.5 127.0.0.1\nport 6379\n' > "$vf"
-valkey_apply_config "$vf" redis 512 allkeys-lru /run/redis/redis.sock adopt socket
+valkey_apply_config "$vf" valkey 512 allkeys-lru /run/valkey/valkey.sock adopt socket
 check "C23(3): a kept operator bind always keeps TCP, even when socket mode was asked" \
   bash -c 'grep -qx "port 6379" "$1" && grep -qx "bind 10.0.0.5 127.0.0.1" "$1"' _ "$vf"
 vf=$TMP/c23-legacy.conf
@@ -352,7 +318,7 @@ printf 'port 0\n' > "$TMP/port.conf"; : > "$port_log"; OPT_REPORT=()
 check "C23: valkey_online_port closes TCP online" valkey_online_port port_cli "$TMP/port.conf" -s /run/x.sock
 check "C23: ... with CONFIG SET port 0 on the socket" line_in "$port_log" '-s /run/x.sock CONFIG SET port 0'
 port_cli() { case "$*" in *"CONFIG GET port") printf 'port\n6379\n' ;; *) printf 'ERR Unsupported CONFIG parameter: port\n' ;; esac; }
-check "C23: a server that refuses CONFIG SET port (Redis 6) needs the restart" not valkey_online_port port_cli "$TMP/port.conf"
+check "C23: a server that refuses CONFIG SET port needs the restart" not valkey_online_port port_cli "$TMP/port.conf"
 OPT_REPORT=()
 
 # Loopback endpoint parsing.
@@ -408,17 +374,13 @@ check "A9: a missing non-default path is not a socket" not app_is_socket_path /n
 # V2: noeviction is gone
 # ---------------------------------------------------------------------------
 kv_probe() ( OPT=(); kv_set valkey "$1" "$2"; printf '%s' "${OPT[valkey.$1]}" )
-out=$(kv_probe policy noeviction 2>&1) && rc=0 || rc=$?
-check "V2: --valkey policy=noeviction is rejected" test "$rc" -ne 0
-check "V2: ... with a message that names the replacement guidance" \
-  bash -c '[[ $1 == *"removed in 1.22.5"* && $1 == *"--valkey ram="* && $1 == *"volatile-*"* ]]' _ "$out"
+check "V2: noeviction is not in the --valkey policy list (validate_all refuses it as invalid)" \
+  bash -c 'b=$(sed -n "/^validate_all()/,/^}/p" "$1"); [[ $b == *"allkeys-lru|allkeys-lfu|volatile-lru|"* && $b != *"|noeviction"* && $b != *"noeviction|"* ]]' _ "$ALL_SRC_FILE"
 check "V2: other policies keep working" test "$(kv_probe policy allkeys-lfu 2>/dev/null)" = allkeys-lfu
 check "V2: volatile-lru is still accepted (not recommended)" test "$(kv_probe policy volatile-lru 2>/dev/null)" = volatile-lru
-out=$(kv_probe tcp ON 2>&1) && rc=0 || rc=$?
-check "1.22.28: tcp=ON (any case) is refused" test "$rc" -ne 0
-check "1.22.28: tcp=auto stores nothing (socket only is the only mode)" test -z "$(kv_probe tcp AUTO 2>/dev/null)"
-out=$(kv_probe tcp off 2>&1) && rc=0 || rc=$?
-check "tcp=: anything else is refused" test "$rc" -ne 0
+out=$(kv_probe tcp auto 2>&1) && rc=0 || rc=$?
+check "1.22.28: tcp= is an unknown option (auto too)" \
+  bash -c '[[ $1 != 0 && $2 == *"unknown option '"'"'tcp'"'"'"* ]]' _ "$rc" "$out"
 check "V2: --optimize migrates a persisted noeviction to allkeys-lru with a report line" \
   bash -c 'b=$(sed -n "/^optimize_valkey_tune()/,/^}/p" "$1"); grep -q "\$policy == noeviction" <<<"$b" && grep -q "migrated to allkeys-lru" <<<"$b"' _ "$ALL_SRC_FILE"
 check "V2: --valkey on a host with noeviction moves it to allkeys-lru" \
@@ -429,14 +391,9 @@ check "V2: no user-facing text recommends noeviction or volatile-lru for session
 # ---------------------------------------------------------------------------
 # V3: the io_threads opt-in is gone (1.22.5); io-threads is pinned to 1
 # ---------------------------------------------------------------------------
-v3_kv() ( OPT=(); RETIRED_VALKEY_IO_THREADS=""; kv_set valkey io_threads "$1"; printf '%s|%s' "${OPT[valkey.io_threads]:-}" "$RETIRED_VALKEY_IO_THREADS" )
-out=$(v3_kv 4 2>&1) && rc=0 || rc=$?
-check "V3: --valkey io_threads=4 is not fatal" test "$rc" -eq 0
-check "V3: ... is not stored and is recorded for the warning" test "$out" = "|--valkey io_threads=4"
-out=$(v3_kv 0 2>&1) && rc=0 || rc=$?
-check "V3: an out-of-range io_threads=0 is ignored too, never refused" test "$rc,$out" = "0,|--valkey io_threads=0"
-check "V3: validate_all warns 'Ignored (removed in 1.22.5; ...)' for it" \
-  bash -c 'sed -n "/^validate_all()/,/^}/p" "$1" | grep -q "Ignored (removed in 1.22.5; io-threads above 1 measured no gain.*RETIRED_VALKEY_IO_THREADS"' _ "$ALL_SRC_FILE"
+out=$(kv_probe io_threads 4 2>&1) && rc=0 || rc=$?
+check "V3: --valkey io_threads= is an unknown option" \
+  bash -c '[[ $1 != 0 && $2 == *"unknown option '"'"'io_threads'"'"'"* ]]' _ "$rc" "$out"
 check "V3: the writer always writes io-threads 1" has "$(valkey_tuning_lines 512 allkeys-lru)" $'\nio-threads 1\n'
 vf=$TMP/v3.conf
 printf '# setup.sh managed valkey\nport 0\nio-threads 4\nio-threads-do-reads yes\n' > "$vf"
@@ -456,17 +413,6 @@ check "V3: no io_threads option, clamp or OPT key is left in the program" \
 # ---------------------------------------------------------------------------
 # Port 0 everywhere that talks to Valkey
 # ---------------------------------------------------------------------------
-mig_case() ( # conf-text -> the target valkey-cli gets
-  MIGRATE_VALKEY_ETC=$TMP/mig; mkdir -p "$MIGRATE_VALKEY_ETC"
-  printf '%b' "$1" > "$MIGRATE_VALKEY_ETC/valkey.conf"
-  vcli=$TMP/vcli; printf '#!/bin/sh\necho "$@"\n' > "$vcli"; chmod +x "$vcli"
-  timeout() { shift; "$@"; }
-  migrate_valkey_cmd "$vcli" PING
-)
-check "migrate: a socket-only conf is asked on the default socket" \
-  test "$(mig_case 'port 0\n')" = "-s /run/valkey/valkey.sock PING"
-check "migrate: a TCP conf keeps the TCP target" \
-  test "$(mig_case 'port 6380\n')" = "-h 127.0.0.1 -p 6380 PING"
 lt_case() (
   export VALKEY_BUILD_SOURCE_ONLY=1 VALKEY_BUILD_ROOT=$TMP/vl VALKEY_BUILD_UNIT_DIR=$TMP/vl/u VALKEY_BUILD_VALKEY_CONF=$TMP/vl.conf
   printf '%b' "$1" > "$TMP/vl.conf"
@@ -488,7 +434,7 @@ pf=$TMP/f2.conf
 printf 'appendonly yes\nmaxmemory-policy noeviction\n' > "$pf"
 check "F2: an unmanaged appendonly yes store keeps its persistence" valkey_conf_keeps_persist "$pf"
 check "F2: ... and its noeviction" test "$(valkey_policy_migrate "$pf" noeviction)" = noeviction
-valkey_apply_config "$pf" redis 512 "$(valkey_policy_migrate "$pf" noeviction)" /run/redis/redis.sock adopt socket
+valkey_apply_config "$pf" valkey 512 "$(valkey_policy_migrate "$pf" noeviction)" /run/valkey/valkey.sock adopt socket
 check "F2: the writer keeps appendonly yes and noeviction together" \
   bash -c 'grep -qx "appendonly yes" "$1" && grep -qx "maxmemory-policy noeviction" "$1" && grep -qx "# setup.sh kept operator persistence" "$1"' _ "$pf"
 check "F2: the next run (managed file with the marker) still keeps noeviction" test "$(valkey_policy_migrate "$pf" noeviction)" = noeviction
@@ -503,18 +449,9 @@ check "F2: --optimize and --valkey share the predicate and report the kept polic
 # ---------------------------------------------------------------------------
 # F5: finite stop timeout and a shutdown save that never blocks the exit
 # ---------------------------------------------------------------------------
-check "F5: Valkey gets shutdown-on-sigterm default force" has "$(valkey_persist_lines valkey)" "shutdown-on-sigterm default force"
-f5_redis() ( redis-server() { printf 'Redis server v=%s sha=0\n' "$f5_rv"; }; VALKEY_REDIS_VERSION_CACHE=""; valkey_persist_lines redis )
-f5_rv=6.0.16; check "F5: Redis 6.0 does not get it (unknown directive)" lacks "$(f5_redis "$f5_rv")" "shutdown-on-sigterm"
-f5_rv=7.0.15; check "F5: Redis 7 gets it" has "$(f5_redis "$f5_rv")" "shutdown-on-sigterm default force"
-out=$( ( redis-server() { return 127; }; VALKEY_REDIS_VERSION_CACHE=""; valkey_persist_lines redis ) )
-check "F5: an unreadable Redis version does not get it" lacks "$out" "shutdown-on-sigterm"
-out=$(redis_case 6.0.16 redis)
-check "F5: the Redis 6.0 writer output has no shutdown-on-sigterm" lacks "$out" "shutdown-on-sigterm"
-out=$(redis_case 7.2.4 redis)
-check "F5: the Redis 7.2 writer writes it once" test "$(grep -c '^shutdown-on-sigterm ' <<<"$out")" = 1
+check "F5: Valkey gets shutdown-on-sigterm default force" has "$(valkey_persist_lines)" "shutdown-on-sigterm default force"
 : > "$live_log"
-valkey_live_persist_on fake_live_cli --kind=valkey -s /run/x.sock
+valkey_live_persist_on fake_live_cli -s /run/x.sock
 check "F5: the live server gets it with the snapshot settings" line_in "$live_log" '-s /run/x.sock CONFIG SET shutdown-on-sigterm default force'
 vf=$TMP/f5.conf
 printf 'port 6379\n' > "$vf"
@@ -594,34 +531,6 @@ check "F9 valkey: a flag that disappears is a mismatch" test "$(vk_status "$VC/a
 check "F9 valkey: every gate passes cpu_info" \
   test "$(grep -c 'cpu_fingerprint_matches .*cpu_info' "$ROOT/tools/valkey-build.sh")" -eq 4
 
-# The same guard as an adopted redis-server drop-in.
-R=$TMP/rguard; mkdir -p "$R/data"
-printf 'dir %s\ndbfilename dump.rdb\n' "$R/data" > "$R/redis.conf"
-check "F4 redis: the drop-in is written" valkey_write_rdb_guard redis-server "$R/redis.conf" redis
-rd=$VALKEY_SYSTEMD_DIR/redis-server.service.d/$VALKEY_RDB_GUARD_DROPIN
-check "F4 redis: unchanged on the next run" not valkey_write_rdb_guard redis-server "$R/redis.conf" redis
-check "F4/F5 redis: TimeoutStopSec=300 and both hooks (root, failure ignored)" \
-  bash -c 'grep -qx "TimeoutStopSec=300" "$1" && grep -q "^ExecStartPre=-+/bin/sh -c " "$1" && grep -q "^ExecStopPost=-+/bin/sh -c " "$1"' _ "$rd"
-check "F4 redis: systemd specifiers are escaped (\$\$, %%)" \
-  bash -c 'grep -q "\$\$SERVICE_RESULT" "$1" && grep -q "%%Y" "$1" && ! grep -qE "[^$]\\\$[a-zA-Z({]" <(sed "s/\\\$\\\$//g" "$1")' _ "$rd"
-rhook() { # Pre|Post -> the shell line systemd runs
-  sed -nE "s/^Exec(Start${1}|Stop${1})=-\\+\\/bin\\/sh -c '(.*)'\$/\\2/p" "$rd" | sed -e 's/\$\$/$/g' -e 's/%%/%/g'
-}
-rpre() { sh -c "$(rhook Pre)" 2>/dev/null; }
-rpost() { SERVICE_RESULT=$1 EXIT_CODE=$2 sh -c "$(rhook Post)"; }
-printf 'data' > "$R/data/dump.rdb"
-rpre
-check "F4 redis: the first start keeps the snapshot" test -f "$R/data/dump.rdb"
-touch "$R/data/dump.rdb"; rpost success exited; rpre
-check "F4 redis: a clean stop keeps the snapshot" test -f "$R/data/dump.rdb"
-rpost exit-code exited; rpre
-check "F4 redis: an unclean stop moves it aside" bash -c '[[ ! -e $1/dump.rdb && -n $(find "$1" -name "dump.rdb.unclean-*") ]]' _ "$R/data"
-printf 'old' > "$R/data/dump.rdb"; touch -d '-10 minutes' "$R/data/dump.rdb"; rpost success exited
-check "F4 redis: a stale snapshot after a clean exit is not clean" test ! -e "$R/data/.setup-clean-stop"
-for _ in 1 2 3; do printf 'x' > "$R/data/dump.rdb"; rpre; sleep 1; done
-check "F4 redis: at most 2 unclean snapshots are kept" test "$(unclean_n "$R/data")" -le 2
-check "F4 redis: --optimize writes the drop-in for an adopted redis-server and reports it" \
-  bash -c 'sed -n "/^optimize_valkey_tune()/,/^}/p" "$1" | grep -q "valkey_write_rdb_guard \"\$unit\" \"\$conf\" redis"' _ "$ALL_SRC_FILE"
 check "F4: the report says a crash starts empty" \
   bash -c 'sed -n "/^optimize_valkey_tune()/,/^}/p" "$1" | grep -q "Snapshot loaded only after a clean stop"' _ "$ALL_SRC_FILE"
 
@@ -629,12 +538,11 @@ check "F4: the report says a crash starts empty" \
 # F15/F30: --purge valkey restores TCP and names a snapshot a package cannot read
 # ---------------------------------------------------------------------------
 P=$TMP/purge; mkdir -p "$P/data"
-printf 'dir %s\ndbfilename dump.rdb\n# setup.sh socket-only: tcp port 6380\nport 0\n# setup.sh valkey tcp=on\n' "$P/data" > "$P/valkey.conf"
+printf 'dir %s\ndbfilename dump.rdb\n# setup.sh socket-only: tcp port 6380\nport 0\n' "$P/data" > "$P/valkey.conf"
 printf 'rdb' > "$P/data/dump.rdb"; : > "$P/data/.setup-started"
 out=$(valkey_purge_cache_conf "$P/valkey.conf" valkey 9.0.6 2>&1)
 check "F30: the remembered TCP port is restored" \
   bash -c 'grep -qx "port 6380" "$1" && ! grep -q "^port 0" "$1" && ! grep -q "socket-only" "$1"' _ "$P/valkey.conf"
-check "F30: the tcp=on marker goes" no_line "$P/valkey.conf" '# setup.sh valkey tcp=on'
 check "F15: the kept dump.rdb is named with the build version and how to move it" \
   bash -c '[[ $1 == *"Valkey 9.0.6"* && $1 == *"mv $2/dump.rdb $2/dump.rdb.9.0.6"* ]]' _ "$out" "$P/data"
 check "F15: the data stays" test -f "$P/data/dump.rdb"
@@ -644,9 +552,8 @@ check "F15: no warning without a source build" lacks "$out" "cannot load"
 printf 'port 6379\n' > "$P/plain.conf"; cp "$P/plain.conf" "$P/plain.1"
 valkey_purge_cache_conf "$P/plain.conf" redis >/dev/null 2>&1
 check "F30: a conf that was never socket-only is left alone" cmp -s "$P/plain.conf" "$P/plain.1"
-check "F4: --purge removes the redis-server guard drop-in" test ! -e "$rd"
 check "F15/F30: purge_valkey reads build.info before the build goes and runs this after the stops" \
-  bash -c 'b=$(sed -n "/^purge_valkey()/,/^}/p" "$1"); [[ $(grep -n "vk_built=\$(valkey_build_info_get valkey)" <<<"$b" | cut -d: -f1) -lt $(grep -n "^    valkey_build_purge" <<<"$b" | cut -d: -f1) ]] && [[ $(grep -n "Stopped adopted cache service" <<<"$b" | cut -d: -f1) -lt $(grep -n "valkey_purge_cache_conf /etc/valkey" <<<"$b" | cut -d: -f1) ]]' _ "$ROOT/lib/purge.sh"
+  bash -c 'b=$(sed -n "/^purge_valkey()/,/^}/p" "$1"); [[ $(grep -n "vk_built=\$(valkey_build_info_get valkey)" <<<"$b" | cut -d: -f1) -lt $(grep -n "^    valkey_build_purge" <<<"$b" | cut -d: -f1) ]] && [[ $(grep -n "^  purge_redis_replacement_leftovers" <<<"$b" | cut -d: -f1) -lt $(grep -n "valkey_purge_cache_conf /etc/valkey" <<<"$b" | cut -d: -f1) ]]' _ "$ROOT/lib/purge.sh"
 
 # ---------------------------------------------------------------------------
 # F23: the private BOLT server holds no build lock and dies with the tool
@@ -759,19 +666,13 @@ check "an active server without a client binary keeps TCP" \
   test "$(valkey_live_tcp_clients /nonexistent/cli "$SOCK" 6379 1)" = UNKNOWN
 check "callers pass the unit's active state" \
   bash -c 'sed -n "/^optimize_valkey_tune()/,/^}/p" "$1" | grep -q "valkey_tcp_decide \"\$conf\" \"\$kind\" \"\$cli\" \"\$socket_path\" \"\" \"\$active\"" && sed -n "/^install_valkey()/,/^}/p" "$1" | grep -q "valkey_tcp_decide \"\$conf\" valkey \"\$VALKEY_CLI_BIN\" \"\$socket\" \"\" \"\$vk_active\""' _ "$ALL_SRC_FILE"
-# (f) 1.22.28: --valkey tcp= is gone, also for an adopted redis-server
-rc=$TMP/redis-tcp.conf; printf 'port 6379\n# setup.sh valkey tcp=on\n' > "$rc"
-VALKEY_TCP_MODE=""; valkey_tcp_decide "$rc" redis fake_cli "$SOCK" ""
-check "1.22.28: an adopted Redis's tcp=on marker no longer keeps TCP" test "$VALKEY_TCP_MODE" = socket
+# (f) 1.22.28: --valkey tcp= is gone
+rc=$TMP/tcpon.conf; printf 'port 6379\n# setup.sh valkey tcp=on\n' > "$rc"
+VALKEY_TCP_MODE=""; valkey_tcp_decide "$rc" valkey fake_cli "$SOCK" ""
+check "1.22.28: an old tcp=on marker no longer keeps TCP" test "$VALKEY_TCP_MODE" = socket
 check "1.22.28: the tcp option recorder is gone" not declare -F valkey_redis_record_tcp
 check "1.22.28: install_valkey no longer reads OPT[valkey.tcp]" \
   bash -c '! grep -q "OPT\[valkey.tcp\]" "$1"' _ "$ALL_SRC_FILE"
-out=$( (kv_set valkey tcp on) 2>&1 ); rcode=$?
-check "1.22.28: --valkey tcp=on stops before a change" bash -c '[[ $1 != 0 && $2 == *"removed in 1.22.28"* && $2 == *"Nothing was changed"* ]]' _ "$rcode" "$out"
-RETIRED_VALKEY_TCP=""; kv_set valkey tcp auto
-check "1.22.28: --valkey tcp=auto is ignored with a note (it is the only behaviour now)" \
-  bash -c '[[ $1 == "--valkey tcp=auto" && -z $2 ]]' _ "$RETIRED_VALKEY_TCP" "${OPT[valkey.tcp]:-}"
-RETIRED_VALKEY_TCP=""
 
 # (f2) 1.22.28: the known applications move to the socket
 if [[ -S $SOCK ]]; then
@@ -890,7 +791,7 @@ if [[ -S $SOCK ]]; then
   sc=$(valkey_app_cache_scan 6379)
   check "scan: a Pingvin .env on 127.0.0.1 is a TCP user; one without socket support is flagged" \
     bash -c 's=$3; [[ $s == *"pingvin	$1	tcp	"* && $s == *"pingvin	$2	tcp	nosocket"* ]]' _ "$PV/a/backend/.env" "$PV/b/backend/.env" "$sc"
-  plan=$(valkey_socket_plan Valkey)
+  plan=$(valkey_socket_plan)
   check "dry run: the plan lists the Pingvin move and the one that stays on TCP" \
     bash -c '[[ $1 == *"socket only (port 0)"* && $1 == *"$2: CACHE_REDIS_URL -> unix://"* && $1 == *"$3: stays on TCP (this Pingvin build has no Unix socket support"* ]]' _ "$plan" "$PV/a/backend/.env" "$PV/b/backend/.env"
   RESTARTS=$MS/restarts; : > "$RESTARTS"
@@ -977,7 +878,7 @@ check "move: optimize_valkey_tune moves the apps before deciding, and samples li
   bash -c 'b=$(sed -n "/^optimize_valkey_tune()/,/^}/p" "$1"); m=$(grep -n "valkey_socket_migrate_apps \"" <<<"$b" | head -n1 | cut -d: -f1); d=$(grep -n "valkey_tcp_decide \"\$conf" <<<"$b" | head -n1 | cut -d: -f1); [[ -n $m && $m -lt $d ]] && grep -q "VALKEY_TCP_ESTAB_ONLY=1" <<<"$b"' _ "$ALL_SRC_FILE"
 # (g) online port only on a live socket without a forced restart
 check "F22/F32: CONFIG SET port runs only over a live socket and without a forced restart" \
-  bash -c 'sed -n "/^optimize_valkey_tune()/,/^}/p" "$1" | grep -B1 "valkey_online_port \"\$cli\" \"\$conf\"" | grep -q "if (( \${#live_ep\[@\]} )) && (( ! socket_changed && ! unit_changed )); then"' _ "$ALL_SRC_FILE"
+  bash -c 'sed -n "/^optimize_valkey_tune()/,/^}/p" "$1" | grep -B1 "valkey_online_port \"\$cli\" \"\$conf\"" | grep -q "if (( \${#live_ep\[@\]} )) && (( ! socket_changed )); then"' _ "$ALL_SRC_FILE"
 check "F22: the snapshot settings go first and a refusal is reported" \
   bash -c 'b=$(sed -n "/^optimize_valkey_tune()/,/^}/p" "$1"); p=$(grep -n "! valkey_live_persist_on" <<<"$b" | head -n1 | cut -d: -f1); o=$(grep -n "valkey_online_port \"\$cli\"" <<<"$b" | cut -d: -f1); [[ -n $p && $p -lt $o ]] && [[ $(grep -c "refused the snapshot settings\|did not take the snapshot settings" <<<"$b") == 2 ]] && ! grep -q "valkey_live_persist_on.*|| true" <<<"$b"' _ "$ALL_SRC_FILE"
 
@@ -1065,11 +966,11 @@ rs_tool() ( # shell code
   T=$RS/tool
   export VALKEY_BUILD_SOURCE_ONLY=1 VALKEY_BUILD_ROOT=$T/root VALKEY_BUILD_UNIT_DIR=$T/units \
          VALKEY_BUILD_CACHE=$T/cache VALKEY_BUILD_VALKEY_CONF=$T/valkey.conf VALKEY_BUILD_LINK_DIR=$T/links \
-         VALKEY_BUILD_LOG_DIR=$T/logs VALKEY_BUILD_LEGACY_APT_HOOK=$T/none
+         VALKEY_BUILD_LOG_DIR=$T/logs
   # shellcheck disable=SC1090,SC1091
   source "$ROOT/tools/valkey-build.sh" >/dev/null 2>&1
   set +eE; trap - ERR
-  need_root() { :; }; unit_is_ours() { return 0; }; pkg_installed() { return 1; }
+  need_root() { :; }; unit_is_ours() { return 0; }
   cmd_layout() { :; }; answers() { return 0; }; logger() { :; }
   cpu_fingerprint_matches() { return 0; }
   systemctl() {
@@ -1252,10 +1153,6 @@ rs_setup; printf '0\n' > "$T1/active"
 rs_tool 'VALKEY_BUILD_NO_START=1 cmd_activate >/dev/null 2>&1'
 check "fresh install: a no-start activate of a staged build marks 'prev' (rollback copy), no start or restart" \
   bash -c '[[ $(grep -c . "$1") == 0 && $(cat "$2/bin/valkey-server") == new && $(grep -cw prev "$2/restart-pending" 2>/dev/null) == 1 ]]' _ "$T1/restarts" "$T1/root"
-rs_setup; printf '0\n' > "$T1/active"
-rs_tool 'VALKEY_BUILD_NO_START=1 VALKEY_BUILD_CUTOVER=1 cmd_activate >/dev/null 2>&1'
-check "migration cutover: the no-start activate writes no marker (lib/migrate.sh owns the rollback)" \
-  bash -c '[[ $(grep -c . "$1") == 0 && $(cat "$2/bin/valkey-server") == new && ! -e $2/restart-pending ]]' _ "$T1/restarts" "$T1/root"
 
 # optimize_valkey with a fake tool (it mirrors the tool's restart rules,
 # tested above): every live restart, the tuner's, the tool's and a
@@ -1313,9 +1210,8 @@ EOF
   chmod 755 "$L/tool"
   OPT_REPORT=(); opt_report() { OPT_REPORT+=("$*"); }
   warn() { :; }
-  valkey_unit_is_ours() { return 0; }; valkey_pkg_installed() { return 1; }
-  valkey_build_retire_legacy() { :; }; valkey_build_install_support() { return 0; }
-  valkey_build_retire_legacy_layout() { :; }; valkey_ensure_www_group() { return 1; }
+  valkey_unit_is_ours() { return 0; }; valkey_build_install_support() { return 0; }
+  valkey_ensure_www_group() { return 1; }
   nofile_unit() { printf '524288'; }
   systemctl() {
     case $1 in
@@ -1347,10 +1243,9 @@ EOF
   # The tuner: the real restart decision (valkey_tune_restart), when this
   # run's configuration needs a restart.
   optimize_valkey_tune() {
-    local k=${1:-valkey}
     opt_report "## Valkey"
     if [[ $(cat "$L/tune") == restart ]]; then
-      valkey_tune_restart "${k}-server" "/etc/${k}" "$k" "${k}-systemd" valkey_restart_probe cli "/run/${k}/${k}.sock" || return 1
+      valkey_tune_restart valkey-server /etc/valkey valkey valkey-systemd valkey_restart_probe cli /run/valkey/valkey.sock || return 1
     else
       opt_report "- Restart: skipped (configuration already optimized)"
     fi
@@ -1369,7 +1264,7 @@ EOF
     printf '%s\n' "${RS_ACTIVATE_RC:-0}" > "$L/activate_rc"; printf '%s\n' "${RS_RESTART_RC:-0}" > "$L/restart_rc"
     printf '1\n' > "$L/active"; printf '100\n' > "$L/pid"; : > "$L/restarts"; : > "$L/bolt.calls"; : > "$L/rollbacks"; : > "$L/tool.calls"
     OPT_REPORT=(); RC=0
-    optimize_valkey "${RS_KIND:-valkey}" 2>/dev/null || RC=$?
+    optimize_valkey 2>/dev/null || RC=$?
     REP=$(printf '%s\n' "${OPT_REPORT[@]}")
     NR=$(rs_n "$L/restarts")
   }
@@ -1449,10 +1344,6 @@ EOF
   check "optimize: activate dies after the swap: the deferred restart goes through the tool (PREV rollback), 1 restart" \
     bash -c '[[ $1 == 1 && $(grep -c "^restart CONFIG_PENDING=1" "$3") == 1 && $(grep -c "^restart valkey-server$" "$4") == 0 && $2 == *"- Restart: **OK** (applied by the build step"* ]]' _ "$NR" "$REP" "$L/tool.calls" "$L/restarts"
 
-  RS_KIND=redis rs_run 0 restart 0 ok
-  check "optimize: Redis never defers: its own restart (1), no build step" \
-    bash -c '[[ $1 == 1 && $2 != *"deferred"* && $2 == *"- Restart: **OK**"* && $(grep -c "^restart redis-server$" "$3") == 1 && $(grep -c . "$4") == 0 && ! -e $5 ]]' _ "$NR" "$REP" "$L/restarts" "$L/bolt.calls" "$L/root/restart-pending"
-
   # 1.22.35: a fresh install (unit down): valkey_build_ensure full install
   # builds, installs and BOLTs without starting; valkey_build_start (the
   # start of install_valkey) is the one start.  $L/starts counts starts.
@@ -1503,8 +1394,30 @@ EOF
 if [[ -f $RS/counts ]]; then read -r _ PASS FAIL < "$RS/counts"
 else t_fail "one restart: the optimize_valkey cases did not finish"
 fi
-check "optimize_valkey keeps the Valkey-only build call (tests/test-tuning.sh greps it)" \
-  bash -c 'b=$(sed -n "/^optimize_valkey()/,/^}/p" "$1"); [[ $b == *"== valkey ]] && (( rc == 0 )) && ! valkey_build_ensure full optimize"* ]]' _ "$ALL_SRC_FILE"
+check "optimize_valkey runs the build step after a successful tune (tests/test-tuning.sh greps it)" \
+  bash -c 'b=$(sed -n "/^optimize_valkey()/,/^}/p" "$1"); [[ $b == *"if (( rc == 0 )) && ! valkey_build_ensure full optimize"* ]]' _ "$ALL_SRC_FILE"
+
+# ---------------------------------------------------------------------------
+# --purge valkey on a host whose Valkey replaced Redis (1.22.17)
+# ---------------------------------------------------------------------------
+RL=$TMP/redis-leftovers
+mkdir -p "$RL/units" "$RL/tmpfiles" "$RL/bin"
+printf '# x\nPackage: nginx nginx-* redis redis-server redis-tools\nPin: release *\nPin-Priority: -1\n' > "$RL/pin"
+ln -sfn /dev/null "$RL/units/redis-server.service"
+ln -sfn /run/valkey/valkey.sock "$RL/old-redis.sock"
+printf 'd %s 0755 root root -\nL+ %s - - - - /run/valkey/valkey.sock\n' "$RL" "$RL/old-redis.sock" > "$RL/tmpfiles/setup-redis-socket.conf"
+ln -sfn /usr/local/lib/setup-valkey/bin/valkey-cli "$RL/bin/redis-cli"
+( PURGE_APT_PIN=$RL/pin PURGE_REDIS_TMPFILES=$RL/tmpfiles/setup-redis-socket.conf PURGE_REDIS_CLI_LINK=$RL/bin/redis-cli
+  SETUP_PURGE_UNIT_DIR=$RL/units
+  systemctl() { printf 'systemctl %s\n' "$*" >> "$RL/calls"; [[ $1 == unmask ]] && rm -f "$RL/units/redis-server.service"; return 0; }
+  info() { :; }
+  purge_redis_replacement_leftovers ) >/dev/null 2>&1
+check "purge: the redis pin goes, the others stay" test "$(sed -nE 's/^Package: //p' "$RL/pin")" = "nginx nginx-*"
+check "purge: redis-server is unmasked" grep -qx 'systemctl unmask redis-server' "$RL/calls"
+check "purge: the socket link and its tmpfiles file go" \
+  bash -c '[[ ! -e $1 && ! -L $2 ]]' _ "$RL/tmpfiles/setup-redis-socket.conf" "$RL/old-redis.sock"
+check "purge: redis-cli no longer runs valkey-cli" not test -L "$RL/bin/redis-cli"
+
 
 printf '\nTOTAL pass=%d fail=%d\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]

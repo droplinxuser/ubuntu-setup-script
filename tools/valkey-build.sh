@@ -10,7 +10,7 @@
 # talk to Valkey over its unix socket, so TLS is left out), no libjemalloc,
 # and sd_notify() for the unit's Type=notify is the small static
 # implementation tools/build-common.sh writes, not libsystemd.  There is no
-# valkey-server package behind it any more: no fallback binary, no APT hook.
+# fallback binary.
 #
 # Layout (ROOT = /usr/local/lib/setup-valkey):
 #   ROOT/bin/valkey-server, valkey-cli, valkey-benchmark   stripped binaries
@@ -32,11 +32,9 @@
 # Only a downgrade is unsafe (an older server cannot load a newer RDB/AOF),
 # so a host whose valkey.conf persists data (save or appendonly) never goes
 # below the version of the server that wrote it: the active build
-# (build.info valkey=), else the newer of the valkey-server package
-# (recorded as pkg_version= in build.info during the 1.22 migration) and the
-# 1.21 build its drop-in ran.  A host with AOF (appendonly yes, an
-# operator's choice setup.sh keeps) also stays on that server's X.Y
-# series, as before 1.22.5.
+# (build.info valkey=).  A host with AOF (appendonly yes, an operator's
+# choice setup.sh keeps) also stays on that server's X.Y series, as before
+# 1.22.5.
 #
 # Downloads: the release archive is checked against the SHA-256 in
 # valkey-io/valkey-hashes, a second repository the Valkey project keeps for
@@ -64,7 +62,7 @@
 #   valkey-build.sh layout        user, dirs, valkey.conf seed, unit, links
 #   valkey-build.sh pre           ExecStartPre (CPU gate, clean-stop RDB guard)
 #   valkey-build.sh post          ExecStopPost (records a clean stop)
-#   valkey-build.sh fetch | versions | status | unit-text | apt-hook
+#   valkey-build.sh fetch | versions | status | unit-text
 set -Eeuo pipefail
 export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 
@@ -92,13 +90,6 @@ VALKEY_CONF=${VALKEY_BUILD_VALKEY_CONF:-$ETC_DIR/valkey.conf}
 DATA_DIR=${VALKEY_BUILD_DATA_DIR:-/var/lib/valkey}
 VK_LOG_DIR=${VALKEY_BUILD_SERVER_LOG_DIR:-/var/www/logs/valkey}
 DEFAULT_SOCK=/run/valkey/valkey.sock
-# What 1.21.71 left behind: the binary layout its drop-in starts and the
-# drop-in itself.  Both are only read here; the activate of the cutover
-# removes the drop-in (it would override our ExecStart), the migration moves
-# the old layout to /var/backups/setup-1.22 after the cutover verifies.
-LEGACY_BUILD=$ROOT/build
-LEGACY_DROPIN=$UNIT_DIR/$UNIT.service.d/zz-setup-build.conf
-LEGACY_APT_HOOK=${VALKEY_BUILD_LEGACY_APT_HOOK:-/etc/apt/apt.conf.d/99setup-valkey-build}
 CPU_UNIT=setup-build-cpu.service
 UNIT_MARKER='# setup-valkey-unit 1.22'
 LOG_TAG=setup-valkey-build
@@ -132,15 +123,6 @@ info_set() { # file key value
 bin_version() { "$1" --version 2>/dev/null | sed -nE 's/.* v=([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | sed -n 1p; }
 # The CPU description for messages; the gate uses cpu_fingerprint_matches.
 cpu_desc() { awk -F': ' '/^vendor_id/ { v = $2 } /^model name/ { m = $2 } END { print v " " m }' /proc/cpuinfo 2>/dev/null; }
-pkg_installed() { dpkg-query -W -f='${Status}' "${1:-valkey-server}" 2>/dev/null | grep -q ' installed$'; }
-# The valkey-server package's upstream version while it is installed.
-pkg_version() {
-  local v=""
-  pkg_installed valkey-server || return 0
-  v=$(dpkg-query -W -f='${Version}' valkey-server 2>/dev/null | sed -nE 's/^([0-9]+:)?([0-9]+\.[0-9]+\.[0-9]+).*/\2/p')
-  [[ -n $v ]] || { [[ -x /usr/bin/valkey-server ]] && v=$(bin_version /usr/bin/valkey-server); }
-  printf '%s' "$v"
-}
 unit_is_ours() { [[ -f $UNIT_FILE ]] && grep -qxF "$UNIT_MARKER" "$UNIT_FILE"; }
 unit_state() { systemctl is-enabled "$UNIT.service" 2>/dev/null || true; }
 
@@ -182,8 +164,7 @@ restart_checked() {
 
 # True when valkey.conf keeps data across restarts (RDB snapshots or AOF).
 # A conf with no `save` line runs Valkey's default RDB schedule, so it
-# persists, exactly as lib/migrate.sh's migrate_valkey_persists reads it;
-# only an explicit `save ""` turns RDB off (1.22.5).
+# persists; only an explicit `save ""` turns RDB off (1.22.5).
 persists() {
   local save aof
   [[ -f $VALKEY_CONF ]] || return 1
@@ -193,19 +174,10 @@ persists() {
 }
 
 # "source:version" of the server whose data a persisting host keeps: our
-# active build; else the newer of the valkey-server package and the 1.21
-# build.  On a 1.21 clang host the package is still installed but its unit
-# ran the 1.21 build (through the zz-setup-build.conf drop-in), so either may
-# have written the RDB/AOF, and only the newer one is a safe floor.  "" when
-# there is none.
+# active build.  "" when there is none.
 data_writer() {
-  local v p l
-  v=$(info_get "$INFO" valkey); [[ -n $v ]] && { printf 'build:%s' "$v"; return 0; }
-  p=$(pkg_version)
-  l=$(info_get "$LEGACY_BUILD/build.info" valkey)
-  [[ $l =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || l=""
-  if [[ -n $l ]] && { [[ -z $p ]] || ver_ge "$l" "$p"; }; then printf 'build-1.21:%s' "$l"; return 0; fi
-  [[ -n $p ]] && printf 'package:%s' "$p"
+  local v
+  v=$(info_get "$INFO" valkey); [[ -n $v ]] && printf 'build:%s' "$v"
   return 0
 }
 
@@ -231,13 +203,8 @@ series() {
 # Its glob ("$ROOT"/*/build.info) fits PHP's per-version trees; here it
 # would read ROOT/prev or ROOT/staging, and an offline refresh would "update"
 # to the previous build and flip back on the next failed lookup.  Only the
-# active record, then the 1.21 build, count.
-last_known() {
-  local v
-  v=$(info_get "$INFO" "$1")
-  [[ -n $v ]] || v=$(info_get "$LEGACY_BUILD/build.info" "$1")
-  printf '%s' "$v"
-}
+# active record counts.
+last_known() { info_get "$INFO" "$1"; }
 
 # The valkey-hashes file, or status 2 when the repository is unreachable.
 hashes_text() {
@@ -292,10 +259,10 @@ resolve_all() {
 }
 
 # ------------------------------------------------------------ the shared lock
-# Every build (install, --optimize, refresh, CPU chain, migration) runs under
+# Every build (install, --optimize, refresh, CPU chain) runs under
 # /run/setup-build.lock; build_lock_run (build-common) waits for it.  The
 # tool re-executes itself under the lock, so a function never needs to know;
-# SETUP_BUILD_LOCK_HELD=1 marks a caller (CPU chain, migration) that already
+# SETUP_BUILD_LOCK_HELD=1 marks a caller (CPU chain, --upgrade-php) that already
 # holds it, so no deadlock.
 run_locked() { # command [args]
   if [[ ${SETUP_BUILD_LOCK_HELD:-0} == 1 ]]; then dispatch "$@"; return; fi
@@ -500,7 +467,7 @@ cmd_build() { # [--cpu-only]
     printf 'cpu_info=%s\n' "$(cpu_fingerprint_text)"
     printf 'src=%s\nsrc_sha256=%s\nsrc_check=%s\n' "${arc##*/}" "$sum" "$SRC_CHECK"
     printf 'persists=%s\nseries=%s\n' "$(persists && echo 1 || echo 0)" "$(series)"
-    printf 'data_writer=%s\npkg_version=%s\n' "$(data_writer)" "$(pkg_version)"
+    printf 'data_writer=%s\n' "$(data_writer)"
     printf 'log=%s\nbuilt=%s\nbolt=0\n' "$BUILD_LOG" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   } > "$STAGE/build.info"
   say "Valkey ${VERS[valkey]} built with clang $n and verified (staged; source check: $SRC_CHECK)"
@@ -681,10 +648,8 @@ cmd_layout() {
     mv -f "$VALKEY_CONF.new" "$VALKEY_CONF"
     say "seeded $VALKEY_CONF"
   fi
-  # The 1.21.71 drop-in replaced ExecStart with the old build path; on our
-  # unit it would still win.  The package's valkey.service alias points at
-  # /lib/...; enable cannot create ours while it exists.
-  rm -f "$LEGACY_DROPIN"
+  # An alias link that names another unit: enable cannot create ours while
+  # it exists.
   if [[ -L $ALIAS_FILE && $(readlink -f "$ALIAS_FILE") != "$(readlink -f "$UNIT_FILE" 2>/dev/null || printf '%s' "$UNIT_FILE")" ]]; then
     rm -f "$ALIAS_FILE"
   fi
@@ -696,7 +661,7 @@ cmd_layout() {
     echo unit-changed
   fi
   # reenable re-points the wants link and the alias at /etc; a masked unit
-  # stays masked (the operator's choice, or the migration's own handling).
+  # stays masked (the operator's choice).
   if [[ $(unit_state) != masked ]]; then
     if [[ ${LAYOUT_UNIT_CHANGED:-0} == 1 || ! -L $ALIAS_FILE ]]; then
       systemctl reenable "$UNIT.service" >/dev/null 2>&1 || true
@@ -719,7 +684,7 @@ cmd_layout() {
 # --------------------------------------------------------------- activate
 # Staging -> ROOT/bin by rename (each file atomically; a running server keeps
 # its inode), unit and layout, then restart (or start when the unit is
-# enabled and down: CPU chain, fresh install, migration cutover) and PING.
+# enabled and down: CPU chain, fresh install) and PING.
 # A failed PING puts the previous build back.
 restore_prev() {
   local f
@@ -818,12 +783,6 @@ cmd_activate() {
   if [[ -x $STAGE/bin/valkey-server && -f $STAGE/build.info ]]; then staged=1
   elif [[ ! -x $BIN/valkey-server ]]; then die "no build to activate (run: valkey-build.sh build)"
   fi
-  # While the valkey-server package still serves through its own unit, only
-  # the 1.22 migration's cutover may replace it (it stops the package server
-  # and snapshots the data first).
-  if ! unit_is_ours && pkg_installed valkey-server && [[ ${VALKEY_BUILD_CUTOVER:-0} != 1 ]]; then
-    die "the valkey-server package still serves: the 1.22 migration activates this build"
-  fi
   if (( staged )); then
     cpu_fingerprint_matches "$(info_get "$STAGE/build.info" cpu)" "$(info_get "$STAGE/build.info" cpu_info)" || die "the staged build was made for another CPU"
     rm -rf "${PREV:?}"
@@ -840,13 +799,11 @@ cmd_activate() {
     rm -rf "${STAGE:?}"
     # From here PREV is the rollback copy of a build that never ran, also
     # when this activate dies before its restart (1.22.34).
-    [[ -d $PREV/bin && ${VALKEY_BUILD_CUTOVER:-0} != 1 ]] && marker_add prev
+    [[ -d $PREV/bin ]] && marker_add prev
   fi
   LAYOUT_UNIT_CHANGED=0
   cmd_layout >/dev/null
   state=$(unit_state)
-  # The migration cutover starts the unit itself: it verifies the running
-  # executable, PING and the dataset, and owns the rollback to the package.
   # 1.22.35: a fresh install starts it once, after BOLT and valkey.conf.
   if [[ ${VALKEY_BUILD_NO_START:-0} == 1 ]]; then
     say "Valkey $(info_get "$INFO" valkey) installed; valkey-server.service ($state) is left to the caller to start"
@@ -889,8 +846,7 @@ cmd_activate() {
 # can die with SIGILL, and there is no package binary to fall back to: the
 # service stays down, setup-build-cpu.service rebuilds nginx, PHP and then
 # Valkey from the cached sources and starts each one (operator rule 1.22).
-# On a unit that is not ours (the 1.21 drop-in on the package unit still
-# names this path until the cutover) the gate stays out of the way.
+# On a unit that is not ours the gate stays out of the way.
 cmd_pre() {
   local built now
   unit_is_ours || exit 0
@@ -916,10 +872,9 @@ cmd_pre() {
 # refused for a CPU change consumes nothing) moves the snapshot aside to
 # DBFILE.unclean-<UTC stamp> (the 2 newest kept) when the previous run
 # started under the guard (.setup-started) and has no clean-stop marker;
-# the server then starts empty.  The first start under the guard (the
-# migration cutover, an upgrade) keeps the snapshot.  An AOF store
-# (appendonly yes) is never touched.  lib/services.sh valkey_rdb_guard_sh is
-# the same logic for an adopted redis-server.
+# the server then starts empty.  The first start under the guard (an
+# upgrade) keeps the snapshot.  An AOF store (appendonly yes) is never
+# touched.
 rdb_paths() { # -> "dir dbfile"
   local d f
   d=$(awk '$1 == "dir" { print $2; exit }' "$VALKEY_CONF" 2>/dev/null || true)
@@ -1098,8 +1053,7 @@ cmd_rebuild() { cmd_build; cmd_activate; bolt_tolerant; }
 # setup-build-cpu.service: build.info versions, cached sources, recorded
 # LLVM; no BOLT (the refresh timer applies it once traffic runs).
 cmd_rebuild_cpu() {
-  # A host whose valkey-server is not our unit (a package server, or a
-  # redis-server after a rolled-back replacement) keeps this build idle.
+  # A host whose valkey-server is not our unit keeps this build idle.
   unit_is_ours || { say "rebuild-cpu skipped: valkey-server is not on the compiled unit"; return 0; }
   cmd_build --cpu-only
   cmd_activate
@@ -1128,9 +1082,9 @@ check_record() { # record bindir
 cmd_check() {
   local stale rc=0 f
   if [[ ! -f $INFO ]]; then
-    # No active build yet, but a verified one waits in staging (the package
-    # still serves: migration postponed or rolled back).  Rebuilding it on
-    # every --optimize would cost minutes for nothing.
+    # No active build yet, but a verified one waits in staging (a failed
+    # activate).  Rebuilding it on every --optimize would cost minutes for
+    # nothing.
     if [[ -f $STAGE/build.info ]]; then
       check_record "$STAGE/build.info" "$STAGE/bin"; stale=$CHECK_STALE
       if [[ -z $stale ]]; then
@@ -1168,7 +1122,6 @@ cmd_fetch() {
 cmd_refresh() {
   local rc=0 out
   unit_is_ours || { say "refresh skipped: valkey-server is not on the compiled unit"; return 0; }
-  migration_pending && { say "refresh skipped: the 1.22 migration is not finished"; return 0; }
   lock_busy && { say "refresh skipped: build lock held"; return 0; }
   export VALKEY_BUILD_AUTO=1
   out=$(cmd_check 2>/dev/null) || rc=$?
@@ -1193,17 +1146,12 @@ cmd_status() {
       "$(info_get "$INFO" bolt)" "$cpu" "$unit" "${act:-unknown}" "$(unit_state)" "$(info_get "$INFO" src_check)" \
       "$(info_get "$INFO" log)" "$( [[ -f $STAGE/build.info ]] && printf ', staged %s' "$(info_get "$STAGE/build.info" valkey)"; marker_live && printf ', restart pending')"
   elif [[ -f $STAGE/build.info ]]; then
-    printf 'Valkey: build %s staged, not active%s\n' "$(info_get "$STAGE/build.info" valkey)" \
-      "$(pkg_installed valkey-server && printf ' (valkey-server package %s serves)' "$(pkg_version)")"
+    printf 'Valkey: build %s staged, not active\n' "$(info_get "$STAGE/build.info" valkey)"
   else
-    printf 'Valkey: no build%s\n' "$(pkg_installed valkey-server && printf ' (valkey-server package %s)' "$(pkg_version)")"
+    printf 'Valkey: no build\n'
   fi
   return 0
 }
-
-# The 1.21 APT hook (DPkg::Post-Invoke) still calls this path until the
-# migration deletes it; it must never touch the new build.  It removes itself.
-cmd_apt_hook() { rm -f "$LEGACY_APT_HOOK" 2>/dev/null || true; return 0; }
 
 dispatch() {
   local cmd=${1:-status}
@@ -1233,7 +1181,6 @@ main() {
     post)       cmd_post ;;
     status)     cmd_status ;;
     unit-text)  unit_text ;;
-    apt-hook)   cmd_apt_hook ;;
     *) die "usage: $0 build [--cpu-only]|activate|restart|bolt|rebuild|rebuild-cpu|refresh|check|fetch|layout|pre|post|versions|status|unit-text" ;;
   esac
 }

@@ -328,14 +328,6 @@ opt_removed() {
   say "WARNING: $1 was removed in 1.22.5 ($2); using the default ($3)"
 }
 
-# A KEY=VALUE of a tool's .conf that is not a component version (the last
-# assignment wins; quotes, comments and CR stripped).
-conf_opt() { # key default [file]
-  local f=${3:-${CONF:-}} v=""
-  [[ -n $f && -f $f ]] && v=$(awk -F= -v k="$1" '{ sub(/\r$/, "") } $1 == k { v = substr($0, length(k) + 2); sub(/[[:space:]]*#.*$/, "", v); gsub(/^[[:space:]"'\'']+|[[:space:]"'\'']+$/, "", v); last = v } END { print last }' "$f")
-  printf '%s' "${v:-$2}"
-}
-
 # Set KEY=VALUE in a build.info (replaced in place, or appended).
 info_put() { # file key value
   local f=$1 k=$2 v=$3 t
@@ -354,7 +346,6 @@ info_put() { # file key value
 # malloc (3-4 % slower on uncached XenForo pages, twice the PHP-FPM
 # memory), jemalloc (PHP and nginx) and nginx's MALLOC option were
 # removed in 1.22.5: measured below mimalloc, or within noise of glibc.
-# tools/php-build.sh reads PHP_BUILD_MALLOC only to warn about it.
 
 # microsoft/mimalloc as one relocatable object, DEST (the static override:
 # an object file, unlike an archive member, is always linked whole, so its
@@ -391,7 +382,6 @@ malloc_linked() { # impl bin args...
     *) return 1 ;;
   esac
 }
-mimalloc_linked() { malloc_linked mimalloc "$@"; } # bin args...
 
 # --------------------------------------------------------------- build limits
 # CPUs this host may use: the cgroup v2/v1 quota when set, else nproc (which
@@ -464,10 +454,10 @@ build_space_check() { # cache-dir
 }
 
 # Run CMD (a command or shell function) holding /run/setup-build.lock,
-# waiting for it (install, --optimize, --upgrade-php, migration, the CPU
-# chain).  Re-entrant: a process that already holds the lock (exported
-# SETUP_BUILD_LOCK_HELD=1, for example the migration controller or the CPU
-# chain calling a tool) runs CMD directly instead of deadlocking on itself.
+# waiting for it (install, --optimize, --upgrade-php, the CPU chain).
+# Re-entrant: a process that already holds the lock (exported
+# SETUP_BUILD_LOCK_HELD=1, for example --upgrade-php or the CPU chain
+# calling a tool) runs CMD directly instead of deadlocking on itself.
 # The lock fd is inherited by CMD's children.  SETUP_BUILD_LOCK_TIMEOUT
 # (seconds, default 6 h) bounds the wait.
 build_lock_run() {
@@ -1292,9 +1282,6 @@ BUILD_TOOL_PHP=${SETUP_BUILD_TOOL_PHP:-/usr/local/lib/setup-php/php-build.sh}
 BUILD_TOOL_VALKEY=${SETUP_BUILD_TOOL_VALKEY:-/usr/local/lib/setup-valkey/valkey-build.sh}
 BUILD_PHP_ACTIVE=${SETUP_PHP_ACTIVE_FILE:-/etc/php/setup-active}
 BUILD_UNIT_DIR=${SETUP_BUILD_UNIT_DIR:-/etc/systemd/system}
-# lib/migrate.sh's MIGRATE_STATE_FILE (KEY=VALUE lines; its test hook
-# SETUP_MIGRATE_STATE_FILE is honoured here too).
-BUILD_MIGRATE_STATE=${SETUP_MIGRATE_STATE:-${SETUP_MIGRATE_STATE_FILE:-/var/lib/setup.sh/migrate-1.22}}
 BUILD_CPU_ATTEMPTS=${SETUP_BUILD_CPU_ATTEMPTS:-/run/setup-build-cpu.attempts}
 # setup.sh's run lock (lib/common.sh LOCK_FILE), held for a whole install,
 # --optimize or --upgrade-php run.
@@ -1306,7 +1293,7 @@ BUILD_CHAIN_T_PHP=${SETUP_BUILD_CHAIN_T_PHP:-7200}
 BUILD_CHAIN_T_VALKEY=${SETUP_BUILD_CHAIN_T_VALKEY:-3600}
 
 # Start UNIT after its rebuild, but only when it is enabled: never a masked,
-# disabled or retired unit (an Angie-era or mid-migration unit stays as it is).
+# disabled or retired unit (it stays as it is).
 chain_start() { # unit
   local u=$1
   if [[ $(systemctl is-enabled "$u" 2>/dev/null) != enabled ]]; then
@@ -1380,16 +1367,6 @@ build_chain_cpu() {
   return "$rc"
 }
 
-# The 1.22 migration is running or unfinished: its state file exists without
-# the line lib/migrate.sh's migrate_mark_complete writes, `complete=1`
-# (`complete=0` while a run is under way or after a failed one).  No state
-# file: the host never migrated (a fresh 1.22 install).  Refresh builds wait
-# for it (R65).
-migration_pending() {
-  [[ -f $BUILD_MIGRATE_STATE ]] || return 1
-  ! grep -qx 'complete=1' "$BUILD_MIGRATE_STATE" 2>/dev/null
-}
-
 # A setup.sh run (install, --optimize, --upgrade-php) holds its run lock.
 # Probed with a shared, non-blocking lock that is dropped at once: an
 # exclusive probe could make a setup.sh starting in that instant refuse to run.
@@ -1406,7 +1383,6 @@ setup_run_active() {
 build_chain_refresh() {
   local -a tools=() t
   local i=0 load cpus pick
-  if migration_pending; then say "refresh skipped: the 1.22 migration is not finished ($BUILD_MIGRATE_STATE)"; return 0; fi
   # A running setup.sh may be switching PHP versions (--upgrade-php) or
   # rewriting units; a refresh activate or restart in the middle of that
   # would race the handover (R65 c/e).  The timer is Persistent: the next

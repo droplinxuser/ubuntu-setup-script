@@ -298,7 +298,7 @@ if command -v openssl >/dev/null 2>&1; then
     verify_summary_lines() { :; }
     diag_web_etc() { printf '%s' "$W"; }
     cf_tls_name_behind_cloudflare() { return 1; }
-    OPT_WEB_LEGACY=0 opt_report_verify
+    opt_report_verify
   )
   check "certs: --optimize report has a Certificates block" has "$out" "## Certificates"
   check "certs: --optimize report marks warnings" has "$out" "- **WARNING** self.conf"
@@ -401,27 +401,6 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# F26: maxclients fallback on a Redis-only host (no valkey.conf)
-# ---------------------------------------------------------------------------
-ER=$TMP/etc-redis
-mkdir -p "$ER/redis"
-printf 'port 6379\nmaxclients 4321\n' > "$ER/redis/redis.conf"
-out=$(
-  systemctl() {
-    case "$*" in
-      "show -p LimitNOFILE --value "*) echo 65535 ;;
-      "cat redis-server.service") return 0 ;;
-      "cat "*) return 1 ;;
-    esac
-  }
-  diag_redis_cli() { return 1; }
-  diag_mariadb_installed() { return 1; }
-  diag_elasticsearch_installed() { return 1; }
-  DIAG_ETC=$ER diag_nofile_limits 2>&1
-)
-check "nofile: Redis-only host reads maxclients from redis.conf" has "$out" "redis-server.service: LimitNOFILE=65535, maxclients=4321"
-
-# ---------------------------------------------------------------------------
 # F25: expiry decided by openssl -checkend, not by date(1) parsing
 # ---------------------------------------------------------------------------
 if command -v openssl >/dev/null 2>&1; then
@@ -520,7 +499,7 @@ out=$(
   opt_report() { printf '%s\n' "$*"; }
   verify_summary_lines() { echo "WARN MariaDB 11.8: x"; echo "nginx: ok"; }
   diag_web_etc() { printf '%s' "$TMP/none"; }
-  OPT_WEB_LEGACY=0 opt_report_verify
+  opt_report_verify
 )
 check "collations: --optimize Verify marks a WARN line" has "$out" "- **WARNING** MariaDB 11.8: x"
 check "collations: --optimize Verify keeps plain lines" has "$out" "- nginx: ok"

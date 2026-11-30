@@ -22,12 +22,11 @@ OPT_PHP_SOCKET=""
 
 # The compiled nginx (lib/nginx-build.sh sets NGINX_BIN; it is sourced after
 # this file, so every use resolves it at call time).  Never /usr/sbin/nginx:
-# that is the distro package path, which 1.22 never uses (R2.1), and the
-# migration installs a temporary shim there while a function still names it.
+# that is the distro package path, which 1.22 never uses (R2.1).
 NGINX_WEB_BIN_DEFAULT=/usr/local/lib/setup-nginx/sbin/nginx
 
-# Binary for `nginx -t` / `nginx -V` of a rendered tree: the migration's
-# candidate (NGINX_TEST_BIN, set while nothing serves from /etc/nginx yet)
+# Binary for `nginx -t` / `nginx -V` of a rendered tree: the candidate
+# install_nginx tests with (NGINX_TEST_BIN: the staged build on a fresh host)
 # first, then the installed build.
 nginx_test_bin() {
   printf '%s' "${NGINX_TEST_BIN:-${NGINX_BIN:-$NGINX_WEB_BIN_DEFAULT}}"
@@ -597,9 +596,6 @@ TLS_REJECT_OFF_MARK='# setup.sh: off, a reverse proxy in front may connect witho
 #   ADDR 1; # setup.sh exempt         rate-limit exemption a pre-1.21.71
 #                                     limit_req.conf still carries
 #   ADDR:https on;                    custom.d/https_trusted_peers.map
-# plus every LIMIT_REQ_EXEMPT entry an older release persisted in
-# /etc/default/setup-tuning ("setup-tuning:ADDR"): the 1.6.61 tree has no
-# exemption list left, and such an address was usually a proxy in front.
 # Directives sharing a line are split on ';' first.  Skipped: unix: sources
 # (a local socket never makes a TLS handshake), loopback, `all`, and
 # addresses inside a Cloudflare range of http.d/cloudflare.conf (a CIDR only
@@ -667,13 +663,6 @@ tls_reject_front_proxies() {
     queue=("${next[@]}")
     depth=$(( depth + 1 ))
   done
-  local -a exempt=()
-  IFS=', ' read -r -a exempt <<< "${LIMIT_REQ_EXEMPT:-}"
-  for src in "${exempt[@]}"; do
-    [[ -n $src ]] || continue
-    [[ $src =~ ^(127\.|::1(/|$)) ]] && continue
-    tls_reject_addr_is_cf "$src" "${cf[@]}" || printf 'setup-tuning:%s\n' "$src"
-  done
   return 0
 }
 
@@ -711,54 +700,6 @@ tune_default_tls_reject() {
     '  ssl_reject_handshake on;' \
     "1.https.default.conf: unknown/missing SNI refused before a certificate is sent" || true
   return 0
-}
-
-# The 1.22 nginx is built without an ACME module, so an active `acme_client`
-# fails nginx -t ("unknown directive").  server-configs-nginx shipped
-# http.d/letsencrypt.conf as an active file for a few hours on 2026-07-22
-# (d2bf9ac..6b0ac3a) before renaming it to the inactive letsencrypt_conf, and
-# the sync never removes a file that left the repository, so hosts synced
-# that day kept an `acme_client letsencrypt` (two live hosts, 2026-11-20).
-# Every http.d/*.conf whose only active content is acme_client definitions
-# is retired (moved to /tmp, never deleted) while no vhost uses `acme` or an
-# $acme_cert_* variable.  Such a vhost is left to the migration's ACME ->
-# self-signed rewrite (lib/migrate.sh, step 6) and reported here: retiring
-# its client alone would not make the tree load, and the operator must see
-# why nginx -t fails.
-tune_retire_unused_acme_client() {
-  local target=$1 f moved
-  [[ -d $target/http.d ]] || return 0
-  if grep -rqsE '^[^#]*(\$acme_cert_|(^|[[:space:];{])acme[[:space:]]+[A-Za-z0-9_]+[[:space:]]*;)' \
-       "$target/conf.d" "$target/http.d" "$target/snippets" "$target/custom.d" 2>/dev/null; then
-    info "A vhost under ${target} still uses acme/\$acme_cert_*; this nginx has no ACME module"
-    tune_miss "ACME: a vhost under ${target} still uses acme or \$acme_cert_*; this nginx has no ACME module (the 1.22 migration moves such vhosts to the self-signed certificate)"
-    return 0
-  fi
-  for f in "$target"/http.d/*.conf; do
-    [[ -f $f && ! -L $f ]] || continue
-    nginx_conf_only_acme_client "$f" || continue
-    moved=$(preserve_to_tmp "$f") || continue
-    [[ -n $moved ]] || continue
-    # info as well: the sync calls this before the tuner, which resets its notes.
-    info "Retired unused ACME client ${f#"$target"/} -> ${moved} (not deleted)"
-    tune_note "${f#"$target"/}: ACME client retired to ${moved} (this nginx has no ACME module)"
-  done
-  return 0
-}
-
-# True when FILE has at least one acme_client definition (one line, several
-# lines, or a block) and no other active directive.
-nginx_conf_only_acme_client() {
-  awk '
-    { s = $0; sub(/#.*/, "", s); gsub(/^[ \t]+|[ \t]+$/, "", s) }
-    s == "" { next }
-    depth == 0 && !inside && s ~ /^acme_client([ \t]|$)/ { seen = 1; inside = 1 }
-    {
-      if (!inside && depth == 0) other = 1
-      t = s; n = gsub(/\{/, "", t); t = s; m = gsub(/\}/, "", t); depth += n - m
-      if (depth == 0 && s ~ /[;}]$/) inside = 0
-    }
-    END { exit !(seen && !other) }' "$1" 2>/dev/null
 }
 
 # ---------------------------------------------------------------------------
@@ -1995,18 +1936,6 @@ nginx_vhost_root() {
   printf '%s' "${root%/}"
 }
 
-# True when an application's database host is this machine (loopback, a
-# socket path, or the default empty value), i.e. its PHP workers spend the
-# request on the CPU instead of waiting on a network round trip.
-app_db_host_is_local() {
-  local host=${1:-}
-  host=${host#p:}
-  case "$host" in
-    ""|localhost|127.0.0.1|::1|/*|unix:*) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
 # Remove the FastCGI upstream keepalive cache from nginx.conf.  Every idle
 # connection in that cache occupies one PHP-FPM worker (FPM waits on the open
 # socket for the next request), and the cache is per nginx worker, so the
@@ -2542,7 +2471,6 @@ tune_nginx_configs() {
   ensure_xf_cookie_bypass_map "$target" || true
   tune_flarum_cache_gate "$target"
   tune_default_tls_reject "$target"
-  tune_retire_unused_acme_client "$target"
   tune_xf_cache_vary "$target/h5bp/php_xf.conf"
   tune_xf_cache_vary "$target/h5bp/php_xf_proxy.conf"
   tune_xf_static_assets "$target/h5bp/xf2.conf"
@@ -2733,35 +2661,12 @@ sync_php_ini_template() {
   return 0
 }
 
-# Path of the php-fpm binary for a version, or non-zero when the version is
-# not installed.  The 1.22 build (ROOT/X.Y/sbin/php-fpm, lib/php-build.sh)
-# is the answer whenever X.Y is ours.  The package binary
-# (/usr/sbin/php-fpmX.Y) is returned only while X.Y is still a Sury/Ubuntu
-# version: no build.info of our own for it and no finished migration of it
-# (migrate state php-X.Y=done).  Once X.Y is ours a missing compiled php-fpm
-# is reported (status 1), never hidden behind the package's binary and
-# config layout.
+# Path of the compiled php-fpm binary of a version (ROOT/X.Y/sbin/php-fpm,
+# lib/php-build.sh), or non-zero when it is missing.
 php_fpm_binary() {
-  local ver=$1 bin root=${PHP_BUILD_ROOT:-/usr/local/lib/setup-php}
-  if declare -F php_fpm_bin >/dev/null 2>&1; then
-    bin=$(php_fpm_bin "$ver")
-  else
-    bin="${root}/${ver}/sbin/php-fpm"
-  fi
-  if [[ -x $bin ]]; then
-    printf '%s' "$bin"
-    return 0
-  fi
-  [[ -f ${root}/${ver}/build.info ]] && return 1
-  if declare -F migrate_state_get >/dev/null 2>&1 \
-     && [[ $(migrate_state_get "php-${ver}" 2>/dev/null || true) == "done" ]]; then
-    return 1
-  fi
-  if [[ -x "/usr/sbin/php-fpm${ver}" ]]; then
-    printf '%s' "/usr/sbin/php-fpm${ver}"
-    return 0
-  fi
-  return 1
+  local bin
+  bin=$(php_fpm_bin "$1")
+  [[ -x $bin ]] && printf '%s' "$bin"
 }
 
 # Point a pool at its listener (socket path or address) with the socket
@@ -3230,7 +3135,7 @@ tune_php_fpm_version() {
   # The plan reserved `children x allowance`, so the budget must be divided by
   # the same allowance, not the 64 MB install floor.
   local plan_allowance
-  plan_allowance=$(php_worker_allowance_mb "$ver" 2>/dev/null || true)
+  plan_allowance=$(php_worker_allowance_mb 2>/dev/null || true)
   [[ $plan_allowance =~ ^[0-9]+$ ]] && (( plan_allowance > 0 )) || plan_allowance=64
   max_children=$(php_plan_max_children "$nproc" "$ram_mb" "$live_children" "$explicit_value" "$php_budget" "$plan_allowance")
   # Two running versions (an inherited host with one site per version) each
@@ -3260,7 +3165,7 @@ tune_php_fpm_version() {
   # memory and latency the next reload returns.
   if (( current_children > 0 )) && (( current_children > max_children * 2 )); then
     local per_worker was_gb now_gb
-    per_worker=$(php_worker_allowance_mb "$ver" 2>/dev/null || true)
+    per_worker=$(php_worker_allowance_mb 2>/dev/null || true)
     [[ $per_worker =~ ^[0-9]+$ ]] && (( per_worker > 0 )) || per_worker=96
     was_gb=$(( current_children * per_worker / 1024 ))
     now_gb=$(( max_children * per_worker / 1024 ))
@@ -3429,8 +3334,7 @@ EOF
 
   # Test exactly what the unit starts.  The compiled php-fpm has no Debian
   # defaults: a bare `-t` opens ROOT/X.Y/etc/php-fpm.conf and the CLI's ini
-  # scan dir, so php_fpm_test (-y, -c and PHP_INI_SCAN_DIR) is used for our
-  # build, and a package binary still gets the same explicit paths.
+  # scan dir, so php_fpm_test (-y, -c and PHP_INI_SCAN_DIR) is used.
   local fpm_bin fpm_test fpm_ok=1
   fpm_bin=$(php_fpm_binary "$ver" || true)
   if [[ -z $fpm_bin ]]; then
@@ -3441,20 +3345,12 @@ EOF
       "$ver" "${PHP_BUILD_ROOT:-/usr/local/lib/setup-php}/${ver}/sbin/php-fpm" >&2
     return 1
   fi
-  if [[ -n $fpm_bin ]]; then
-    fpm_test=$(tmp_file)
-    if declare -F php_fpm_test >/dev/null 2>&1 && declare -F php_fpm_bin >/dev/null 2>&1 \
-       && [[ $fpm_bin == "$(php_fpm_bin "$ver")" ]]; then
-      php_fpm_test "$ver" >"$fpm_test" 2>&1 || fpm_ok=0
-    else
-      "$fpm_bin" -t -y "/etc/php/${ver}/fpm/php-fpm.conf" -c "/etc/php/${ver}/fpm/php.ini" \
-        >"$fpm_test" 2>&1 || fpm_ok=0
-    fi
-    if (( ! fpm_ok )); then
-      printf 'PHP %s: php-fpm -t failed:\n' "$ver" >&2
-      sed 's/^/  /' "$fpm_test" >&2 || true
-      return 1
-    fi
+  fpm_test=$(tmp_file)
+  php_fpm_test "$ver" >"$fpm_test" 2>&1 || fpm_ok=0
+  if (( ! fpm_ok )); then
+    printf 'PHP %s: php-fpm -t failed:\n' "$ver" >&2
+    sed 's/^/  /' "$fpm_test" >&2 || true
+    return 1
   fi
   return 0
 }
@@ -3474,78 +3370,18 @@ EOF
 # load_module of a Brotli .so would fail nginx -t (there is no such file
 # under the build prefix).  ensure_nginx_compression therefore asks
 # `nginx -V` for the static ngx_brotli, writes http.d/brotli.conf as plain
-# directives, and retires the managed module stanzas and every live
-# load_module of Brotli or zstd (R45, R69).
+# directives (R45, R69).  The retirement of the old module stanzas and
+# load_module lines was removed in 1.22.36: no live host carried one.
 #
 # zstd was shipped in 1.21.58 and removed in 1.21.59.  It is cheaper than
 # Brotli for the same bytes (XenForo member thread: 19.4 KB at 0.84 ms of
 # nginx CPU vs Brotli 4's 18.3 KB at 2.1 ms), but Cloudflare asks origins for
 # "br, gzip" only, so on Cloudflare-fronted hosts the module never answered a
-# request.  The 1.22 build has no zstd module at all, so the managed zstd
-# stanzas are always retired, and an operator file that still uses zstd
-# directives is reported (nginx -t rejects it).
+# request.  The 1.22 build has no zstd module at all.
 NGINX_COMPRESSION_CHANGED=0
 NGINX_COMPRESSION_SKIPPED=0
 NGINX_BROTLI_OK=0
 NGINX_BROTLI_LEVEL=4
-NGINX_ZSTD_RETIRED=0
-NGINX_MODULE_LOADS_RETIRED=0
-# Prefix of a load_module line commented out for the static build; deleting
-# the prefix restores the line.
-NGINX_LOAD_MODULE_OFF='# setup-1.22 static build: '
-
-# Move the managed zstd stanzas of 1.21.58 (60-zstd.conf, http.d/zstd.conf,
-# and an older 40-zstd.conf) out of the tree.  Only files that carry the
-# "Managed by setup.sh" header move; an operator's own zstd use is reported,
-# because this nginx cannot load the module whatever the stanza says.
-nginx_retire_zstd() {
-  local target=${1:-/etc/nginx} f moved users
-  NGINX_ZSTD_RETIRED=0
-  for f in "${target}/modules-enabled/40-zstd.conf" "${target}/modules-enabled/60-zstd.conf" \
-           "${target}/http.d/zstd.conf"; do
-    [[ -e $f ]] && grep -q '^# Managed by setup.sh' "$f" 2>/dev/null || continue
-    moved=$(preserve_to_tmp "$f" 2>/dev/null || true)
-    [[ -n $moved ]] && info "Moved retired Zstandard file to ${moved}"
-    NGINX_ZSTD_RETIRED=1
-  done
-  users=$(nginx_zstd_users "$target")
-  if [[ -n $users ]]; then
-    tune_miss "zstd: this nginx is built without zstd, but ${users//$'\n'/ } still configure(s) it (nginx -t rejects those directives; remove them there)"
-  fi
-  return 0
-}
-
-# Active files under the tree that load or configure zstd, one per line,
-# leaving out the files named after the tree.  Only *.conf files are read:
-# the repository's old http.d/zstd_conf template is never included, and
-# modules-enabled is not included by the nginx tree.
-nginx_zstd_users() {
-  local target=${1:-/etc/nginx} f x skip
-  shift
-  while IFS= read -r f; do
-    skip=0
-    for x in "$@"; do [[ $f == "$x" ]] && { skip=1; break; }; done
-    (( skip )) || printf '%s\n' "$f"
-  done < <(grep -RlsE --include='*.conf' --exclude-dir=modules-enabled \
-    '^[[:space:]]*(load_module[[:space:]].*ngx_http_zstd|zstd(_[a-z_]+)?[[:space:]])' "$target" 2>/dev/null | sort)
-}
-
-# True when an active file under the tree still loads or configures zstd.
-nginx_zstd_in_use() {
-  [[ -n $(nginx_zstd_users "${1:-/etc/nginx}") ]]
-}
-
-# 1.21.58 hosts had the zstd module as a package from the Angie repository.
-# The migration purges every angie-module-* package together with Angie, and
-# the 1.22 nginx is not a package, so nothing is left to purge here.  Kept
-# (always empty) so the install and --optimize callers need no change.
-NGINX_ZSTD_PURGE_PENDING=0
-NGINX_ZSTD_PURGE_RESULT=""
-nginx_purge_zstd_module() {
-  NGINX_ZSTD_PURGE_RESULT=""
-  NGINX_ZSTD_PURGE_PENDING=0
-  return 0
-}
 
 # Status 0 when BIN (default: nginx_test_bin) has ngx_brotli compiled in
 # statically (`--add-module=...ngx_brotli` in nginx -V), 1 when it has none
@@ -3558,46 +3394,6 @@ nginx_static_brotli() {
   nginx_bin_usable "$bin" || return 2
   v=$("$bin" -V 2>&1) || return 1
   [[ $v =~ $re ]]
-}
-
-# Retire what made a packaged server load Brotli/zstd as dynamic modules:
-# the managed modules-enabled/50-brotli.conf moves to /tmp, an unmanaged
-# modules-enabled link is moved the same way, and a load_module of a Brotli
-# or zstd module in nginx.conf, custom.d (main context) or modules-enabled is
-# commented out with NGINX_LOAD_MODULE_OFF.  Sets NGINX_MODULE_LOADS_RETIRED.
-nginx_retire_module_loads() {
-  local target=${1:-/etc/nginx} f moved tmp
-  local re='^[[:space:]]*load_module[[:space:]][^;#]*ngx_http_(brotli|zstd)[a-z_]*_module'
-  NGINX_MODULE_LOADS_RETIRED=0
-  f="${target}/modules-enabled/50-brotli.conf"
-  if [[ -f $f && ! -L $f ]] && grep -q '^# Managed by setup.sh' "$f" 2>/dev/null; then
-    moved=$(preserve_to_tmp "$f" 2>/dev/null || true)
-    if [[ -n $moved ]]; then
-      info "Moved retired Brotli module stanza to ${moved}"
-      tune_note "modules-enabled/50-brotli.conf: retired to ${moved} (Brotli is compiled in)"
-      NGINX_MODULE_LOADS_RETIRED=1
-    fi
-  fi
-  for f in "${target}/nginx.conf" "${target}"/custom.d/*.conf "${target}"/modules-enabled/*.conf; do
-    [[ -e $f || -L $f ]] || continue
-    grep -qE "$re" "$f" 2>/dev/null || continue
-    if [[ -L $f ]]; then
-      # A package's modules-available link: move the link, never its target.
-      [[ $f == "${target}/modules-enabled/"* ]] || continue
-      moved=$(preserve_to_tmp "$f" 2>/dev/null || true)
-      [[ -n $moved ]] || continue
-      tune_note "${f#"$target"/}: Brotli/zstd module link retired to ${moved}"
-      NGINX_MODULE_LOADS_RETIRED=1
-      continue
-    fi
-    tmp=$(tmp_file) || return 1
-    awk -v re="$re" -v off="$NGINX_LOAD_MODULE_OFF" '$0 ~ re { print off $0; next } { print }' "$f" > "$tmp" || continue
-    if commit_if_changed "$f" "$tmp"; then
-      tune_note "${f#"$target"/}: load_module of a Brotli/zstd module commented out (Brotli is compiled in, zstd is not built)"
-      NGINX_MODULE_LOADS_RETIRED=1
-    fi
-  done
-  return 0
 }
 
 # Dynamic Brotli level: SETUP_BROTLI_LEVEL when valid, otherwise 1 (1.22.5).
@@ -3625,16 +3421,8 @@ ensure_nginx_compression() {
   NGINX_BROTLI_OK=0
   local changed=0
 
-  # Before the opt-out: a load_module of a .so that does not exist makes the
-  # whole tree fail nginx -t, so this is a fix to the tree, not a choice of
-  # compression profile.
-  nginx_retire_module_loads "$target"
-  (( NGINX_MODULE_LOADS_RETIRED )) && changed=1
-
   if [[ ${SETUP_NGINX_COMPRESSION:-1} == 0 ]]; then
     NGINX_COMPRESSION_SKIPPED=1
-    NGINX_COMPRESSION_CHANGED=$changed
-    (( changed )) && TUNE_DIRTY=1
     info "nginx dynamic Brotli disabled by SETUP_NGINX_COMPRESSION=0"
     return 0
   fi
@@ -3654,11 +3442,7 @@ ensure_nginx_compression() {
   esac
 
   mkdir -p "${target}/http.d"
-  local tmp moved f
-  # zstd (1.21.58) is retired: see the header of this section.
-  nginx_retire_zstd "$target"
-  (( NGINX_ZSTD_RETIRED )) && changed=1
-
+  local tmp moved
   if (( NGINX_BROTLI_OK )); then
     tmp=$(tmp_file)
     if [[ -f "${target}/http.d/brotli_conf" ]]; then
@@ -3925,7 +3709,7 @@ deploy_nginx_tree() {
   # The nginx tree of server-configs-nginx (CONFIG_REPO_REF=main) ships
   # its own fastcgi.conf / fastcgi_params (SERVER_SOFTWARE "nginx", with the
   # version on admin.php only, R38) and mime.types; no package provides them any more, so a
-  # tree without them (the 1.21 Angie tree, tag angie-final) is refused before
+  # tree without them (a ref that is not the nginx tree) is refused before
   # anything in /etc/nginx changes.
   local req
   for req in nginx.conf mime.types fastcgi.conf fastcgi_params; do
@@ -4073,9 +3857,8 @@ deploy_nginx_tree() {
     chmod 750 "$cache_dir"
   done
 
-  # Before the first test of the synced tree: otherwise the run that retires
-  # the stale file still prints nginx's "defined but not used" warning.
-  tune_retire_unused_acme_client "$target"
+  # Before the first test of the synced tree, so that test never reads a
+  # superseded file.
   tune_retire_superseded_setup_files "$target"
 
   # nginx -t opens the temp paths under /var/cache/nginx and the log
@@ -4095,7 +3878,7 @@ deploy_nginx_tree() {
   # Every other sync (--optimize) fits to the live build the same way, so a
   # droppable directive an operator added since activation does not fail the
   # sync (1.22.1 test: a new vhost with gzip_static on; stopped --optimize).
-  # The migration tests its own candidate (NGINX_TEST_BIN) and fits it there.
+  # A set NGINX_TEST_BIN (install_nginx) has already been fitted by the caller.
   if declare -F nginx_build_fit >/dev/null 2>&1; then
     if [[ -n ${NGINX_DEPLOY_FIT_BIN:-} ]]; then
       nginx_build_fit info "$NGINX_DEPLOY_FIT_BIN" "$target/nginx.conf" || true
@@ -4109,8 +3892,7 @@ deploy_nginx_tree() {
   tune_vhost_http3_default "$target" || true
 
   # Validate before anything reloads.  A stopped service is valid (the tree is
-  # applied at the next start); reload only when the unit is active.  The
-  # migration tests with its candidate binary (NGINX_TEST_BIN).
+  # applied at the next start); reload only when the unit is active.
   if ! nginx_test_tree "$target/nginx.conf"; then
     warn "nginx configuration test failed; live service left untouched"
     local quic_hit

@@ -3,7 +3,7 @@
 #
 # Usage: bench-php-sources.sh CONNS SECS ROUNDS TIER_REGEX ARM [ARM...]
 #        bench-php-sources.sh --summary RAW_TSV [ARM...]   (summary of a saved run)
-#   ARM  series-X.Y | sury | ubuntu | src-TAG   (see switch-php-arm.sh)
+#   ARM  series-X.Y | src-TAG   (see switch-php-arm.sh)
 #   TIER_REGEX  an egrep pattern matched against loopback-tiers.sh labels,
 #               e.g. 'XF member|WP member|Chev guest home'
 # Environment:

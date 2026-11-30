@@ -25,8 +25,7 @@
 #     change keeps the service down until setup-build-cpu.service rebuilt
 #     it) and a refused `nginx -t` do not loop, and `systemctl stop` still
 #     stops.  valkey-server.service (ours: Restart=on-abnormal, RestartSec=2)
-#     and a packaged redis-server.service (Restart=always) already restart
-#     on a crash and get no drop-in.
+#     already restarts on a crash and gets no drop-in.
 #  2. The timer script below, for what layer 1 leaves down: a unit that
 #     exited with an error status, one that hit its start limit, an enabled
 #     unit that never started this boot.  Rule, per enabled managed unit
@@ -47,17 +46,17 @@
 #     leaves the unit alone until the hour has passed.
 #     The whole pass is skipped (and every down clock reset) while the host
 #     boots or shuts down, while a setup.sh run holds /run/setup.sh.lock,
-#     while a build, activation or the 1.22 migration holds
-#     /run/setup-build.lock, while a setup-build-*/setup-*-build*/
-#     setup-migrate-* unit is active, and while a CPU-change rebuild is
-#     pending or has failed this boot (/run/setup-build-cpu.attempts: the
-#     operator rule keeps the services down until the native rebuild).
+#     while a build or activation holds /run/setup-build.lock, while a
+#     setup-build-*/setup-*-build* unit is active, and while a CPU-change
+#     rebuild is pending or has failed this boot
+#     (/run/setup-build-cpu.attempts: the operator rule keeps the services
+#     down until the native rebuild).
 #     activating (an Elasticsearch start takes minutes) is never down.
 #  3. Hang detection, in the same timer pass: a unit that is active (not
 #     activating/reloading) gets one cheap liveness probe, all units in
 #     parallel, each under a hard timeout(1) (10 s answer + 2 s), run as
 #     root and never touching application code:
-#       - Valkey / adopted Redis: valkey-cli / redis-cli PING over the
+#       - Valkey: valkey-cli PING over the
 #         configured unixsocket (TCP to port at the address ss shows it
 #         listening on when there is no socket and port is not 0).  Any reply is alive: PONG, LOADING (an
 #         RDB/AOF load), BUSY (a long script), NOAUTH;
@@ -126,7 +125,6 @@ WD_CGROUP_ROOT=${SETUP_WATCHDOG_CGROUP_ROOT:-/sys/fs/cgroup}
 WD_PHP_ETC=${SETUP_WATCHDOG_PHP_ETC:-/etc/php}
 WD_PHP_ROOT=${SETUP_WATCHDOG_PHP_ROOT:-/usr/local/lib/setup-php}
 WD_VALKEY_CONF=${SETUP_WATCHDOG_VALKEY_CONF:-/etc/valkey/valkey.conf}
-WD_REDIS_CONF=${SETUP_WATCHDOG_REDIS_CONF:-/etc/redis/redis.conf}
 WD_VALKEY_ROOT=${SETUP_WATCHDOG_VALKEY_ROOT:-/usr/local/lib/setup-valkey}
 WD_ES_YML=${SETUP_WATCHDOG_ES_YML:-/etc/elasticsearch/elasticsearch.yml}
 WD_FPM_PING_PATH=/setup-fpm-ping
@@ -141,8 +139,8 @@ wd_log() { # priority message
   printf '%s: %s\n' "$WD_TAG" "$2"
 }
 
-# The managed units whose unit file exists: nginx, every phpX.Y-fpm, Valkey
-# or an adopted Redis, MariaDB, Elasticsearch.  Enabled or not (the
+# The managed units whose unit file exists: nginx, every phpX.Y-fpm, Valkey,
+# MariaDB, Elasticsearch.  Enabled or not (the
 # classifier decides).
 wd_units() {
   local d f
@@ -150,7 +148,7 @@ wd_units() {
   read -r -a dirs <<< "$WD_UNIT_DIRS"
   for d in "${dirs[@]}"; do
     [[ -d $d ]] || continue
-    for f in "$d"/nginx.service "$d"/php*-fpm.service "$d"/valkey-server.service "$d"/redis-server.service \
+    for f in "$d"/nginx.service "$d"/php*-fpm.service "$d"/valkey-server.service \
              "$d"/mariadb.service "$d"/elasticsearch.service; do
       if [[ -f $f ]]; then printf '%s\n' "${f##*/}"; fi
     done
@@ -182,9 +180,9 @@ wd_global_skip() {
     printf 'a CPU-change rebuild is pending or failed this boot (%s)' "$WD_CPU_ATTEMPTS"; return 0
   fi
   busy=$(systemctl list-units --no-legend --plain --state=active,activating,deactivating \
-           'setup-build-*.service' 'setup-*-build*.service' 'setup-migrate-*.service' 2>/dev/null \
+           'setup-build-*.service' 'setup-*-build*.service' 2>/dev/null \
          | awk 'NF { printf "%s%s", sep, $1; sep = " " }' || true)
-  if [[ -n $busy ]]; then printf 'build/migration unit running: %s' "$busy"; return 0; fi
+  if [[ -n $busy ]]; then printf 'build unit running: %s' "$busy"; return 0; fi
   return 1
 }
 
@@ -377,15 +375,13 @@ wd_probe_es() {
 # PING over the configured unixsocket (TCP to port where ss shows it
 # listening without one).
 # Any reply is alive: PONG, LOADING, BUSY (a long script), NOAUTH.
-wd_probe_valkey() { # unit
+wd_probe_valkey() {
   local conf=$WD_VALKEY_CONF cli="" c sock="" port="" out rc h
   local -a target=()
-  [[ $1 == redis-server.service ]] && conf=$WD_REDIS_CONF
-  for c in "$(command -v valkey-cli 2>/dev/null || true)" "$WD_VALKEY_ROOT/bin/valkey-cli" \
-           "$(command -v redis-cli 2>/dev/null || true)"; do
+  for c in "$(command -v valkey-cli 2>/dev/null || true)" "$WD_VALKEY_ROOT/bin/valkey-cli"; do
     if [[ -n $c && -x $c ]]; then cli=$c; break; fi
   done
-  [[ -n $cli ]] || { printf 'skip no valkey-cli or redis-cli\n'; return 0; }
+  [[ -n $cli ]] || { printf 'skip no valkey-cli\n'; return 0; }
   if [[ -r $conf ]]; then
     sock=$(awk '$1 == "unixsocket" { v = $2 } END { print v }' "$conf" 2>/dev/null || true)
     port=$(awk '$1 == "port" { v = $2 } END { print v }' "$conf" 2>/dev/null || true)
@@ -562,7 +558,7 @@ wd_probe() { # unit
   case $1 in
     nginx.service) wd_probe_nginx ;;
     php*-fpm.service) wd_probe_php "$1" ;;
-    valkey-server.service|redis-server.service) wd_probe_valkey "$1" ;;
+    valkey-server.service) wd_probe_valkey ;;
     mariadb.service) wd_probe_mariadb ;;
     elasticsearch.service) wd_probe_es ;;
     *) printf 'skip no probe for %s\n' "$1" ;;

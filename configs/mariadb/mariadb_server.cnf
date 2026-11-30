@@ -19,8 +19,13 @@ character-set-server = utf8mb4
 # can override this in a later .cnf drop-in.
 innodb_snapshot_isolation = 0
 skip_name_resolve = 1
-query_cache_size = 0
-query_cache_type = 0
+# Query cache on since 1.22.36 (XenForo pages +7.5..11.9 %, no tier slower).
+# setup.sh writes these to 99-setup-optimize.cnf (not 50-server.cnf); size
+# RAM/1024 in 8 MB steps, 16..64 MB (64M shown).  SETUP_MARIADB_QUERY_CACHE=0
+# writes size 0 / type 0.
+query_cache_type = 1
+query_cache_size = 64M
+query_cache_limit = 1M
 open_files_limit = 524288
 secure_file_priv = /var/lib/mysql-files
 local_infile = 0

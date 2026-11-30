@@ -5,8 +5,8 @@
 # -----------------------------------------------------------------------------
 # The data below was captured from the upstream files so that this script does
 # not need to download them.  They are gzip-compressed and base64-encoded.
-# 1.22 removed the Angie apt key and the Sury keyring package: nginx and PHP
-# are compiled from source, so neither repository is configured any more.
+# nginx and PHP are compiled from source, so no nginx or PHP repository key
+# is carried here.
 # =============================================================================
 
 blob_sysctl() {

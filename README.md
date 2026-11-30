@@ -19,11 +19,9 @@ Elasticsearch, Node.js and helper tools, plus per-domain vhosts.
 - **File safety:** transient files go under `/tmp`; the script never deletes
   data, configuration or logs. `--purge` stops/disables services, removes
   only the source builds, their cached sources and the units setup.sh made,
-  and restores recorded settings; it removes no package, data or log.  The one exception is the one-time migration of a
-  1.21.x host, which purges the replaced Angie, Sury PHP and valkey-server
-  packages after the compiled services serve, and keeps their `.deb` files
-  and configuration in `/var/backups/setup-1.22`.  Every run writes
-  `setup_<timestamp>-<pid>.log` in the directory it was started from.
+  and restores recorded settings; it removes no package, data or log.  Every
+  run writes `setup_<timestamp>-<pid>.log` in the directory it was started
+  from.
 - **Install/optimize parity:** every tuned value comes from one helper shared
   by the installer and `--optimize`, so a fresh install followed by
   `--optimize` produces identical configuration (verified byte-for-byte on
@@ -32,7 +30,7 @@ Elasticsearch, Node.js and helper tools, plus per-domain vhosts.
 | Path | Contents |
 |---|---|
 | `setup.sh` | Driver: argument parsing, validation and dispatch; sources `lib/*.sh` |
-| `lib/` | Implementation modules sourced in dependency order: `common` (logging, run log, temp/apt helpers), `cli`, `validate` (including the 4 GB rule), `util` (state, logs, cron), `os`, `overrides` (tuning reset and drift audit), `web` (nginx/PHP-FPM tuning), `services` (installs, MariaDB, Valkey, Elasticsearch, domains), `nginx-build`, `php-build`, `valkey-build` (the setup.sh side of the source builds: units, layout, extension sets), `php-upgrade`, `migrate` (the one-time 1.21 -> 1.22 migration), `purge`, `runner`, `optimize`, `security` (hardening), `service-optimizers` (per-service tune/verify, shared by `--optimize`/`--upgrade-php`), `diagnostics`, `restart`, `payloads` |
+| `lib/` | Implementation modules sourced in dependency order: `common` (logging, run log, temp/apt helpers), `cli`, `validate` (including the 4 GB rule), `util` (state, logs, cron), `os`, `overrides` (tuning reset and drift audit), `web` (nginx/PHP-FPM tuning), `services` (installs, MariaDB, Valkey, Elasticsearch, domains), `nginx-build`, `php-build`, `valkey-build` (the setup.sh side of the source builds: units, layout, extension sets), `php-upgrade`, `purge`, `runner`, `optimize`, `security` (hardening), `service-optimizers` (per-service tune/verify, shared by `--optimize`/`--upgrade-php`), `diagnostics`, `restart`, `payloads` |
 | `tools/nginx-build.sh`, `tools/php-build.sh`, `tools/valkey-build.sh`, `tools/build-common.sh` | The build tools (installed under `/usr/local/lib/setup-*`); `build-common.sh` holds downloads, verification, the CPU fingerprint, the build lock and the CPU-change chain |
 | `nginx-build.conf`, `php-build.conf`, `valkey-build.conf` | Component versions for each build (`latest` or a pin) |
 | `configs/system/`, `configs/mariadb/`, `configs/php/` | DNS/sysctl/limits, MariaDB and PHP-FPM templates |
@@ -41,7 +39,6 @@ Elasticsearch, Node.js and helper tools, plus per-domain vhosts.
 | `tools/diff_configs.sh` | Compare the canonical configs of both repos with the live `/etc` |
 | `tools/fleet-update.sh` | Safe, logged host update: non-interactive APT, snapd guard, free-space check, fresh setup.sh checkout, `--optimize` dry run then apply (as a transient unit), reboot notice |
 | `tools/check-public-ips.sh` | CI check: fails when a tracked file contains a public IPv4 address that is not on `tools/public-ip-allowlist.txt` |
-| `tools/remove-anubis.sh` | One-shot migration for a host that still runs the removed Anubis filter: restores the vhosts, removes the generated nginx files, stops/disables the service (`--purge` deletes it) |
 | `SECURITY-PERFORMANCE.md` | What the script hardens, what it leaves to the operator, and the large-site checklist |
 
 ## Requirements
@@ -94,7 +91,6 @@ sudo bash setup.sh --basic --php ext=intl,gmp
 sudo bash setup.sh --domain forum.example.com app=xf db=xenforodb user=demo pass=temp sql=/root/backup.sql
 
 # Tune an existing host (OS profile + every installed service), or preview it.
-# On a 1.21.x host the first run is also the one-time migration.
 sudo bash setup.sh --optimize
 bash setup.sh --optimize --dry-run
 
@@ -113,14 +109,14 @@ took 10 min 15 s, including building nginx 1.31.10, PHP 8.5.13 and Valkey
 | Command | Purpose | Details |
 |---|---|---|
 | `--basic [server=] [host=] [swap=] [time=] [mitigations=]` | OS baseline; required for every install | [`--basic`](#--basic) |
-| `--nginx` | nginx built from source and its configuration tree (`--angie` is a deprecated alias that warns and installs nginx) | [nginx](#nginx---nginx) |
+| `--nginx` | nginx built from source and its configuration tree | [nginx](#nginx---nginx) |
 | `--php [ver=] [ext=] [children=] [max_requests=]` | PHP-FPM and the PHP CLI, built from source | [PHP](#php---php) |
 | `--mariadb user= pass= [size=] [bind=]` | MariaDB | [MariaDB](#mariadb---mariadb) |
 | `--valkey [ram=] [policy=]` | Valkey cache, built from source | [Valkey](#valkey---valkey) |
 | `--elastic [host=] [ram=]` | Elasticsearch | [Elasticsearch](#elasticsearch---elastic) |
 | `--others ITEM... \| all` | helper packages | [Other packages](#other-packages---others) |
 | `--domain DOMAIN [app=] [db=] [user=] [pass=] [sql=]` | vhost, certificate and optional database | [Domains](#domains---domain) |
-| `--optimize [mitigations=] [ext=]` | tune the OS and every installed service in place, rebuild stale source builds; on a 1.21.x host, the one-time migration. Recorded tuning overrides are always ignored | [`--optimize`](#--optimize), [Upgrading from 1.21.x](#upgrading-from-121x) |
+| `--optimize [mitigations=] [ext=]` | tune the OS and every installed service in place, rebuild stale source builds. Recorded tuning overrides are always ignored; a host still in a 1.21 state is refused | [`--optimize`](#--optimize), [Upgrading from 1.21.x](#upgrading-from-121x) |
 | `--upgrade-php=X.Y` | switch PHP to another series in place | [`--upgrade-php`](#--upgrade-phpxy) |
 | `--diagnostics` | write a redacted `diagnostics.log`; read-only | [Maintenance](#--diagnostics---restart-all---purge) |
 | `--restart-all` | ordered restart of every active service | [Maintenance](#--diagnostics---restart-all---purge) |
@@ -128,18 +124,12 @@ took 10 min 15 s, including building nginx 1.31.10, PHP 8.5.13 and Valkey
 | `--dry-run` (alias `--check`) | validate any command and print the plan as a normal user; nothing is changed | works with every command above |
 | `--help`, `--version` | usage text; script version | |
 
-Removed in 1.22.0: `--source` and the environment variables
-`SETUP_PHP_BUILD`, `SETUP_NGINX_BUILD` (1.21 `SETUP_ANGIE_BUILD`),
-`SETUP_VALKEY_BUILD` and `SETUP_PHP_FPM_MODULES`.  They are accepted, ignored
-and named in a warning, so an old runbook does not fail; the values persisted
-by 1.21 (`PHP_BUILD`, `ANGIE_BUILD`, `VALKEY_BUILD`, `PHP_FPM_MODULES`) are
-dropped from `/etc/default/setup-tuning`.  There are no package modes left to
-choose.  Use `--php ext=` to add PHP extensions.
+There are no package modes: nginx, PHP and Valkey are always built from
+source.  Use `--php ext=` to add PHP extensions.
 
 Removed in 1.22.1: static-asset precompression (`SETUP_PRECOMPRESS_ASSETS`)
 and the two nginx modules it fed, `gzip_static` and `brotli_static`.  nginx
-compresses every response with dynamic gzip and Brotli.  The variable is
-accepted, ignored and named in a warning.  A `gzip_static` or `brotli_static` line in an operator
+compresses every response with dynamic gzip and Brotli.  A `gzip_static` or `brotli_static` line in an operator
 vhost is commented out with the `# setup-nginx-build-off: ` marker and
 reported, instead of failing `nginx -t`.
 
@@ -151,7 +141,7 @@ reported, instead of failing `nginx -t`.
 | `host=FQDN` | `<threads>c-<RAM_GB>g-<storage>` (e.g. `8c-32g-1T`) | hostname via `hostnamectl`; a repeat `--basic` without `host=` keeps the current name.  Where cloud-init is installed, `/etc/cloud/cloud.cfg.d/99-setup-hostname.cfg` records the name, so a provider's `manage_etc_hosts` rewrite of `/etc/hosts` at boot keeps it (`--optimize` adds it to hosts renamed before 1.22.4; `--purge basic` removes it) |
 | `swap=SIZE` | add swap only when total swap is 0 or below 50% of RAM, up to 50% of RAM (1-8 GiB, 4 GiB on a VPS) | `/swapfile` of exactly that size (`8G`, `8Gi`, `512M`) |
 | `time=REGION/CITY` | `Asia/Manila` | timezone; a repeat `--basic` without `time=` keeps the current zone |
-| `mitigations=off` | `off` (default since 1.22.5) | every `--basic` and `--optimize` adds `mitigations=off` to the kernel command line (managed `/etc/default/grub.d/zz-setup-mitigations.cfg`, sourced after provider drop-ins such as Hetzner's `hetzner.cfg`, the provider's options kept, `update-grub`), effective at the next reboot (the `--optimize` report says when the running kernel still lacks it); the run checks that the generated boot menu really carries it and names any drop-in that overrides it.  Skipped in containers and without GRUB (reported).  `mitigations=off` is accepted and changes nothing; `mitigations=on` and `SETUP_CPU_MITIGATIONS=on` were removed (refused), and a host with a persisted `CPU_MITIGATIONS=on` moves to off on its next `--optimize` (reported).  `--purge basic` removes the drop-in and restores the distribution default.  Trade-off: no kernel protection between local processes (Spectre/Meltdown/MDS class), which suits single-tenant hosts administered with SSH keys only.  Measured on a Xeon E-2236: guest-cache hits +14-25 %, PHP tiers +5-7 % (1.21.36); +8-50 % cached and +15 % XenForo member/Chevereto uncached (1.21.38).  Further kernel hardening switches (`init_on_alloc=0`, `randomize_kstack_offset=off`) measured inside run-to-run noise on top of it, so they are not offered; `preempt=none` does not exist on the 7.0 kernel (it runs `lazy`) |
+| `mitigations=off` | `off` (default since 1.22.5) | every `--basic` and `--optimize` adds `mitigations=off` to the kernel command line (managed `/etc/default/grub.d/zz-setup-mitigations.cfg`, sourced after provider drop-ins such as Hetzner's `hetzner.cfg`, the provider's options kept, `update-grub`), effective at the next reboot (the `--optimize` report says when the running kernel still lacks it); the run checks that the generated boot menu really carries it and names any drop-in that overrides it.  Skipped in containers and without GRUB (reported).  `mitigations=off` is accepted and changes nothing; any other value is refused.  `--purge basic` removes the drop-in and restores the distribution default.  Trade-off: no kernel protection between local processes (Spectre/Meltdown/MDS class), which suits single-tenant hosts administered with SSH keys only.  Measured on a Xeon E-2236: guest-cache hits +14-25 %, PHP tiers +5-7 % (1.21.36); +8-50 % cached and +15 % XenForo member/Chevereto uncached (1.21.38).  Further kernel hardening switches (`init_on_alloc=0`, `randomize_kstack_offset=off`) measured inside run-to-run noise on top of it, so they are not offered; `preempt=none` does not exist on the 7.0 kernel (it runs `lazy`) |
 
 What `--basic` does:
 
@@ -176,10 +166,10 @@ What `--basic` does:
 The apt pin `/etc/apt/preferences.d/setup-source-builds` (priority -1) is
 not part of the security pass.  The `--nginx` install writes it for the
 nginx packages, the `--valkey` install for `valkey-server` and
-`valkey-tools`, and the 1.21 -> 1.22 migration for the packages it
-replaced.  An unattended upgrade then cannot put a package binary under the
-source builds' units.  The PHP packages are pinned only on a migrated host
-(after Sury is removed); a fresh `--php` install adds no PHP pin.
+`valkey-tools`; a host migrated from 1.21 also has the packages the
+migration replaced in it.  An unattended upgrade then cannot put a package
+binary under the source builds' units.  A fresh `--php` install adds no PHP
+pin.
 
 SSH hardening, brute-force protection and origin-only firewalling are left to
 the operator. The web-server side (dotfile/`wp-config.php`/`xmlrpc.php`
@@ -320,7 +310,6 @@ once kernel and firmware reservations are taken out).
 |---|---|
 | Install | nginx, `--basic`, `--others` and `--domain` with `app=basic`, `node` or `pingvin` only.  `--php`, `--valkey`, `--mariadb`, `--elastic`, `--upgrade-php` and PHP `--domain` apps are refused before anything changes |
 | `--optimize` | tunes nginx; an existing PHP or Valkey is left as it is, not tuned, and reported |
-| Migration from 1.21.x | only the nginx part runs; Sury PHP and the valkey-server package keep serving and are not purged |
 
 `SETUP_MEM_TOTAL_MB` stands in for the host's RAM only in `--dry-run` and
 the unit tests; anywhere else it is ignored with a warning.
@@ -331,8 +320,7 @@ the unit tests; anywhere else it is ignored with a warning.
 
 `--nginx` builds the nginx.org mainline release from source, deploys the
 `server-configs-nginx` tree (branch `main`) to `/etc/nginx`, applies the
-hardware profile and starts its own `nginx.service`.  `--angie` still works
-as a deprecated alias: it prints a warning and installs nginx.
+hardware profile and starts its own `nginx.service`.
 
 | Step | Detail |
 |---|---|
@@ -370,7 +358,7 @@ The configuration also keeps `server_tokens off`, and `fastcgi.conf` passes
 `SERVER_SOFTWARE nginx` without a version, except `nginx/<version>` on
 `admin.php` for XenForo's Server environment report (internal to PHP, never
 sent to clients; WordPress uses it to detect nginx).  Every patch is counted.  When
-a new mainline moved one of the patched lines, an install or migration
+a new mainline moved one of the patched lines, an install or rebuild
 builds the newest known-good version instead (`NGINX_FALLBACK` in
 `nginx-build.conf`, currently 1.31.10, or this host's last patched build)
 and reports the skipped version; the daily refresh keeps the running binary
@@ -409,8 +397,8 @@ Environment options:
 
 | Variable | Default | Effect |
 |---|---|---|
-| `SETUP_BROTLI_LEVEL=1..11` | 1 (1.22.5) | dynamic Brotli level; gzip is the fallback.  1.22.5 (XenForo, pinned clock, two interleaved arms of 5 rounds each): level 1 served 4.2-4.7 % more uncached req/s than level 4 on every tier, p99 equal or lower, for about 16 % more bytes to Cloudflare (11.1 vs 9.5 KB per home page).  Measured on a XenForo member thread page (1.21.63, pinned clock): level 1 = 0.8 ms nginx CPU / 23.9 KB, 2 = 1.3 ms / 18.4 KB, 3 = 1.4 ms / 17.9 KB, 4 = 2.1 ms / 17.1 KB; level 1 gave +4-6 % member req/s for 40 % more bytes, levels 2-3 were inside the noise.  There is no zstd: Cloudflare asks origins for `br, gzip` only, and `--optimize` removes old zstd stanzas |
-| `SETUP_NGINX_COMPRESSION=0` | on | turns the managed compression profile off (`SETUP_ANGIE_COMPRESSION` is still read as the old name) |
+| `SETUP_BROTLI_LEVEL=1..11` | 1 (1.22.5) | dynamic Brotli level; gzip is the fallback.  1.22.5 (XenForo, pinned clock, two interleaved arms of 5 rounds each): level 1 served 4.2-4.7 % more uncached req/s than level 4 on every tier, p99 equal or lower, for about 16 % more bytes to Cloudflare (11.1 vs 9.5 KB per home page).  Measured on a XenForo member thread page (1.21.63, pinned clock): level 1 = 0.8 ms nginx CPU / 23.9 KB, 2 = 1.3 ms / 18.4 KB, 3 = 1.4 ms / 17.9 KB, 4 = 2.1 ms / 17.1 KB; level 1 gave +4-6 % member req/s for 40 % more bytes, levels 2-3 were inside the noise.  There is no zstd: Cloudflare asks origins for `br, gzip` only (1.22.36 no longer clears 1.21 zstd stanzas) |
+| `SETUP_NGINX_COMPRESSION=0` | on | turns the managed compression profile off |
 | `SETUP_XF_JOB_CRON=0` | on | removes the managed crontab entry that runs `cmd.php xf:run-jobs` once a minute as www-data for every XenForo root; persisted as `XF_JOB_CRON` |
 | `SETUP_NGINX_BUILD_BOLT=0` | 1 | skip the BOLT pass of `--optimize` |
 | `CONFIG_REPO_URL`, `CONFIG_REPO_REF` | `droplinxuser/server-configs-nginx`, `main` | select a fork, branch or tag of the configuration tree |
@@ -421,9 +409,6 @@ branch, `main`, and setup.sh downloads it (`CONFIG_REPO_REF=main`).  Two
 tags keep older releases working: `nginx` (the frozen 1.7.1 tree that
 setup.sh 1.22.0 and 1.22.1 download by default) and `angie-final` (the last
 Angie tree; a host kept on 1.21.x can pin `CONFIG_REPO_REF=angie-final`).
-A 1.21.x setup.sh that downloads `main` refuses the nginx tree (no
-`angie.conf`) and keeps its Angie tree, so update the checkout before
-`--optimize`: 1.22 migrates the host to nginx.
 
 Notes:
 
@@ -443,9 +428,7 @@ Notes:
   regenerated on each install/`--optimize` and retired once the repository
   defines the name again.
 - There is no bot filter in the nginx tier.  Anubis support was removed in
-  1.21.62 (Cloudflare or another CDN/WAF belongs in front of the origin).  A
-  host that still runs the filter is refused by `setup.sh` until
-  `sudo bash tools/remove-anubis.sh` has restored its vhosts to direct TLS.
+  1.21.62 (Cloudflare or another CDN/WAF belongs in front of the origin).
 
 ### PHP (`--php`)
 
@@ -464,7 +447,7 @@ Environment options:
 | `SETUP_PHP_JIT_WORDPRESS=0` | 1 (WordPress uses the JIT) | keeps `opcache.jit = off` for every WordPress document root through a `[PATH=<root>]` section of the managed ini, for a site that misbehaves with the JIT.  Tuning override: ignored by `--optimize` |
 | `SETUP_PHP_PAGE_GZIP=0` | 1 | by default the managed ini turns `zlib.output_compression` (level 4) on in a `[PATH=<root>]` section for every WordPress and Chevereto document root whose guest cache key carries the encoding token, so the FastCGI cache stores the gzip page (0.12 ms of nginx CPU per hit instead of about 1 ms to compress each hit); tuning override: ignored by `--optimize` (profile default 1) |
 | `SETUP_PHP_OPCACHE_FILE_OVERRIDE=0` | on | `opcache.enable_file_override = 1` is written by default since 1.22.5 (`file_exists`/`is_file`/`is_readable` on cached scripts answered from OPcache; XenForo member pages measured 2-4 % faster, no tier slower).  A deleted PHP file can still read as present until OPcache revalidates it (60 s).  `=0` leaves the line out; persisted as `PHP_OPCACHE_FILE_OVERRIDE` |
-| `SETUP_PHP_ALLOW_MISSING_EXT=1` | off | accept that a detected application loses an extension the source build cannot provide (install, `--upgrade-php`, migration); the affected sites may fail |
+| `SETUP_PHP_ALLOW_MISSING_EXT=1` | off | accept that a detected application loses an extension the source build cannot provide (install, `--upgrade-php`); the affected sites may fail |
 | `SETUP_PHP_BUILD_BOLT=0` | 1 | skip the BOLT pass of `--optimize` |
 
 **What it is.**  PHP from php.net, redis and igbinary from PECL, and every
@@ -483,11 +466,9 @@ path from `conf.d/00-setup-opcache.ini`.  No other shared module exists, so
 no `extension=` line is ever needed.  A library is built only when the
 host's extension set needs it.  BOLT needs `perf` for the running kernel
 (`linux-tools-$(uname -r)`) and CPU branch records (LBR); a VM without them
-keeps the ThinLTO build.  The allocator is mimalloc (`PHP_BUILD_MALLOC` in
-`php-build.conf`, default and only value `mimalloc`): a static mimalloc
+keeps the ThinLTO build.  The allocator is always mimalloc: a static mimalloc
 replaces malloc in php-fpm and php (`build.info` `malloc=`; the verify
-refuses a binary that does not run on it); any other value draws a warning
-and builds on mimalloc, never a failed build.  nginx's TLS library is
+refuses a binary that does not run on it).  nginx's TLS library is
 AWS-LC (`TLS_LIB` in `nginx-build.conf`, default and only value `aws-lc`).
 Measured on XenForo (pinned clock, interleaved runs): mimalloc made
 uncached guest and member pages 3.3-3.8 % faster than glibc's malloc and
@@ -507,8 +488,9 @@ mimalloc on every tier), nginx's `MALLOC=mimalloc|jemalloc` (within noise of
 glibc; nginx always links glibc's malloc), `TLS_LIB=boringssl` (below aws-lc
 on the cached tier, no OCSP stapling), `OPENSSL_VERSION=lts` (the newest
 OpenSSL is faster on handshakes) and `BOLT_NOLBR=1` (1-3 % slower than no
-BOLT).  A conf or environment that still names one draws a warning and the
-default; a build made with one (an OpenSSL nginx, a glibc PHP) is reported
+BOLT).  An nginx conf or environment that still names one draws a warning
+and the default (PHP reads neither `PHP_BUILD_MALLOC` nor `BOLT_NOLBR` any
+more); a build made with one (an OpenSSL nginx, a glibc PHP) is reported
 stale and rebuilt on the default.
 
 **Checks before it serves.**  The candidate must start without warnings,
@@ -596,7 +578,7 @@ Install behaviour:
 | One version only | both nginx and the pool use `/run/php/php-fpm.sock`, so only one PHP-FPM version is active (`/etc/php/setup-active`); it owns the socket, `/usr/local/bin/php` and the CPU-change chain |
 | First installation | `--php` builds the requested series (or the newest php.net release) on a host without PHP |
 | Existing host | `--php` keeps the installed build (rebuilt only when stale or when `ext=` grew the set), its extra pools and the operator's `conf.d` files, and re-applies the managed configuration.  A different `ver=` is refused: changing the series is `--upgrade-php`'s job |
-| Legacy host | a host still serving through Sury PHP packages must run `--optimize` first (the one-time migration); `--php` refuses until it has |
+| Legacy host | a packaged PHP-FPM that serves blocks `--php`; with 1.21 evidence (Sury PHP) and no finished migration every mode is refused, while a finished migration that left it serving passes with a warning (see [Upgrading from 1.21.x](#upgrading-from-121x)) |
 | Layout | binaries `/usr/local/lib/setup-php/X.Y/sbin/php-fpm` and `bin/php`; links `/usr/local/bin/phpX.Y`, `/usr/local/sbin/php-fpmX.Y`, `/usr/local/bin/php` (active version) and `/usr/bin/php`, `/usr/bin/phpX.Y` once no package owns those paths.  Configuration `/etc/php/X.Y/{fpm,cli}`: `php.ini` from that version's `php.ini-production` plus the managed settings, `php-fpm.conf`, `pool.d/www.conf` (written only when absent or recognisably ours), `conf.d` settings files |
 | Unit | `/etc/systemd/system/phpX.Y-fpm.service`, `Type=notify`, `-c /etc/php/X.Y/fpm/php.ini` and `PHP_INI_SCAN_DIR=/etc/php/X.Y/fpm/conf.d`, `LimitNOFILE=524288`, `UMask=0027`, `KillSignal=SIGQUIT`, a CPU gate and `php-fpm -t` before every start |
 | Sessions | `/var/lib/php/sessions` (www-data, 0700, from `tmpfiles.d/setup-php.conf`), collected by PHP itself (`session.gc_probability = 1`, divisor 1000); there is no `phpsessionclean` timer.  A pool that runs as another user gets `/var/lib/php/sessions-<user>`.  **Chevereto** keeps file sessions in its own directory (`/tmp` unless `CHEVERETO_SESSION_SAVE_PATH` says otherwise), one per guest visit: PHP's GC is off for its roots (a `[PATH=]` section) because it scanned that whole directory while the request held the session lock, and `setup-php-sessionclean.timer` deletes the expired files every 10 minutes instead.  The `--optimize` report shows the two `env.php` lines that move Chevereto sessions to Valkey (member explore 9,466 vs ~2,200 req/s on the EPYC test host) |
@@ -625,7 +607,7 @@ connections): 16 workers 834 req/s at 14.38 ms PHP CPU/request, 32 workers
 | OPcache | 128-512 MB with interned strings |
 | Realpath cache | 4-16 MB |
 | MariaDB | socket defaults (`/run/mysqld/mysqld.sock` is compiled in) |
-| `opcache.jit` | always `tracing`; there is no mode switch (an old `SETUP_PHP_JIT` or persisted `PHP_JIT` value is ignored with a notice) |
+| `opcache.jit` | always `tracing`; there is no mode switch |
 | `opcache.jit_buffer_size` | OPcache/8, 32-128 MB; carved out of the OPcache shared-memory segment once per pool, not per worker |
 | `opcache.validate_timestamps` | 1 with `revalidate_freq = 60` (always: a changed PHP file is picked up within a minute, no reload after a deploy) |
 | `opcache.file_cache` | written explicitly empty, because scripts restored from the file cache are never JIT-compiled (measured 3-5 % slower) |
@@ -720,6 +702,7 @@ Environment option:
 | Variable | Default | Effect |
 |---|---|---|
 | `SETUP_MARIADB_IO_CAPACITY="r m"` | by disk and host class | pins `innodb_io_capacity` and `innodb_io_capacity_max` for an install/one run; `--optimize` ignores it |
+| `SETUP_MARIADB_QUERY_CACHE=0` | on | the query cache is on by default since 1.22.36 (`query_cache_type = 1`, `query_cache_size` = RAM/1024 rounded down to 8 MB, clamped to 16-64 MB, `query_cache_limit = 1M`): on XenForo 2.3 with 100k posts it measured 9.6-11.2 % faster on guest and member pages, 9.2-11.9 % with a writer posting 2 replies/s, 7.5-10.3 % with 48 PHP workers, 200 connections and the writer, no tier slower (about 35 distinct queries cached, under 1 MB).  `=0` (also `off`, `no`, `false`) writes `query_cache_size = 0` / `query_cache_type = 0`; `1`, `on`, `yes`, `true` or empty mean on (any case); any other value is refused before anything changes; persisted as `MARIADB_QUERY_CACHE`.  `--optimize` applies either change with `SET GLOBAL` when the drop-in already exists, the server is running and no restart-only key changed; a `SET` the server refuses (the live enable was measured on 11.8 only) waits for the next restart instead of forcing one.  Every later `--optimize` without a MariaDB restart compares the running server with the drop-in, retries the `SET` once, and reports a server still off as "configured (NM) but OFF on the running server; it applies at the next MariaDB restart" (no restart forced).  Measured on one Intel host (Xeon E-2236) only |
 | `SETUP_MARIADB_INNODB=0` | 1 | keeps application tables on MyISAM, Aria and MEMORY (see below) |
 | `SETUP_MARIADB_INNODB_MAX_MB` | 256 | the largest table (data + index) `--optimize` moves to InnoDB by itself |
 | `SETUP_MARIADB_INNODB_SEARCH_MAX_MB` | 512 | the same for XenForo's `xf_search_index` (1.22.16) |
@@ -795,6 +778,7 @@ Hardware profile (`99-setup-optimize.cnf`):
 | `max_connections` | PHP workers x 1.25 + 50 (threads x 32 without PHP), 200..2000, never below a live larger value |
 | Table caches | `clamp(max_connections x 16, 4000, 32768)` |
 | Temp tables | `clamp(RAM/256, 32, 256) MB`, capped at pool/8 |
+| Query cache | `query_cache_type = 1`, `query_cache_size` = RAM/1024 rounded down to 8 MB, clamped to 16-64 MB, `query_cache_limit = 1M` (1.22.36; off with `SETUP_MARIADB_QUERY_CACHE=0`) |
 | `flush_log_at_trx_commit` | 2: the redo log is written at each commit but flushed to disk about once a second, so an OS crash or power loss can lose up to about 1 s of committed transactions (a MariaDB crash alone loses none).  For full durability put `[mysqld]` `innodb_flush_log_at_trx_commit = 1` in a file that sorts after the managed one, e.g. `/etc/mysql/mariadb.conf.d/99-zz-local.cnf` (setup.sh never edits it), and restart MariaDB; it costs one fsync per commit |
 | Logs | slow log (1 s, 100 rows, plan+explain) and `log_error` under `/var/www/logs/mariadb/` |
 
@@ -804,7 +788,7 @@ Hardware profile (`99-setup-optimize.cnf`):
 |---|---|---|
 | `ram=SIZE` | data +20% (128 MB minimum), data = the larger of `used_memory` and its peak since start. A maxmemory more than 10% above that shrinks to it online. An `allkeys-*` cache that fills 83-102% of its maxmemory keeps it (an LRU cache fills any size; `ram=` grows it); a `volatile-*` cache follows its data both ways, except one that has already evicted keys (`evicted_keys` > 0), which is kept like an `allkeys-*` one. A stopped cache, or one started less than a day ago, never shrinks; the floor RAM/64 clamped to 128 MB..1 GB only when no maxmemory is in force and the cache is not measured or started less than a day ago | `maxmemory`; an explicit value is used verbatim |
 | `policy=NAME` | `allkeys-lru` | `maxmemory-policy`.  `noeviction` was removed in 1.22.5 (a full cache failed every write; a host that had it moves to `allkeys-lru` on the next `--optimize`).  An adopted Redis/Valkey that keeps its operator AOF persistence (`appendonly yes`) keeps `noeviction` (a data store).  Sessions in Valkey survive clean restarts and reboots through the RDB snapshot (after a crash or power loss the cache starts empty); under memory pressure `allkeys-lru` may evict them, so size `ram=` to hold sessions plus cache.  Never `volatile-*` for sessions: session keys carry a TTL, so `volatile-*` evicts them first |
-| `tcp=` | (removed) | Removed in 1.22.28: Valkey is socket-only (`port 0`).  `tcp=auto` is ignored with a note (it was the default), any other value stops before a change.  `--optimize` moves the applications it knows to the socket itself (see *Socket only* below); `--purge valkey` restores the TCP port |
+| `tcp=` | (removed) | Removed in 1.22.28: Valkey is socket-only (`port 0`).  `--optimize` moves the applications it knows to the socket itself (see *Socket only* below); `--purge valkey` restores the TCP port |
 
 **What it is.**  Valkey from its newest GitHub release (pin another in
 [`valkey-build.conf`](valkey-build.conf)), compiled with clang at `-O3
@@ -837,7 +821,7 @@ Managed `valkey.conf`:
 |---|---|
 | Network | Unix socket only (`port 0`; 1.22.28 enforces it).  `--optimize` first moves the loopback-TCP users it knows to `/run/valkey/valkey.sock`: WordPress with the Redis Object Cache drop-in (`WP_REDIS_SCHEME` `unix` + `WP_REDIS_PATH`), XenForo `$config['cache']` (host/server = the socket, port 0), Chevereto `CHEVERETO_CACHE_HOST/PORT` and `CHEVERETO_SESSION_SAVE_PATH`, PHP `session.save_path` (php.ini, conf.d, FPM pools; query kept) and Pingvin Share `CACHE_REDIS_URL` (`unix://`, for builds with socket support; its backend restarts and must reconnect on the socket).  Each file is backed up to `/var/backups/setup-valkey-socket/<UTC time>/` and rewritten in place (owner and mode kept), checked (`php -l`, `php-fpm -t`, a re-scan) and put back when a check fails; PHP-FPM reloads once.  TCP stays open only as a safety net, with a **WARNING** naming the cause, while something it cannot move still uses it (W3 Total Cache, LiteSpeed Cache, `WP_REDIS_SERVERS`/`CONFIG` arrays, unknown drop-ins, a Pingvin without socket support, a live TCP client, an operator bind).  Loopback bind (`127.0.0.1 ::1` on Redis below 6.2), `protected-mode` |
 | Socket | `unixsocket /run/valkey/valkey.sock`, mode 770, with `www-data` in the `valkey` group |
-| Persistence | RDB snapshot every 5 minutes when a key changed (`save 300 1`) and on every clean shutdown, `dump.rdb` in `/var/lib/valkey` (or the adopted server's `dir`/`dbfilename`), `rdbcompression yes`, `rdb-save-incremental-fsync yes`, `stop-writes-on-bgsave-error no`, `appendonly no`: the cache and sessions survive clean restarts, reboots, rebuilds and BOLT.  The snapshot loads only after a clean stop: after a crash, an OOM kill, kill -9 or a power loss the cache starts empty (the snapshot is moved aside to `dump.rdb.unclean-<UTC>`, 2 kept), so stale entries never contradict the database.  `TimeoutStopSec=300` and `shutdown-on-sigterm default force` (Valkey, Redis 7+): a final save that cannot finish never hangs a stop or a reboot (an adopted redis-server gets the same through a drop-in).  `--purge valkey` warns when the kept `dump.rdb` was written by a newer build than a packaged Valkey can read.  The `--optimize` report shows the snapshot fork's worst-case copy-on-write against the RAM outside the memory plan.  `--optimize` keeps `appendonly yes` and a non-loopback `bind` of a Redis/Valkey it did not install; `--purge` keeps the data |
+| Persistence | RDB snapshot every 5 minutes when a key changed (`save 300 1`) and on every clean shutdown, `dump.rdb` in `/var/lib/valkey` (or the adopted server's `dir`/`dbfilename`), `rdbcompression yes`, `rdb-save-incremental-fsync yes`, `stop-writes-on-bgsave-error no`, `appendonly no`: the cache and sessions survive clean restarts, reboots, rebuilds and BOLT.  The snapshot loads only after a clean stop: after a crash, an OOM kill, kill -9 or a power loss the cache starts empty (the snapshot is moved aside to `dump.rdb.unclean-<UTC>`, 2 kept), so stale entries never contradict the database.  `TimeoutStopSec=300` and `shutdown-on-sigterm default force` (Valkey, Redis 7+): a final save that cannot finish never hangs a stop or a reboot.  `--purge valkey` warns when the kept `dump.rdb` was written by a newer build than a packaged Valkey can read.  The `--optimize` report shows the snapshot fork's worst-case copy-on-write against the RAM outside the memory plan.  `--optimize` keeps `appendonly yes` and a non-loopback `bind` of a Redis/Valkey it did not install; `--purge` keeps the data |
 | `maxclients` | PHP workers x 4 + 2000, minimum 10000 |
 | Other | `tcp-backlog`, `hz 10`, lazy-free |
 
@@ -849,19 +833,17 @@ Managed `valkey.conf`:
 
 Notes:
 
-- Skipped with a warning when `redis-server` is installed: `--optimize`
-  replaces Ubuntu's Redis package with this build (1.22.17, see "Upgrading
-  from 1.21.x", step 8b) and tunes a Redis it cannot replace with the same
-  profile.  Valkey wins when both exist.
+- Skipped with a warning when the `redis-server` package is installed:
+  remove the package first.  On a host with 1.21 evidence a serving
+  `redis-server` refuses every mode (see
+  [Upgrading from 1.21.x](#upgrading-from-121x)); elsewhere `--optimize`
+  reserves its memory in the plan and does not tune it.
 - Runtime values (the snapshot schedule and the port included) are applied
   with `CONFIG SET`; a restart happens only for startup-only keys or a new
   binary, and it saves and reloads the snapshot.
 - With php-redis and this Unix socket, XenForo's data cache measured +7–9 %
   authenticated throughput; without php-redis (the add-on's pure-PHP Credis
   client) it measured slower than local MariaDB. See the XenForo section.
-- A host still serving through the valkey-server package must run
-  `--optimize` first (the one-time migration); `--valkey` refuses until it
-  has.
 - `SETUP_VALKEY_BUILD_BOLT=0` skips the BOLT pass.
 - One restart per run (1.22.34).  A fresh install builds, BOLTs and
   configures Valkey before its first start (one start, no restart).  When
@@ -943,8 +925,6 @@ Notes:
   (taken with `--databases`) is refused before anything is loaded.
 - Existing vhost files and databases are preserved (an existing tree is not
   re-chowned). Application code is not installed.
-- On a host that still serves through Angie (vhosts in `/etc/angie`),
-  `--domain` refuses until `--optimize` has migrated it.
 
 The run ends with the same tuning pass `--optimize` performs, because a new
 vhost changes the plan (PHP-FPM worker cap, OPcache file budget, guest cache
@@ -961,31 +941,27 @@ a non-zero exit and the optimize report, exactly like `--optimize`.
 | Option | Effect |
 |---|---|
 | `--optimize` | tune the OS and every installed service in place (Ubuntu 22.04, 24.04, 26.04) |
-| `--optimize mitigations=off` | the same (`mitigations=off` is the default and changes nothing; `mitigations=on` was removed, see `--basic`) |
+| `--optimize mitigations=off` | the same (`mitigations=off` is the default and changes nothing, see `--basic`) |
 | `--optimize ext=LIST` | the same, after changing the PHP extension set exactly like `--php ext=` (`NAME` adds, `-NAME` drops one added earlier, `none` clears the list, `minimal` (1.22.15) keeps only imagick of the extras so the build carries just what the detected applications need; persisted as `PHP_EXT_EXTRA`); the source build is rebuilt when the set changed.  Works on 22.04 and 24.04, where `--php` is refused.  An extension a detected application needs stays (1.22.13) |
-| `--optimize --dry-run` | print the planned OS and service values, the build plan and, on a 1.21.x host, the migration plan; runs as a normal user |
+| `--optimize --dry-run` | print the planned OS and service values and the build plan; runs as a normal user |
 
 Tunes the OS and every installed service in place. It never installs a new
-service, never starts or purges a managed service outside the one-time
-migration, and never touches swap, the resolver (DNS) or the firewall (UFW),
-which stay as `--basic` or the operator left them.  The only packages it may
-add are the build prerequisites (compilers and autotools, cmake, ninja, nasm, git,
+service, never starts or purges a managed service, and never touches swap,
+the resolver (DNS) or the firewall (UFW), which stay as `--basic` or the
+operator left them.  The only packages it may add are the build prerequisites (compilers and autotools, cmake, ninja, nasm, git,
 gpgv, perf from `linux-tools` for the running kernel, the apt.llvm.org
 toolchain); the only packages
 it may remove are certbot, once nothing uses it (see Cloudflare-proxied
-sites below), and, once, the replaced packages of a 1.21.x host (see
+sites below).  A host still in a 1.21 state is refused (see
 [Upgrading from 1.21.x](#upgrading-from-121x)).  The drivers run with
 `set -e` live, so a failed write inside a tuner aborts the run with its line
 number instead of being skipped.  Steps:
 
-1. One-time migration, on a host provisioned by 1.21.x only (Angie, Sury PHP
-   or the valkey-server package present).  On every other host this step
-   does nothing.
-2. Source builds: a build whose release, recipe, CPU or extension set is
+1. Source builds: a build whose release, recipe, CPU or extension set is
    stale is rebuilt while the running binary serves; after the tuning, each
    build that has not been BOLTed yet gets its BOLT pass from live traffic.
-3. OS profile (governor, PAM limits, sysctls) and the security pass.
-4. nginx: `/etc/nginx` is synced from `server-configs-nginx`, the WordPress
+2. OS profile (governor, PAM limits, sysctls) and the security pass.
+3. nginx: `/etc/nginx` is synced from `server-configs-nginx`, the WordPress
    and XenForo guest caches are enabled or repaired (shared `fastcgicache`
    zone, `$nocacheuri` and cookie-bypass maps), the hardware profile is
    applied, `nginx -t` runs, and the service is reloaded **once, and only
@@ -1022,9 +998,8 @@ number instead of being skipped.  Steps:
    - A kept certbot whose renewals use the missing nginx plugin is reported
      as a warning.
    - `SETUP_CF_SELF_SIGNED=0` (persisted as `CF_SELF_SIGNED=0`) skips all
-     of it.  It does not stop the migration from moving Angie ACME vhosts to
-     the self-signed pair: nginx cannot parse those directives.
-5. PHP-FPM: every `/etc/php/<ver>/fpm` tree; a live TCP pool used through the
+     of it.
+4. PHP-FPM: every `/etc/php/<ver>/fpm` tree; a live TCP pool used through the
    `local_php` upstream is migrated to the Unix socket (graceful reload, or
    a short explicit restart when SIGUSR2 cannot open the listener).  The pool
    is always `pm = static`, one worker per logical CPU when a local database
@@ -1033,7 +1008,7 @@ number instead of being skipped.  Steps:
    normalised to that rule, and the report names the before/after and the
    resident memory it returns (a 64-thread board left on 512 static workers
    is set to 64).
-6. MariaDB, Valkey/Redis and Elasticsearch from the shared 80%-of-RAM plan:
+5. MariaDB, Valkey and Elasticsearch from the shared 80%-of-RAM plan:
    live data is funded first (MariaDB data+index plus 5%, Valkey working set
    +20%, Elasticsearch heap store/4 plus the store +5% as page cache), explicit sizes are
    reserved verbatim, PHP is sized from the remainder, and targets that do not
@@ -1061,12 +1036,12 @@ number instead of being skipped.  Steps:
    `/tmp/setup-optimize.*` through one shared restart/rollback helper (files
    created during the tune are moved out of the tree so a rejected drop-in
    cannot win again).
-7. Audit of WordPress/XenForo configs (persistent `p:` database host, Valkey
+6. Audit of WordPress/XenForo configs (persistent `p:` database host, Valkey
    socket) with the exact snippets to apply; application files are never
    edited and **application schemas are never altered** (see "Manual
-   follow-ups" below for changes worth making by hand). Legacy cron and
-   `/var/www` ownership from releases before 1.8.34 are repaired.
-8. Verification of every listener (`ss`, SQL, PING, HTTP) and recent
+   follow-ups" below for changes worth making by hand). The managed cron
+   block is rewritten and the per-service log ownership repaired.
+7. Verification of every listener (`ss`, SQL, PING, HTTP) and recent
    error-level journal entries. The Markdown report goes to
    `/var/log/setup-optimize-<timestamp>.md` (`-latest.md` copy); it lists
    every build's version and the effective PHP extension set.
@@ -1094,232 +1069,44 @@ exist, on the first `--optimize` after the upload (or after a `sql=` import).
 
 ## Upgrading from 1.21.x
 
-A host provisioned by 1.21.x serves through Angie, Sury PHP-FPM packages and
-the valkey-server package (optionally with the 1.21 compiled binaries).  The
-first `--optimize` of 1.22 moves it to the compiled nginx, PHP and Valkey
-once, without a window where nothing serves.  Preview it first:
+This release supports only hosts that already run 1.22.  The one-time
+migration of a 1.21.x host (Angie, Sury PHP-FPM and the valkey-server or
+redis-server package to the compiled nginx, PHP and Valkey) ships in
+v1.22.35 and is documented in that tag's README.  Migrate such a host with
+that release first, then update:
 
 ```bash
-bash setup.sh --optimize --dry-run     # migration plan, nothing changes
-sudo bash setup.sh --optimize          # migrates, then tunes as usual
+git checkout v1.22.35
+sudo bash setup.sh --optimize          # the one-time migration, then tuning
+git checkout main
 ```
 
-`tools/fleet-update.sh` does the same rollout with its own checks (at least
-6 GB free on `/` by default) and runs `--optimize` as a transient unit.
-
-**What it does**, in order:
-
-1. Drops the 1.21 build knobs from `/etc/default/setup-tuning` (a copy is
-   kept) and retires the 1.21 build timers, APT hooks and rebuild units.
-2. Read-only pre-flight: Angie-only directives in `/etc/angie`, directives
-   the nginx build cannot serve, an apt simulation of every package removal,
-   free disk, the memory class, and the PHP extensions every running Sury PHP
-   loads.
-3. Builds nginx, the active PHP version (FPM and CLI) and Valkey while
-   Angie, Sury and the valkey-server package keep serving, then tests a copy
-   of the Angie tree with the new nginx.  The active version is the one
-   Angie's `local_php` upstream serves, else the one the vhosts'
-   `fastcgi_pass` lines call most, else the newest; only a series the
-   source build can make (8.1 or newer, released on php.net) qualifies.  A
-   second running Sury version stays on Sury (one active version per host)
-   until its sites move.
-4. Renders `/etc/nginx`: the server-configs-nginx tree plus the operator's
-   files from `/etc/angie` (vhosts, `custom.d`, snippets, `ssl/`, htpasswd
-   files, `http.d` files the tree does not ship, preserved upstreams), with
-   `/etc/angie/`, `/var/www/logs/angie`, `/var/cache/angie`, `/run/angie.pid`
-   and `user angie` rewritten to their nginx equivalents.  Package files of
-   Angie are never copied.  A pre-existing distro nginx is moved aside and
-   purged first.
-5. Angie ACME vhosts (`acme`, `acme_client`, `$acme_cert_*`) move to the
-   host's self-signed certificate; the `acme_client` definitions and
-   `/var/lib/angie/acme` go to the backups.  Each changed vhost is reported,
-   and a vhost that is not behind Cloudflare is listed in a warning block.
-6. `nginx -t` with the new binary, then the hardware profile, then the
-   cutover: the build, its units and the enablement go in while Angie
-   still serves; nginx then binds the web ports next to Angie (both use
-   `reuseport`), Angie closes its listeners and finishes its requests
-   (QUIT, bounded by `worker_shutdown_timeout`), is stopped and masked, so
-   no connection is refused (1.22.24).  Where nginx cannot bind beside
-   Angie (a listen without `reuseport`), Angie stops and nginx starts with
-   nothing in between (`SETUP_MIGRATE_NGINX_OVERLAP=0` forces this).  Every vhost is
-   probed through 127.0.0.1 with its Host header, `auth_basic` locations
-   included (401 expected).  The Angie cron lines are rewritten to
-   `/etc/nginx/scripts/cloudflare.sh`.  Directives the build cannot serve
-   (for example `sub_filter`) are commented out with the
-   `# setup-nginx-build-off: ` marker and reported.
-7. PHP, per active version: snapshot of `/etc/php/X.Y`; while the Sury
-   master still serves, Sury's `conf.d` module links move to the backups
-   (`extension=` lines in operator `.ini` files are commented with
-   `; setup-1.22-off: `), our build, layout and unit are written and systemd
-   reloads; then the Sury master gets TERM and ours starts on the same
-   socket, with nothing in between (1.22.25; php-fpm refuses to bind a path
-   another master holds, so the two cannot overlap).  A failure before the
-   switch leaves the Sury master serving.  It must
-   pass `php-fpm -t` without load warnings, show OPcache active and answer a
-   PHP page of every detected root with a status below 500.  The build is
-   minimal (1.22.13): of the extensions the Sury PHP loaded, it keeps only
-   those a detected application needs (its set, the requirement lists, the
-   Redis and SQLite scans), imagick, and what the operator named
-   (`PHP_EXT_EXTRA`, `--optimize ext=NAME`); the kept ones are recorded in
-   `PHP_EXT_EXTRA`.  Every other module is dropped and listed in the report
-   and the dry run (`--optimize ext=NAME` on the same run, or later, adds
-   one back).  With no detected application or no requirement lists nothing
-   can be ruled out and every buildable module is kept, as before.  From the cutover on, Sury's
-   `/usr/bin/phpX.Y` is diverted to `/usr/bin/phpX.Y.sury` (`dpkg-divert
-   --local`) and the source CLI linked in its place, so cron and
-   `/usr/bin/php` run the source build even while the Sury purge waits; the
-   version's Sury packages are held until that purge.  Settings an operator
-   changed in Sury's `php.ini` are kept in `conf.d/10-migrated-php-ini.ini`.
-8. Valkey: the package server stops first (so a persisting configuration
-   writes its RDB), then `/etc/valkey` and `/var/lib/valkey` are
-   snapshotted, our unit starts and must answer PING.  A cache without
-   persistence (`save ""`) that holds keys (XenForo sessions) is carried
-   since 1.22.23, as on the Redis path: a `BGSAVE` must finish with
-   `rdb_last_bgsave_status:ok` (else the part waits, the package serving),
-   a one-off save point makes the stop write `dump.rdb` (a new inode is
-   checked), and the build must load at least 95 % of the keys of every
-   database.  An empty cache starts empty: an RDB left from an earlier
-   configuration is moved to the snapshot first.
-   8b. Redis (1.22.17): Ubuntu's `redis-server` package is replaced by the
-   same build, on any host (1.21 or not).  While Redis still serves,
-   `redis.conf` becomes `/etc/valkey/valkey.conf` (every directive kept;
-   `dir`, `unixsocket`, `pidfile`, `logfile` move to Valkey's paths) and the
-   build is installed (other members of the `redis` group join the `valkey`
-   group).  Redis must give a key count and finish a `BGSAVE` with
-   `rdb_last_bgsave_status:ok`, else the part waits for the next run with
-   Redis untouched.  Then Redis stops (a Redis without persistence,
-   `save ""`, gets a snapshot point for that one stop, so sessions move
-   too), its `dump.rdb` is copied to `/var/lib/valkey`, `redis-server` is
-   disabled and masked, and Valkey starts.  It must run our binary, answer
-   PING and load at least 95 % of the keys of every database.  A run
-   interrupted after Valkey already serves the dataset is finished
-   forward on the next run.  The old
-   socket (`/run/redis/redis.sock`) becomes a link to
-   `/run/valkey/valkey.sock` (`/etc/tmpfiles.d/setup-redis-socket.conf`,
-   re-created at boot), checked with a PING as `www-data`, so `wp-config.php`,
-   `src/config.php` and `env.php` are never edited.  Any failure stops
-   Valkey without saving and starts Redis again from its own data.  The
-   packages are removed (never purged) with the other removals and pinned
-   out; `redis-cli` becomes a link to `valkey-cli`.  Redis stays (and is
-   tuned as Redis) when it cannot be replaced unattended: Redis 7.4 or
-   newer (Valkey loads RDB files up to Redis 7.2), AOF persistence,
-   modules, `include`, `rename-command`, an ACL file or `user` lines, extra
-   `redis-server@` instances, `redis-sentinel`, a stopped server, a socket
-   outside `/run`, or an existing `valkey.conf`; the reason is in the
-   report and a change to `redis.conf` retries it.
-9. Removals, only for parts that passed: Angie (packages, repository, key,
-   `angie` user when it owns nothing else; `/etc/angie` moves to the backups
-   first), the Sury PHP packages (repository and keyring included), and
-   `apt-get remove` (never purge) of valkey-server and valkey-tools (and of
-   redis, redis-server and redis-tools after step 8b).  Then
-   our `/etc/php` files are re-laid, every unit is enabled and checked, and
-   everything is verified again.  `angie.service` becomes an alias of
-   `nginx.service`, so a legacy `systemctl reload angie` reaches nginx.
-10. Report: every changed vhost, commented directive, crontab line that runs
-    PHP, and file that still references `/etc/angie`, `angie.service` or
-    `/var/www/logs/angie` (cron, systemd, logrotate, fail2ban, certbot
-    renewal hooks).  BOLT passes are queued 5 minutes later
-    (`setup-migrate-bolt-1.22`), after traffic has warmed the new binaries.
-
-Expected cutover windows: none for nginx when Angie's listens use
-`reuseport` (the default rendered by this project), otherwise the stop
-and start themselves (well under a second); none for PHP when the vhosts
-reach it through `upstream local_php`, as every repository vhost does
-(1.22.31): a temporary pool of the new build becomes that upstream's
-`backup` server, the socket nginx connects to is renamed away so new
-connections fail at connect() and nginx retries them on the backup (a POST
-too: nothing was sent yet), the Sury master finishes the requests it
-already accepted and only then stops, and the backup is removed again
-before the checks.  `SETUP_MIGRATE_PHP_HANDOVER=0` turns it off.  Without
-it (or where it does not fit: a TCP or multi-server local_php, a vhost
-passing to the socket directly, a file with several pools) the switch
-takes about 0.2 s per PHP version (the Sury master's TERM exit and our
-start; 18 requests failed in it on a busy forum), and one Valkey restart (the
-dataset reloads); replacing Redis takes the stop, a copy of `dump.rdb` and
-the Valkey start (about 1-2 s for a small cache).  PHP workers that need a
-new group to reach the socket get it through a graceful reload (1.22.17;
-it was a restart, which dropped requests on a busy site).
-
-**Safety rules.**
-
-- The migration runs as the transient unit `setup-migrate-1.22`, so a
-  dropped SSH session does not stop it.  Re-running `--optimize` while it
-  runs only follows the log again.
-- It is resumable: the state of every part is kept in
-  `/var/lib/setup.sh/migrate-1.22`, and an interrupted run first rolls back
-  the step it was in, then continues.
-- Each part (nginx, each PHP version, Valkey) rolls back on its own: a
-  failed probe stops the new service and starts Angie, Sury or the package
-  server again.  Nothing is purged for a part that did not pass.
-- Every purge is guarded: exact package lists (never a glob), and an
-  `apt-get -s` simulation must remove nothing outside the list.
-  `libapache2-mod-php*` is never in the list.  When the Sury purge would
-  remove another package, it is deferred, the remaining Sury packages are
-  held (`apt-mark hold`) and the report names the blockers;
-  `SETUP_PHP_ALLOW_COLLATERAL=1` accepts the collateral.
-- During the removals a temporary `/usr/sbin/policy-rc.d` denies only our
-  unit names (nginx, angie, php*-fpm, valkey-server), so maintainer scripts
-  cannot stop or disable the new services.  It carries a marker and is
-  removed by a trap and by every later run.  An existing `policy-rc.d` is
-  kept.
-- The run ends with one enable pass and an `is-enabled` check of every
-  unit, so the services come back after a reboot.
-
-**Backups.**  `/var/backups/setup-1.22` (0700 root, never deleted by
-setup.sh) keeps the `.deb` files of every removed package and their
-repository files (`debs-<stamp>`), `/etc/angie` (`angie-<stamp>`), the
-`/etc/php` and `/etc/valkey` snapshots, the Valkey data snapshot, the Angie
-ACME state and any distro `/etc/nginx` that was moved aside.
-
-**Rollback.**  Until the removals, rollback is automatic per part.  After
-them it is manual: `dpkg -i` the saved `.debs` from
-`/var/backups/setup-1.22/debs-<stamp>/`, restore the `/etc` trees from
-`/var/backups/setup-1.22`, then `systemctl daemon-reload` and restart the
-units.  If the services do not verify after the removals, the run tries one
-repair, then marks the state `post-purge-failed`, prints these steps and
-exits non-zero.
-
-**Watching it.**  The terminal follows `/var/log/setup-migrate-1.22.log`.
-From another session:
-
-```bash
-tail -F /var/log/setup-migrate-1.22.log
-systemctl status setup-migrate-1.22
-cat /var/lib/setup.sh/migrate-1.22          # state of each part
-```
-
-**A blocked part (legacy-Angie state).**  When the nginx part is refused
-(an Angie-only directive such as `js_*`, `status_zone`, `api`, `sticky` or
-`$angie_*`, a directive that cannot be commented out, an apt collateral) or
-rolled back, Angie keeps serving and the host stays in the legacy-Angie
-state: `--optimize` reports the reason and skips all web tuning (it never
-touches `/etc/angie`), `--restart-all` restarts Angie as it is,
-`--diagnostics` shows the state, `--purge nginx` stops Angie, and `--nginx`,
-`--domain` and `--upgrade-php` refuse.  PHP and Valkey can still migrate on
-their own.  Fix the blocker and run `--optimize` again.  A part blocked on
-an unchanged configuration is not retried on every run; a new setup.sh
-release or `SETUP_MIGRATE_RETRY=1` retries it.  A PHP version whose sites
-need an extension the build cannot provide (for example xsl or ffi for an
-application that requires it) stays on Sury the same way
-(`SETUP_PHP_ALLOW_MISSING_EXT=1` drops it).  This includes redis on PHP
-8.6: phpredis 6.3.0 does not compile against 8.6.0, so an 8.6 host with
-Chevereto or a XenForo Redis cache keeps Sury 8.6 until a phpredis release
-supports it (or its sites move to 8.5); an 8.6 host without them migrates.
-PHP 8.0 and unreleased series (a Sury RC) are refused the same way, before
-anything is built, and retried once php.net releases the series.
-
-Measured on the Xeon E-2236 test host: a 1.21.71 host (Angie package, Sury
-PHP 8.5, valkey-server package, three applications, an Angie ACME vhost and
-an `auth_basic`/`sub_filter` vhost) migrated with the security suite at
-78/78, the cookie suite at 105/105 and the functional walk at 0 failures
-afterwards; after a reboot nginx, php8.5-fpm and valkey-server were active
-and enabled, no unit failed and every site answered 200.  A second
-`--optimize` found nothing to migrate and every build current.  The
-valkey-server and valkey-tools packages stay in dpkg's config-files (`rc`)
-state on purpose: their purge would delete `/var/lib/valkey`.  1.22.3 repeated
-it on replicas of every Sury series 8.1-8.6, one host with PHP 8.5 plus a
-running 8.3, an Ubuntu 24.04 host (PHP 8.3, Valkey 7.2 package) and a 2
-vCPU/4 GB Angie-only front proxy (AUDIT-20261126-1.22.3.md).
+Every mode except `--purge`, `--diagnostics`, `--help` and `--version`
+(with or without `--dry-run`; the root-only migration state file is read
+only by a root run, so a normal-user dry run cannot see an unfinished
+migration) first checks for a 1.21 state and refuses,
+changing nothing, when it finds one: an unfinished migration in
+`/var/lib/setup.sh/migrate-1.22`, the migration's `/usr/sbin/policy-rc.d`,
+a 1.21 build trigger (the `99setup-*-build` APT hooks, the 1.21 build
+units, a `zz-setup-build.conf` drop-in, a `/usr/bin/php*.sury` diversion,
+a `mode=clang` PHP build), a packaged Angie that still serves, or a
+packaged PHP-FPM, valkey-server or redis-server unit that serves on a host
+with no finished migration and real 1.21 evidence (a Sury package version,
+the `packages.sury.org` apt source or the Sury keyring, or `/etc/angie`).
+Without that evidence (a fresh 1.22 install, a host first adopted by
+`--optimize` whose PHP does not come from Sury) such a package is left to `--php`/`--valkey`'s own checks,
+with one "not tuned" warning on a setup-managed host.  A package the
+finished migration left serving on purpose (below the 4 GB class, refused,
+deferred) passes with a warning and is not tuned; a serving redis-server
+keeps its memory reserved in the `--optimize` plan (its live `maxmemory`,
+else the Valkey floor).  On a host setup.sh never managed, a serving
+Angie refuses `--nginx` and `--domain` with "remove the package first";
+`--php` and `--valkey` keep their own checks.  Packages a deferred 1.22
+removal left installed but inert pass with one warning; do not purge
+them, the purge deletes configuration and data the builds still use.  The migration
+history (`/var/lib/setup.sh/migrate-1.22*`,
+`/var/log/setup-migrate-1.22.log`) and the backups in
+`/var/backups/setup-1.22` stay on the host.
 
 ## Profile pins and tuning overrides
 
@@ -1335,7 +1122,7 @@ What the reset does on every `--optimize`:
 |---|---|
 | `/etc/default/setup-tuning` | rewritten with only host facts/feature choices: `XF_JOB_CRON`, `NODE_MAJOR`, `NODE_ALLOW_MAJOR_UPGRADE`, `PHP_EXT_EXTRA`, ... Old `TCP_CC`, `QDISC`, `STORAGE_CLASS`, compression/JIT/page-cache and rate-limit pins no longer survive |
 | `/var/lib/setup.sh/explicit-options.conf` | moved to `/tmp`; recorded `php_children`/`max_requests`, MariaDB/Valkey/ES sizes and the dedi/vps pin are dropped and the shared memory plan recomputes them |
-| tuning environment | `SETUP_TCP_CC`, `SETUP_QDISC`, `SETUP_STORAGE_CLASS`, `SETUP_PHP_WORKERS_PER_CPU`, `SETUP_BROTLI_LEVEL`, `SETUP_NGINX_COMPRESSION`, `SETUP_MARIADB_IO_CAPACITY`, `SETUP_LIMIT_REQ_EXEMPT`, `SETUP_PHP_PAGE_GZIP`, `SETUP_PHP_JIT_WORDPRESS` are unset for the run and listed in the report/warning |
+| tuning environment | `SETUP_TCP_CC`, `SETUP_QDISC`, `SETUP_STORAGE_CLASS`, `SETUP_PHP_WORKERS_PER_CPU`, `SETUP_BROTLI_LEVEL`, `SETUP_NGINX_COMPRESSION`, `SETUP_MARIADB_IO_CAPACITY`, `SETUP_PHP_PAGE_GZIP`, `SETUP_PHP_JIT_WORDPRESS` are unset for the run and listed in the report/warning |
 
 Feature choices are not performance overrides and still apply: `NODE_MAJOR`,
 `PHP_EXT_EXTRA`, the WordPress/Chevereto cache and security toggles, and the
@@ -1413,8 +1200,7 @@ newest X.Y.Z of that series is built, never an RC.
 
 It is standalone and cannot be combined with install flags, `--optimize`,
 `--purge`, `--diagnostics`, `--restart-all` or `--domain`.  It is refused
-while the 1.22 migration of PHP is unfinished, while the web tier is still
-Angie, and below the 4 GB class.
+below the 4 GB class and on a host still in a 1.21 state.
 
 | Step | What happens |
 |---|---|
@@ -1476,7 +1262,7 @@ data directory (NVMe / SSD / HDD) and the host class (`dedi`/`vps`).
 | PHP-FPM | `pm = static`, `pm.max_children` = logical CPUs x the host's blocking factor (1.0 for a local database on flash, 1.5 for a shared/virtual CPU or a remote database, 2.0 for spinning disks), bounded by the RAM plan; a pool sized by hand is normalised to the same count, so a fresh install and `--optimize` write the same value (a 64-thread board left on 512 static workers is set to 64). `SETUP_PHP_WORKERS_PER_CPU` pins the factor for an install/one run; an explicit `--php children=` wins during that run and is clamped to floor..max(512, 2 x CPUs); `--optimize` ignores both and uses the hardware count. `pm.max_requests = threads x 1024`, `request_terminate_timeout 300s`, slow log at 10 s, `rlimit_files 524288`, systemd `LimitNOFILE=524288`/`UMask=0027`/`KillSignal=SIGQUIT`. `opcache.max_accelerated_files` = PHP files under the vhost roots x 1.5 (16384..128256), written as the OPcache hash-table prime PHP rounds it up to (32531, 65407 or 130987), so the ini only changes when the file count crosses a step; 130987 when no root is found; `memory_limit`, OPcache, JIT buffer and realpath sizes from one RAM profile shared with the dry run |
 | MariaDB | see the service section: pool = live data +5% (128 MB minimum, shrunk online when larger), floor `clamp(RAM/16, 256 MB, 4 GB)` only for a fresh install with nothing to measure, io_capacity by disk x host, thread pool, connections from the PHP pool, table caches from connections, Aria page cache `clamp(RAM/128, 16, 256) MB`; the memory plan books the non-pool memory (log buffer + Aria page cache + 32 MB key buffer, plus `thread_pool_size` active queries x (2.5 MB session buffers + `tmp_table_size`/2)) from the room PHP leaves, never by cutting PHP workers; when it does not fit, `tmp_table_size`/`max_heap_table_size` are capped (16 MB steps, 16 MB minimum) and the rest is named in the report and stays in the 20% OS margin |
 | Elasticsearch | heap = store/4 (512 MB..25% RAM..31 GB); `node.processors` = effective CPUs; search threads cpus/2 (max 16), write threads cpus/4 (max 8); `xpack.ml.enabled: false` (no machine-learning controller on a search-only node; static, applied by the restart the changed block already causes) |
-| Valkey / Redis | maxmemory = live +20% (128 MB minimum, shrunk online when more than 10% larger), floor `clamp(RAM/64, 128 MB, 1 GB)` only on a fresh install with nothing to measure; maxclients from the PHP pool; io-threads 1 (fixed; `io_threads=` was removed in 1.22.5) |
+| Valkey | maxmemory = live +20% (128 MB minimum, shrunk online when more than 10% larger), floor `clamp(RAM/64, 128 MB, 1 GB)` only on a fresh install with nothing to measure; maxclients from the PHP pool; io-threads 1 (fixed; `io_threads=` was removed in 1.22.5) |
 | nginx | `worker_processes` = **2/3 of CPUs** (`worker_cpu_affinity auto` commented out under a cgroup CPU quota, a cpuset smaller than the online CPUs or more than one NUMA node, with the reason in the comment; measured on the 12-thread EPYC: 8 workers 389-390k cached req/s vs 348-352k at `auto`/12), `worker_connections = clamp(cpus x 2048, 8192, 65535)` and `worker_rlimit_nofile = clamp(cpus x 8192, 65536, 524288)` (VPS: 1024 and 4096 per core), **no PHP upstream keepalive cache** (an idle FastCGI connection pins one PHP-FPM worker; see the live-origin.example audit in `tests/stress-site/RESULTS.md`), `open_file_cache max = clamp(RAM_MB x 8, 10000, 200000)` bounded by `rlimit - connections`, FastCGI buffers and cache zones by RAM, cache disk budget by RAM/cache filesystem size (capped at half its free space)/installed services (50% RAM nginx-only, 30% nginx+PHP, 25% full stack; a populated FastCGI, proxy or CDN cache is never shrunk below its live size), `directio 16m` on NVMe/SSD (4m on HDD), Brotli 1 (`SETUP_BROTLI_LEVEL` overrides it) and gzip 4 (3 on 1-2 CPUs) |
 | Kernel / PHP | `vm.nr_hugepages = (OPcache MB + JIT MB + 1)/2 + 8` (8..512; 296 pages = 592 MB on 8 GB+) on hosts with 4 GB+ and PHP, and `opcache.huge_code_pages=1` when the pages exist (measured +3.5 % on the XenForo member/thread tiers); the reservation is booked in the memory plan |
 | Kernel | `somaxconn`/SYN backlog `cpus x 4096` (VPS x 2048, max 65536), conntrack `RAM_MB x 16` (VPS x 8), `tcp_rmem`/`tcp_wmem` default 85 KB under 4 GB, 128 KB under 16 GB, 256 KB above, `netdev_budget 600/8000 us` on dedicated hosts with 8+ CPUs, `vm.dirty_background_bytes = clamp(RAM/100, 64 MB, 512 MB)` and `vm.dirty_bytes = 4x` (tighter on HDD), `vm.min_free_kbytes` 1% of RAM (16 MB floor under 4 GB, 256 MB cap), `vm.swappiness` 1 on NVMe/SSD (10 on HDD), `kernel.shmmax = min(1 GiB, RAM/4)`, `ip_local_reserved_ports` = 3306, 6379, 9000, 9200, 9300 and the sshd ports (the ephemeral range is 1024-65535), BBR + fq (`SETUP_TCP_CC`, `SETUP_QDISC`; `--optimize` reports a NIC whose live root qdisc is not fq yet, which changes at the next reboot, nothing live is replaced), `tcp_notsent_lowat` 16384, 1M-nofile PAM limits. The base profile's `ip_forward`/`forwarding = 0` lines are dropped on a host that already forwards (bridge, Docker/LXD, WireGuard/Tailscale interfaces) and its IPv6 `autoconf`/`accept_ra = 0` lines on a host whose address or default route comes from router advertisements |
@@ -1494,6 +1280,7 @@ hardware (with a warning), see
 The `SETUP_*` names below are environment inputs for the run that applies
 them.  `SETUP_XF_JOB_CRON`, `SETUP_CF_SELF_SIGNED`, `SETUP_PHP_JIT_WORDPRESS`,
 `SETUP_PHP_PAGE_GZIP`, `SETUP_PHP_OPCACHE_FILE_OVERRIDE`,
+`SETUP_MARIADB_QUERY_CACHE`,
 `--php ext=` (`PHP_EXT_EXTRA`) and the
 XenForo gzip choice are written to
 `/etc/default/setup-tuning` and therefore survive a later `--optimize`.  The
@@ -1514,23 +1301,22 @@ Feature choices (honoured by `--optimize`):
 | `SETUP_NODE_ALLOW_MAJOR_UPGRADE` | `1` | allows a one-off Node.js major switch |
 | `SETUP_UFW_SSH_LIMIT` | `0\|1` | 1 (default) rate-limits the SSH port with `ufw limit` (6 new connections per 30 s per address); 0 writes a plain `ufw allow` rule for automation hosts (see troubleshooting) |
 | `SETUP_PHP_OPCACHE_FILE_OVERRIDE` | `0\|1` | default `1` writes `opcache.enable_file_override = 1`, `0` leaves it out; persisted as `PHP_OPCACHE_FILE_OVERRIDE` |
+| `SETUP_MARIADB_QUERY_CACHE` | `0\|off\|no\|false`, `1\|on\|yes\|true` (any case; empty = `1`; anything else is refused) | default `1` turns the MariaDB query cache on (1.22.36), `0` writes `query_cache_size = 0` / `query_cache_type = 0`; persisted as `MARIADB_QUERY_CACHE` |
 | `SETUP_WP_DB_SPLIT` | `0` | keeps a WordPress `DB_USER` with global privileges as it is |
 | `SETUP_WP_ALLOW_FILE_MODS` | `1` | keeps WordPress plugin installs enabled |
 | `SETUP_WP_GUEST_CACHE` | `0` | keeps the WordPress guest-cache include off |
 | `SETUP_CHEV_GUEST_CACHE` | `1\|0` | forces the Chevereto guest cache on/off |
 | `SETUP_PURGE_MALWARE` | `1` | deletes known webshells instead of quarantining them |
 | `SETUP_DOMAIN_OPTIMIZE` | `0` | skips the tuning pass at the end of `--domain` |
-| `SETUP_SERVICE_WATCHDOG` | `0\|1` | service watchdog (default on, installed by `--basic`/`--optimize` for the units present): a `zz-setup-watchdog.conf` drop-in gives `nginx.service`, every `phpX.Y-fpm.service`, `mariadb.service` and `elasticsearch.service` `Restart=on-abnormal` when the unit has no `Restart=` of its own (MariaDB's packaged `Restart=on-abort` is kept; crash, OOM kill; not the CPU gate's or `nginx -t`'s clean exit 1), and `setup-service-watchdog.timer` (every 30 s) restarts an enabled nginx/PHP-FPM/Valkey/Redis/MariaDB/Elasticsearch unit that has been `failed` (or never started this boot) for 60 s (`activating`, such as a slow Elasticsearch start, is never down).  The same pass restarts a unit that is `active` but hung: one cheap liveness probe per unit, in parallel, 10 s each (Valkey `PING` on its socket, `mariadb-admin --protocol=socket ping`, curl to Elasticsearch's `/` and nginx's `https://127.0.0.1/`, a FastCGI request for the pool's `ping.path = /setup-fpm-ping`, which `--optimize` adds and nginx cannot reach); any answer counts as alive (LOADING, BUSY, Too many connections, HTTP 401/503, the catch-all's empty reply), only a refused connection or no answer fails, and a failure is not counted while the unit's cgroup is busy (2% of a core or 1 MB/s disk I/O).  3 failed probes in a row (~90 s) restart nginx/PHP-FPM/Valkey, 5 (~150 s) MariaDB/Elasticsearch, never within 600 s of their start.  At most 3 restarts per unit per hour for both, logged as `journalctl -t setup-watchdog` (a probe failure and its recovery once each).  A unit stopped with `systemctl stop` stays down; nothing runs while setup.sh, a build, the migration or a CPU-change rebuild is in progress.  `0` (persisted as `SERVICE_WATCHDOG`) removes it for hosts with their own monitoring; `SETUP_SERVICE_WATCHDOG_HANG=0` (persisted as `SERVICE_WATCHDOG_HANG`) keeps the down restarts but turns the hang restarts off; `--purge` removes it with the last service |
+| `SETUP_SERVICE_WATCHDOG` | `0\|1` | service watchdog (default on, installed by `--basic`/`--optimize` for the units present): a `zz-setup-watchdog.conf` drop-in gives `nginx.service`, every `phpX.Y-fpm.service`, `mariadb.service` and `elasticsearch.service` `Restart=on-abnormal` when the unit has no `Restart=` of its own (MariaDB's packaged `Restart=on-abort` is kept; crash, OOM kill; not the CPU gate's or `nginx -t`'s clean exit 1), and `setup-service-watchdog.timer` (every 30 s) restarts an enabled nginx/PHP-FPM/Valkey/MariaDB/Elasticsearch unit that has been `failed` (or never started this boot) for 60 s (`activating`, such as a slow Elasticsearch start, is never down).  The same pass restarts a unit that is `active` but hung: one cheap liveness probe per unit, in parallel, 10 s each (Valkey `PING` on its socket, `mariadb-admin --protocol=socket ping`, curl to Elasticsearch's `/` and nginx's `https://127.0.0.1/`, a FastCGI request for the pool's `ping.path = /setup-fpm-ping`, which `--optimize` adds and nginx cannot reach); any answer counts as alive (LOADING, BUSY, Too many connections, HTTP 401/503, the catch-all's empty reply), only a refused connection or no answer fails, and a failure is not counted while the unit's cgroup is busy (2% of a core or 1 MB/s disk I/O).  3 failed probes in a row (~90 s) restart nginx/PHP-FPM/Valkey, 5 (~150 s) MariaDB/Elasticsearch, never within 600 s of their start.  At most 3 restarts per unit per hour for both, logged as `journalctl -t setup-watchdog` (a probe failure and its recovery once each).  A unit stopped with `systemctl stop` stays down; nothing runs while setup.sh, a build or a CPU-change rebuild is in progress.  `0` (persisted as `SERVICE_WATCHDOG`) removes it for hosts with their own monitoring; `SETUP_SERVICE_WATCHDOG_HANG=0` (persisted as `SERVICE_WATCHDOG_HANG`) keeps the down restarts but turns the hang restarts off; `--purge` removes it with the last service |
 | `CONFIG_REPO_URL`, `CONFIG_REPO_REF`, `CONFIG_SOURCE_DIR` | URL, git ref (default `main`), local directory | source of the nginx configuration tree |
 | `SETUP_STATE_DIR` | directory | private state directory for tests and image builds |
 
-Builds and migration (one-run inputs):
+Builds (one-run inputs):
 
 | Variable | Values | Effect |
 |---|---|---|
-| `SETUP_PHP_ALLOW_MISSING_EXT` | `1` | accept that a detected application loses an extension the source build cannot provide (install, `--upgrade-php`, migration) |
-| `SETUP_PHP_ALLOW_COLLATERAL` | `1` | let the migration's Sury purge remove the other packages the apt simulation named |
-| `SETUP_MIGRATE_RETRY` | `1` | retry a migration part that was blocked or rolled back on an unchanged configuration |
+| `SETUP_PHP_ALLOW_MISSING_EXT` | `1` | accept that a detected application loses an extension the source build cannot provide (install, `--upgrade-php`) |
 | `SETUP_BUILD_MIRROR` | `off` or a URL | turn the setup-build-sources mirror off, or point it at a fork |
 | `SETUP_BUILD_JOBS` | number | parallel compile/link jobs (default min(CPUs, (MemAvailable - 1 GB) / 1.2 GB)) |
 | `SETUP_BUILD_MAX_FILE_GB` | GB | largest single file a build may write (default 20; enforced with `ulimit -f`), so a runaway log or object file cannot fill the disk |
@@ -1547,21 +1333,15 @@ Tuning overrides (ignored by `--optimize`, which uses the hardware profile):
 | `SETUP_BROTLI_LEVEL` | dynamic Brotli compression level |
 | `SETUP_NGINX_COMPRESSION` | 0 turns the managed compression profile off |
 | `SETUP_MARIADB_IO_CAPACITY` | `innodb_io_capacity`/`_max` |
-| `SETUP_LIMIT_REQ_EXEMPT` | ignored since 1.21.71 (the generic per-IP limits it exempted from are gone; the login limiter never used it).  A value an older release persisted only tells the TLS catch-all guard that a proxy sits in front |
-| `SETUP_PRECOMPRESS_ASSETS` | removed in 1.22.1 (no `gzip_static`/`brotli_static`); ignored with a warning on every path |
 | `SETUP_PHP_PAGE_GZIP` | PHP page gzip for the guest cache (profile default 1) |
 | `SETUP_PHP_JIT_WORDPRESS` | 0 exempts WordPress roots from the tracing JIT (profile default 1) |
-
-Removed (ignored with a warning): `--source`, `SETUP_PHP_BUILD`,
-`SETUP_NGINX_BUILD`, `SETUP_ANGIE_BUILD`, `SETUP_VALKEY_BUILD`,
-`SETUP_PHP_FPM_MODULES`, `SETUP_PHP_JIT` (the tracing JIT is always on).
 
 ## `--diagnostics`, `--restart-all`, `--purge`
 
 | Command | What it does | Notes |
 |---|---|---|
-| `--diagnostics` | writes one mode-600 `diagnostics.log` beside `setup.sh`: hardware, network, sysctls, units, nginx/PHP/MariaDB/Valkey/Elasticsearch configuration and runtime statistics, a `builds` section (each `build.info`, versions, CPU match, build timers, the last build logs), the migration state, slow and error logs, ownership, UFW, SSH, cron, package state.  Verification sections: the effective FPM OPcache/JIT per PHP series (that series' CLI run with the FPM `php.ini` and `conf.d`), Valkey `INFO` over each local unix socket, the CPU frequency driver/EPP/boost, NIC queues with their IRQ lines and irqbalance, each service's `LimitNOFILE` next to its own limit (nginx `worker_rlimit_nofile`, PHP `rlimit_files`, Valkey `maxclients`, MariaDB `open_files_limit`, Elasticsearch `max_file_descriptors` from loopback only), and every vhost certificate's `notAfter` | read-only; credentials are redacted.  The `--optimize` report ends with a short **Verify** block (nginx and its TLS library, PHP version and JIT, Valkey version/io-threads/maxmemory policy/RDB save/TCP port, the file-descriptor plan: each service's unit `LimitNOFILE` next to its internal limit and `fs.file-max` against their sum, an irqbalance note on dedicated hosts with 4+ CPUs) and a **Certificates** block that warns about a certificate ending within 21 days, or a self-signed one, on a vhost not proven behind Cloudflare |
-| `--restart-all [--dry-run]` | repairs `/var/www` log ownership, stops nginx (Angie in the legacy-Angie state) and every active PHP-FPM, restarts Valkey/Redis, Elasticsearch (waits for HTTP) and MariaDB (waits for `SELECT 1`), then starts PHP-FPM and nginx | only units that were active are touched; uses the same pause/resume and readiness helpers as the `--optimize` tuners; `--dry-run` prints the plan |
+| `--diagnostics` | writes one mode-600 `diagnostics.log` beside `setup.sh`: hardware, network, sysctls, units, nginx/PHP/MariaDB/Valkey/Elasticsearch configuration and runtime statistics, a `builds` section (each `build.info`, versions, CPU match, build timers, the last build logs), slow and error logs, ownership, UFW, SSH, cron, package state.  Verification sections: the effective FPM OPcache/JIT per PHP series (that series' CLI run with the FPM `php.ini` and `conf.d`), Valkey `INFO` over each local unix socket, the CPU frequency driver/EPP/boost, NIC queues with their IRQ lines and irqbalance, each service's `LimitNOFILE` next to its own limit (nginx `worker_rlimit_nofile`, PHP `rlimit_files`, Valkey `maxclients`, MariaDB `open_files_limit`, Elasticsearch `max_file_descriptors` from loopback only), and every vhost certificate's `notAfter` | read-only; credentials are redacted.  The `--optimize` report ends with a short **Verify** block (nginx and its TLS library, PHP version and JIT, Valkey version/io-threads/maxmemory policy/RDB save/TCP port, the file-descriptor plan: each service's unit `LimitNOFILE` next to its internal limit and `fs.file-max` against their sum, an irqbalance note on dedicated hosts with 4+ CPUs) and a **Certificates** block that warns about a certificate ending within 21 days, or a self-signed one, on a vhost not proven behind Cloudflare |
+| `--restart-all [--dry-run]` | repairs `/var/www` log ownership, stops nginx and every active PHP-FPM, restarts Valkey, Elasticsearch (waits for HTTP) and MariaDB (waits for `SELECT 1`), then starts PHP-FPM and nginx | only units that were active are touched; uses the same pause/resume and readiness helpers as the `--optimize` tuners; `--dry-run` prints the plan |
 | `--purge [TARGET...]` | stops and disables the selected services and removes their managed cron entries; for nginx, PHP and Valkey it also removes the source build | no package, database, certificate, configuration or log is deleted; it keeps going past a file it cannot restore and reports it; there is no domain purge |
 
 Run logs (`setup_<timestamp>-<pid>.log`) and `diagnostics.log` created under
@@ -1574,7 +1354,7 @@ everything):
 |---|---|
 | `all` or no target | every target below |
 | `basic` | restores the recorded hostname (only the `127.0.1.1` line of `/etc/hosts`), timezone, DNS, every sysctl key the profile wrote (the base template's keys included), limits, the CPU governor that was active before the install, the `unattended-upgrades` APT file and unit state, and the UFW state. SSH rules are never removed; `/swapfile` stays enabled |
-| `nginx` | stops and disables nginx and removes its unit, the build root, the cached sources in `/var/cache/setup-nginx-build`, the `/usr/local/sbin/nginx` link, tmpfiles, build units and the build's `*_temp` directories under `/var/cache/nginx` (cache directories a vhost keeps there stay).  Directives the build had commented out are put back in `/etc/nginx` (`nginx-build.sh restore`), so they are active again in the kept tree.  `/etc/nginx`, the logs and `/var/backups/setup-1.22` stay.  In the legacy-Angie state it stops and disables Angie instead |
+| `nginx` | stops and disables nginx and removes its unit, the build root, the cached sources in `/var/cache/setup-nginx-build`, the `/usr/local/sbin/nginx` link, tmpfiles, build units and the build's `*_temp` directories under `/var/cache/nginx` (cache directories a vhost keeps there stay).  Directives the build had commented out are put back in `/etc/nginx` (`nginx-build.sh restore`), so they are active again in the kept tree.  `/etc/nginx`, the logs and `/var/backups/setup-1.22` stay |
 | `php [ver=X]` | stops and disables PHP-FPM and removes its unit, build and links (with `--php ver=X`, one version only); the cached sources in `/var/cache/setup-php-build` go with the last PHP version; `/etc/php`, the logs and session data stay |
 | `mariadb` | stops and disables MariaDB |
 | `valkey` | stops and disables Valkey and removes its unit, build, links, build units and the cached sources in `/var/cache/setup-valkey-build`; `/etc/valkey` and `/var/lib/valkey` stay |
@@ -1593,8 +1373,7 @@ duplicated; a `--basic`-only re-run regenerates the cron entries of installed
 services; repositories and embedded keys are verified and refreshed; a build
 whose `check` reports it current is not rebuilt; domain creation preserves
 existing vhosts and databases; a repeat `--optimize` with unchanged files and
-current builds reloads and restarts nothing.  On a migrated host a second
-`--optimize` finds nothing to migrate.
+current builds reloads and restarts nothing.
 
 ## Embedded payloads
 
@@ -1609,8 +1388,7 @@ downloaded.
 
 - `bash tests/test-tuning.sh` (no root): unit tests of the tuning helpers,
   memory plan, config repairs and rollback, the build tools (branding patch
-  counts, extension-set detection, unit texts), the migration state machine
-  with stubbed apt/systemctl, the ACME rewrite and the 4 GB rule.
+  counts, extension-set detection, unit texts) and the 4 GB rule.
   `bash tests/test-dry-run-matrix.sh`: every flag, app type, purge mode and
   representative invalid input through `--dry-run`. CI runs both plus
   `shellcheck` and `tools/check-public-ips.sh`.  1.22.0 on Ubuntu, final
@@ -1701,10 +1479,8 @@ downloaded.
 | A directive is commented out with `# setup-nginx-build-off: ` | its module is not built (for example `sub_filter`, `limit_conn`).  The report lists it; `nginx-build.sh restore` puts the lines back |
 | `--php ext=NAME`: "cannot compile this extension" | the name is not in the buildable list (shown in the message).  Extensions that need a library outside the build recipe, such as xsl, are not offered (imagick is offered: it builds ImageMagick from source) |
 | `--php`, `--valkey`, `--mariadb`, `--elastic` or a PHP `--domain` refused for RAM | the host is below the 4 GB class (`MemTotal` under 3500 MB): only nginx runs there |
-| `--nginx`, `--domain`, `--php` or `--valkey` refused: "run --optimize first" | the host still serves through Angie, Sury PHP or the valkey-server package; `--optimize` runs the one-time migration |
-| `--optimize` says "Web server: Angie (legacy mode ...)" | the nginx part of the migration is blocked or rolled back; read the reason in the report and `/var/log/setup-migrate-1.22.log`, fix it and run `--optimize` again (`SETUP_MIGRATE_RETRY=1` forces a retry on an unchanged configuration) |
-| The migration says the Sury purge is deferred | the apt simulation would remove other packages too (named in the report); the Sury packages are held.  Remove or re-home those packages, or accept with `SETUP_PHP_ALLOW_COLLATERAL=1` |
-| The terminal disconnected during the migration | it keeps running as `setup-migrate-1.22`.  Run `--optimize` again to follow it, or `tail -F /var/log/setup-migrate-1.22.log` |
+| Any mode refused: "This host is still in a setup.sh 1.21 state" | the host was provisioned by 1.21.x and is not fully migrated (the reason in brackets names what was found: an unfinished migration, its `policy-rc.d`, a 1.21 build trigger, Angie serving, or a packaged PHP-FPM/valkey-server/redis-server serving next to 1.21 evidence such as Sury PHP or `/etc/angie`); run setup.sh v1.22.35 `--optimize` first (see [Upgrading from 1.21.x](#upgrading-from-121x)).  A distro package serving on a host never on 1.21 is not refused |
+| A mode refused: "a packaged angie is serving" | a distribution Angie serves on a host setup.sh never managed; remove the package first |
 | "PHP X.Y is already installed and --php only performs a first installation" | only one version can own the socket: use `--upgrade-php=X.Y`, which carries extensions and custom pools over; `--php ver=X` is a first installation and refuses to replace an existing version |
 | A cron job that runs `php` fails right after a CPU change | the CLI is rebuilt with the FPM by the CPU-change chain; it works again when the chain finishes |
 | "Installation of system tables failed" (MariaDB) | Ubuntu 26.04 AppArmor profile; the script adds the override, re-run after `--purge --mariadb` if a previous install was interrupted |
@@ -1723,9 +1499,8 @@ downloaded.
 |---|---|
 | `/run/setup.sh.lock`, `/tmp/setup-optimize.*` | run lock; `--optimize` rollback backups |
 | `/var/lib/setup.sh/` | originals for `--purge basic`, UFW/swap state, package-origin markers, and `explicit-options.conf` (moved to `/tmp` by every `--optimize`) |
-| `/var/lib/setup.sh/migrate-1.22`, `.report`, `.rc` | migration state (one line per part), its report and its result |
-| `/var/log/setup-migrate-1.22.log` | migration log (the transient unit `setup-migrate-1.22` writes it) |
-| `/var/backups/setup-1.22/` | migration and distro-nginx backups (0700 root, never deleted by setup.sh) |
+| `/var/lib/setup.sh/migrate-1.22`, `/var/log/setup-migrate-1.22.log` | history of a host migrated from 1.21 by v1.22.35 (kept; only the 1.21-state check reads the state file) |
+| `/var/backups/setup-1.22/` | build, distro-nginx and (on a migrated host) migration backups (0700 root, never deleted by setup.sh) |
 | `/etc/default/setup-tuning` | host facts/feature choices kept by `--optimize` (`NODE_MAJOR`, `PHP_EXT_EXTRA`, ...); tuning pins are cleared on each run |
 | `/usr/local/lib/setup-nginx/` | nginx build: `sbin/nginx` (+ `nginx.lto`, `nginx.prev`), `build/build.info`, `staging/`, `html/` (unbranded default pages), `logs/`, `nginx-build.sh`, `nginx-build.conf` |
 | `/usr/local/lib/setup-php/` | PHP builds: `X.Y/sbin/php-fpm`, `X.Y/bin/php`, `X.Y/build.info`, `X.Y/exts.want`, `logs/`, `php-build.sh`, `php-build.conf` |
@@ -1741,7 +1516,7 @@ downloaded.
 | `/etc/mysql/mariadb.conf.d/50-server.cnf`, `99-setup-optimize.cnf` | MariaDB base block and hardware profile |
 | `/etc/valkey/valkey.conf`, `/run/valkey/valkey.sock` | Valkey |
 | `/etc/elasticsearch/elasticsearch.yml`, `jvm.options.d/zz-setup-optimize.options` | Elasticsearch |
-| `/etc/systemd/system/<unit>.service.d/limits.conf` | fd/memlock drop-ins for MariaDB, Elasticsearch and an adopted Redis (nginx, PHP-FPM and Valkey carry their limits in their own units) |
+| `/etc/systemd/system/<unit>.service.d/limits.conf` | fd/memlock drop-ins for MariaDB and Elasticsearch (nginx, PHP-FPM and Valkey carry their limits in their own units) |
 | `/etc/sysctl.d/90-setup-network.conf`, `/etc/security/limits.d/99-setup.conf`, `/etc/udev/rules.d/60-setup-io.rules`, `setup-io-tuning.service` | OS profile |
 | `/var/www/logs/<service>/` | one log tree for every service (rotated by `/etc/logrotate.d/setup-logs`) |
 | `/usr/local/bin/mysqlbkup.sh`, `/etc/mysqlbkup.cnf`, `/root/mysqltuner.pl` | cron helpers and embedded tools |
