@@ -8,6 +8,43 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.44 (2026-12-01)
+
+- **Every install and every `--optimize` upgrade the OS packages first
+  (behaviour change).**  Before any source build, both run what an operator
+  used to run by hand: `apt-get update`, `upgrade`, `dist-upgrade`,
+  `autoremove --purge`, `autoclean`, `clean`, then `systemctl
+  daemon-reload`.  The builds then compile against the upgraded toolchain
+  and libraries.  One function serves both (`system_packages_update
+  install|optimize` in `lib/os.sh`); `update_system`, which ran only
+  `update` and `upgrade` for `--basic`, is gone.
+  - Install (`--basic`): a failed `apt-get update` stops the install, an
+    upgrade that still fails after the repair lets it go on with a warning,
+    and the services still on an upgraded library are restarted afterwards
+    (needrestart), as `--basic` always did: nothing serves yet on a new
+    host.
+  - `--optimize`: as below.
+  - Non-interactive with the shared `APT_OPTS`: a local change to a
+    package's config file is kept (`--force-confold`), and the run waits for
+    the dpkg lock.  `apt_update` keeps its mirror-sync retries.
+  - **Nothing is restarted by the run.**  needrestart is suspended for the
+    upgrade (on Ubuntu 24.04+ a plain `apt upgrade` lets it restart every
+    service on an upgraded library, nginx, PHP-FPM, Valkey and MariaDB
+    included, with no coordination).  The report lists the services still
+    on an upgraded library and says "Reboot needed" when the kernel or core
+    libraries changed; restart them with `--restart-all` or reboot.  A
+    package's own maintainer script can still restart its service during
+    the upgrade (`mariadb-server`, `elasticsearch`), as with any apt
+    upgrade.
+  - A failed upgrade repairs dpkg once (`dpkg --configure -a`,
+    `apt-get -f install --no-remove`) and retries; if it still fails, the
+    report says FAILED, the tuning goes on and the run exits non-zero.  A
+    failed `apt-get update` (archive outage) skips the upgrade the same way.
+  - `--optimize --dry-run` shows the step and how many packages the cached
+    lists say are due.  `SETUP_OPTIMIZE_APT=0` skips the step for one run.
+  - Unit tests: `tests/unit/t-optimize-apt.sh` (order, options, no restart,
+    repair and retry, failures, the opt-out, the plan, the place in the run).
+
 ## 1.22.43 (2026-12-01)
 
 Removal only, after a read-only check of all 21 live hosts on 2026-12-01.

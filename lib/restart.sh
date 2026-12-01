@@ -292,6 +292,10 @@ run_optimize() {
   # Rollback copies live under /tmp and are allowed to expire there; older
   # releases pruned them, which permanently deleted operator-recoverable data.
   OPT_REPORT=()
+  # OS packages first (1.22.44): the source builds below then compile against
+  # the upgraded toolchain and libraries, and a reboot notice lands at the top
+  # of the report.
+  system_packages_update optimize || rc=1
   # The profile is always recomputed from the current hardware: recorded pins
   # and explicit sizes are moved to /tmp before the tuners run, and tuning
   # environment variables are ignored.  This keeps --optimize identical

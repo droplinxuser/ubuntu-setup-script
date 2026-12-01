@@ -36,27 +36,97 @@ include <abstractions/${abs}>
 EOF
 }
 
-update_system() {
-  step "Ubuntu update"
-  apt_update || die "apt-get update failed: $(apt_update_failure_hint)"
-  # A failed upgrade can leave dpkg half-configured (for example when a
-  # postinst is interrupted by a full disk or a provider console reset).
-  # Repair the package state once and retry, instead of continuing a
-  # provisioning run on top of a broken dpkg database.
-  #
-  # needrestart's APT hook is suspended for the upgrade itself: when the
-  # batch contains systemd, its trigger re-executes PID 1 and the hook's
-  # immediate `systemctl restart <16 units>` fails as a whole with "Failed to
-  # connect to system scope bus via local transport", leaving every daemon
-  # on the old libc.  The restart pass runs once systemd answers again.
-  if ! NEEDRESTART_SUSPEND=1 apt-get upgrade "${APT_OPTS[@]}"; then
-    warn "apt upgrade failed; repairing dpkg state and retrying once"
-    dpkg --configure -a || warn "dpkg --configure -a reported an issue"
-    apt-get -f install --no-remove "${APT_OPTS[@]}" || warn "apt-get -f install reported an issue"
-    NEEDRESTART_SUSPEND=1 apt-get upgrade "${APT_OPTS[@]}" \
-      || warn "apt upgrade still failing; continuing with a partially upgraded system"
+# Bring the OS packages up to date before any source build (1.22.44), the
+# sequence an operator ran by hand: update, upgrade, dist-upgrade, autoremove
+# --purge, autoclean, clean, then systemctl daemon-reload.  One function for
+# both paths:
+#   install   (--basic, every install): a failed apt-get update stops the
+#             install, and afterwards the services still mapping an upgraded
+#             library are restarted (needrestart -r a), as --basic always
+#             did: nothing serves yet on a new host.
+#   optimize  (--optimize, live hosts): nothing is restarted (see below), and a
+#             failure is reported while the tuning goes on.
+# - apt-get with APT_OPTS: non-interactive, local config files kept on a
+#   conflict (--force-confold), waits for the dpkg lock.
+# - needrestart is suspended for the whole sequence.  In optimize mode
+#   nothing is restarted afterwards: services still mapping an upgraded
+#   library are only listed in the report (with a pending reboot), so a
+#   tuning run never restarts the web or data tier on its own.  A package's
+#   own maintainer script may still restart its service (mariadb-server,
+#   elasticsearch), as with any apt upgrade.
+# - A failure repairs dpkg once and retries; if it still fails the report
+#   says so and the run goes on (the --optimize caller records rc=1).
+# SETUP_OPTIMIZE_APT=0 skips the step for one --optimize run.
+system_packages_update() { # install|optimize
+  local mode=${1:-optimize} rc=0 n=0 ksta="" line
+  local -a outdated=()
+  step "OS packages (apt)"
+  opt_report "## OS packages"
+  if [[ $mode == optimize && ${SETUP_OPTIMIZE_APT:-1} == 0 ]]; then
+    info "OS packages: skipped (SETUP_OPTIMIZE_APT=0)"
+    opt_report "- Skipped for this run (SETUP_OPTIMIZE_APT=0)"
+    return 0
   fi
-  restart_outdated_services
+  if ! apt_update; then
+    [[ $mode == install ]] && die "apt-get update failed: $(apt_update_failure_hint)"
+    warn "OS packages: apt-get update failed ($(apt_update_failure_hint)); packages not upgraded"
+    opt_report "- **FAILED** apt-get update ($(apt_update_failure_hint)); packages not upgraded"
+    return 1
+  fi
+  n=$(apt-get -s dist-upgrade 2>/dev/null | grep -c '^Inst ' || true)
+  info "OS packages: ${n} to install or upgrade"
+  if ! { NEEDRESTART_SUSPEND=1 apt-get upgrade "${APT_OPTS[@]}" \
+         && NEEDRESTART_SUSPEND=1 apt-get dist-upgrade "${APT_OPTS[@]}"; }; then
+    warn "OS packages: upgrade failed; repairing dpkg state and retrying once"
+    dpkg --configure -a || warn "dpkg --configure -a reported an issue"
+    NEEDRESTART_SUSPEND=1 apt-get -f install --no-remove "${APT_OPTS[@]}" || warn "apt-get -f install reported an issue"
+    NEEDRESTART_SUSPEND=1 apt-get dist-upgrade "${APT_OPTS[@]}" || rc=1
+  fi
+  NEEDRESTART_SUSPEND=1 apt-get autoremove --purge "${APT_OPTS[@]}" || rc=1
+  apt-get -o DPkg::Lock::Timeout=300 autoclean -y || rc=1
+  apt-get -o DPkg::Lock::Timeout=300 clean || rc=1
+  wait_for_systemd || warn "systemd did not answer after the upgrade"
+  systemctl daemon-reload || rc=1
+  if [[ $mode == install ]]; then
+    restart_outdated_services
+  elif command -v needrestart >/dev/null 2>&1; then
+    while IFS= read -r line; do
+      case $line in
+        NEEDRESTART-SVC:*) outdated+=("${line#NEEDRESTART-SVC: }") ;;
+        NEEDRESTART-KSTA:*) ksta=${line#NEEDRESTART-KSTA: } ;;
+      esac
+    done < <(unset NEEDRESTART_SUSPEND; needrestart -b -r l 2>/dev/null || true)
+  fi
+  if (( rc )); then
+    opt_report "- **FAILED** apt-get: the upgrade or a clean-up step failed (see the run log); ${n} package(s) were due"
+  else
+    opt_report "- apt-get update, upgrade, dist-upgrade, autoremove --purge, autoclean, clean; systemctl daemon-reload: ${n} package(s) installed or upgraded"
+  fi
+  if (( ${#outdated[@]} )); then
+    opt_report "- Services still running an upgraded library (not restarted by this run): ${outdated[*]}; restart them in a quiet moment (setup.sh --restart-all) or reboot"
+  fi
+  if [[ $ksta == 2 || $ksta == 3 || -f /var/run/reboot-required ]]; then
+    opt_report "- **Reboot needed** to run the upgraded kernel or libraries"
+    info "OS packages: a reboot is needed to run the upgraded kernel or libraries"
+  fi
+  # An install goes on with a partially upgraded system, as --basic always did.
+  if (( rc )) && [[ $mode == install ]]; then
+    warn "apt upgrade still failing; continuing with a partially upgraded system"
+    return 0
+  fi
+  return "$rc"
+}
+
+# The dry-run line for system_packages_update: the steps and how many
+# packages the cached lists say are due (read-only, no apt-get update).
+system_packages_update_plan_text() {
+  local n
+  if [[ ${SETUP_OPTIMIZE_APT:-1} == 0 ]]; then
+    printf 'skipped for this run (SETUP_OPTIMIZE_APT=0)'
+    return 0
+  fi
+  n=$(apt-get -s dist-upgrade 2>/dev/null | grep -c '^Inst ' || true)
+  printf 'apt-get update, upgrade, dist-upgrade, autoremove --purge, autoclean, clean; systemctl daemon-reload (%s package(s) due by the cached lists; services on upgraded libraries are reported, not restarted; SETUP_OPTIMIZE_APT=0 skips)' "${n:-0}"
 }
 
 # Wait (up to ~30 s) until PID 1 accepts systemctl calls again, e.g. after a
@@ -1647,7 +1717,7 @@ install_basic() {
   configure_dns
   # Before the first apt run: needrestart's who(1) call follows every one.
   configure_who_apparmor
-  update_system
+  system_packages_update install
 
   # Let the tuner decide from the actual cpufreq interface.  --optimize calls
   # the same function, so a host with a usable performance governor gets it

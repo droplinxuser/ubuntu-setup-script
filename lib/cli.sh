@@ -64,7 +64,8 @@ Basic (always required for an install; all values are optional):
              failed (no newer release).  Recorded as AUTO_UPDATES in
              /etc/default/setup-tuning;
              SETUP_AUTO_UPDATES=0|1 does the same.  With it off nothing
-             patches the host on its own: run apt upgrade and --optimize
+             patches the host on its own: run --optimize (it upgrades the apt
+             packages since 1.22.44)
              regularly.
 
 Services (optional; only the ones listed are installed):
@@ -174,6 +175,10 @@ Domain setup (standalone; nginx + MariaDB must already be installed/running):
 
 Optimize-only mode (Ubuntu 22.04, 24.04 or 26.04):
   --optimize [ext=LIST] [auto_updates=on|off] [--dry-run]
+      Every run first upgrades the OS packages (apt-get update, upgrade,
+      dist-upgrade, autoremove --purge, autoclean, clean; daemon-reload);
+      services on upgraded libraries are reported, not restarted.
+      SETUP_OPTIMIZE_APT=0 skips that step for one run.
       auto_updates=on|off records AUTO_UPDATES like --basic auto_updates=.
       Without it every --optimize switches the automatic updates off unless
       /etc/default/setup-tuning holds AUTO_UPDATES=1.

@@ -137,7 +137,7 @@ reported, instead of failing `nginx -t`.
 | `host=FQDN` | `<threads>c-<RAM_GB>g-<storage>` (e.g. `8c-32g-1T`) | hostname via `hostnamectl`; a repeat `--basic` without `host=` keeps the current name.  Where cloud-init is installed, `/etc/cloud/cloud.cfg.d/99-setup-hostname.cfg` records the name, so a provider's `manage_etc_hosts` rewrite of `/etc/hosts` at boot keeps it (`--optimize` adds it to hosts renamed before 1.22.4; `--purge basic` removes it) |
 | `time=REGION/CITY` | `Asia/Manila` | timezone; a repeat `--basic` without `time=` keeps the current zone |
 | (automatic) CPU mitigations | always off | every `--basic` and `--optimize` adds `mitigations=off` to the kernel command line (managed `/etc/default/grub.d/zz-setup-mitigations.cfg`, sourced after provider drop-ins such as Hetzner's `hetzner.cfg`, the provider's options kept, `update-grub`), effective at the next reboot (the `--optimize` report says when the running kernel still lacks it); the run checks that the generated boot menu really carries it and names any drop-in that overrides it.  Skipped in containers and without GRUB (reported).  `--purge basic` removes the drop-in and restores the distribution default.  Trade-off: no kernel protection between local processes (Spectre/Meltdown/MDS class), which suits single-tenant hosts administered with SSH keys only.  Measured on a Xeon E-2236: guest-cache hits +14-25 %, PHP tiers +5-7 % (1.21.36); +8-50 % cached and +15 % XenForo member/Chevereto uncached (1.21.38).  `preempt=none` does not exist on the 7.0 kernel (it runs `lazy`) |
-| `auto_updates=on\|off` | `off` (default since 1.22.38) | the automatic updaters: unattended-upgrades (apt packages) and the daily `setup-build-refresh.timer` (rebuilds and activates a newer nginx, PHP or Valkey release).  `off` writes `/etc/apt/apt.conf.d/20auto-upgrades` with `APT::Periodic::Update-Package-Lists "0"` and `APT::Periodic::Unattended-Upgrade "0"` (`AutocleanInterval "7"` stays: it only trims `/var/cache/apt`), disables and stops `unattended-upgrades.service` (the package stays) and limits the daily `setup-build-refresh.timer` to retrying a CPU-change rebuild the boot chain gave up on (it installs no newer release); Ubuntu's `apt-daily` timers are left alone (with both values at 0 they do nothing).  `on` writes both values as `"1"`, installs unattended-upgrades (`--basic` only) and enables it, and the refresh timer installs newer releases again.  Recorded as `AUTO_UPDATES` in `/etc/default/setup-tuning` (also `SETUP_AUTO_UPDATES=0\|1`); every `--basic`, `--optimize` and `--domain` run converges the host to it, so without `AUTO_UPDATES=1` a host is switched off by its next run.  Trade-off: with it off nothing patches the host on its own (no automatic security fixes for apt packages or the compiled builds' libraries); run `apt update && apt upgrade` and `--optimize` (which rebuilds stale builds) regularly, or turn it on for hosts without a maintenance routine.  `setup-build-cpu.service` (the rebuild after a CPU change) and the refresh timer's retry of a failed one are not updates and run either way.  `--purge basic` restores the original `20auto-upgrades` and unit state |
+| `auto_updates=on\|off` | `off` (default since 1.22.38) | the automatic updaters: unattended-upgrades (apt packages) and the daily `setup-build-refresh.timer` (rebuilds and activates a newer nginx, PHP or Valkey release).  `off` writes `/etc/apt/apt.conf.d/20auto-upgrades` with `APT::Periodic::Update-Package-Lists "0"` and `APT::Periodic::Unattended-Upgrade "0"` (`AutocleanInterval "7"` stays: it only trims `/var/cache/apt`), disables and stops `unattended-upgrades.service` (the package stays) and limits the daily `setup-build-refresh.timer` to retrying a CPU-change rebuild the boot chain gave up on (it installs no newer release); Ubuntu's `apt-daily` timers are left alone (with both values at 0 they do nothing).  `on` writes both values as `"1"`, installs unattended-upgrades (`--basic` only) and enables it, and the refresh timer installs newer releases again.  Recorded as `AUTO_UPDATES` in `/etc/default/setup-tuning` (also `SETUP_AUTO_UPDATES=0\|1`); every `--basic`, `--optimize` and `--domain` run converges the host to it, so without `AUTO_UPDATES=1` a host is switched off by its next run.  Trade-off: with it off nothing patches the host on its own (no automatic security fixes for apt packages or the compiled builds' libraries); run `--optimize` regularly (since 1.22.44 it upgrades the apt packages, and it rebuilds stale builds), or turn it on for hosts without a maintenance routine.  `setup-build-cpu.service` (the rebuild after a CPU change) and the refresh timer's retry of a failed one are not updates and run either way.  `--purge basic` restores the original `20auto-upgrades` and unit state |
 | (automatic) server type | detected on every run (`systemd-detect-virt`, DMI, cgroups) | a dedicated host gets the `performance` CPU governor, deeper backlogs and one PHP worker per logical CPU; install and `--optimize` detect the same class |
 | (automatic) swap | half of RAM, 1-8 GiB (4 GiB on a VPS) | a `/swapfile` is added only when total swap is below the target |
 
@@ -146,7 +146,7 @@ What `--basic` does:
 | Step | Detail |
 |---|---|
 | DNS | drop-in with `8.8.8.8`, `1.1.1.1` and `Domains=~.`, so they are the default route rather than only a fallback |
-| Packages | upgrades packages; installs the basic tools, `cron` and `logrotate` (`unattended-upgrades` only with `auto_updates=on`) |
+| Packages | the same OS package step as `--optimize` (1.22.44): `apt-get update`, `upgrade`, `dist-upgrade`, `autoremove --purge`, `autoclean`, `clean`, `systemctl daemon-reload`, then the services still on an upgraded library are restarted (needrestart; nothing serves yet on a new host); a failed `apt-get update` stops the install; installs the basic tools, `cron` and `logrotate` (`unattended-upgrades` only with `auto_updates=on`) |
 | OS profile | sysctl, PAM limits, governor, THP `madvise`, udev I/O rules (see [Hardware profile](#hardware-profile)) |
 | Root crontab | ownership repair of `/var/www` that skips logs and `wp-config.php`; Cloudflare IP refresh; MariaDB backup at 03:03 and a monthly `mariadb-check -a` (ANALYZE, online; logged to `/var/www/logs/mariadb/check.log`); `wp-cron.php` every 5 minutes |
 | Firewall (UFW) | deny in, allow out, `ufw limit` on every effective SSH port, 80/443 open |
@@ -922,11 +922,12 @@ a non-zero exit and the optimize report, exactly like `--optimize`.
 Tunes the OS and every installed service in place. It never installs a new
 service, never starts or purges a managed service, and never touches swap,
 the resolver (DNS) or the firewall (UFW), which stay as `--basic` or the
-operator left them.  The only packages it may add are the build prerequisites (compilers and autotools, cmake, ninja, nasm, git,
-gpgv, perf from `linux-tools` for the running kernel, the apt.llvm.org
-toolchain); the only packages
-it may remove are certbot, once nothing uses it (see Cloudflare-proxied
-sites below).  A host still in a 1.21 state is refused (see
+operator left them.  Its first step (1.22.44) upgrades the OS packages
+(see step 0 below); beyond that, the only packages it adds are the build
+prerequisites (compilers and autotools, cmake, ninja, nasm, git, gpgv, perf
+from `linux-tools` for the running kernel, the apt.llvm.org toolchain), and
+the only ones it removes are what `apt-get autoremove --purge` removes and
+certbot, once nothing uses it (see Cloudflare-proxied sites below).  A host still in a 1.21 state is refused (see
 [Upgrading from 1.21.x](#upgrading-from-121x)).  The driver runs with
 `set -e` live.  Each service tuner (nginx, PHP, MariaDB, Valkey,
 Elasticsearch, hardening, cron) is called as one unit: a tuner that fails is
@@ -934,6 +935,20 @@ marked FAILED in the report, the run continues with the next service, and
 the run exits non-zero; a tuner must therefore check its own writes, because
 `set -e` does not stop it halfway.  Steps:
 
+0. OS packages (1.22.44, the same step every install runs in `--basic`),
+   before any source build: `apt-get update`,
+   `upgrade`, `dist-upgrade`, `autoremove --purge`, `autoclean`, `clean`,
+   then `systemctl daemon-reload`.  Non-interactive; a local change to a
+   package's config file is kept (`--force-confold`).  needrestart is
+   suspended and nothing is restarted by the run: services still mapping an
+   upgraded library are listed in the report, with a "Reboot needed" line
+   when the kernel or core libraries changed (restart them with
+   `--restart-all`, or reboot).  A package's own maintainer script may still
+   restart its service during the upgrade (`mariadb-server`,
+   `elasticsearch`), as with any apt upgrade.  A failure is repaired once
+   (`dpkg --configure -a`) and retried; if it still fails, the report says
+   so, the tuning goes on and the run exits non-zero.
+   `SETUP_OPTIMIZE_APT=0` skips the step for one run.
 1. Source builds: a build whose release, recipe, CPU or extension set is
    stale is rebuilt while the running binary serves; after the tuning, each
    build that has not been BOLTed yet gets its BOLT pass from live traffic.
@@ -1282,6 +1297,7 @@ Feature choices (honoured by `--optimize`):
 | `SETUP_PHP_OPCACHE_FILE_OVERRIDE` | `0\|1` | default `1` writes `opcache.enable_file_override = 1`, `0` leaves it out; persisted as `PHP_OPCACHE_FILE_OVERRIDE` |
 | `SETUP_MARIADB_QUERY_CACHE` | `0\|off\|no\|false`, `1\|on\|yes\|true` (any case; empty = `1`; anything else is refused) | default `1` turns the MariaDB query cache on (1.22.36), `0` writes `query_cache_size = 0` / `query_cache_type = 0`; persisted as `MARIADB_QUERY_CACHE` |
 | `SETUP_AUTO_UPDATES` | `0\|off\|no\|false`, `1\|on\|yes\|true` (any case; empty or anything else is refused) | default `0` (1.22.38) disables unattended-upgrades and limits `setup-build-refresh.timer` to CPU-change recovery; `1` enables both updaters; persisted as `AUTO_UPDATES`; `--basic`/`--optimize auto_updates=` wins over it |
+| `SETUP_OPTIMIZE_APT` | `0` | skips the OS package step of this `--optimize` run (update, upgrade, dist-upgrade, autoremove --purge, autoclean, clean); not persisted (1.22.44) |
 | `SETUP_WP_DB_SPLIT` | `0` | keeps a WordPress `DB_USER` with global privileges as it is |
 | `SETUP_WP_ALLOW_FILE_MODS` | `1` | keeps WordPress plugin installs enabled |
 | `SETUP_WP_GUEST_CACHE` | `0` | keeps the WordPress guest-cache include off |

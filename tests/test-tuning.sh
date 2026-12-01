@@ -5446,7 +5446,7 @@ check "a stale CDN index is refetched uncompressed for that repository only" \
 check "a failed uncompressed refetch falls back to the mirror-sync waits (once)" \
   test "$(auu_run fail)" = "0 3 1 php.list mirror-sync"
 check "a failed apt-get update explains why (apt_update_failure_hint)" \
-  grep -qF 'apt_update || die "apt-get update failed: $(apt_update_failure_hint)"' "$ALL_SRC"
+  grep -qF '[[ $mode == install ]] && die "apt-get update failed: $(apt_update_failure_hint)"' "$ALL_SRC"
 check "the OpenSSH application profile counts as an SSH rule for port 22" \
   test "$(ufw_rule_ssh_port 'ufw allow OpenSSH' 22)" = 22
 check "the OpenSSH application profile is not matched for another port" \
@@ -5455,10 +5455,12 @@ check "the OpenSSH application profile is not matched for another port" \
 # ---------------------------------------------------------------------------
 # --basic upgrade: needrestart runs after the upgrade, not from its APT hook
 # ---------------------------------------------------------------------------
-check "apt upgrade suspends the needrestart hook" \
-  bash -c '[[ $(grep -c "NEEDRESTART_SUSPEND=1 apt-get upgrade" "$1") -eq 2 ]]' _ "$ROOT/lib/os.sh"
-check "update_system restarts outdated services after the upgrade" \
-  bash -c 'sed -n "/^update_system()/,/^}/p" "$1" | grep -q "^  restart_outdated_services$"' _ "$ROOT/lib/os.sh"
+check "apt upgrade and dist-upgrade suspend the needrestart hook" \
+  bash -c 'grep -q "NEEDRESTART_SUSPEND=1 apt-get upgrade" "$1" && grep -q "NEEDRESTART_SUSPEND=1 apt-get dist-upgrade" "$1"' _ "$ROOT/lib/os.sh"
+check "--basic upgrades through the shared package step in install mode (1.22.44)" \
+  bash -c 'sed -n "/^install_basic()/,/^}/p" "$1" | grep -q "^  system_packages_update install$"' _ "$ROOT/lib/os.sh"
+check "install mode restarts outdated services after the upgrade" \
+  bash -c 'sed -n "/^system_packages_update()/,/^}/p" "$1" | grep -q "^    restart_outdated_services$"' _ "$ROOT/lib/os.sh"
 nr_log="$TMP/needrestart.calls"
 : > "$nr_log"
 (

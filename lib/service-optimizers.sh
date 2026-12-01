@@ -3228,6 +3228,8 @@ write_optimize_report() {
 optimize_plan() {
   local nproc ram_mb size_mb max_children max_mb heap_mb backlog max_conn db_fit db_size_mb es_fit es_size_mb
   local governor_desc=performance disk_free_mb cache_mb
+  # 1.22.44: the OS package step runs first (lib/os.sh system_packages_update).
+  printf '\n%sOS packages%s: %s\n' "$C_BOLD" "$C_RESET" "$(system_packages_update_plan_text)"
   # Always show what the run will drop: the profile is hardware-derived.
   optimize_ignore_tuning_env
   printf '\n%sProfile reset preview%s (no file is moved):\n' "$C_BOLD" "$C_RESET"
