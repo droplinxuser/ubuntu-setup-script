@@ -498,8 +498,7 @@ php_ext_validate() {
     [[ ${name#-} =~ ^[a-z0-9_]+(-[a-z0-9_]+)?$ ]] \
       || die "--php ext: '${name}' is not an extension name (use e.g. ext=intl,gmp, -NAME to drop one, or none)"
     [[ $name == -* ]] && continue
-    if declare -F php_build_ext_buildable >/dev/null \
-       && ! php_build_ext_buildable "$name"; then
+    if ! php_build_ext_buildable "$name"; then
       die "--php ext=${name}: the PHP source build cannot compile this extension (buildable: ${PHP_BUILDABLE_EXTS[*]:-see lib/php-build.sh})"
     fi
   done
@@ -974,7 +973,6 @@ validate_all() {
       [[ -f "${SCRIPT_DIR}/configs/php/www.conf" ]] \
         || die "The FPM pool template ${SCRIPT_DIR}/configs/php/www.conf is missing from this checkout"
       if [[ -n ${OPT[php.ver]:-} && ${OPT[php.ver]} != "$php_installed" ]] \
-         && declare -F php_build_release >/dev/null \
          && [[ -z $(php_build_release "${OPT[php.ver]}") ]]; then
         die "--php ver=${OPT[php.ver]}: php.net lists no stable release of that series (or php.net and GitHub could not be reached)"
       fi

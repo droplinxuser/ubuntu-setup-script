@@ -394,19 +394,10 @@ if [[ -f $SCN/http.d/limit_req.conf ]]; then
     bash -c 'for f in proxy_pass xf_proxy_pass proxy_non_php proxy_ws; do grep -qE "^proxy_set_header X-Forwarded-Proto[[:space:]]+\\\$app_scheme;" "$1/h5bp/$f.conf" || exit 1; done' _ "$SCN"
   check "proxy_pass.conf: the measured upstream keepalive example stays" \
     bash -c 'grep -qF "#       keepalive 16;" "$1" && grep -qx "proxy_http_version 1.1;" "$1"' _ "$SCN/h5bp/proxy_pass.conf"
-  # 1.22.5: dead perf files that cannot be enabled on the source build.
-  check "http.d: ppa_eilander_conf, http_trim_filter_conf and reverse_proxy_conf are gone" \
-    bash -c 'for f in ppa_eilander_conf http_trim_filter_conf reverse_proxy_conf; do [[ ! -e $1/http.d/$f ]] || exit 1; done' _ "$SCN"
-  check "http.d: the security snippets stay (sys_guard, naxsi_conf, ngx_waf_conf)" \
-    bash -c 'for f in sys_guard naxsi_conf ngx_waf_conf; do [[ -f $1/http.d/$f ]] || exit 1; done' _ "$SCN"
   check "proxy_non_php.conf: no commented proxy_request_buffering opt-in; proxy_ws.conf keeps its live one" \
     bash -c '! grep -q "proxy_request_buffering" "$1/h5bp/proxy_non_php.conf" && grep -qx "proxy_request_buffering off;" "$1/h5bp/proxy_ws.conf"' _ "$SCN"
   check "templates: no FreeBSD accept_filter listen variants" \
     bash -c '! grep -rq "accept_filter" "$1/conf.d"' _ "$SCN"
-  # ocsp_stapling.conf is a comment-only stub so an existing include of it
-  # still passes nginx -t; it must carry no directive.
-  check "ocsp_stapling.conf: kept as a comment-only compatibility stub" \
-    bash -c '[[ -f $1 ]] && ! grep -qvE "^[[:space:]]*(#.*)?$" "$1" && grep -q "kept so an" "$1"' _ "$SCN/h5bp/tls/ocsp_stapling.conf"
 
   # cloudflare.sh with a fake curl, nginx and systemctl.
   CF=$SCN/scripts/cloudflare.sh

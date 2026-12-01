@@ -881,12 +881,10 @@ _watchdog_choice_one() { # KEY -> prints 0|1, persists an explicit or off choice
     v=${!key:-1}
   fi
   if [[ $v == 0 ]]; then on=0; else on=1; fi
-  if declare -F persist_tuning_var >/dev/null 2>&1; then
-    if (( explicit )); then
-      grep -qx "${key}=${on}" "$f" 2>/dev/null || persist_tuning_var "$key" "$on" >/dev/null
-    elif (( ! on )) && ! grep -qx "${key}=0" "$f" 2>/dev/null; then
-      persist_tuning_var "$key" 0 >/dev/null
-    fi
+  if (( explicit )); then
+    grep -qx "${key}=${on}" "$f" 2>/dev/null || persist_tuning_var "$key" "$on" >/dev/null
+  elif (( ! on )) && ! grep -qx "${key}=0" "$f" 2>/dev/null; then
+    persist_tuning_var "$key" 0 >/dev/null
   fi
   printf '%s' "$on"
 }

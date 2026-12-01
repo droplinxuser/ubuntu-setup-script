@@ -58,7 +58,7 @@ has() { [[ $1 == *"$2"* ]]; }
 lacks() { [[ $1 != *"$2"* ]]; }
 
 # ---------------------------------------------------------------------------
-# --nginx and the removed --angie and --source options
+# --nginx
 # ---------------------------------------------------------------------------
 parse_probe() ( # ARGS... -> warnings, then nginx=<0|1>
   ENABLED=()
@@ -68,13 +68,6 @@ parse_probe() ( # ARGS... -> warnings, then nginx=<0|1>
 )
 out=$(parse_probe --basic --nginx 2>&1) || true
 check "--nginx enables nginx" has "$out" "nginx=1"
-check "--nginx prints no deprecation warning" lacks "$out" "deprecated"
-out=$(parse_probe --basic --angie 2>&1) || true
-check "--angie is an unknown argument" has "$out" "Unknown argument: '--angie'"
-check "--angie no longer enables nginx" lacks "$out" "nginx=1"
-out=$(parse_probe --basic --source nginx php --nginx 2>&1) || true
-check "--source is an unknown argument" has "$out" "Unknown argument: '--source'"
-check "--source no longer lets the run continue" lacks "$out" "nginx=1"
 
 # ---------------------------------------------------------------------------
 # --php ext=LIST
@@ -359,7 +352,6 @@ rc=0; out=$(l121_run --dry-run --optimize) || rc=$?
 check "1.21 guard: --optimize is refused" test "$rc" != 0
 check "1.21 guard: the refusal is the one message" has "$out" \
   "This host is still in a setup.sh 1.21 state (unfinished 1.22 migration ($L121/unfinished/state/migrate-1.22)). Run setup.sh v1.22.35 --optimize first (git checkout v1.22.35); that release carries the one-time migration. Nothing was changed."
-check "1.21 guard: legacy_stack_refusals is gone" not grep -q legacy_stack_refusals "$ROOT/lib/validate.sh"
 
 # ---------------------------------------------------------------------------
 # Cron: gate, legacy strip, absolute PHP CLI

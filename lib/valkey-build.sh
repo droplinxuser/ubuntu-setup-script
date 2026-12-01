@@ -260,8 +260,7 @@ valkey_build_ensure() {
   valkey_build_report "$out" "- Valkey: $("$VALKEY_BUILD_TOOL" status)"
   # Local PHP workers reach the socket through the valkey group; they pick
   # up a new membership only on a restart.
-  if declare -F valkey_ensure_www_group >/dev/null && valkey_ensure_www_group valkey \
-     && declare -F restart_php_workers_for_group >/dev/null; then
+  if valkey_ensure_www_group valkey; then
     restart_php_workers_for_group valkey
   fi
 
@@ -422,7 +421,7 @@ valkey_build_purge() {
     rm -rf "${VALKEY_BUILD_ROOT:?}" "${VALKEY_BUILD_CACHE:?}"
     info "Valkey: build removed (${VALKEY_BUILD_ROOT})"
   fi
-  declare -F setup_build_llvm_release >/dev/null && setup_build_llvm_release valkey
+  setup_build_llvm_release valkey || true
   valkey_build_release_shared_units
   systemctl daemon-reload 2>/dev/null || true
   systemctl reset-failed valkey-server.service >/dev/null 2>&1 || true
@@ -434,33 +433,16 @@ valkey_build_purge() {
 # "--purge nginx" then "--purge valkey" must not leave the timer and the CPU
 # unit enabled with nothing to build.  The rule itself is
 # lib/nginx-build.sh's setup_build_remove_shared_units_if_last (one copy for
-# every component); the copy below runs only when that file is not sourced
-# (unit tests).  Each root is tested on its own (a missing root must not hide
-# a build in another one).
+# every component).
 valkey_build_release_shared_units() {
-  local n=${NGINX_ROOT:-${NGINX_BUILD_ROOT:-/usr/local/lib/setup-nginx}} p=${PHP_BUILD_ROOT:-/usr/local/lib/setup-php}
-  local d=${VALKEY_BUILD_SYSTEMD_DIR} cpu refresh timer lock had=0 hit
+  local d=${VALKEY_BUILD_SYSTEMD_DIR} cpu refresh timer had=0
   cpu=${SETUP_BUILD_CPU_UNIT:-$d/setup-build-cpu.service}
   refresh=${SETUP_BUILD_REFRESH_UNIT:-$d/setup-build-refresh.service}
   timer=${SETUP_BUILD_REFRESH_TIMER:-$d/setup-build-refresh.timer}
   [[ -e $cpu || -e $refresh || -e $timer ]] && had=1
-  if declare -F setup_build_remove_shared_units_if_last >/dev/null; then
-    setup_build_remove_shared_units_if_last valkey
-    if (( had )) && [[ ! -e $cpu && ! -e $refresh && ! -e $timer ]]; then
-      info "Valkey: last compiled build removed; the shared refresh timer and CPU rebuild unit went with it"
-    fi
-    return 0
+  setup_build_remove_shared_units_if_last valkey
+  if (( had )) && [[ ! -e $cpu && ! -e $refresh && ! -e $timer ]]; then
+    info "Valkey: last compiled build removed; the shared refresh timer and CPU rebuild unit went with it"
   fi
-  [[ -f $n/build/build.info ]] && return 0
-  if [[ -d $p ]]; then
-    hit=$(find "$p" -maxdepth 3 -name build.info -not -path '*/staging/*' -print -quit 2>/dev/null || true)
-    [[ -n $hit ]] && return 0
-  fi
-  [[ -f $VALKEY_BUILD_INFO ]] && return 0
-  (( had )) || return 0
-  lock=${SETUP_BUILD_LOCK_FILE:-${SETUP_BUILD_LOCK:-/run/setup-build.lock}}
-  systemctl disable --now "${timer##*/}" >/dev/null 2>&1 || true
-  systemctl stop "${cpu##*/}" "${refresh##*/}" >/dev/null 2>&1 || true
-  rm -f "$cpu" "$refresh" "$timer" "$lock"
-  info "Valkey: last compiled build removed; the shared refresh timer and CPU rebuild unit went with it"
+  return 0
 }

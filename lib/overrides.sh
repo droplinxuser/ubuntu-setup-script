@@ -11,7 +11,7 @@
 #   * pins in /etc/default/setup-tuning (TCP_CC=cubic, QDISC=fq_codel,
 #     PHP_JIT_WORDPRESS=0, ...) that a plain --optimize honours by design;
 #   * explicit sizes in /var/lib/setup.sh/explicit-options.conf
-#     (php_children, mariadb_size_mb, valkey_mb, elastic_mb, server_type);
+#     (mariadb_size_mb, valkey_mb, elastic_mb);
 #   * third-party sysctl drop-ins or units that write the same keys after
 #     systemd-sysctl (tcp_congestion_control, default_qdisc, ...).
 #
@@ -35,7 +35,7 @@ RESET_ACTIONS=()
 # is never read and the next reset clears it like any other pin.
 RESET_KEEP_PINS=(
   XF_JOB_CRON NODE_MAJOR NODE_ALLOW_MAJOR_UPGRADE
-  CPU_MITIGATIONS XF_MEMBER_GZIP CF_SELF_SIGNED SSL_REJECT_UNKNOWN_SNI
+  XF_MEMBER_GZIP CF_SELF_SIGNED SSL_REJECT_UNKNOWN_SNI
   PHP_EXT_EXTRA
   PHP_OPCACHE_FILE_OVERRIDE MARIADB_QUERY_CACHE
   SERVICE_WATCHDOG SERVICE_WATCHDOG_HANG

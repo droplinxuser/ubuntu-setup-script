@@ -201,13 +201,6 @@ pbody=$(sed -n '/^purge_basic()/,/^}/p' "$ALL_SRC_FILE")
 check "4: --purge basic removes the drop-in" \
   has "$pbody" 'rm -f "$CPU_MITIGATIONS_DROPIN"'
 check "4: --purge basic regenerates the boot menu" has "$pbody" "update-grub"
-check "4: --purge basic drops the pin" bash -c 'grep -q "^[[:space:]]*purge_cpu_mitigations_pin" <<<"$1"' _ "$pbody"
-printf 'NODE_MAJOR=22\nCPU_MITIGATIONS=on\nexport CPU_MITIGATIONS=off\n' > "$TMP/pin"
-( info() { :; }; warn() { :; }; purge_cpu_mitigations_pin "$TMP/pin" )
-check "4: the pin (any value, export form too) is removed" not grep -q CPU_MITIGATIONS "$TMP/pin"
-check "4: other pins survive" grep -qx "NODE_MAJOR=22" "$TMP/pin"
-check "4: purge no longer promises that later runs leave the boot loader alone" \
-  lacks "$(sed -n '/^purge_cpu_mitigations_pin()/,/^}/p' "$ALL_SRC_FILE")" "leave the boot loader alone"
 
 rm -rf "$TMP"
 printf '\nTOTAL pass=%d fail=%d\n' "$PASS" "$FAIL"

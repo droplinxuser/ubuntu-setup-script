@@ -32,6 +32,40 @@ Removal only, after a read-only check of all 21 live hosts on 2026-12-01.
   `limits.d/99-setup.conf` drop-in overrides them (every user gets
   `nofile 1048576`).  The original `limits.conf` is no longer recorded
   either; `--purge` still removes the drop-in.
+- **Leftover sweep (about 11,000 lines out of both repositories).**  Every
+  item was found by one reviewer and confirmed by a second one that tried
+  to prove it was still needed.  No behaviour changes, and no build recipe
+  changes, so nothing rebuilds on the fleet.
+  - Code: write-only variables, about 45 always-true `declare -F` guards
+    (every lib is always sourced), the embedded copy of `sysctl.conf` and
+    the DNS/limits/MariaDB fallbacks for a checkout without `configs/` (a
+    missing file now stops the run with its name), the unused reference
+    `configs/mariadb/mariadb_server.cnf`, the handling of build-conf keys
+    removed in 1.22.5 (`TLS_LIB=openssl|boringssl` is refused as invalid,
+    `MALLOC`/`BOLT_NOLBR` are not read), the `CPU_MITIGATIONS` pin purge,
+    the `PHP_SESSION_HARDENING` carry-over, the `brotli_static` strip and
+    the underscore-named `*_conf` nginx file support.
+  - nginx tree: the unused naxsi, ngx_waf and sys_guard templates, the
+    vhost templates setup.sh never renders, the unused `$xf_proxy_cacheuri`
+    map, dead CI branches and the upstream h5bp `.github` files.  Hosts
+    keep inert copies of the removed files (the deploy does not delete).
+  - Reports: the 22 old `AUDIT-*.md` reports, the 1.21-era sections of
+    `RESULTS.md`, old `BENCHMARK-*` exports and the removed migration's
+    section of `SECURITY-PERFORMANCE.md` (all in git history).
+  - Test tooling: the web-server and PHP-runtime shootouts, the
+    OpenLiteSpeed arms, the old PGO/BOLT experiment scripts and unused
+    bench scripts, and checks that only asserted removed files stay absent.
+  - Side effects of dropping the 1.22.5 compatibility (none reachable
+    with the shipped build confs, which every run reinstalls):
+    `TLS_LIB=openssl|boringssl` and `OPENSSL_VERSION=lts` in a hand-edited
+    conf or `NGINX_BUILD_TLS_LIB` are now refused instead of being replaced
+    by the default with a warning, and a CPU-change rebuild of an nginx
+    build recorded before 1.22.5 (no `aws-lc=` in `build.info`) stops
+    instead of switching to AWS-LC; no live host has one.  A leftover
+    `CPU_MITIGATIONS=` line in `/etc/default/setup-tuning` (not read since
+    1.22.41) is now cleared by the `--optimize` profile reset.  The deploy
+    no longer retires the underscore-named `http.d/*_conf` files of old
+    trees; they stay inert (nginx loads only `*.conf`).
 
 ## 1.22.42 (2026-12-01)
 

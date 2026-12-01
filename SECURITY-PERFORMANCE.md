@@ -10,8 +10,8 @@ no longer packages: each is compiled from upstream source on the host, with
 hardening flags, and then optimised by LLVM BOLT from live traffic. nginx
 (latest mainline) replaces Angie. MariaDB and Elasticsearch stay apt
 packages.
-Existing hosts move to the compiled services once, through `--optimize`
-(section 3).
+A host still on 1.21.x is migrated once with setup.sh v1.22.35 (README,
+*Upgrading from 1.21.x*); this release refuses it.
 
 ## 1. What the script delivers
 
@@ -119,55 +119,7 @@ rebuild the boot chain gave up on. The running binary serves until the new
 one passes verify. nginx is swapped by an in-place
 binary upgrade (no restart); PHP and Valkey restart.
 
-## 3. Migration from 1.21 (one time, `--optimize`)
-
-On a 1.21 host with Angie, Sury PHP or the `valkey-server` package,
-`--optimize` builds the compiled services while the old ones serve, then
-switches each part (nginx, PHP, Valkey) over separately.
-
-- **Survives a lost SSH session.** The migration runs as a transient systemd
-  unit (`setup-migrate-1.22`) and logs to `/var/log/setup-migrate-1.22.log`;
-  the caller only follows the log. A rerun while it runs attaches to the log.
-- **Resumable.** State is kept per step in `/var/lib/setup.sh/migrate-1.22`;
-  an interrupted run resumes. A part that was blocked or rolled back is
-  retried when a newer release changed the migration code (a digest of it is
-  recorded) or the host changed, or with `SETUP_MIGRATE_RETRY=1`.
-- **Rollback per part.** If the new nginx, PHP or Valkey fails its checks
-  (config test, socket, PING, an HTTP request to every vhost), that part is
-  rolled back and the old service keeps serving. The other parts go on.
-- **Purges only after the new services serve.** Old packages are removed only
-  for parts that passed. Each removal is simulated first (`apt-get -s`) and
-  skipped if it would take any package outside an exact list;
-  `libapache2-mod-php*` is never in the list. The `valkey-server` package is
-  removed, not purged (its purge script can delete the data and the `valkey`
-  user).
-- **Maintainer scripts cannot stop our units.** Removals run under a
-  temporary `policy-rc.d` that denies only our unit names; it is removed by a
-  trap and by any later run.
-- **Manual rollback stays possible.** The removed packages' `.deb` files, the
-  repository sources and the old `/etc/angie`, `/etc/php` and `/etc/valkey`
-  trees are kept in `/var/backups/setup-1.22` (mode 0700, root). `--purge`
-  never deletes them.
-- **Ends with a check.** All our units are enabled at the end and the script
-  asserts `is-enabled` = `enabled`.
-- **What changes in configs.** Angie ACME vhosts are moved to the host's
-  self-signed origin certificate; vhosts not behind Cloudflare are listed in
-  a warning block. Directives of modules the build leaves out (for example
-  `sub_filter`, `limit_conn`) are commented out with a marker and reported;
-  `limit_conn` is reported as a removed security control. Any other blocker
-  stops the nginx part with a report, and Angie keeps serving.
-- **What is kept.** The PHP build keeps every extension the old Sury PHP
-  loaded, in addition to what the applications need.
-
-Tested on the Xeon E-2236 test host: a 1.21.71 host (Angie, Sury PHP 8.5, the
-`valkey-server` package, three applications, an Angie ACME vhost and an
-`auth_basic`/`sub_filter` vhost). The test found three nginx cutover bugs;
-each time Angie kept serving automatically, and all three are fixed. After the
-fixes: security 78/78, cookie 105/105, functional walk 0 failures, and after a
-reboot nginx, PHP-FPM and Valkey active and enabled, no failed units, every
-site 200. A second `--optimize` found nothing to migrate.
-
-## 4. What is left to the operator (priority order)
+## 3. What is left to the operator (priority order)
 
 1. **Certificates.** The compiled nginx has no ACME module. Behind
    Cloudflare in Full mode, vhosts use the host's self-signed origin
@@ -220,7 +172,7 @@ site 200. A second `--optimize` found nothing to migrate.
     reboot-required; once the host is stable, prune
     `/var/backups/setup-1.22` yourself.
 
-## 5. Large-site architecture
+## 4. Large-site architecture
 
 Scale in this order, measuring RSS, CPU, queue depth and p99 on the real
 workload after every step; do not copy numbers from another host.
@@ -264,10 +216,7 @@ rewritten.
   `$_SERVER`/`$_SESSION` or register shutdown functions; XenForo has no
   maintained bridge.
 
-`tests/stress-site/php-server-shootout.sh` measures PHP-FPM against these
-servers (including FrankenPHP classic mode) on the stress site.
-
-## 6. Reproduce the measurements
+## 5. Reproduce the measurements
 
 ```bash
 sudo bash tests/stress-site/setup-stress-site.sh        # synthetic site at https://stress.invalid/

@@ -18,12 +18,11 @@
 
 # apt.llvm.org signing key (Sylvestre Ledru, LLVM's APT archive).
 LLVM_KEY_FPR=6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
-# SETUP_BUILD_LLVM_* (1.22); the PHP_BUILD_LLVM_* names of 1.21 still work.
-LLVM_KEYRING=${SETUP_BUILD_LLVM_KEYRING:-${PHP_BUILD_LLVM_KEYRING:-/etc/apt/keyrings/setup-llvm.asc}}
-LLVM_SOURCES=${SETUP_BUILD_LLVM_SOURCES:-${PHP_BUILD_LLVM_SOURCES:-/etc/apt/sources.list.d/setup-llvm.sources}}
-LLVM_PIN=${SETUP_BUILD_LLVM_PIN:-${PHP_BUILD_LLVM_PIN:-/etc/apt/preferences.d/setup-llvm.pref}}
+LLVM_KEYRING=${SETUP_BUILD_LLVM_KEYRING:-/etc/apt/keyrings/setup-llvm.asc}
+LLVM_SOURCES=${SETUP_BUILD_LLVM_SOURCES:-/etc/apt/sources.list.d/setup-llvm.sources}
+LLVM_PIN=${SETUP_BUILD_LLVM_PIN:-/etc/apt/preferences.d/setup-llvm.pref}
 # LLVM from its GitHub release tarball when apt.llvm.org is unreachable.
-LLVM_OPT=${SETUP_BUILD_LLVM_OPT:-${PHP_BUILD_LLVM_OPT:-/opt/setup-llvm}}
+LLVM_OPT=${SETUP_BUILD_LLVM_OPT:-/opt/setup-llvm}
 # A build only installs compilers and libraries: Ubuntu's needrestart hook
 # must not restart running services from those apt runs (1.22.24: a live
 # nginx build restarted the packaged php8.5-fpm of a busy forum mid-day).
@@ -31,7 +30,7 @@ LLVM_OPT=${SETUP_BUILD_LLVM_OPT:-${PHP_BUILD_LLVM_OPT:-/opt/setup-llvm}}
 # effect of a build's package step.
 export NEEDRESTART_SUSPEND=1
 # Upstream lookups are cached this long (seconds): GitHub, PECL, php.net.
-RESOLVE_TTL=${SETUP_BUILD_RESOLVE_TTL:-${PHP_BUILD_RESOLVE_TTL:-3600}}
+RESOLVE_TTL=${SETUP_BUILD_RESOLVE_TTL:-3600}
 # nginx.org's release-signing keys (https://nginx.org/en/pgp_keys.html), as
 # NAME:FINGERPRINT.  NAME is the key file under https://nginx.org/keys/; the
 # key material is fetched (and cached under SRC_CACHE/keys for offline CPU
@@ -289,16 +288,6 @@ bolt_retry_due() { # bolt-value
   esac
 }
 
-# A build option value removed in 1.22.5 (operator rule: an opt-in that is
-# not the default and measured no faster is deleted, code and keys).  A
-# conf or environment that still names one gets one warning and the
-# default, never a failure; a build made with it is reported stale by
-# `check`, so the next --optimize or refresh rebuilds it on the default.
-#   opt_removed WHAT WHY DEFAULT
-opt_removed() {
-  say "WARNING: $1 was removed in 1.22.5 ($2); using the default ($3)"
-}
-
 # Set KEY=VALUE in a build.info (replaced in place, or appended).
 info_put() { # file key value
   local f=$1 k=$2 v=$3 t
@@ -517,11 +506,6 @@ conf_get() {
       END { print last }' "$CONF")
   fi
   v=${v:-latest}
-  # OPENSSL_VERSION=lts (the newest 3.5.x) was removed in 1.22.5.
-  if [[ $v == lts && $1 == openssl ]]; then
-    opt_removed "$key=lts in $CONF" "only the newest OpenSSL release is built" latest
-    v=latest
-  fi
   [[ $v == latest || $v =~ ^[0-9][0-9A-Za-z._+-]*$ || $v =~ ^[0-9a-f]{7,40}$ ]] || die "$key='$v' in $CONF is neither latest nor a version"
   printf '%s' "$v"
 }

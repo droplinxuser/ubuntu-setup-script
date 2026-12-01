@@ -642,7 +642,7 @@ nginx_build_purge() {
   for t in client fastcgi proxy scgi uwsgi; do rm -rf "/var/cache/nginx/${t}_temp"; done
   rmdir /var/cache/nginx 2>/dev/null || true
   setup_build_remove_shared_units_if_last nginx
-  if declare -F setup_build_llvm_release >/dev/null; then setup_build_llvm_release nginx; fi
+  setup_build_llvm_release nginx
   systemctl daemon-reload 2>/dev/null || true
   systemctl reset-failed >/dev/null 2>&1 || true
   info "nginx: compiled nginx, its unit and build files removed (/etc/nginx and the logs are kept)"

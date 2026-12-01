@@ -425,8 +425,8 @@ check "valkey-build live_target: port 0 without a socket line asks the default s
   test "$(lt_case 'port 0\n')" = "-s /run/valkey/valkey.sock"
 check "valkey-build live_target: a configured socket wins" \
   test "$(lt_case 'port 0\nunixsocket /run/valkey/c.sock\n')" = "-s /run/valkey/c.sock"
-check "stress-site and appsim talk to Valkey over the socket" \
-  bash -c '! grep -nE "pconnect\(.127\.0\.0\.1., 6379|valkey-cli INFO|cli\" INFO" "$1"/tests/stress-site/php-appsim/lib.php "$1"/tests/stress-site/run-stress.sh "$1"/tests/stress-site/collect-metrics.sh' _ "$ROOT"
+check "stress-site talks to Valkey over the socket" \
+  bash -c '! grep -nE "pconnect\(.127\.0\.0\.1., 6379|valkey-cli INFO|cli\" INFO" "$1"/tests/stress-site/run-stress.sh "$1"/tests/stress-site/collect-metrics.sh' _ "$ROOT"
 
 # ---------------------------------------------------------------------------
 # F2/F17: an adopted store that keeps its AOF persistence keeps noeviction
@@ -554,7 +554,7 @@ printf 'port 6379\n' > "$P/plain.conf"; cp "$P/plain.conf" "$P/plain.1"
 valkey_purge_cache_conf "$P/plain.conf" redis >/dev/null 2>&1
 check "F30: a conf that was never socket-only is left alone" cmp -s "$P/plain.conf" "$P/plain.1"
 check "F15/F30: purge_valkey reads build.info before the build goes and runs this after the stops" \
-  bash -c 'b=$(sed -n "/^purge_valkey()/,/^}/p" "$1"); [[ $(grep -n "vk_built=\$(valkey_build_info_get valkey)" <<<"$b" | cut -d: -f1) -lt $(grep -n "^    valkey_build_purge" <<<"$b" | cut -d: -f1) ]] && [[ $(grep -n "^  purge_redis_replacement_leftovers" <<<"$b" | cut -d: -f1) -lt $(grep -n "valkey_purge_cache_conf /etc/valkey" <<<"$b" | cut -d: -f1) ]]' _ "$ROOT/lib/purge.sh"
+  bash -c 'b=$(sed -n "/^purge_valkey()/,/^}/p" "$1"); [[ $(grep -n "vk_built=\$(valkey_build_info_get valkey)" <<<"$b" | cut -d: -f1) -lt $(grep -n "^  valkey_build_purge" <<<"$b" | cut -d: -f1) ]] && [[ $(grep -n "^  purge_redis_replacement_leftovers" <<<"$b" | cut -d: -f1) -lt $(grep -n "valkey_purge_cache_conf /etc/valkey" <<<"$b" | cut -d: -f1) ]]' _ "$ROOT/lib/purge.sh"
 
 # ---------------------------------------------------------------------------
 # F23: the private BOLT server holds no build lock and dies with the tool
@@ -671,7 +671,6 @@ check "callers pass the unit's active state" \
 rc=$TMP/tcpon.conf; printf 'port 6379\n# setup.sh valkey tcp=on\n' > "$rc"
 VALKEY_TCP_MODE=""; valkey_tcp_decide "$rc" valkey fake_cli "$SOCK" ""
 check "1.22.28: an old tcp=on marker no longer keeps TCP" test "$VALKEY_TCP_MODE" = socket
-check "1.22.28: the tcp option recorder is gone" not declare -F valkey_redis_record_tcp
 check "1.22.28: install_valkey no longer reads OPT[valkey.tcp]" \
   bash -c '! grep -q "OPT\[valkey.tcp\]" "$1"' _ "$ALL_SRC_FILE"
 

@@ -233,8 +233,8 @@ Optimize-only mode (Ubuntu 22.04, 24.04 or 26.04):
           PHP and compression pins are cleared and go back to the
           current defaults (bbr/fq, etc.);
         - /var/lib/setup.sh/explicit-options.conf is moved to /tmp, dropping
-          recorded php_children/max_requests, mariadb/valkey/elastic sizes
-          and the dedi/vps pin so the shared memory plan recomputes them;
+          recorded mariadb/valkey/elastic sizes so the shared memory plan
+          recomputes them;
         - tuning environment variables (SETUP_TCP_CC, SETUP_QDISC,
           SETUP_STORAGE_CLASS, SETUP_PHP_WORKERS_PER_CPU,
           SETUP_BROTLI_LEVEL, SETUP_NGINX_COMPRESSION,
@@ -317,9 +317,7 @@ Configuration source:
   Environment overrides:
     CONFIG_SOURCE_DIR=/path/to/checkout   use a local checkout (testing/offline)
     CONFIG_REPO_URL=https://github.com/... alternate repository
-    CONFIG_REPO_REF=main                   branch or tag to download (hosts
-                                           that stay on 1.21.x use
-                                           angie-final)
+    CONFIG_REPO_REF=main                   branch or tag to download
   The MariaDB backup utility is downloaded from
   https://github.com/droplinxuser/mysqlbackup when MariaDB is installed:
     MYSQLBACKUP_SOURCE_DIR=/path         use a local checkout

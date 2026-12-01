@@ -91,22 +91,14 @@ diag_redis_clis() {
 # starts nothing.
 diag_builds() {
   local tool
-  if declare -F nginx_build_status >/dev/null 2>&1; then
-    nginx_build_status 2>&1 || true
-  else
-    printf 'nginx build: lib/nginx-build.sh not loaded\n'
-  fi
+  nginx_build_status 2>&1 || true
   tool=${PHP_BUILD_TOOL:-/usr/local/lib/setup-php/php-build.sh}
   if [[ -x $tool ]]; then
     "$tool" status 2>&1 || printf 'PHP build: status unavailable\n'
   else
     printf 'PHP build: none (no %s)\n' "$tool"
   fi
-  if declare -F valkey_build_status >/dev/null 2>&1; then
-    valkey_build_status 2>&1 || true
-  else
-    printf 'Valkey build: lib/valkey-build.sh not loaded\n'
-  fi
+  valkey_build_status 2>&1 || true
   printf -- '--- shared build units\n'
   systemctl list-timers --all --no-pager 'setup-*' 2>/dev/null || true
   systemctl list-units --all --no-legend --no-pager 'setup-build-*' 'setup-*-build*' 2>/dev/null || true
@@ -427,11 +419,7 @@ diag_nginx_include_status() {
 # The CLI that matches the php-fpm of series X.Y (our build first).
 diag_php_cli_for() {
   local ver=$1 cli
-  if declare -F php_cli_bin >/dev/null 2>&1; then
-    cli=$(php_cli_bin "$ver")
-  else
-    cli="${PHP_BUILD_ROOT:-/usr/local/lib/setup-php}/${ver}/bin/php"
-  fi
+  cli=$(php_cli_bin "$ver")
   [[ -x $cli ]] || cli=/usr/bin/php${ver}
   [[ -x $cli ]] || return 1
   printf '%s' "$cli"
@@ -680,13 +668,11 @@ diag_nofile_limits() {
   fi
   if diag_elasticsearch_installed; then
     v=""
-    if declare -F elasticsearch_http_url >/dev/null 2>&1; then
-      es_url=$(elasticsearch_http_url 2>/dev/null || true)
-      # Loopback only: never query a remote node from here.
-      if [[ $es_url =~ ^https?://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?$ ]]; then
-        v=$(curl -fsS --max-time 5 "${es_url}/_nodes/_local/stats/process?filter_path=**.max_file_descriptors" 2>/dev/null \
-            | sed -n 's/.*"max_file_descriptors"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' | head -n 1 || true)
-      fi
+    es_url=$(elasticsearch_http_url 2>/dev/null || true)
+    # Loopback only: never query a remote node from here.
+    if [[ $es_url =~ ^https?://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?$ ]]; then
+      v=$(curl -fsS --max-time 5 "${es_url}/_nodes/_local/stats/process?filter_path=**.max_file_descriptors" 2>/dev/null \
+          | sed -n 's/.*"max_file_descriptors"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' | head -n 1 || true)
     fi
     if [[ -n $v ]]; then
       diag_nofile_line elasticsearch.service max_file_descriptors "$v"
@@ -714,10 +700,8 @@ verify_nginx_line() {
 verify_summary_lines() {
   local ver="" cpus irq
   verify_nginx_line
-  if declare -F php_active_version >/dev/null 2>&1; then
-    ver=$(php_active_version 2>/dev/null || true)
-  fi
-  if [[ -z $ver ]] && declare -F php_fpm_versions >/dev/null 2>&1; then
+  ver=$(php_active_version 2>/dev/null || true)
+  if [[ -z $ver ]]; then
     ver=$(php_fpm_versions 2>/dev/null | tail -n 1 || true)
   fi
   if [[ -n $ver ]]; then
@@ -725,7 +709,7 @@ verify_summary_lines() {
   fi
   verify_valkey_lines
   diag_mariadb_installed 2>/dev/null && diag_mariadb_collations short
-  if declare -F host_is_vps >/dev/null 2>&1 && ! host_is_vps 2>/dev/null; then
+  if ! host_is_vps 2>/dev/null; then
     cpus=$(effective_cpus 2>/dev/null || nproc 2>/dev/null || echo 1)
     irq=$(systemctl is-active irqbalance 2>/dev/null || true)
     if [[ $cpus =~ ^[0-9]+$ ]] && (( cpus >= 4 )) && [[ $irq != active ]]; then
@@ -754,7 +738,6 @@ cert_vhost_names() { # FILE -> server_name tokens, one per line
 cert_vhost_cf_proof() { # FILE ETC -> "probe" | "dns" | nothing
   local file=$1 etc=$2 name any=0
   if grep -qF '# setup-cf-tls probe' "$file" 2>/dev/null; then printf 'probe'; return 0; fi
-  declare -F cf_tls_name_behind_cloudflare >/dev/null 2>&1 || return 0
   while IFS= read -r name; do
     case $name in _|localhost|'""'|'') continue ;; esac
     [[ ${name,,} =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ && ! $name =~ ^[0-9.]+$ ]] || return 0
@@ -833,7 +816,6 @@ cert_expiry_lines() {
 # The --optimize report blocks "Verify" and "Certificates" (report only).
 opt_report_verify() {
   local line
-  declare -F opt_report >/dev/null 2>&1 || return 0
   opt_report "## Verify"
   while IFS= read -r line; do
     [[ -n $line ]] || continue
@@ -844,16 +826,14 @@ opt_report_verify() {
     fi
   done < <(verify_summary_lines 2>/dev/null || true)
   # File-descriptor plan (nofile_plan, lib/optimize.sh): unit / internal.
-  if declare -F nofile_plan_report_lines >/dev/null 2>&1; then
-    while IFS= read -r line; do
-      [[ -n $line ]] || continue
-      if [[ $line == WARN\ * ]]; then
-        opt_report "- **WARNING** ${line#WARN }"
-      else
-        opt_report "- ${line}"
-      fi
-    done < <(nofile_plan_report_lines 2>/dev/null || true)
-  fi
+  while IFS= read -r line; do
+    [[ -n $line ]] || continue
+    if [[ $line == WARN\ * ]]; then
+      opt_report "- **WARNING** ${line#WARN }"
+    else
+      opt_report "- ${line}"
+    fi
+  done < <(nofile_plan_report_lines 2>/dev/null || true)
   if [[ ! -d $(diag_web_etc)/conf.d ]]; then
     return 0
   fi

@@ -471,20 +471,11 @@ run_msg "requires a list" --dry-run --optimize ext=
 run_msg "cannot be combined with other names" --dry-run --optimize ext=none,intl
 
 # ---------------------------------------------------------------------------
-# 1.22.0: nginx built from source, --angie removed, --php ext=, memory gate,
-# the migration plan of --optimize.
+# 1.22.0: nginx built from source, --php ext=, memory gate, the migration plan
+# of --optimize.
 # ---------------------------------------------------------------------------
-# --nginx installs the compiled nginx; the --angie alias and the --purge angie
-# target are gone (unknown words).
+# --nginx installs the compiled nginx.
 run ok   --dry-run --basic --nginx
-run_msg "Unknown argument: '--angie'" --dry-run --basic --angie
-run_msg "--purge: unknown target 'angie'" --dry-run --purge angie
-out=$(bash "$SCRIPT_DIR/setup.sh" --dry-run --basic --nginx 2>&1)
-if [[ $out != *deprecated* ]]; then
-  PASS=$((PASS + 1)); printf 'PASS  --nginx prints no deprecation warning\n'
-else
-  FAIL=$((FAIL + 1)); printf 'FAIL  --nginx printed a deprecation warning\n'
-fi
 
 # --php ext=LIST: names, -NAME, none; refused before --basic changes anything.
 run ok   --dry-run --basic --php ext=intl,gmp

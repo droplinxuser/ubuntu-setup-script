@@ -12,7 +12,6 @@
 172.67.        # Cloudflare anycast (test fixtures)
 1.2.0.0        # CIDR parser test fixture
 1.2.3.4        # placeholder in sample configs
-2.2.2.2        # placeholder in sample configs
 2.3.4.5        # placeholder in --help text
 5.2.2.4        # RFC section number in a comment (h5bp)
 6.2.2.3        # RFC section number in a comment (h5bp)

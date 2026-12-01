@@ -212,29 +212,21 @@ elasticsearch_restart_probe() {
 # must source lib/validate.sh too.
 
 # 0 when PHP X.Y is served by our build: the compiled php-fpm and its
-# build.info under the build root, and (with lib/php-build.sh loaded) our
-# phpX.Y-fpm unit.  Never runs the binary (R60).
+# build.info under the build root, and our phpX.Y-fpm unit.  Never runs the
+# binary (R60).
 php_fpm_is_ours() {
   local ver=$1 bin
-  if declare -F php_fpm_bin >/dev/null 2>&1; then
-    bin=$(php_fpm_bin "$ver")
-  else
-    bin="${PHP_BUILD_ROOT:-/usr/local/lib/setup-php}/${ver}/sbin/php-fpm"
-  fi
+  bin=$(php_fpm_bin "$ver")
   [[ -x $bin && -f ${bin%/sbin/php-fpm}/build.info ]] || return 1
-  if declare -F php_build_unit_is_ours >/dev/null 2>&1; then
-    php_build_unit_is_ours "$ver" || return 1
-  fi
+  php_build_unit_is_ours "$ver" || return 1
   return 0
 }
 
-# 0 when Valkey is our build: the binary, its config and (with
-# lib/valkey-build.sh loaded) our valkey-server.service.
+# 0 when Valkey is our build: the binary, its config and our
+# valkey-server.service.
 valkey_is_ours() {
   [[ -x $(opt_valkey_server_bin) && -f /etc/valkey/valkey.conf ]] || return 1
-  if declare -F valkey_unit_is_ours >/dev/null 2>&1; then
-    valkey_unit_is_ours || return 1
-  fi
+  valkey_unit_is_ours || return 1
   return 0
 }
 
@@ -1446,14 +1438,12 @@ nginx_worker_limits() {
   # 60-112 s; after removing the cache, 3 x 128 requests had p99 33-38 ms and
   # no request above 93 ms, with identical p50 (24-25 ms) and sequential
   # latency (14 ms).  A Unix-socket connect is cheaper than any keepalive
-  # benefit here.  NGINX_PHP_KEEPALIVE is kept as "off" for the report.
-  NGINX_PHP_KEEPALIVE="off"
+  # benefit here.
+  return 0
 }
-PHP_WRITTEN_CHILDREN=0
 
 # gzip level 4, 3 on 1-2 CPUs (Brotli is 1 since 1.22.5).  There is
-# no pin (SETUP_GZIP_LEVEL was removed in 1.22.5 and is ignored with a
-# warning).
+# no override (SETUP_GZIP_LEVEL was removed in 1.22.5 and is not read).
 nginx_gzip_level() {
   # gzip is the fallback for the few clients without Brotli.
   local level=4
@@ -1489,7 +1479,6 @@ nginx_worker_rlimit_fit() {
 NGINX_WORKER_PROCESSES=""
 NGINX_WORKER_RLIMIT=""
 NGINX_WORKER_CONNECTIONS=""
-NGINX_PHP_KEEPALIVE=""
 
 # ---------------------------------------------------------------------------
 # File-descriptor plan: every managed service's systemd LimitNOFILE, sized
@@ -1516,7 +1505,6 @@ NOFILE_FLOOR_ELASTIC=1048576
 NOFILE_PHP_RLIMIT_FILES=524288
 NOFILE_MARIADB_OPEN_FILES_FLOOR=524288
 NOFILE_ELASTIC_MIN=65535
-NOFILE_FILE_MAX_CEIL=10485760
 
 NOFILE_PLAN_NGINX_UNIT=""
 NOFILE_PLAN_NGINX_INTERNAL=""
@@ -1531,7 +1519,6 @@ NOFILE_PLAN_MARIADB_INTERNAL=""
 NOFILE_PLAN_MARIADB_NEED=""
 NOFILE_PLAN_ELASTIC_UNIT=""
 NOFILE_PLAN_ELASTIC_INTERNAL=""
-NOFILE_PLAN_CAP=""
 
 # Smallest power of two >= N (at least 1024).
 nofile_pow2() {
@@ -1566,20 +1553,19 @@ nofile_unit_value() {
 # max_connections / table_open_cache (MARIADB_PROFILE_*, else their caps).
 nofile_plan() {
   local cpus=${NOFILE_CPUS:-} ram=${NOFILE_RAM_MB:-} cap conns ofc rlimit need maxc max_conn open_cache internal
-  local saved_wp=$NGINX_WORKER_PROCESSES saved_wr=$NGINX_WORKER_RLIMIT saved_wc=$NGINX_WORKER_CONNECTIONS saved_ka=$NGINX_PHP_KEEPALIVE
+  local saved_wp=$NGINX_WORKER_PROCESSES saved_wr=$NGINX_WORKER_RLIMIT saved_wc=$NGINX_WORKER_CONNECTIONS
   [[ $cpus =~ ^[1-9][0-9]*$ ]] || cpus=$(effective_cpus 2>/dev/null || printf 1)
   [[ $cpus =~ ^[1-9][0-9]*$ ]] || cpus=1
   [[ $ram =~ ^[1-9][0-9]*$ ]] || ram=$(mem_total_mb 2>/dev/null || printf 1024)
   [[ $ram =~ ^[1-9][0-9]*$ ]] || ram=1024
   cap=$(nofile_nr_open)
-  NOFILE_PLAN_CAP=$cap
 
   # nginx, per worker: a client and an upstream socket per connection, the
   # open_file_cache entries and the log files.
   nginx_worker_limits "$cpus"
   rlimit=$NGINX_WORKER_RLIMIT conns=$NGINX_WORKER_CONNECTIONS
   NOFILE_PLAN_NGINX_WORKERS=$NGINX_WORKER_PROCESSES
-  NGINX_WORKER_PROCESSES=$saved_wp NGINX_WORKER_RLIMIT=$saved_wr NGINX_WORKER_CONNECTIONS=$saved_wc NGINX_PHP_KEEPALIVE=$saved_ka
+  NGINX_WORKER_PROCESSES=$saved_wp NGINX_WORKER_RLIMIT=$saved_wr NGINX_WORKER_CONNECTIONS=$saved_wc
   ofc=$(nginx_open_file_cache_max "$ram" "$rlimit" "$conns")
   NOFILE_PLAN_NGINX_NEED=$(( conns * 2 + ofc + 1024 ))
   # tune_nginx_configs raises worker_rlimit_nofile the same way.
@@ -1595,7 +1581,7 @@ nofile_plan() {
 
   # Valkey: one descriptor per client plus the 32 it reserves for itself.
   maxc=${NOFILE_VALKEY_MAXCLIENTS:-}
-  if ! [[ $maxc =~ ^[0-9]+$ ]] && declare -F valkey_maxclients >/dev/null 2>&1; then
+  if ! [[ $maxc =~ ^[0-9]+$ ]]; then
     maxc=$(valkey_maxclients 2>/dev/null || true)
   fi
   [[ $maxc =~ ^[0-9]+$ ]] || maxc=100000
@@ -1753,12 +1739,6 @@ nginx_disk_free_mb() {
 # and made the next --optimize re-split RAM.
 record_explicit_options() {
   local v mb
-  # Keys of options removed in 1.22.41 (server type, PHP worker and recycle
-  # counts): an install run clears what an older release recorded, as
-  # --optimize does by moving the file away.
-  explicit_option_unset server_type
-  explicit_option_unset php_children
-  explicit_option_unset php_max_requests
   if [[ ${ENABLED[mariadb]:-0} -eq 1 ]]; then
     v=${OPT[mariadb.size]:-auto}
     if [[ ${v,,} != auto ]] && mb=$(size_to_mb "$v") && [[ -n $mb ]]; then
@@ -2034,11 +2014,9 @@ php_primary_version() {
   local ver listen nginx_socket="" active=""
   # 1.22 keeps one active version (/etc/php/setup-active, R61): it owns the
   # shared socket and every other version of ours is disabled.
-  if declare -F php_active_version >/dev/null 2>&1; then
-    active=$(php_active_version 2>/dev/null || true)
-    if [[ -n $active ]] && php_fpm_versions | grep -qxF -- "$active"; then
-      printf '%s' "$active"; return 0
-    fi
+  active=$(php_active_version 2>/dev/null || true)
+  if [[ -n $active ]] && php_fpm_versions | grep -qxF -- "$active"; then
+    printf '%s' "$active"; return 0
   fi
   # Prefer the pool that already owns the socket nginx talks to.
   if [[ -f /etc/nginx/nginx.conf ]]; then
@@ -2243,8 +2221,7 @@ wordpress_cache_templates() {
 # active http.d file defines fastcgicache.  WordPress and XenForo both use
 # it; a single owner avoids a second, inert cache_path.
 ensure_fastcgi_cache_zone() {
-  local target=${1:-/etc/nginx} suffix file active_zone=0 src="" temp=""
-  suffix=$(nginx_http_suffix "$target")
+  local target=${1:-/etc/nginx} file active_zone=0 src="" temp=""
   while IFS= read -r file; do
     [[ -n $file ]] || continue
     grep -qE 'fastcgi_cache_path.*keys_zone=fastcgicache:' "$file" && active_zone=1
@@ -2265,7 +2242,7 @@ ensure_fastcgi_cache_zone() {
     src=$temp
   fi
   install -m 644 "${src}/http.d/fastcgi_cache.conf" \
-    "${target}/http.d/zz-setup-fastcgi-cache${suffix}" || return 1
+    "${target}/http.d/zz-setup-fastcgi-cache.conf" || return 1
   tune_note "FastCGI cache: zone and no-cache map installed"
   return 0
 }
@@ -2319,10 +2296,7 @@ optimize_wordpress_cache() {
     return 0
   fi
 
-  local suffix=".conf" file active_zone=0 active_map=0
-  for file in "${wp_active[@]}"; do
-    case "$file" in *_conf) suffix="_conf"; break ;; esac
-  done
+  local file active_zone=0 active_map=0
   for file in "${wp_active[@]}"; do
     grep -qE 'fastcgi_cache_path.*keys_zone=fastcgicache:' "$file" && active_zone=1
     grep -qE 'map[[:space:]].*\$skip_cache' "$file" && active_map=1
@@ -2384,7 +2358,7 @@ optimize_wordpress_cache() {
     src=$temp
   fi
 
-  local map_file="${target}/http.d/zz-setup-wordpress-cache-map${suffix}"
+  local map_file="${target}/http.d/zz-setup-wordpress-cache-map.conf"
   if (( active_zone == 0 )); then
     if ensure_fastcgi_cache_zone "$target"; then
       changed=1
@@ -2479,9 +2453,8 @@ tune_xf_location_security_headers() {
 # fastcgi_no_cache/fastcgi_cache_bypass.  Keeping it in its own managed file
 # lets --optimize repair old hosts without editing the repository template.
 ensure_xf_cookie_bypass_map() {
-  local target=${1:-/etc/nginx} suffix file
-  suffix=$(nginx_http_suffix "$target")
-  file="${target}/http.d/zz-setup-fastcgi-cache-map${suffix}"
+  local target=${1:-/etc/nginx} file
+  file="${target}/http.d/zz-setup-fastcgi-cache-map.conf"
   if [[ ! -f $file ]] || ! grep -qE 'map[[:space:]]+\$http_cookie[[:space:]]+\$setup_xf_guest_bypass' "$file" \
      || ! grep -qE 'map[[:space:]]+\$http_accept_encoding[[:space:]]+\$setup_cache_enc' "$file" \
      || ! grep -qE 'map[[:space:]]+\$setup_cache_enc[[:space:]]+\$setup_cache_ae' "$file" \

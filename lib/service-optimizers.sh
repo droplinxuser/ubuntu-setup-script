@@ -407,9 +407,7 @@ optimize_php_services() {
   # owns the shared socket, R61): /etc/php/setup-active, else the primary
   # pool, which php_build_ensure then records as the active version.  The
   # others stay on disk, disabled, for --upgrade-php=X.Y.
-  if declare -F php_active_version >/dev/null 2>&1; then
-    build_ver=$(php_active_version 2>/dev/null || true)
-  fi
+  build_ver=$(php_active_version 2>/dev/null || true)
   [[ -n $build_ver ]] || build_ver=$primary
   while IFS= read -r ver; do
     opt_report "## PHP ${ver}"
@@ -519,7 +517,7 @@ optimize_php_services() {
         opt_report "- Start: **OK** (the unit had failed; the tuned configuration passes php-fpm -t)"
         # The build step's "did not start" was this configuration, not the
         # build: with a current build the run is not a failure any more.
-        if [[ $ver == "$build_ver" ]] && declare -F php_build_current >/dev/null 2>&1 && php_build_current "$ver"; then
+        if [[ $ver == "$build_ver" ]] && php_build_current "$ver"; then
           build_rc=0
         fi
       else
@@ -1754,112 +1752,106 @@ valkey_php_session_scan() { # our_port
 # 127.0.0.1:6379 (tcp).  OUR_PORT is this cache's TCP port.
 valkey_app_cache_scan() { # our_port
   local our=${1:-6379} conf root dropin path host port scheme t flags live v w3 lsc xtext
-  if declare -F app_find_wordpress_configs >/dev/null 2>&1; then
-    while IFS= read -r conf; do
-      [[ -n $conf && -f $conf ]] || continue
-      case $conf in */backup/*|*/mysql_database/*|*/logs/*) continue ;; esac
-      root=${conf%/wp-config.php}; dropin=$root/wp-content/object-cache.php
-      path=$(valkey_wp_define "$conf" WP_REDIS_PATH)
-      host=$(valkey_wp_define "$conf" WP_REDIS_HOST)
-      port=$(valkey_wp_define "$conf" WP_REDIS_PORT)
-      scheme=$(valkey_wp_define "$conf" WP_REDIS_SCHEME)
-      # W3 Total Cache and LiteSpeed Cache keep their Redis endpoint outside
-      # wp-config.php; any other object-cache.php drop-in that is not
-      # recognisably on the socket counts as a TCP user (1.22.5 F3/F11).
-      w3=$(valkey_w3tc_transport "$root" "$our")
-      lsc=$(valkey_litespeed_transport "$root")
-      if ! { [[ -f $dropin ]] && grep -qi redis "$dropin" 2>/dev/null; } \
-         && ! grep -qE "^[[:space:]]*define[[:space:]]*\([[:space:]]*['\"]WP_REDIS_" "$conf" 2>/dev/null; then
-        if [[ $w3 == tcp || $lsc == tcp ]]; then t=tcp
-        elif [[ $w3 == socket || $lsc == socket ]]; then t=socket
-        elif [[ -f $dropin && $w3 != none && $lsc != none ]]; then t=tcp
-        else continue
-        fi
-        printf 'wordpress\t%s\t%s\t\n' "$conf" "$t"
-        continue
+  while IFS= read -r conf; do
+    [[ -n $conf && -f $conf ]] || continue
+    case $conf in */backup/*|*/mysql_database/*|*/logs/*) continue ;; esac
+    root=${conf%/wp-config.php}; dropin=$root/wp-content/object-cache.php
+    path=$(valkey_wp_define "$conf" WP_REDIS_PATH)
+    host=$(valkey_wp_define "$conf" WP_REDIS_HOST)
+    port=$(valkey_wp_define "$conf" WP_REDIS_PORT)
+    scheme=$(valkey_wp_define "$conf" WP_REDIS_SCHEME)
+    # W3 Total Cache and LiteSpeed Cache keep their Redis endpoint outside
+    # wp-config.php; any other object-cache.php drop-in that is not
+    # recognisably on the socket counts as a TCP user (1.22.5 F3/F11).
+    w3=$(valkey_w3tc_transport "$root" "$our")
+    lsc=$(valkey_litespeed_transport "$root")
+    if ! { [[ -f $dropin ]] && grep -qi redis "$dropin" 2>/dev/null; } \
+       && ! grep -qE "^[[:space:]]*define[[:space:]]*\([[:space:]]*['\"]WP_REDIS_" "$conf" 2>/dev/null; then
+      if [[ $w3 == tcp || $lsc == tcp ]]; then t=tcp
+      elif [[ $w3 == socket || $lsc == socket ]]; then t=socket
+      elif [[ -f $dropin && $w3 != none && $lsc != none ]]; then t=tcp
+      else continue
       fi
-      flags=""
-      grep -qE "WP_REDIS_PREFIX|WP_CACHE_KEY_SALT|['\"]prefix['\"][[:space:]]*=>" "$conf" 2>/dev/null || flags+=" noprefix"
-      if grep -qE "^[[:space:]]*define[[:space:]]*\([[:space:]]*['\"]WP_REDIS_(CONFIG|SERVERS|SHARDS|CLUSTER)['\"]" "$conf" 2>/dev/null; then
-        # A bare 'host:port' server entry is TCP too; anything not
-        # recognisably a socket or another host counts as TCP (F19).
-        if grep -qiE "(['\"]host['\"][[:space:]]*=>[[:space:]]*['\"](127\.0\.0\.1|localhost|::1)['\"])|(tcp://(127\.0\.0\.1|localhost|\[::1\]))|(['\"](tcp://)?(127\.0\.0\.1|localhost|\[::1\]):[0-9]+['\"])" "$conf" 2>/dev/null; then t=tcp
-        elif grep -qE "\.sock['\"]|unix://" "$conf" 2>/dev/null; then t=socket
-        elif grep -qiE "(['\"]host['\"][[:space:]]*=>[[:space:]]*['\"][^'\"/]+['\"])|(tcp://[a-z0-9])|(['\"][a-z0-9.-]+:[0-9]+['\"])" "$conf" 2>/dev/null; then t=remote
-        else t=tcp
-        fi
-      elif [[ -n $path && ${scheme,,} == unix ]]; then
-        t=socket
-      elif [[ -n $path ]]; then
-        if [[ -f $dropin ]] && grep -q 'Redis Object Cache' "$dropin" 2>/dev/null; then
-          t=tcp; flags+=" noscheme"
-        else
-          t=socket
-        fi
-      elif [[ ${scheme,,} == unix ]] || valkey_socket_endpoint "$host"; then
-        t=socket
-      elif [[ -z $host ]] || valkey_loopback_endpoint "$host" "$port" "$our"; then
-        t=tcp
-      else
-        t=remote
-      fi
-      [[ $w3 == tcp || $lsc == tcp ]] && t=tcp
-      printf 'wordpress\t%s\t%s\t%s\n' "$conf" "$t" "${flags# }"
-    done < <(app_find_wordpress_configs 2>/dev/null || true)
-  fi
-  if declare -F app_find_xenforo_configs >/dev/null 2>&1; then
-    while IFS= read -r conf; do
-      [[ -n $conf && -f $conf ]] || continue
-      case $conf in */backup/*|*/mysql_database/*|*/logs/*) continue ;; esac
-      # Any live $config['cache'] form that mentions Redis counts: the
-      # scalar provider line, the array form and per-context providers
-      # ($config['cache']['context'][...]['provider']); only an explicit
-      # enabled = false skips the board (1.22.5 F19).
-      xtext=$(valkey_xf_cache_text "$conf")
-      grep -qi redis <<<"$xtext" || continue
-      v=$(grep -oiE "\[['\"]enabled['\"]\][[:space:]]*=[[:space:]]*[a-z0-9]+|['\"]enabled['\"][[:space:]]*=>[[:space:]]*[a-z0-9]+" <<<"$xtext" \
-            | tail -n1 | sed -E 's/.*[=>][[:space:]]*//' || true)
-      [[ ${v,,} == false || $v == 0 ]] && continue
-      host=$(xf_cache_host_from_config "$conf")
-      port=$(xf_cache_port_from_config "$conf")
-      flags=""
-      grep -qE "^[[:space:]]*\\\$config\[['\"]cache['\"]\]\[['\"]namespace['\"]\][[:space:]]*=" "$conf" 2>/dev/null || flags+=" nonamespace"
-      v=$(sed -nE "s/^[[:space:]]*\\\$config\[['\"]cache['\"]\]\[['\"]sessions['\"]\][[:space:]]*=[[:space:]]*([a-zA-Z0-9]+).*/\1/p" "$conf" 2>/dev/null | tail -n1 || true)
-      [[ ${v,,} == true || $v == 1 ]] && flags+=" sessions"
-      # Socket only when the cache config names a .sock/unix endpoint and no
-      # loopback host; a non-loopback host alone is another server; else tcp.
-      if grep -qiE "['\"](tcp://)?(127\.0\.0\.1|localhost|::1|\[::1\])(:[0-9]+)?['\"]" <<<"$xtext"; then t=tcp
-      elif grep -qiE "\.sock|unix:" <<<"$xtext"; then t=socket
-      elif [[ -n $host ]] && ! valkey_loopback_endpoint "$host" "$port" "$our"; then t=remote
+      printf 'wordpress\t%s\t%s\t\n' "$conf" "$t"
+      continue
+    fi
+    flags=""
+    grep -qE "WP_REDIS_PREFIX|WP_CACHE_KEY_SALT|['\"]prefix['\"][[:space:]]*=>" "$conf" 2>/dev/null || flags+=" noprefix"
+    if grep -qE "^[[:space:]]*define[[:space:]]*\([[:space:]]*['\"]WP_REDIS_(CONFIG|SERVERS|SHARDS|CLUSTER)['\"]" "$conf" 2>/dev/null; then
+      # A bare 'host:port' server entry is TCP too; anything not
+      # recognisably a socket or another host counts as TCP (F19).
+      if grep -qiE "(['\"]host['\"][[:space:]]*=>[[:space:]]*['\"](127\.0\.0\.1|localhost|::1)['\"])|(tcp://(127\.0\.0\.1|localhost|\[::1\]))|(['\"](tcp://)?(127\.0\.0\.1|localhost|\[::1\]):[0-9]+['\"])" "$conf" 2>/dev/null; then t=tcp
+      elif grep -qE "\.sock['\"]|unix://" "$conf" 2>/dev/null; then t=socket
+      elif grep -qiE "(['\"]host['\"][[:space:]]*=>[[:space:]]*['\"][^'\"/]+['\"])|(tcp://[a-z0-9])|(['\"][a-z0-9.-]+:[0-9]+['\"])" "$conf" 2>/dev/null; then t=remote
       else t=tcp
       fi
-      printf 'xenforo\t%s\t%s\t%s\n' "$conf" "$t" "${flags# }"
-    done < <(app_find_xenforo_configs 2>/dev/null || true)
-  fi
-  if declare -F nginx_chevereto_roots >/dev/null 2>&1; then
-    while IFS= read -r root; do
-      [[ -n $root && -f $root/app/env.php ]] || continue
-      conf=$root/app/env.php
-      live=$(sed -E '/^[[:space:]]*(\/\/|#|\/\*|\*)/d' "$conf" 2>/dev/null || true)
-      if [[ $(valkey_chev_env "$live" CHEVERETO_CACHE_DRIVER) == redis ]]; then
-        host=$(valkey_chev_env "$live" CHEVERETO_CACHE_HOST)
-        port=$(valkey_chev_env "$live" CHEVERETO_CACHE_PORT)
-        if valkey_socket_endpoint "$host"; then t=socket
-        elif [[ -z $host ]] || valkey_loopback_endpoint "$host" "$port" "$our"; then t=tcp
-        else t=remote
-        fi
-        printf 'chevereto-cache\t%s\t%s\t\n' "$conf" "$t"
+    elif [[ -n $path && ${scheme,,} == unix ]]; then
+      t=socket
+    elif [[ -n $path ]]; then
+      if [[ -f $dropin ]] && grep -q 'Redis Object Cache' "$dropin" 2>/dev/null; then
+        t=tcp; flags+=" noscheme"
+      else
+        t=socket
       fi
-      if [[ $(valkey_chev_env "$live" CHEVERETO_SESSION_SAVE_HANDLER) == redis ]]; then
-        path=$(valkey_chev_env "$live" CHEVERETO_SESSION_SAVE_PATH)
-        if valkey_socket_endpoint "$path"; then t=socket
-        elif [[ -z $path ]] || valkey_loopback_endpoint "$path" "" "$our"; then t=tcp
-        else t=remote
-        fi
-        printf 'chevereto-sessions\t%s\t%s\t\n' "$conf" "$t"
+    elif [[ ${scheme,,} == unix ]] || valkey_socket_endpoint "$host"; then
+      t=socket
+    elif [[ -z $host ]] || valkey_loopback_endpoint "$host" "$port" "$our"; then
+      t=tcp
+    else
+      t=remote
+    fi
+    [[ $w3 == tcp || $lsc == tcp ]] && t=tcp
+    printf 'wordpress\t%s\t%s\t%s\n' "$conf" "$t" "${flags# }"
+  done < <(app_find_wordpress_configs 2>/dev/null || true)
+  while IFS= read -r conf; do
+    [[ -n $conf && -f $conf ]] || continue
+    case $conf in */backup/*|*/mysql_database/*|*/logs/*) continue ;; esac
+    # Any live $config['cache'] form that mentions Redis counts: the
+    # scalar provider line, the array form and per-context providers
+    # ($config['cache']['context'][...]['provider']); only an explicit
+    # enabled = false skips the board (1.22.5 F19).
+    xtext=$(valkey_xf_cache_text "$conf")
+    grep -qi redis <<<"$xtext" || continue
+    v=$(grep -oiE "\[['\"]enabled['\"]\][[:space:]]*=[[:space:]]*[a-z0-9]+|['\"]enabled['\"][[:space:]]*=>[[:space:]]*[a-z0-9]+" <<<"$xtext" \
+          | tail -n1 | sed -E 's/.*[=>][[:space:]]*//' || true)
+    [[ ${v,,} == false || $v == 0 ]] && continue
+    host=$(xf_cache_host_from_config "$conf")
+    port=$(xf_cache_port_from_config "$conf")
+    flags=""
+    grep -qE "^[[:space:]]*\\\$config\[['\"]cache['\"]\]\[['\"]namespace['\"]\][[:space:]]*=" "$conf" 2>/dev/null || flags+=" nonamespace"
+    v=$(sed -nE "s/^[[:space:]]*\\\$config\[['\"]cache['\"]\]\[['\"]sessions['\"]\][[:space:]]*=[[:space:]]*([a-zA-Z0-9]+).*/\1/p" "$conf" 2>/dev/null | tail -n1 || true)
+    [[ ${v,,} == true || $v == 1 ]] && flags+=" sessions"
+    # Socket only when the cache config names a .sock/unix endpoint and no
+    # loopback host; a non-loopback host alone is another server; else tcp.
+    if grep -qiE "['\"](tcp://)?(127\.0\.0\.1|localhost|::1|\[::1\])(:[0-9]+)?['\"]" <<<"$xtext"; then t=tcp
+    elif grep -qiE "\.sock|unix:" <<<"$xtext"; then t=socket
+    elif [[ -n $host ]] && ! valkey_loopback_endpoint "$host" "$port" "$our"; then t=remote
+    else t=tcp
+    fi
+    printf 'xenforo\t%s\t%s\t%s\n' "$conf" "$t" "${flags# }"
+  done < <(app_find_xenforo_configs 2>/dev/null || true)
+  while IFS= read -r root; do
+    [[ -n $root && -f $root/app/env.php ]] || continue
+    conf=$root/app/env.php
+    live=$(sed -E '/^[[:space:]]*(\/\/|#|\/\*|\*)/d' "$conf" 2>/dev/null || true)
+    if [[ $(valkey_chev_env "$live" CHEVERETO_CACHE_DRIVER) == redis ]]; then
+      host=$(valkey_chev_env "$live" CHEVERETO_CACHE_HOST)
+      port=$(valkey_chev_env "$live" CHEVERETO_CACHE_PORT)
+      if valkey_socket_endpoint "$host"; then t=socket
+      elif [[ -z $host ]] || valkey_loopback_endpoint "$host" "$port" "$our"; then t=tcp
+      else t=remote
       fi
-    done < <(nginx_chevereto_roots /etc/nginx 2>/dev/null || true)
-  fi
+      printf 'chevereto-cache\t%s\t%s\t\n' "$conf" "$t"
+    fi
+    if [[ $(valkey_chev_env "$live" CHEVERETO_SESSION_SAVE_HANDLER) == redis ]]; then
+      path=$(valkey_chev_env "$live" CHEVERETO_SESSION_SAVE_PATH)
+      if valkey_socket_endpoint "$path"; then t=socket
+      elif [[ -z $path ]] || valkey_loopback_endpoint "$path" "" "$our"; then t=tcp
+      else t=remote
+      fi
+      printf 'chevereto-sessions\t%s\t%s\t\n' "$conf" "$t"
+    fi
+  done < <(nginx_chevereto_roots /etc/nginx 2>/dev/null || true)
   while IFS=$'\t' read -r conf t; do
     [[ -n $conf ]] && printf 'php-sessions\t%s\t%s\t\n' "$conf" "$t"
   done < <(valkey_php_session_scan "$our")
@@ -2101,7 +2093,7 @@ valkey_socket_fix_phpsess() { # file socket our_port
   valkey_socket_put "$conf" "$tmp"
   rm -f "$tmp"
   v=$(sed -nE 's#^.*/php/([0-9]+\.[0-9]+)/fpm/.*#\1#p' <<<"$conf")
-  if [[ -n $v ]] && declare -F php_fpm_test >/dev/null 2>&1 && ! php_fpm_test "$v" >/dev/null 2>&1; then
+  if [[ -n $v ]] && ! php_fpm_test "$v" >/dev/null 2>&1; then
     VALKEY_SOCKET_WHY="php-fpm ${v} -t failed on the rewritten file"
     return 2
   fi
@@ -3247,9 +3239,7 @@ optimize_plan() {
     printf '  Ignored tuning environment: %s\n' "${OPTIMIZE_IGNORED_ENV[*]}"
   fi
   local foreign profile="${SCRIPT_DIR}/configs/system/sysctl.conf"
-  if [[ ! -r $profile ]]; then
-    profile=$(tmp_file) && blob_sysctl > "$profile" || profile=""
-  fi
+  [[ -r $profile ]] || die "The sysctl profile ${profile} is missing from this checkout"
   foreign=$(TUNING_OURS_PROFILE=$profile tuning_override_sources conflicts)
   if [[ -n $foreign ]]; then
     printf '  Foreign sources that the boot profile will override:\n'
@@ -3286,7 +3276,7 @@ optimize_plan() {
   fi
   # What the run would record and build for ext=, computed in a subshell
   # without persisting (1.22.15: the plan used to show only the old list).
-  if [[ -n ${OPT[php.ext]:-} ]] && declare -F php_build_ext_option >/dev/null 2>&1; then
+  if [[ -n ${OPT[php.ext]:-} ]]; then
     local ext_plan ext_new ext_set
     ext_plan=$( persist_tuning_var() { :; }; _pb_note() { :; }
       php_build_ext_option "${OPT[php.ext]}" >/dev/null 2>&1 || exit 1
@@ -3308,17 +3298,15 @@ optimize_plan() {
   fi
   printf 'Detected: %s\n' "${OPT_DETECTED[*]}"
   printf '  %s\n' "$(memory_plan_summary Memory)"
-  if [[ -n ${CPU_MITIGATIONS:-} ]]; then
-    printf '  CPU mitigations: %s\n' "$(cpu_mitigations_plan_text)"
-  fi
+  printf '  CPU mitigations: %s\n' "$(cpu_mitigations_plan_text)"
   if (( ${OPT_MEM_OVERCOMMIT_MB:-0} > 0 )); then
     printf '  WARNING: service floors and reserved memory exceed the budget by %sMB; this host is too small for the selected services\n' \
       "$OPT_MEM_OVERCOMMIT_MB"
   fi
   if [[ " ${OPT_DETECTED[*]} " == *" nginx "* ]]; then
-    printf '  nginx: workers=%s connections=%s rlimit=%s keepalive=%s cache_budget=%sMB\n' \
+    printf '  nginx: workers=%s connections=%s rlimit=%s keepalive=off cache_budget=%sMB\n' \
       "$NGINX_WORKER_PROCESSES" "$NGINX_WORKER_CONNECTIONS" "$NGINX_WORKER_RLIMIT" \
-      "$NGINX_PHP_KEEPALIVE" "$cache_mb"
+      "$cache_mb"
     printf '  nginx compression: Brotli level %s (static module of the compiled nginx), gzip fallback\n' \
       "$(nginx_brotli_level)"
     local nginx_plan

@@ -1375,7 +1375,7 @@ cmd_refresh() {
   # active version (it also holds the build lock from the build to the
   # commit), or --optimize is laying /etc/php out.  The chain refresh checks
   # the same; this covers a direct `php-build.sh refresh` (R65).
-  if declare -F setup_run_active >/dev/null && setup_run_active; then
+  if setup_run_active; then
     say "refresh skipped: a setup.sh run is in progress"; return 0
   fi
   ver=$(active_version)

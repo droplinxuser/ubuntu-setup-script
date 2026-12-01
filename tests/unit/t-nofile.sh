@@ -136,10 +136,10 @@ unset NOFILE_CPUS NOFILE_RAM_MB
 check "grid 1..256 CPUs x 1..512 GB: internal <= unit, never below 1.22.4" eq "$grid_ok" 1
 
 # nofile_plan restores the nginx globals the tuner set.
-NGINX_WORKER_PROCESSES=7 NGINX_WORKER_RLIMIT=111 NGINX_WORKER_CONNECTIONS=99 NGINX_PHP_KEEPALIVE=zz
+NGINX_WORKER_PROCESSES=7 NGINX_WORKER_RLIMIT=111 NGINX_WORKER_CONNECTIONS=99
 NOFILE_CPUS=32 nofile_plan
-check "plan leaves NGINX_WORKER_* untouched" eq "$NGINX_WORKER_PROCESSES/$NGINX_WORKER_RLIMIT/$NGINX_WORKER_CONNECTIONS/$NGINX_PHP_KEEPALIVE" "7/111/99/zz"
-NGINX_WORKER_PROCESSES="" NGINX_WORKER_RLIMIT="" NGINX_WORKER_CONNECTIONS="" NGINX_PHP_KEEPALIVE=""
+check "plan leaves NGINX_WORKER_* untouched" eq "$NGINX_WORKER_PROCESSES/$NGINX_WORKER_RLIMIT/$NGINX_WORKER_CONNECTIONS" "7/111/99"
+NGINX_WORKER_PROCESSES="" NGINX_WORKER_RLIMIT="" NGINX_WORKER_CONNECTIONS=""
 unset NOFILE_CPUS
 
 # A need above a floor raises that unit (and only that unit), capped at nr_open.
@@ -174,8 +174,6 @@ check "file-max: raised to the sum when the units need more (two PHP series, all
 err=$(NOFILE_PRESENT="nginx php php valkey mariadb elastic" sysctl_file_max_target 3500 2>&1 >/dev/null)
 check "file-max: the raise is logged" has "$err" "LimitNOFILE values add up to 4194304"
 check "file-max: never above 10M even for a huge sum" eq "$(NOFILE_PRESENT="mariadb mariadb mariadb mariadb mariadb mariadb mariadb mariadb mariadb mariadb mariadb" sysctl_file_max_target 4000 2>/dev/null)" 10485760
-out=$( unset -f nofile_plan_sum; sysctl_file_max_target 4096 2>/dev/null )
-check "file-max: works without the plan (os.sh alone)" eq "$out" 4194304
 check "configure_sysctl uses sysctl_file_max_target" has "$(declare -f configure_sysctl)" 'file_max_target=$(sysctl_file_max_target "$ram_mb")'
 check "fs.nr_open target derives from the file-max target" has "$(declare -f configure_sysctl)" 'nr_open_target=$(sysctl_nr_open_target "$file_max_target")'
 

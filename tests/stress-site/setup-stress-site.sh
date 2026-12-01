@@ -23,11 +23,10 @@ else
             done | sort -V | tail -n1)
 fi
 [[ -n ${PHP_VER:-} ]] || { echo "no PHP-FPM installation found" >&2; exit 1; }
-# The stress seeder is a CLI script; install the matching CLI only for this
-# optional test harness, not for the production XenForo profile.
+# The stress seeder is a CLI script.  The source build always installs the
+# CLI next to PHP-FPM, so a missing one is a broken install.
 if [[ -z ${PHP_BIN:-} || ! -x $PHP_BIN ]]; then
-  apt-get install -y --no-install-recommends "php${PHP_VER}-cli" >/dev/null
-  PHP_BIN=$(command -v php)
+  echo "no PHP CLI found (set PHP_BIN)" >&2; exit 1
 fi
 FPM_SVC="php${PHP_VER}-fpm"
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)

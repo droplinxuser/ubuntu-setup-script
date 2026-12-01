@@ -122,28 +122,6 @@ ufw_status_protects_port() {
   ufw status 2>/dev/null | grep -qE "^OpenSSH( \(v6\))?[[:space:]]+(ALLOW|LIMIT)"
 }
 
-# Drop the CPU_MITIGATIONS pin from the host tuning file.  The pin is on the
-# --optimize reset keep-list, and setup.sh sources the file at the start of
-# every run, so leaving CPU_MITIGATIONS=off behind made the next --optimize or
-# --basic (configure_cpu_mitigations) write the drop-in again that --purge
-# basic had just removed while promising the kernel default.  Since 1.22.5
-# mitigations=off is the default, so the pin is only cleanup: a later
-# --basic or --optimize applies mitigations=off again.  Only that line goes;
-# host facts and feature choices in the same file stay.
-purge_cpu_mitigations_pin() {
-  local f=${1:-/etc/default/setup-tuning}
-  [[ -f $f ]] || return 0
-  grep -qE '^[[:space:]]*(export[[:space:]]+)?CPU_MITIGATIONS=' "$f" || return 0
-  if sed_in_place -E '/^[[:space:]]*(export[[:space:]]+)?CPU_MITIGATIONS=/d' "$f"; then
-    # This process sourced the pin at startup; forget it here too.
-    # shellcheck disable=SC2034  # read by configure_cpu_mitigations (lib/os.sh)
-    CPU_MITIGATIONS=""
-    info "CPU_MITIGATIONS pin removed from ${f}"
-  else
-    warn "Could not remove CPU_MITIGATIONS from ${f}"
-  fi
-}
-
 purge_basic() {
   step "Purge basic setup"
   if [[ -f "${STATE_DIR}/swapfile-managed" ]]; then
@@ -261,7 +239,6 @@ purge_basic() {
       warn "CPU mitigations drop-in removed, but update-grub failed; run it before rebooting"
     fi
   fi
-  purge_cpu_mitigations_pin
   # unattended-upgrades: the APT periodic file and the unit state as they
   # were before setup.sh (lib/security.sh).
   auto_updates_purge_restore
@@ -367,9 +344,7 @@ purge_nginx() {
   # Our unit, the compiled build, its tool root, the /usr/sbin/nginx link,
   # tmpfiles and build units; the shared refresh/CPU units and LLVM only
   # when no other build remains (lib/nginx-build.sh).
-  if declare -F nginx_build_purge >/dev/null 2>&1; then
-    nginx_build_purge
-  fi
+  nginx_build_purge
   # The packaged nginx (and Angie) may be installed again.
   purge_apt_pin_remove "nginx nginx-* libnginx-mod-* angie angie-*"
   # Configuration and logs are left on disk.  Reinstalling nginx then
@@ -409,9 +384,7 @@ purge_php() {
   # version without ver=); the tool, template unit, tmpfiles and caches with
   # the last version, LLVM with the last build of any kind
   # (lib/php-build.sh).  /etc/php, logs and session data stay.
-  if declare -F php_build_purge >/dev/null 2>&1; then
-    php_build_purge "$ver"
-  fi
+  php_build_purge "$ver"
   # The packaged PHP may be installed again once no compiled version is left
   # (ver= of one of several keeps the pin for the others).  Both the
   # migration's older 'php*' and the narrower families are dropped.
@@ -428,9 +401,7 @@ purge_php() {
     # '--purge nginx,valkey', PHP is that last build.  The helper keeps them
     # while an nginx or Valkey build remains, and is idempotent when
     # php_build_purge already released them.
-    if declare -F setup_build_remove_shared_units_if_last >/dev/null 2>&1; then
-      setup_build_remove_shared_units_if_last php || true
-    fi
+    setup_build_remove_shared_units_if_last php || true
   fi
   systemctl daemon-reload || true
   info "Leaving PHP configuration (/etc/php), logs, session data and any packages in place"
@@ -465,10 +436,8 @@ purge_valkey() {
   # refresh/CPU units and LLVM only with the last build (lib/valkey-build.sh).
   # The build's version is read first: build.info goes with the build.
   local vk_built=""
-  declare -F valkey_build_info_get >/dev/null 2>&1 && vk_built=$(valkey_build_info_get valkey)
-  if declare -F valkey_build_purge >/dev/null 2>&1; then
-    valkey_build_purge
-  fi
+  vk_built=$(valkey_build_info_get valkey)
+  valkey_build_purge
   # The packaged Valkey may be installed again.
   purge_apt_pin_remove "valkey-server valkey-tools"
   # A Valkey that replaced Ubuntu's Redis (1.22.17): the Redis package may be
@@ -478,10 +447,8 @@ purge_valkey() {
   # With the units stopped: the TCP port a socket-only run closed comes back,
   # the clean-stop guard goes, and a snapshot a packaged Valkey may not read
   # is named (1.22.5 F15/F30; the data and the rest of the config stay).
-  if declare -F valkey_purge_cache_conf >/dev/null 2>&1; then
-    valkey_purge_cache_conf /etc/valkey/valkey.conf valkey "$vk_built"
-    valkey_purge_cache_conf /etc/redis/redis.conf redis
-  fi
+  valkey_purge_cache_conf /etc/valkey/valkey.conf valkey "$vk_built"
+  valkey_purge_cache_conf /etc/redis/redis.conf redis
   # Keep the valkey group and www-data's membership.  Removing the account
   # would break a reinstall and is an account change, not an uninstall.
   info "Leaving Valkey data, configuration and logs in place"

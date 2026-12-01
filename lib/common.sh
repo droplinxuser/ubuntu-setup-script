@@ -137,15 +137,13 @@ log_selection() {
   printf 'Services     : %s\n' "$services"
   printf 'Domains      : %s\n' "$domains"
   # The memory class decides what may be built (nginx only below 4 GB).
-  if declare -F mem_class_mb >/dev/null; then
-    local class_mb
-    class_mb=$(mem_class_mb 2>/dev/null || true)
-    if [[ $class_mb =~ ^[1-9][0-9]*$ ]]; then
-      if (( class_mb >= ${MEM_GATE_MIN_MB:-3500} )); then
-        printf 'Memory class : %s MB (4 GB class: nginx, PHP and Valkey builds allowed)\n' "$class_mb"
-      else
-        printf 'Memory class : %s MB (below the 4 GB class: nginx only)\n' "$class_mb"
-      fi
+  local class_mb
+  class_mb=$(mem_class_mb 2>/dev/null || true)
+  if [[ $class_mb =~ ^[1-9][0-9]*$ ]]; then
+    if (( class_mb >= ${MEM_GATE_MIN_MB:-3500} )); then
+      printf 'Memory class : %s MB (4 GB class: nginx, PHP and Valkey builds allowed)\n' "$class_mb"
+    else
+      printf 'Memory class : %s MB (below the 4 GB class: nginx only)\n' "$class_mb"
     fi
   fi
   if [[ -n ${UPGRADE_PHP:-} ]]; then
@@ -399,7 +397,7 @@ rollback_php_tree() {
   [[ -n $backup && -d "${backup}/fpm" ]] || return 0
   restore_tree "${backup}/fpm" "/etc/php/${ver}/fpm" \
     || warn "Could not restore the previous PHP ${ver} tree"
-  if declare -F php_fpm_test >/dev/null && php_fpm_test "$ver" >/dev/null 2>&1; then
+  if php_fpm_test "$ver" >/dev/null 2>&1; then
     systemctl restart "php${ver}-fpm" 2>/dev/null || true
     warn "Rolled back PHP ${ver} configuration from ${backup}"
   else

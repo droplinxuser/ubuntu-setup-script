@@ -14,15 +14,8 @@ configure_dns() {
   # with DNS= alone, a DHCP-provided per-link server is used for the link's
   # routing domain (the observed default route kept the provider resolver).
   local dns_src="${SCRIPT_DIR}/configs/system/dns_servers.conf"
-  if [[ -f $dns_src ]]; then
-    install -m 644 "$dns_src" /etc/systemd/resolved.conf.d/dns_servers.conf
-  else
-    cat > /etc/systemd/resolved.conf.d/dns_servers.conf <<'EOF'
-[Resolve]
-DNS=8.8.8.8 1.1.1.1
-Domains=~.
-EOF
-  fi
+  [[ -f $dns_src ]] || die "The DNS drop-in ${dns_src} is missing from this checkout"
+  install -m 644 "$dns_src" /etc/systemd/resolved.conf.d/dns_servers.conf
   chmod 644 /etc/systemd/resolved.conf.d/dns_servers.conf
   retry 3 3 systemctl restart systemd-resolved || warn "systemd-resolved restart failed"
   resolvectl status || true
@@ -1027,9 +1020,7 @@ sysctl_file_max_target() {
   file_max=$(( ram_mb * 1024 ))
   if (( file_max < 1048576 )); then file_max=1048576; fi
   if (( file_max > 10485760 )); then file_max=10485760; fi
-  if declare -F nofile_plan_sum >/dev/null 2>&1; then
-    sum=$(nofile_plan_sum 2>/dev/null || true)
-  fi
+  sum=$(nofile_plan_sum 2>/dev/null || true)
   if [[ $sum =~ ^[0-9]+$ ]] && (( sum > file_max )); then
     file_max=$sum
     if (( file_max > 10485760 )); then file_max=10485760; fi
@@ -1044,13 +1035,11 @@ sysctl_file_max_target() {
 # ceiling (systemd refuses to start a unit whose LimitNOFILE is above it).
 sysctl_nr_open_target() {
   local file_max=${1:-1048576} biggest=1048576 v
-  if declare -F nofile_plan >/dev/null 2>&1; then
-    nofile_plan >/dev/null 2>&1 || true
-    for v in "${NOFILE_PLAN_NGINX_UNIT:-}" "${NOFILE_PLAN_PHP_UNIT:-}" "${NOFILE_PLAN_VALKEY_UNIT:-}" \
-             "${NOFILE_PLAN_MARIADB_UNIT:-}" "${NOFILE_PLAN_ELASTIC_UNIT:-}"; do
-      if [[ $v =~ ^[0-9]+$ ]] && (( v > biggest )); then biggest=$v; fi
-    done
-  fi
+  nofile_plan >/dev/null 2>&1 || true
+  for v in "${NOFILE_PLAN_NGINX_UNIT:-}" "${NOFILE_PLAN_PHP_UNIT:-}" "${NOFILE_PLAN_VALKEY_UNIT:-}" \
+           "${NOFILE_PLAN_MARIADB_UNIT:-}" "${NOFILE_PLAN_ELASTIC_UNIT:-}"; do
+    if [[ $v =~ ^[0-9]+$ ]] && (( v > biggest )); then biggest=$v; fi
+  done
   v=$(( biggest * 2 ))
   if (( v < file_max )); then v=$file_max; fi
   printf '%s' "$v"
@@ -1126,11 +1115,8 @@ configure_sysctl() {
   ours_nr_open=$(sysctl_file_value /etc/sysctl.conf fs.nr_open 2>/dev/null || true)
 
   local sysctl_src="${SCRIPT_DIR}/configs/system/sysctl.conf"
-  if [[ -f $sysctl_src ]]; then
-    install -m 644 "$sysctl_src" /etc/sysctl.conf
-  else
-    blob_sysctl > /etc/sysctl.conf
-  fi
+  [[ -f $sysctl_src ]] || die "The sysctl profile ${sysctl_src} is missing from this checkout"
+  install -m 644 "$sysctl_src" /etc/sysctl.conf
   sysctl_drop_host_overrides /etc/sysctl.conf
 
   # Layered, hardware-aware overrides on top of the base profile.  These
@@ -1538,26 +1524,8 @@ configure_limits() {
   # Record the original drop-in so --purge can put the machine back.  The
   # distribution /etc/security/limits.conf is never touched (1.22.43).
   record_original "$dropin" limits.d-99-setup.conf
-  if [[ -f $limits_src ]]; then
-    install -m 644 "$limits_src" "$dropin"
-  else
-    cat > "$dropin" <<'EOF'
-elasticsearch soft nofile 1048576
-elasticsearch hard nofile 1048576
-mysql         soft nofile 1048576
-mysql         hard nofile 1048576
-valkey        soft nofile 1048576
-valkey        hard nofile 1048576
-root          soft nofile 1048576
-root          hard nofile 1048576
-tinyproxy     soft nofile 1048576
-tinyproxy     hard nofile 1048576
-www-data      soft nofile 1048576
-www-data      hard nofile 1048576
-*             soft nofile 1048576
-*             hard nofile 1048576
-EOF
-  fi
+  [[ -f $limits_src ]] || die "The PAM limits file ${limits_src} is missing from this checkout"
+  install -m 644 "$limits_src" "$dropin"
   chmod 644 "$dropin"
   cat "$dropin"
 }

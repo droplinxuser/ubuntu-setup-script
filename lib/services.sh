@@ -140,7 +140,7 @@ services_legacy_block() {
       while IFS= read -r u; do
         [[ $u =~ ^php([0-9]+\.[0-9]+)-fpm\.service$ ]] || continue
         v=${BASH_REMATCH[1]}
-        if declare -F php_build_unit_is_ours >/dev/null && php_build_unit_is_ours "$v"; then
+        if php_build_unit_is_ours "$v"; then
           continue
         fi
         printf 'the package unit %s still serves PHP %s' "$u" "$v"
@@ -160,9 +160,8 @@ services_legacy_block() {
 
 # The 4 GB class rule (design section 7: hosts under it run nginx only).
 # validate_all refuses the request first; this repeats it for a direct
-# caller.  Without the gate function (older glue) nothing is refused here.
+# caller.
 services_mem_allows() { # php|valkey
-  declare -F mem_gate_allows >/dev/null || return 0
   mem_gate_allows "$1"
 }
 
@@ -292,8 +291,6 @@ services_distro_nginx_clear() {
 install_nginx() {
   step "nginx web server (compiled from source)"
   local nginx_backup="" cand fresh=1
-  declare -F nginx_build_ensure >/dev/null \
-    || die "nginx: lib/nginx-build.sh is not loaded; 1.22 builds nginx from source and needs the full checkout"
   # Fetch, deploy and TLS helpers (the build tools install their own
   # compiler and library prerequisites).
   apt_install ca-certificates curl wget unzip rsync openssl
@@ -432,8 +429,6 @@ install_php() {
   fi
   services_mem_allows php \
     || die "PHP is not installed on hosts under the 4 GB class (nginx only). Nothing was changed"
-  declare -F php_build_ensure >/dev/null \
-    || die "PHP: lib/php-build.sh is not loaded; 1.22 builds PHP from source and needs the full checkout"
 
   # --php is a first installation.  On a host that already runs a compiled
   # PHP it keeps the build (rebuilt only when stale or when the extension set
@@ -1594,8 +1589,6 @@ install_valkey() {
   fi
   services_mem_allows valkey \
     || die "Valkey is not installed on hosts under the 4 GB class (nginx only). Nothing was changed"
-  declare -F valkey_build_ensure >/dev/null \
-    || die "Valkey: lib/valkey-build.sh is not loaded; 1.22 builds Valkey from source and needs the full checkout"
   services_apt_pin_add "valkey-server valkey-tools"
 
   # Build (when there is none or check finds it stale), verify, install our
@@ -1929,16 +1922,8 @@ write_service_limits_dropin() {
 
 mariadb_write_systemd_limits() {
   local src="${SCRIPT_DIR}/configs/mariadb/limit_nofile.conf" content
-  if [[ -f $src ]]; then
-    content=$(<"$src")
-  else
-    content='[Service]
-LimitNOFILE=1048576
-LimitCORE=0
-# Silence the package unit'"'"'s "unset environment variable" journal warning.
-Environment=MYSQLD_OPTS=
-Environment=_WSREP_NEW_CLUSTER='
-  fi
+  [[ -f $src ]] || die "The MariaDB limits drop-in ${src} is missing from this checkout"
+  content=$(<"$src")
   # LimitNOFILE from the shared plan (nofile_plan in lib/optimize.sh); the
   # file in configs/ carries the 1.22.4 value, which is the plan's floor.
   content=$(printf '%s\n' "$content" | sed -E "s/^LimitNOFILE=[0-9]+$/LimitNOFILE=$(nofile_unit mariadb 2>/dev/null || printf 1048576)/")
@@ -2482,10 +2467,6 @@ domain_php_extensions() {
   local apps ver want have rc=0
   apps=$(services_php_build_apps)
   [[ -n $apps ]] || return 0
-  if ! declare -F php_build_ensure >/dev/null; then
-    warn "PHP sites requested (${apps}) but lib/php-build.sh is not loaded; run --optimize to build their extensions"
-    return 0
-  fi
   ver=$(php_active_version 2>/dev/null || true)
   if [[ -z $ver ]]; then
     warn "PHP sites requested (${apps}) but this host has no compiled PHP; install it with --php (the vhosts answer 502 until then)"
@@ -2507,11 +2488,7 @@ domain_php_extensions() {
   # php_upgrade_checked keeps set -e and the ERR trap live inside the build
   # path while still capturing its status (an `if !` or `||` would switch
   # errexit off for everything the build calls).
-  if declare -F php_upgrade_checked >/dev/null; then
-    php_upgrade_checked php_build_ensure "$ver" full refresh info || rc=$?
-  else
-    php_build_ensure "$ver" full refresh info || rc=$?
-  fi
+  php_upgrade_checked php_build_ensure "$ver" full refresh info || rc=$?
   if (( rc != 0 )); then
     warn "PHP ${ver}: the rebuild for ${apps} failed (log above); the previous build keeps serving and those sites may fail until a re-run of --domain or --optimize succeeds"
   fi

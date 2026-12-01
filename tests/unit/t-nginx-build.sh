@@ -874,32 +874,7 @@ tnb_tls_bad() ( # TLS_LIB -> "<lib> | CONF_INVALID | check rc"
 )
 check "TLS: an unknown TLS library falls back to aws-lc, is recorded and refused by check" \
   bash -c '[[ $1 == "aws-lc | TLS_LIB=wolfssl: expected aws-lc;"*" | check=1" ]]' _ "$(tnb_tls_bad wolfssl)"
-# 1.22.5: TLS_LIB=openssl and TLS_LIB=boringssl were removed.  A conf or env
-# that still names one warns once and builds aws-lc with its unchanged key;
-# such a build is stale; a CPU rebuild of one builds aws-lc.
-tnb_tls_removed() ( # lib env|conf -> "lib=.. comps=.. invalid=[..] warn=N key=.."
-  tnb_env "$TMP/tnb-tls"
-  if [[ $2 == env ]]; then export NGINX_BUILD_TLS_LIB=$1
-  else unset NGINX_BUILD_TLS_LIB; printf 'TLS_LIB=%s\nOPENSSL_VERSION=3.6.1\nBORINGSSL_VERSION=0.20250101.0\n' "$1" > "$NGINX_BUILD_CONF"
-  fi
-  logger() { :; }
-  . "$TNB_REPO/tools/nginx-build.sh" 2> "$TMP/tnb-tls.err"
-  tnb_quiet
-  printf 'lib=%s comps=%s invalid=[%s] warn=%s key=%s\n' "$TLS_LIB" "${COMPONENTS[*]}" "$CONF_INVALID" \
-    "$(grep -c "WARNING: nginx: TLS_LIB=$1 was removed in 1.22.5 .*; using the default (aws-lc)" "$TMP/tnb-tls.err")" "$(tls_key "$TLS_LIB")"
-)
-for TNB_LIB in openssl boringssl; do
-  for TNB_HOW in conf env; do
-    TNB_OUT=$(tnb_tls_removed "$TNB_LIB" "$TNB_HOW")
-    check "TLS removed ($TNB_LIB, $TNB_HOW): warns once and builds aws-lc, nothing invalid" \
-      bash -c '[[ $1 == "lib=aws-lc comps="*" aws-lc "*" invalid=[] warn=1 "* && $1 != *openssl* && $1 != *boringssl* ]]' _ "$TNB_OUT"
-    check "TLS removed ($TNB_LIB, $TNB_HOW): the build key is the unchanged aws-lc key" \
-      bash -c '[[ $1 == *" key=$2" ]]' _ "$TNB_OUT" "$TNB_AWSLC_KEY"
-  done
-done
-TNB_OUT=$(tnb_tls_removed openssl conf)
-check "TLS removed: the openssl warning gives the reason" \
-  grep -q "TLS_LIB=openssl was removed in 1.22.5 (AWS-LC is the only TLS library built); using the default (aws-lc)" "$TMP/tnb-tls.err"
+# A build whose recorded tls_opts= key differs from the aws-lc key is stale.
 tnb_tls_stale() ( # build.info-text conf-text -> cmd_check output
   tnb_env "$TMP/tnb-tls"
   unset NGINX_BUILD_TLS_LIB
@@ -911,63 +886,17 @@ tnb_tls_stale() ( # build.info-text conf-text -> cmd_check output
   { printf 'recipe=%s\n' "$BUILD_RECIPE"; printf '%b' "$1"; } > "$STATE/build.info"
   ( cmd_check ) 2>&1; echo "rc=$?"
 )
-check "TLS removed: a BoringSSL build is stale (rebuilt on aws-lc)" \
-  bash -c '[[ $1 == *"TLS options boringssl -> aws-lc"* && $1 == *rc=10* ]]' _ \
-  "$(tnb_tls_stale 'boringssl=0.20250101.0\ntls_lib=boringssl\ntls_opts=765f9cec0a7ae2b5\n' '')"
-check "TLS removed: an openssl build (1.22.2-1.22.4 key) is stale (rebuilt on aws-lc)" \
+check "TLS: a build with another tls_opts= key is stale (rebuilt on aws-lc)" \
   bash -c '[[ $1 == *"TLS options openssl -> aws-lc"* && $1 == *rc=10* ]]' _ \
   "$(tnb_tls_stale 'openssl=3.6.1\ntls_lib=openssl\ntls_opts=396cac09f8d67cc9\n' '')"
-check "TLS removed: ... also while the conf still says TLS_LIB=openssl (no refusal)" \
-  bash -c '[[ $1 == *"TLS options openssl -> aws-lc"* && $1 == *rc=10* && $1 != *ERROR* ]]' _ \
-  "$(tnb_tls_stale 'openssl=3.6.1\ntls_lib=openssl\ntls_opts=396cac09f8d67cc9\n' 'TLS_LIB=openssl')"
-check "TLS removed: a build.info without tls_opts= (before the TLS arms: openssl) is stale" \
-  bash -c '[[ $1 == *"TLS options openssl -> aws-lc"* && $1 == *rc=10* ]]' _ \
-  "$(tnb_tls_stale 'openssl=3.6.1\n' '')"
 check "TLS: a current aws-lc build is not stale for its TLS library" \
   bash -c '[[ $1 != *"TLS options"* && $1 == *rc=0* ]]' _ \
   "$(tnb_tls_stale "aws-lc=1.66.2\ntls_lib=aws-lc\ntls_opts=$TNB_AWSLC_KEY\n" '')"
-tnb_tls_cpu() ( # recorded-lib -> CPU-change rebuild of a recorded openssl/BoringSSL build
-  tnb_env "$TMP/tnb-tls"
-  unset NGINX_BUILD_TLS_LIB
-  logger() { :; }
-  . "$TNB_REPO/tools/nginx-build.sh" 2>/dev/null
-  tnb_quiet
-  case $1 in
-    boringssl) printf 'nginx=1.29.0\nllvm=20\nboringssl=0.20250101.0\npcre2=10.46\nzlib-ng=2.2.5\nbrotli=1.1.0\nngx-brotli=abcdef123456\ntls_lib=boringssl\n' > "$STATE/build.info" ;;
-    openssl)   printf 'nginx=1.29.0\nllvm=20\nopenssl=3.6.1\npcre2=10.46\nzlib-ng=2.2.5\nbrotli=1.1.0\nngx-brotli=abcdef123456\ntls_lib=openssl\ntls_opts=396cac09f8d67cc9\n' > "$STATE/build.info" ;;
-    none)      printf 'nginx=1.29.0\nllvm=20\nopenssl=3.6.1\npcre2=10.46\nzlib-ng=2.2.5\nbrotli=1.1.0\nngx-brotli=abcdef123456\n' > "$STATE/build.info" ;;
-  esac
-  ensure_packages() { echo "packages $*"; }; build_deprioritize() { :; }; build_space_check() { :; }
-  resolve() { [[ $1 == aws-lc ]] && echo 1.66.2; }
-  host_mode() { [[ -n ${VERS[nginx]:-} ]] && { printf 'VERS aws-lc=%s openssl=%s tls=%s\n' "${VERS[aws-lc]:-none}" "${VERS[openssl]:-none}" "$TLS_LIB"; exit 0; }; return 1; }
-  ( cmd_build cpu ) 2>&1; echo "rc=$?"
-)
-for TNB_LIB in boringssl openssl none; do
-  TNB_OUT=$(tnb_tls_cpu "$TNB_LIB")
-  TNB_REC=$TNB_LIB; [[ $TNB_REC == none ]] && TNB_REC=openssl
-  check "TLS removed: a CPU rebuild of a recorded $TNB_LIB build builds aws-lc at a resolved version (ninja-build installed)" \
-    bash -c '[[ $1 == *"VERS aws-lc=1.66.2 openssl=none tls=aws-lc"* && $1 == *"recorded TLS library $2 was removed in 1.22.5; rebuilding with aws-lc 1.66.2"* && $1 == *rc=0* && $1 == *"packages "*ninja-build* ]]' _ "$TNB_OUT" "$TNB_REC"
-done
 check "TLS removed: BoringSSL has no lookup, download or verify left" \
   bash -c '! grep -niE "boringssl" "$1/tools/build-common.sh" && ! grep -n "BoringSSL" "$1/tools/nginx-build.sh" | grep -v "^ *[0-9]*: *#"' _ "$TNB_REPO"
 check "TLS removed: nginx-build.conf sets TLS_LIB=aws-lc and has no OPENSSL_VERSION or BORINGSSL_VERSION" \
   bash -c 'grep -qx "TLS_LIB=aws-lc" "$1/nginx-build.conf" && grep -qx "AWS_LC_VERSION=latest" "$1/nginx-build.conf" && ! grep -q "^BORINGSSL_VERSION=" "$1/nginx-build.conf" && ! grep -q "^OPENSSL_VERSION=" "$1/nginx-build.conf"' _ "$TNB_REPO"
-# 1.22.5: OPENSSL_VERSION=lts (the newest 3.5.x) was removed.  build-common
-# keeps it for the PHP build's OpenSSL: it warns and resolves like "latest".
-tnb_lts() ( # -> resolve openssl output
-  tnb_env "$TMP/tnb-tls"
-  unset NGINX_BUILD_TLS_LIB
-  printf 'OPENSSL_VERSION=lts\n' > "$NGINX_BUILD_CONF"
-  logger() { :; }
-  . "$TNB_REPO/tools/nginx-build.sh" 2>/dev/null
-  tnb_quiet
-  latest_of() { printf 'latest_of[%s|%s]' "$1" "${2:-}"; }
-  printf 'get=%s\n' "$(conf_get openssl 2>/dev/null)"
-  resolve openssl 2>&1; echo
-)
-TNB_OUT=$(tnb_lts)
-check "OPENSSL_VERSION=lts: warns that it was removed and resolves the newest release (no 3.5 series)" \
-  bash -c '[[ $1 == *"get=latest"* && $1 == *"OPENSSL_VERSION=lts in "*" was removed in 1.22.5"* && $1 == *"latest_of[openssl|]"* && $1 != *3.5* ]]' _ "$TNB_OUT"
+# 1.22.5: OPENSSL_VERSION=lts (the newest 3.5.x) was removed.
 check "OPENSSL_VERSION=lts: no lts code path is left in build-common" \
   bash -c '! grep -nF -e "want == lts" -e "x=lts" -e "x == lts" -e "3\\.5\\." -e "3.5.*" "$1/tools/build-common.sh"' _ "$TNB_REPO"
 check "TLS: the default configure-args carry no TLS library or kTLS option" \
@@ -977,6 +906,6 @@ unset -f tnb_has tnb_lacks tnb_line tnb_noline tnb_env tnb_quiet tnb_break_count
   tnb_build_case tnb_build_err tnb_args_have tnb_args_lack tnb_res_ok tnb_tmpfiles_ok tnb_fp tnb_fp_text \
   tnb_pre_case tnb_fake_nginx tnb_fit_case tnb_ci_case tnb_gpgv tnb_armor tnb_pgp_case tnb_fetch_case \
   tnb_master_case tnb_upgrade_case tnb_swap_case tnb_last_case tnb_tls_case tnb_tls_bad \
-  tnb_tls_removed tnb_tls_stale tnb_tls_cpu tnb_lts
-unset TNB_TLS0 TNB_TLSA TNB_OUT TNB_HOW TNB_LIB TNB_REC TNB_AWSLC_KEY
+  tnb_tls_stale
+unset TNB_TLS0 TNB_TLSA TNB_AWSLC_KEY
 unset TNB_REPO TNB_SRC TNB_CPU TNB_FB TNB_FB1 TNB_FB2 TNB_FB3 TNB_ARGS TNB_ARGS_CI TNB_UNIT TNB_TMPF TNB_FPA TNB_FPT

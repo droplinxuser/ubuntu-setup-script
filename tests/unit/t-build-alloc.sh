@@ -5,14 +5,12 @@
 #     one (stub binaries); mimalloc is the PHP build's only allocator;
 #   - 1.22.5 removals (operator rule: an option that is not the fastest is
 #     deleted): PHP_BUILD_MALLOC=glibc, PHP_BUILD_MALLOC=jemalloc and nginx's
-#     MALLOC option (nginx always links glibc's malloc).  An nginx conf or env
-#     value naming one warns once and the default is used; PHP reads no
+#     MALLOC option (nginx always links glibc's malloc).  PHP reads no
 #     PHP_BUILD_MALLOC or BOLT_NOLBR any more (always mimalloc, never a die,
-#     so the daily refresh cannot loop on it); a build made with another
+#     so the daily refresh cannot loop on it); a PHP build made with another
 #     allocator is stale; the default keys (nginx tls_opts= of aws-lc, the
 #     PHP library cache key with mimalloc) are pinned;
-#   - OPENSSL_VERSION=lts (PHP side; nginx in t-nginx-build.sh) warns and
-#     resolves like "latest"; PHP 8.1 keeps its newest-3.x resolution.
+#   - OpenSSL resolution: PHP 8.1 gets the newest 3.x, 8.2+ the newest release.
 # No root, no network, no compiler: every tool is a fake script.
 # Usage: bash tests/unit/t-build-alloc.sh
 # shellcheck disable=SC2016,SC2034,SC2317,SC2329
@@ -81,8 +79,6 @@ check "malloc_linked: a binary that fails silently is refused" not bc "malloc_li
 # ---------------------------------------------------------------------------
 # The jemalloc plumbing is gone (Valkey's own bundled MALLOC=jemalloc stays)
 # ---------------------------------------------------------------------------
-check "build-common: no jemalloc builder, lookup or download (and no malloc_build dispatcher)" \
-  bash -c '! grep -nE "jemalloc_build|^[[:space:]]+jemalloc\)|jemalloc/jemalloc|(^|[[:space:]])malloc_build|MALLOC_IMPLS" "$1"' _ "$ROOT/tools/build-common.sh"
 check "build-common: latest_of jemalloc is an unknown component" not bc 'git_latest() { echo 5.3.0; }; latest_of jemalloc'
 check "build-common: the mimalloc plumbing stays (builder, lookup, download)" \
   bash -c 'grep -q "^mimalloc_build()" "$1" && grep -q "mimalloc) v=\$(git_latest microsoft/mimalloc" "$1" && grep -q "github.com/microsoft/mimalloc/archive" "$1"' _ "$ROOT/tools/build-common.sh"
@@ -97,7 +93,7 @@ check "conf files: MIMALLOC_VERSION is listed (mimalloc is the only PHP allocato
   bash -c 'grep -qx "MIMALLOC_VERSION=latest" "$1/php-build.conf" && ! grep -q "^PHP_BUILD_MALLOC=" "$1/php-build.conf"' _ "$ROOT"
 
 # ---------------------------------------------------------------------------
-# nginx: MALLOC removed (warn once, glibc; a non-glibc build is stale)
+# nginx: the TLS build key
 # ---------------------------------------------------------------------------
 tnb() { # conf-text code
   local d=$TMP/ngx-$RANDOM
@@ -108,40 +104,11 @@ tnb() { # conf-text code
     NGINX_BUILD_NGINX_CONF="$d/etc/nginx.conf" NGINX_BUILD_TMPFILES="$d/tmpfiles.conf" \
     bash -c 'source "$1/tools/nginx-build.sh"; set +eE; trap - ERR; logger() { :; }; eval "$2"' _ "$ROOT" "$2" 2>&1
 }
-out=$(tnb 'MALLOC=jemalloc' 'printf "loaded %s|%s\n" "${COMPONENTS[*]}" "$CONF_INVALID"')
-check "nginx: MALLOC=jemalloc warns once that it was removed and uses glibc" \
-  bash -c '[[ $(grep -c "WARNING: nginx: MALLOC=jemalloc was removed in 1.22.5 .*; using the default (glibc)" <<<"$1") == 1 ]]' _ "$out"
-check "nginx: ... with no allocator component and nothing invalid (build and check go on)" \
-  bash -c 'l=$(grep "^loaded" <<<"$1"); [[ $l == "loaded "*"|" && $l != *jemalloc* && $l != *mimalloc* ]]' _ "$out"
-out=$(tnb 'MALLOC=mimalloc' 'echo loaded')
-check "nginx: MALLOC=mimalloc warns the same way" bash -c '[[ $1 == *"MALLOC=mimalloc was removed in 1.22.5"* && $1 == *loaded* ]]' _ "$out"
-out=$(NGINX_BUILD_MALLOC=jemalloc tnb '' 'echo loaded')
-check "nginx: env NGINX_BUILD_MALLOC=jemalloc warns the same way" bash -c '[[ $1 == *"MALLOC=jemalloc was removed in 1.22.5"* && $1 == *loaded* ]]' _ "$out"
-out=$(tnb 'MALLOC=tcmalloc' 'printf "invalid=[%s]\n" "$CONF_INVALID"')
-check "nginx: any other MALLOC value is a removed key too, never an invalid value" \
-  bash -c '[[ $1 == *"MALLOC=tcmalloc was removed in 1.22.5"* && $1 == *"invalid=[]"* ]]' _ "$out"
-check "nginx: MALLOC=glibc (the old default line) draws no warning" test "$(tnb 'MALLOC=glibc' 'echo loaded')" = loaded
-check "nginx: no conf line draws no warning" test "$(tnb '' 'echo loaded')" = loaded
-ck() { # conf recorded-malloc -> cmd_check output
-  tnb "$1" 'resolve_all() { :; }; cpu_fingerprint_matches() { return 0; }
-    printf "recipe=%s\ntls_opts=%s\n%s" "$BUILD_RECIPE" "$(tls_key aws-lc)" "'"${2:+malloc=$2
-}"'" > "$STATE/build.info"; ( cmd_check ); echo "rc=$?"'
-}
-check "nginx check: a jemalloc build is stale (rebuilt on glibc)" \
-  bash -c '[[ $1 == *"malloc jemalloc -> glibc (removed in 1.22.5)"* && $1 == *rc=10* ]]' _ "$(ck "" jemalloc)"
-check "nginx check: a mimalloc build is stale (rebuilt on glibc)" \
-  bash -c '[[ $1 == *"malloc mimalloc -> glibc"* && $1 == *rc=10* ]]' _ "$(ck "" mimalloc)"
-check "nginx check: ... even while the conf still says MALLOC=jemalloc (warning, no die)" \
-  bash -c '[[ $1 == *"was removed in 1.22.5"* && $1 == *"malloc jemalloc -> glibc"* && $1 == *rc=10* ]]' _ "$(ck MALLOC=jemalloc jemalloc)"
-check "nginx check: a recorded malloc=glibc is current" bash -c '[[ $1 == *current* && $1 == *rc=0* ]]' _ "$(ck "" glibc)"
-check "nginx check: a pre-1.22.5 build.info (no malloc=) is current" bash -c '[[ $1 == *current* && $1 == *rc=0* ]]' _ "$(ck "" "")"
 # The default build key: aws-lc's tls_opts= is byte-identical to the one
 # every aws-lc build recorded since 1.22.2 (sha256 of "aws-lc"), so an
 # aws-lc host is not rebuilt because options were deleted.
 check "nginx: the default aws-lc tls_opts= key is unchanged (24760def2037b6f3)" \
   test "$(tnb '' 'tls_key "$TLS_LIB"')" = 24760def2037b6f3
-check "nginx: ... and stays so with every removed option set" \
-  test "$(tnb $'MALLOC=jemalloc\nBOLT_NOLBR=1\nTLS_LIB=openssl\nOPENSSL_VERSION=lts' 'tls_key "$TLS_LIB"' | tail -n 1)" = 24760def2037b6f3
 
 # ---------------------------------------------------------------------------
 # php: mimalloc is the only allocator (1.22.5).  A leftover PHP_BUILD_MALLOC
@@ -212,19 +179,14 @@ check "php CPU rebuild: a mimalloc build keeps its recorded mimalloc version" \
 unset TBA_M
 
 # ---------------------------------------------------------------------------
-# php: OPENSSL_VERSION=lts removed (shared conf_get): it warns and resolves
-# like "latest"; PHP 8.1 still gets the newest 3.x (it does not compile
-# against OpenSSL 4), 8.2+ the newest release.
+# php: PHP 8.1 gets the newest OpenSSL 3.x (it does not compile against
+# OpenSSL 4), 8.2+ the newest release.
 # ---------------------------------------------------------------------------
-out=$(pt "" 'git_latest() { printf "[%s %s]" "$1" "$2"; }; resolve openssl 8.1' 'OPENSSL_VERSION=lts')
-check "php OPENSSL_VERSION=lts: warns that it was removed (default: latest)" \
-  bash -c '[[ $1 == *"OPENSSL_VERSION=lts in "*" was removed in 1.22.5"*"using the default (latest)"* ]]' _ "$out"
-check "php OPENSSL_VERSION=lts: PHP 8.1 resolves the newest OpenSSL 3.x" has "$out" '[openssl/openssl ^openssl-(3\.[0-9]+\.[0-9]+)$]'
-out=$(pt "" 'git_latest() { printf "[%s %s]" "$1" "$2"; }; resolve openssl 8.5' 'OPENSSL_VERSION=lts')
-check "php OPENSSL_VERSION=lts: PHP 8.5 resolves the newest OpenSSL release (no 3.5 series)" \
-  bash -c '[[ $1 == *"[openssl/openssl ^openssl-([0-9]+\.[0-9]+\.[0-9]+)\$]"* && $1 != *"3\.5"* ]]' _ "$out"
+out=$(pt "" 'git_latest() { printf "[%s %s]" "$1" "$2"; }; resolve openssl 8.5')
+check "php: PHP 8.5 resolves the newest OpenSSL release" \
+  bash -c '[[ $1 == *"[openssl/openssl ^openssl-([0-9]+\.[0-9]+\.[0-9]+)\$]"* ]]' _ "$out"
 out=$(pt "" 'git_latest() { printf "[%s %s]" "$1" "$2"; }; resolve openssl 8.1')
-check "php: PHP 8.1's newest-3.x resolution is unchanged without the key (no warning)" \
+check "php: PHP 8.1 resolves the newest OpenSSL 3.x" \
   bash -c '[[ $1 == "[openssl/openssl ^openssl-(3\.[0-9]+\.[0-9]+)\$]" ]]' _ "$out"
 
 # ---------------------------------------------------------------------------

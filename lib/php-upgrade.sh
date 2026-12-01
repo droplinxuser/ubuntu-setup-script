@@ -43,10 +43,6 @@ PHP_UPGRADE_OLD_VERSION=""
 # upgrade (CUR -> other series), rebuild (target already active) or
 # rollback (target is the kept previous build).
 PHP_UPGRADE_MODE=""
-# Listener of the old version's www pool, for callers that render a pool from
-# the template (tune_php_fpm_version); the switch itself carries the old pool
-# file over verbatim, so the socket path never changes under nginx.
-PHP_UPGRADE_WWW_LISTEN=""
 # Modules the previous version loads that the target build will not carry
 # ("ext (reason)"), reported as ATTENTION.
 PHP_UPGRADE_SKIPPED=()
@@ -328,7 +324,7 @@ php_upgrade_xf_addon_exts() {
     grep -oE '"php-ext/[A-Za-z0-9_]+"' "$f" 2>/dev/null || true
   done | sed -E 's#"php-ext/([A-Za-z0-9_]+)"#\1#' | tr '[:upper:]' '[:lower:]' | sort -u \
     | while read -r n; do
-        if declare -F php_build_ext_buildable >/dev/null 2>&1; then php_build_ext_buildable "$n" || continue; fi
+        php_build_ext_buildable "$n" || continue
         printf '%s\n' "$n"
       done
   return 0
@@ -447,7 +443,6 @@ php_upgrade_core_modules() {
 # extension that has no source build path, and the caller shows that.
 # Returns the helper's status (1 = the set cannot be built as asked).
 php_upgrade_effective_exts() { # [X.Y]
-  declare -F php_build_effective_exts >/dev/null || return 0
   local raw="" rc=0
   raw=$(php_build_effective_exts "${1:-}") || rc=$?
   printf '%s\n' "$raw" | tr '[:upper:]' '[:lower:]' | tr ',' '\n' \
@@ -654,7 +649,7 @@ php_upgrade_validate_target() {
 # Reasons the switch may not run at all; one line each on stdout, empty when
 # it may.  Shared by the dry run (prints them) and the real run (dies).
 php_upgrade_refusals() {
-  if declare -F mem_gate_allows >/dev/null && ! mem_gate_allows php >/dev/null 2>&1; then
+  if ! mem_gate_allows php >/dev/null 2>&1; then
     printf '%s\n' "below 4 GB class: PHP is not built on this host (nginx only)"
   fi
   return 0
@@ -672,7 +667,6 @@ php_upgrade_snapshot() {
   mkdir -p "$dir"
   chmod 0700 "$dir" 2>/dev/null || true
   PHP_UPGRADE_OLD_VERSION=$old
-  PHP_UPGRADE_WWW_LISTEN=$(php_pool_listen "$old" 2>/dev/null || true)
   {
     printf 'generated: %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
     printf 'mode: %s\n' "$PHP_UPGRADE_MODE"
@@ -760,12 +754,7 @@ php_upgrade_carry_config() {
 # -t alone reports as success.  Output goes to FILE.
 php_upgrade_fpm_test_clean() {
   local ver=$1 file=$2 rc=0
-  if declare -F php_fpm_test >/dev/null; then
-    php_fpm_test "$ver" > "$file" 2>&1 || rc=$?
-  else
-    PHP_INI_SCAN_DIR=/etc/php/${ver}/fpm/conf.d "$(php_upgrade_fpm_bin "$ver")" -t \
-      -y "/etc/php/${ver}/fpm/php-fpm.conf" -c "/etc/php/${ver}/fpm/php.ini" > "$file" 2>&1 || rc=$?
-  fi
+  php_fpm_test "$ver" > "$file" 2>&1 || rc=$?
   (( rc == 0 )) || return 1
   if grep -qiE 'Unable to load|already loaded' "$file" 2>/dev/null; then return 1; fi
   return 0
@@ -1108,9 +1097,7 @@ php_upgrade_retire_older() {
     [[ -n $v && $v != "$new" && $v != "$old" ]] || continue
     systemctl is-active --quiet "php${v}-fpm" 2>/dev/null && continue
     systemctl is-enabled --quiet "php${v}-fpm" 2>/dev/null && continue
-    if declare -F php_build_purge >/dev/null; then
-      php_build_purge "$v" || { warn "Could not retire the PHP ${v} build"; continue; }
-    fi
+    php_build_purge "$v" || { warn "Could not retire the PHP ${v} build"; continue; }
     if [[ -d /etc/php/$v ]]; then
       mkdir -p "$dir/retired"
       mv -- "/etc/php/$v" "$dir/retired/php-${v}" 2>/dev/null || true
@@ -1220,9 +1207,7 @@ php_upgrade_plan() {
     return 0
   fi
   printf 'Extensions : %s\n' "$(printf '%s' "${PHP_UPGRADE_EXTS:-unknown}" | paste -sd' ' -)"
-  if declare -F php_build_plan >/dev/null; then
-    printf 'Build      : %s\n' "$(php_build_plan "$target" 2>/dev/null || true)"
-  fi
+  printf 'Build      : %s\n' "$(php_build_plan "$target" 2>/dev/null || true)"
   if [[ $target == "$cur" ]]; then
     printf '\nPHP %s is already active: the run rebuilds it only when the build is stale (CPU, extension set, versions) and keeps it serving.\n' "$target"
     return 0
@@ -1463,7 +1448,7 @@ run_php_upgrade() {
   # A --php ext= of this run is recorded before the set is planned, so the
   # plan, the build (php_build_ensure applies it again: idempotent) and the
   # binding gate all see it.
-  if declare -F php_ext_request_apply >/dev/null; then php_ext_request_apply; fi
+  php_ext_request_apply
   local exts_rc=0
   # The set of the TARGET build (php_build_effective_exts TARGET), which for
   # a new series includes the current build's set (B's _pb_prev_union): the
@@ -1588,9 +1573,7 @@ run_php_upgrade() {
     handled_return 1
     return 1
   fi
-  if declare -F sync_php_ini_template >/dev/null; then
-    PHP_INI_TZ="${PHP_INI_TZ:-}" sync_php_ini_template "$target" || true
-  fi
+  PHP_INI_TZ="${PHP_INI_TZ:-}" sync_php_ini_template "$target" || true
   local layout_rc=0
   php_upgrade_checked php_build_layout "$target" || layout_rc=$?
   if (( layout_rc != 0 )); then

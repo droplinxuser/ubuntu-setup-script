@@ -9,9 +9,7 @@
 #     until the next build;
 #   - info_put;
 #   - 1.22.5 removal of BOLT_NOLBR (the plain-cycles perf2bolt -nl profile):
-#     nginx warns about a conf or env that still
-#     sets it, PHP no longer reads it, the gates ignore it, and a build
-#     BOLTed that way is stale.
+#     neither tool reads it any more and the gates ignore it.
 # No root, no network, no perf: perf is a fake script driven by FAKE_PERF.
 # Usage: bash tests/unit/t-build-bolt.sh
 # shellcheck disable=SC2016,SC2034,SC2317,SC2329
@@ -139,12 +137,8 @@ for t in nginx php; do
   check "$t cmd_bolt: perf2bolt has no -nl mode (no P2B_MODE)" bash -c 'grep -qF "\"\$p2b\" -p \"\$work/perf.data\"" <<<"$1" && ! grep -q "P2B_MODE\|-nl" <<<"$1"' _ "$b"
   check "$t cmd_bolt: no BOLT_MODE" bash -c '! grep -q "BOLT_MODE" <<<"$1"' _ "$b"
   check "$t cmd_bolt: the GNU_STACK check stays" bash -c 'grep -q bolt_stack_check <<<"$1"' _ "$b"
-  if [[ $t == nginx ]]; then
-    check "nginx cmd_bolt: a successful pass drops a leftover bolt_mode=" bash -c 'grep -qF "/^bolt_mode=/d" <<<"$1"' _ "$b"
-  else
-    # 1.22.36: no PHP build on any live host records bolt_mode= any more.
-    check "php: no bolt_mode= handling is left in the tool" bash -c '! grep -q "bolt_mode" "$1"' _ "$f"
-  fi
+  # No live build records bolt_mode= any more (php 1.22.36, nginx 1.22.43).
+  check "$t: no bolt_mode= handling is left in the tool" bash -c '! grep -q "bolt_mode" "$1"' _ "$f"
   check "$t refresh: retries only when bolt_retry_due (one argument)" \
     bash -c 'sed -n "/^cmd_refresh() {/,/^}/p" "$1" | grep -qE "bolt_retry_due \"\\\$\(info_get .*bolt\)\" &&"' _ "$f"
 done
@@ -191,27 +185,16 @@ check "lib nginx BOLT gate: bolt=noperf does not run the tool" \
 check "lib nginx BOLT gate: bolt=0 runs the tool" bash -c '[[ $1 == *"tool bolt"* ]]' _ "$(nbg 0 "")"
 
 # ---------------------------------------------------------------------------
-# 1.22.5 removal of BOLT_NOLBR: a leftover conf line or env value warns once
-# and changes nothing; a build BOLTed from the plain-cycles profile
-# (bolt_mode=nolbr) is stale, so the next --optimize / refresh rebuilds it.
+# nginx check: a BOLT state the build recorded keeps the build current.
 # ---------------------------------------------------------------------------
-out=$(tnb 'BOLT_NOLBR=1' 'echo "loaded"')
-check "nginx: a leftover BOLT_NOLBR=1 warns once that it was removed and loads" \
-  bash -c '[[ $1 == *loaded* && $(grep -c "BOLT_NOLBR=1 was removed in 1.22.5" <<<"$1") == 1 && $1 == *"using the default"* ]]' _ "$out"
-out=$(NGINX_BUILD_BOLT_NOLBR=1 tnb '' 'echo "loaded"')
-check "nginx: env NGINX_BUILD_BOLT_NOLBR=1 warns the same way" bash -c '[[ $1 == *loaded* && $1 == *"BOLT_NOLBR=1 was removed in 1.22.5"* ]]' _ "$out"
-out=$(tnb 'BOLT_NOLBR=0' 'echo "loaded"')
-check "nginx: BOLT_NOLBR=0 (the old default line) draws no warning" bash -c '[[ $1 == loaded ]]' _ "$out"
 nck() { # conf-text build.info-extra -> cmd_check output
   tnb "$1" 'resolve_all() { :; }; cpu_fingerprint_matches() { return 0; }
     { printf "recipe=%s\ntls_opts=%s\n" "$BUILD_RECIPE" "$(tls_key aws-lc)"; printf "%b" "'"$2"'"; } > "$STATE/build.info"; ( cmd_check ); echo "rc=$?"'
 }
-check "nginx check: a build BOLTed without branch samples (bolt_mode=nolbr) is stale" \
-  bash -c '[[ $1 == *"BOLT profile without branch samples (removed in 1.22.5)"* && $1 == *rc=10* ]]' _ "$(nck '' 'bolt=1\nbolt_mode=nolbr\n')"
-check "nginx check: a branch-record BOLT (bolt_mode=lbr) is current" \
-  bash -c '[[ $1 == *current* && $1 == *rc=0* ]]' _ "$(nck '' 'bolt=1\nbolt_mode=lbr\n')"
-check "nginx check: a leftover BOLT_NOLBR=1 does not stop check (warning, rc 0)" \
-  bash -c '[[ $1 == *"was removed in 1.22.5"* && $1 == *current* && $1 == *rc=0* ]]' _ "$(nck 'BOLT_NOLBR=1' 'bolt=nolbr\n')"
+check "nginx check: a branch-record BOLT (bolt=1) is current" \
+  bash -c '[[ $1 == *current* && $1 == *rc=0* ]]' _ "$(nck '' 'bolt=1\n')"
+check "nginx check: a build marked bolt=nolbr is current" \
+  bash -c '[[ $1 == *current* && $1 == *rc=0* ]]' _ "$(nck '' 'bolt=nolbr\n')"
 
 # ---------------------------------------------------------------------------
 # F10: an invalid TLS_LIB never makes pre/status die; build and check refuse

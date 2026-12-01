@@ -182,9 +182,7 @@ readonly BACKUP_DIR="${STATE_DIR}/backup"
 readonly LOG_ROOT="/var/www/logs"
 # nginx configuration is owned by this repository, not by setup.sh.
 # Override the ref or point CONFIG_SOURCE_DIR at a local checkout for testing.
-# The nginx tree is the repository's only branch, main.  Tags: nginx (the
-# frozen 1.7.1 tree that setup.sh 1.22.0/1.22.1 download) and angie-final
-# (the last Angie tree, for hosts kept on 1.21.x).
+# The nginx tree is the repository's only branch, main.
 readonly CONFIG_REPO_URL="${CONFIG_REPO_URL:-https://github.com/droplinxuser/server-configs-nginx}"
 readonly CONFIG_REPO_REF="${CONFIG_REPO_REF:-main}"
 CONFIG_SOURCE_DIR="${CONFIG_SOURCE_DIR:-}"

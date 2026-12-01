@@ -3,7 +3,7 @@
 #
 # Usage: bench-php-sources.sh CONNS SECS ROUNDS TIER_REGEX ARM [ARM...]
 #        bench-php-sources.sh --summary RAW_TSV [ARM...]   (summary of a saved run)
-#   ARM  series-X.Y | src-TAG   (see switch-php-arm.sh)
+#   ARM  series-X.Y   (see switch-php-arm.sh)
 #   TIER_REGEX  an egrep pattern matched against loopback-tiers.sh labels,
 #               e.g. 'XF member|WP member|Chev guest home'
 # Environment:
@@ -124,7 +124,7 @@ read -r -a WARM <<<"${WARM_URLS:-https://wp.test.local/ https://xf.test.local/ h
 
 clear_cache() {
   local d
-  for d in /home/nginx_cache /home/nginx_cache_chev /var/cache/ols/xf; do
+  for d in /home/nginx_cache /home/nginx_cache_chev; do
     [[ -d $d ]] && find "$d" -mindepth 1 -delete 2>/dev/null || true
   done
 }

@@ -94,25 +94,19 @@ print_plan() {
         # "unattended" stays out of this line: the dry-run matrix asserts that
         # --others all never lists the removed unattended-upgrades package.
         printf '  %-10s apt update/upgrade, cron/logrotate installed, %s\n' "" "$(auto_updates_plan_text)"
-        if [[ -n ${CPU_MITIGATIONS:-} ]]; then
-          printf '  %-10s CPU mitigations: %s\n' "" "$(cpu_mitigations_plan_text)"
-        fi
+        printf '  %-10s CPU mitigations: %s\n' "" "$(cpu_mitigations_plan_text)"
         printf '  %-10s DNS resolvers 8.8.8.8/1.1.1.1, UFW default deny with SSH/80/443 allowed\n' ""
         printf '  %-10s OS profile (sysctl, PAM limits, governor, udev I/O rules) and the managed root crontab\n' ""
         ;;
       nginx)
         printf '  %-10s install\n' "$s"
-        if declare -F nginx_build_plan >/dev/null 2>&1; then
-          printf '  %-10s %s\n' "" "$(nginx_build_plan 2>/dev/null || true)"
-        fi
+        printf '  %-10s %s\n' "" "$(nginx_build_plan 2>/dev/null || true)"
         printf '  %-10s the first build takes minutes (LLVM toolchain + compile); nothing serves until it passes\n' ""
         ;;
       php)
         printf '  %-10s version=%s workers=auto (hardware target)\n' "$s" \
           "${OPT[php.ver]:-auto (newest php.net release, compiled from source)}"
-        if declare -F php_build_plan >/dev/null 2>&1; then
-          printf '  %-10s %s\n' "" "$(php_build_plan "${OPT[php.ver]:-}" 2>/dev/null || true)"
-        fi
+        printf '  %-10s %s\n' "" "$(php_build_plan "${OPT[php.ver]:-}" 2>/dev/null || true)"
         ;;
       mariadb)
         bind_display=${OPT[mariadb.bind]:-127.0.0.1}
@@ -124,9 +118,7 @@ print_plan() {
         printf '  %-10s ram=%s policy=%s\n' "$s" \
           "${OPT[valkey.ram]:-auto (memory plan)}" \
           "${OPT[valkey.policy]:-allkeys-lru}"
-        if declare -F valkey_build_plan >/dev/null 2>&1; then
-          printf '  %-10s %s\n' "" "$(valkey_build_plan 2>/dev/null || true)"
-        fi
+        printf '  %-10s %s\n' "" "$(valkey_build_plan 2>/dev/null || true)"
         ;;
       elastic)
         printf '  %-10s host=%s ram=%s\n' "$s" \

@@ -127,10 +127,7 @@ nginx_cache_budget_mb() {
   tune_cache_total_mb "$ram_mb" "$disk_free_mb" "$pct" "$disk_pct" "$(nginx_cache_disk_cap_mb)"
 }
 
-# Pick the first existing file from a list.  Older server-configs-nginx
-# releases installed http.d files with underscore names (fastcgi_cache_conf);
-# current releases use dots (fastcgi_cache.conf).  --optimize must tune a live
-# server regardless of which layout it was installed with.
+# Pick the first existing file from a list of names under DIR.
 tune_first_file() {
   local dir=$1 name
   shift
@@ -160,20 +157,6 @@ nginx_active_http_files() {
       esac
     done < <(compgen -G "$pattern" 2>/dev/null | sort || true)
   done < <(grep -hE '^[[:space:]]*include[[:space:]]+' "$conf" 2>/dev/null || true)
-}
-
-# The repository ships both .conf and legacy *_conf http.d filenames.  New
-# managed files must use the same suffix as the files nginx.conf includes,
-# otherwise they are inert (and a duplicate cache zone is never loaded).
-nginx_http_suffix() {
-  local target=$1 file
-  while IFS= read -r file; do
-    [[ -n $file ]] || continue
-    case "$file" in
-      *_conf) printf '_conf'; return 0 ;;
-    esac
-  done < <(nginx_active_http_files "$target")
-  printf '.conf'
 }
 
 tune_active_file() {
@@ -2142,11 +2125,11 @@ tune_nginx_configs() {
     f_proxy=$(tune_active_file 'keys_zone=(proxy_cache|proxy_cdn|cdn_proxy):') || f_proxy=""
     f_limit=$(tune_active_file 'limit_req_zone') || f_limit=""
   else
-    f_fcgi=$(tune_first_file "$target/http.d" fastcgi_cache.conf fastcgi_cache_conf) || f_fcgi=""
-    f_chev=$(tune_first_file "$target/http.d" fastcgi_cache_chev.conf fastcgi_cache_chev_conf) || f_chev=""
-    f_xf=$(tune_first_file "$target/http.d" xf_proxy_cache.conf xf_proxy_cache_conf) || f_xf=""
-    f_proxy=$(tune_first_file "$target/http.d" proxy_cache.conf proxy_cache_conf) || f_proxy=""
-    f_limit=$(tune_first_file "$target/http.d" limit_req.conf limit_req_conf) || f_limit=""
+    f_fcgi=$(tune_first_file "$target/http.d" fastcgi_cache.conf) || f_fcgi=""
+    f_chev=$(tune_first_file "$target/http.d" fastcgi_cache_chev.conf) || f_chev=""
+    f_xf=$(tune_first_file "$target/http.d" xf_proxy_cache.conf) || f_xf=""
+    f_proxy=$(tune_first_file "$target/http.d" proxy_cache.conf) || f_proxy=""
+    f_limit=$(tune_first_file "$target/http.d" limit_req.conf) || f_limit=""
   fi
 
   local have_fcgi=0 have_chev=0 have_xf=0 have_proxy=0 have_cdn=0 active_weight=0
@@ -2731,7 +2714,7 @@ php_hugepages_ok() {
 # A 1-2 CPU host pays proportionally more for compilation, so it gets the
 # conservative set (128/255/32/128), which keeps the single PHP worker
 # serving requests.  No override (the SETUP_PHP_JIT_HOT_* variables were
-# removed in 1.22.5 and are ignored with a warning).
+# removed in 1.22.5 and are not read).
 php_jit_threshold_lines() {
   local cpu=${1:-0} loop=64 func=127 ret=16 side=64
   [[ $cpu =~ ^[0-9]+$ ]] && (( cpu > 0 )) || cpu=$(effective_cpus)
@@ -2988,13 +2971,6 @@ php_opcache_persist_one() {
 persist_php_jit() {
   # PHP_BUILD / PHP_FPM_MODULES are no longer persisted: 1.22 always builds
   # PHP from source with a static extension set (lib/php-build.sh).
-  # The session/cgi hardening option was removed in 1.22.5: drop its pin.
-  local tf=${SETUP_TUNING_FILE:-/etc/default/setup-tuning}
-  if [[ -f $tf ]] && grep -qE '^PHP_SESSION_HARDENING=' "$tf" 2>/dev/null \
-     && { [[ ${EUID} -eq 0 || -n ${SETUP_TUNING_FILE:-} ]]; }; then
-    sed_in_place -E '/^PHP_SESSION_HARDENING=/d' "$tf"
-    tune_note "PHP: PHP_SESSION_HARDENING removed from /etc/default/setup-tuning (the session/cgi hardening option was removed in 1.22.5; zz-setup-optimize.ini no longer carries the block)"
-  fi
   if (( PHP_JIT_WORDPRESS_PERSIST )); then
     persist_tuning_var PHP_JIT_WORDPRESS "$PHP_JIT_WORDPRESS"
     tune_note "PHP: PHP_JIT_WORDPRESS=${PHP_JIT_WORDPRESS} persisted in /etc/default/setup-tuning"
@@ -3126,7 +3102,6 @@ tune_php_fpm_version() {
   local per_cpu
   per_cpu=$(awk -v t="$(php_workers_per_cpu_tenths)" 'BEGIN{printf "%.1f", t/10}')
   tune_summary "PHP ${ver}: max_children=${max_children} (hardware target: ${per_cpu} workers per logical CPU)"
-  PHP_WRITTEN_CHILDREN=$max_children
   # A pool far larger than the plan is the most expensive misconfiguration
   # seen in the field: a 64-thread host ran 512 static workers (51.8 GB
   # resident, ~103 MB each) and served the same ~850 thread-page req/s as 64
@@ -3327,8 +3302,9 @@ EOF
 # Every response is compressed per request (dynamic gzip and Brotli).  The
 # static-asset precompression of 1.21.58-1.22.0 (.br/.gz siblings for
 # gzip_static and brotli_static) was removed in 1.22.1 with those modules:
-# the build has neither, so brotli.conf never carries brotli_static, and a
-# generated brotli.conf that still does is rewritten without it.
+# the build has neither.  brotli.conf is rebuilt from http.d/brotli_conf on
+# every run, and that template carries no brotli_static (the SCN CI guards
+# reject the directive).
 #
 # Brotli is compiled into the 1.22 nginx as a static module (--add-module,
 # tools/nginx-build.sh): no package, no load_module, no modules-enabled
@@ -3413,9 +3389,6 @@ ensure_nginx_compression() {
         cat "${target}/http.d/brotli_conf"
       } > "$tmp"
       sed_in_place -E "s/^brotli_comp_level [0-9]+;/brotli_comp_level ${brotli_level};/" "$tmp"
-      # brotli_static is not compiled in (1.22.1): never carried over, also
-      # not as a line an activation commented out.
-      sed_in_place -E '/^[[:space:]]*(# setup-nginx-build-off: )?brotli_static([[:space:]]|;)/d' "$tmp"
     else
       cat > "$tmp" <<EOT
 # Managed by setup.sh: dynamic Brotli (template was missing).
@@ -3706,7 +3679,7 @@ deploy_nginx_tree() {
   # Legacy demo/error pages, sample keys and superseded sample templates that
   # older deployments may still carry, plus old setup.sh-managed overrides
   # that duplicated the cache zones, log_format and limiter variables now
-  # provided by the repository tree (PHP-FPM templates live in configs/php).
+  # provided by the repository tree.
   # None of these ship in the current repository, so each is retired once per
   # host; they go to /tmp, never to rm, per the file-safety policy.
   retire_paths "$target/test" \
@@ -3716,29 +3689,10 @@ deploy_nginx_tree() {
         "$target"/conf.d/templates/sample_psi.conf \
         "$target"/conf.d/templates/sample_pingvin_proxy.conf \
         "$target"/conf.d/templates/sample_proxy_pass.conf \
-        "$target"/scripts/www_*.conf \
-        "$target/scripts/custom_dan.ini" \
-        "$target/scripts/php-fpm-limits.conf" \
-        "$target/scripts/auto_tune.sh" \
-        "$target"/scripts/ci-*.sh \
-        "$target/scripts/uss-ref" \
-        "$target/scripts/limit_nofile.conf" \
-        "$target/scripts/etc_default_nginx" \
         "$target/http.d/98_setup_cache.conf" \
         "$target/http.d/99_setup_overrides.conf" \
         "$target/http.d/limit_req_whitelist.conf" \
-        "$target/http.d/fastcgi_cache_conf" \
-        "$target/http.d/fastcgi_cache_chev_conf" \
-        "$target/http.d/xf_proxy_cache_conf" \
-        "$target/http.d/xf_websocket_conf" \
-        "$target/http.d/limit_req_conf" \
-        "$target/http.d/proxy_cache_conf" \
         "$target/http.d/referer_map.conf" \
-        "$target/http.d/ppa_eilander_conf" \
-        "$target/http.d/http_trim_filter_conf" \
-        "$target/http.d/reverse_proxy_conf" \
-        "$target/h5bp/limit_req/_high_conf" \
-        "$target/h5bp/limit_req/_medium_conf" \
         "$target/h5bp/tls/private.key" \
         "$target/h5bp/tls/certificate.pem"
 
@@ -3755,9 +3709,7 @@ deploy_nginx_tree() {
   # server-level named location, so the tree fails `nginx -t` before the
   # tuner's migration in nginx_apply_profile would run.  Point such includes
   # at the generic h5bp/php.conf first; the server-level include stays.
-  if declare -F nginx_migrate_guest_cache_includes >/dev/null 2>&1; then
-    nginx_migrate_guest_cache_includes "$target" || warn "Nested guest-cache include migration reported a problem"
-  fi
+  nginx_migrate_guest_cache_includes "$target" || warn "Nested guest-cache include migration reported a problem"
   # The QUIC catch-all now owns the UDP 443 socket options; an operator
   # vhost that still sets them would fail the test below.
   tune_vhost_quic_listen_options "$target" || true
@@ -3825,9 +3777,7 @@ deploy_nginx_tree() {
 
   # nginx -t opens the temp paths under /var/cache/nginx and the log
   # directory; A's tmpfiles.d entry creates them (R70, R84).
-  if declare -F nginx_build_tmpfiles_apply >/dev/null 2>&1; then
-    nginx_build_tmpfiles_apply || true
-  fi
+  nginx_build_tmpfiles_apply || true
 
   # A fresh install (install_nginx sets NGINX_DEPLOY_FIT_BIN to the staged
   # candidate) fits the tree to that build before the first test: operator
@@ -3841,12 +3791,10 @@ deploy_nginx_tree() {
   # droppable directive an operator added since activation does not fail the
   # sync (1.22.1 test: a new vhost with gzip_static on; stopped --optimize).
   # A set NGINX_TEST_BIN (install_nginx) has already been fitted by the caller.
-  if declare -F nginx_build_fit >/dev/null 2>&1; then
-    if [[ -n ${NGINX_DEPLOY_FIT_BIN:-} ]]; then
-      nginx_build_fit info "$NGINX_DEPLOY_FIT_BIN" "$target/nginx.conf" || true
-    elif [[ -z ${NGINX_TEST_BIN:-} && -x ${NGINX_BIN:-} ]]; then
-      nginx_build_fit info "" "$target/nginx.conf" || true
-    fi
+  if [[ -n ${NGINX_DEPLOY_FIT_BIN:-} ]]; then
+    nginx_build_fit info "$NGINX_DEPLOY_FIT_BIN" "$target/nginx.conf" || true
+  elif [[ -z ${NGINX_TEST_BIN:-} && -x ${NGINX_BIN:-} ]]; then
+    nginx_build_fit info "" "$target/nginx.conf" || true
   fi
 
   # HTTP/3 on by default in existing vhosts too (self-testing: it only
@@ -3905,7 +3853,7 @@ retire_nginx_double_underscore() {
 # scripts/etc_default_nginx for a unit drop-in and /etc/default/<server>.
 # The nginx.service written by lib/nginx-build.sh sets LimitNOFILE=524288 and
 # UMask=0027 itself and reads no /etc/default file, so neither is required
-# or installed any more (deploy_nginx_tree retires stale copies).
+# or installed any more.
 sync_nginx_repo_configs() {
   fetch_server_configs || return 1
   deploy_nginx_tree || return 1

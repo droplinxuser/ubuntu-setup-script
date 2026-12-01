@@ -410,8 +410,6 @@ check "MariaDB logging helper sets log_error" \
 # XenForo 2.3 does not retry MariaDB error 1020; snapshot isolation must stay
 # off so REPEATABLE READ keeps MySQL's behaviour (MariaDB 11.6.2+ defaults it
 # on, which produced xf_forum/xf_user write failures on a live board).
-check "MariaDB reference config disables snapshot isolation" \
-  grep -qx 'innodb_snapshot_isolation = 0' "$ROOT/configs/mariadb/mariadb_server.cnf"
 mariadb_base_body=$(sed -n '/^mariadb_write_base_block()/,/^}/p' "$ALL_SRC")
 check "MariaDB base block writes snapshot isolation off" \
   grep -qx 'innodb_snapshot_isolation = 0' <<<"$mariadb_base_body"
@@ -1068,11 +1066,6 @@ check "ES exposure: an allow-all default is unknown (warning stays)" \
 check "the Elasticsearch section no longer prints its own WARNING" \
   not grep -q 'WARNING\*\*: Elasticsearch network.host' "$ROOT/lib/service-optimizers.sh"
 
-# The single-file fallback must stay byte-identical to the canonical profile,
-# otherwise a run without configs/ silently writes values we already removed
-# (for example the boot-time route.flush errors).
-check "embedded sysctl fallback matches configs/system/sysctl.conf" \
-  diff -q <(blob_sysctl) "$ROOT/configs/system/sysctl.conf"
 check "DNS drop-in routes every query to the global servers" \
   grep -qxF 'Domains=~.' "$ROOT/configs/system/dns_servers.conf"
 
@@ -1296,7 +1289,6 @@ check "PHP-FPM unit carries the former limits drop-in (LimitNOFILE, UMask 0027)"
   bash -c 'grep -qx "LimitNOFILE=524288" <<<"$1" && grep -qx "UMask=0027" <<<"$1"' _ "$pb_unit"
 check "PHP-FPM unit runs only our compiled binary (never /usr/sbin/php-fpmX.Y)" \
   bash -c 'grep -qE "^ExecStart=/[^ ]*/8\.5/sbin/php-fpm " <<<"$1" && ! grep -q "/usr/sbin/php-fpm" <<<"$1"' _ "$pb_unit"
-check "the 1.21 limits drop-in template is gone" test ! -e "$ROOT/configs/php/php-fpm-limits.conf"
 check "the shipped pool template starts with the managed marker" \
   bash -c 'head -n 1 "$1" | grep -q "^; Managed by setup.sh"' _ "$ROOT/configs/php/www.conf"
 check "shipped custom_dan.ini leaves opcache.jit to the managed ini" \
@@ -1606,7 +1598,7 @@ check "worker_rlimit_nofile is inserted after worker_processes" \
 # leave the http-level keepalive_timeout alone.
 check "PHP upstream keepalive cache is removed" \
   test "$(awk '/^upstream[[:space:]]+local_php/{f=1} f&&/^[[:space:]]*}[[:space:]]*$/{f=0} f&&/^[[:space:]]*keepalive([[:space:]]|_timeout)/{n++} END{print n+0}' "$TMP/nginx/nginx.conf")" -eq 0
-check "the report exposes keepalive as off" test "$NGINX_PHP_KEEPALIVE" = off
+check "the plan reports keepalive as off" grep -q "keepalive=off" <(declare -f optimize_plan)
 check "fastcgi_keep_conn is forced off in every PHP include" \
   test "$(grep -h '^fastcgi_keep_conn on;' "$TMP/nginx"/h5bp/php*.conf | wc -l)" -eq 0
 check "fastcgi_keep_conn off is present where it was on" \
@@ -1767,41 +1759,30 @@ check "inert legacy fastcgi_cache_conf is left untouched" \
   grep -q 'max_size=16g' "$TMP/active/http.d/fastcgi_cache_conf"
 
 # ---------------------------------------------------------------------------
-# Legacy underscore layouts (older server-configs-nginx deployments)
+# Custom cache zones in operator http.d files
 # ---------------------------------------------------------------------------
-mkdir -p "$TMP/legacy"
-cp -a "$FIXTURES/." "$TMP/legacy/"
-for name in fastcgi_cache fastcgi_cache_chev xf_proxy_cache proxy_cache limit_req; do
-  mv "$TMP/legacy/http.d/${name}.conf" "$TMP/legacy/http.d/${name}_conf"
-done
-sed_in_place 's#include http.d/\*\.conf;#include http.d/*_conf;#' "$TMP/legacy/nginx.conf"
-cat > "$TMP/legacy/http.d/fastcgi_cache_custom_conf" <<'EOF'
+mkdir -p "$TMP/custom"
+cp -a "$FIXTURES/." "$TMP/custom/"
+cat > "$TMP/custom/http.d/fastcgi_cache_custom.conf" <<'EOF'
 fastcgi_cache_path /home/nginx_cache_custom levels=1:2 keys_zone=customcache:5120m inactive=30d;
 EOF
-cat > "$TMP/legacy/http.d/proxy_cache_extra_conf" <<'EOF'
+cat > "$TMP/custom/http.d/proxy_cache_extra.conf" <<'EOF'
 proxy_cache_path /home/proxy_extra levels=1:2 keys_zone=extracache:128m max_size=512g inactive=30d;
 EOF
 tune_reset_changes
-tune_nginx_configs "$TMP/legacy"
-check "legacy fastcgi_cache_conf is resized in place" \
-  grep -qE 'keys_zone=fastcgicache:[0-9]+m max_size=[0-9]+[MG]' \
-  "$TMP/legacy/http.d/fastcgi_cache_conf"
-check "legacy limit_req_conf: rejections logged at info" \
-  grep -qE '^[[:space:]]*limit_req_log_level[[:space:]]+info;' "$TMP/legacy/http.d/limit_req_conf"
-check "legacy tuning does not create a duplicate .conf file" \
-  test ! -e "$TMP/legacy/http.d/fastcgi_cache.conf"
+tune_nginx_configs "$TMP/custom"
 custom_zone=$(grep -oE 'keys_zone=customcache:[0-9]+m' \
-  "$TMP/legacy/http.d/fastcgi_cache_custom_conf" | head -n1 | sed 's/.*://; s/m$//')
+  "$TMP/custom/http.d/fastcgi_cache_custom.conf" | head -n1 | sed 's/.*://; s/m$//')
 check "custom 5G cache zone is capped" test "$custom_zone" -le 128
 check "custom unbounded cache gains a max_size" \
   grep -qE 'keys_zone=customcache:[0-9]+m .*max_size=[0-9]+M' \
-  "$TMP/legacy/http.d/fastcgi_cache_custom_conf"
+  "$TMP/custom/http.d/fastcgi_cache_custom.conf"
 extra_max=$(grep -oE 'max_size=[0-9]+[mM]' \
-  "$TMP/legacy/http.d/proxy_cache_extra_conf" | head -n1 | sed 's/.*=//; s/[mM]$//')
+  "$TMP/custom/http.d/proxy_cache_extra.conf" | head -n1 | sed 's/.*=//; s/[mM]$//')
 check "custom proxy cache max_size is capped" test "$extra_max" -le 1024
 tune_reset_changes
-tune_nginx_configs "$TMP/legacy"
-check "legacy layout second run is a no-op" test "$TUNE_DIRTY" -eq 0
+tune_nginx_configs "$TMP/custom"
+check "custom cache zones: a second run is a no-op" test "$TUNE_DIRTY" -eq 0
 
 # A host with only one active cache type gets the whole cache budget.
 cache_mem_mb=$(mem_total_mb)
@@ -1871,31 +1852,9 @@ check "PHP tuning writes no session overrides" \
   test -z "$(grep '^session\.' <<<"$php_tune_body")"
 check "PHP tuning writes no cgi/expose hardening" \
   test -z "$(grep -E '^(cgi\.fix_pathinfo|expose_php|display_errors|log_errors) ' <<<"$php_tune_body")"
-check "the session hardening option is gone from the PHP tuner" \
-  bash -c '! grep -q "SESSION_HARDENING" <<<"$1"' _ "$php_tune_body"
 check "the shipped PHP template has no global session overrides" \
   test -z "$(grep '^session\.' "$ROOT/configs/php/custom_dan.ini")"
-check "the shipped PHP template no longer advertises the removed option" \
-  bash -c '! grep -q "SETUP_PHP_SESSION_HARDENING" "$1"' _ "$ROOT/configs/php/custom_dan.ini"
 # --- audit 1.21.58: web-robustness
-
-# 1.22.5: a PHP_SESSION_HARDENING pin left by an older release is dropped
-# from the host file, and the profile reset no longer keeps it.
-hard_tf=$TMP/hard-tuning
-printf 'PHP_SESSION_HARDENING=1\nXF_JOB_CRON=1\n' > "$hard_tf"
-hard_persist_out=$(
-  SETUP_TUNING_FILE=$hard_tf
-  tune_note() { printf '%s\n' "$*"; }
-  persist_tuning_var() { :; }
-  PHP_JIT_WORDPRESS_PERSIST=0 PHP_PAGE_GZIP_PERSIST=0
-  persist_php_jit
-)
-check "a retired PHP_SESSION_HARDENING pin is removed from the host file" \
-  bash -c '! grep -q "^PHP_SESSION_HARDENING=" "$1" && grep -qx "XF_JOB_CRON=1" "$1"' _ "$hard_tf"
-check "removing the retired pin is reported" \
-  grep -q 'PHP_SESSION_HARDENING removed' <<<"$hard_persist_out"
-check "the --optimize profile reset no longer keeps PHP_SESSION_HARDENING" \
-  bash -c '! printf "%s\n" "$@" | grep -qx PHP_SESSION_HARDENING' _ "${RESET_KEEP_PINS[@]}"
 
 # 1.22.5: SETUP_PHP_JIT_HOT_* and SETUP_GZIP_LEVEL were removed.
 check "--optimize no longer lists the removed knobs as tuning overrides" \
@@ -3357,7 +3316,7 @@ check "restart-all waits for MariaDB before resuming the web tiers" \
 # ---------------------------------------------------------------------------
 # Embedded payload integrity
 # ---------------------------------------------------------------------------
-for blob in blob_sysctl blob_elastic_key blob_nodesource_key; do
+for blob in blob_elastic_key blob_nodesource_key; do
   check "embedded ${blob} decodes" \
     bash -c 'source "$1"; "$2" >/dev/null' _ "$ROOT/setup.sh" "$blob"
 done
@@ -3940,15 +3899,12 @@ rm -f "$SETUP_STATE_DIR/explicit-options.conf"
 
 # record_explicit_options writes the sizes the installers used to record.
 ENABLED=([mariadb]=1 [valkey]=1 [elastic]=1 [php]=1)
-printf 'php_children=64\nphp_max_requests=4096\nserver_type=vps\n' > "$SETUP_STATE_DIR/explicit-options.conf"
 OPT=([mariadb.size]=4gb [valkey.ram]=512m [elastic.ram]=2g)
 record_explicit_options
 check "record_explicit_options stores MariaDB size in MB" \
   test "$(explicit_option mariadb_size_mb)" = 4096
 check "record_explicit_options stores Valkey and Elasticsearch sizes" \
   test "$(explicit_option valkey_mb)" = 512 -a "$(explicit_option elastic_mb)" = 2048
-check "record_explicit_options clears the keys of removed options" \
-  bash -c "! grep -qE '^(php_children|php_max_requests|server_type)=' '$SETUP_STATE_DIR/explicit-options.conf'"
 OPT=([mariadb.size]=auto)
 record_explicit_options
 check "record_explicit_options clears a value that is now auto" \
@@ -4067,15 +4023,13 @@ check "nginx_static_brotli: a dynamic ngx_brotli does not count (no load_module 
 check "nginx_static_brotli: a missing binary is status 2" test "$(nb_rc "$TMP/no-such-nginx")" = 2
 nb_filter() { printf 'nginx version: nginx/1.31.10\nconfigure arguments: --prefix=/x --add-module=/build/ngx_brotli/filter --with-threads\n' >&2; }
 check "nginx_static_brotli: the 1.22.1 filter-only form (--add-module=.../ngx_brotli/filter) is found" test "$(nb_rc nb_filter)" = 0
-# brotli.conf never carries brotli_static (not compiled in since 1.22.1): not
-# from the repository template, and an existing generated file that has it
-# (1.22.0, or a line an activation commented out) is rewritten without it.
+# brotli.conf is rebuilt from the template (dynamic Brotli at the profile
+# level), or written from defaults when the template is missing.
 bt=$TMP/brotli-static; rm -rf "$bt"; mkdir -p "$bt/http.d"
 printf 'http {\n}\n' > "$bt/nginx.conf"
-printf 'brotli on;\nbrotli_static on;\nbrotli_comp_level 5;\nbrotli_types text/css;\n' > "$bt/http.d/brotli_conf"
-printf '# Managed by setup.sh: dynamic Brotli from http.d/brotli_conf.\n# brotli_static on: precompressed .br siblings (SETUP_PRECOMPRESS_ASSETS=1).\nbrotli on;\n# setup-nginx-build-off: brotli_static on;\nbrotli_comp_level 4;\n' > "$bt/http.d/brotli.conf"
+printf 'brotli on;\nbrotli_comp_level 5;\nbrotli_types text/css;\n' > "$bt/http.d/brotli_conf"
+printf '# Managed by setup.sh: dynamic Brotli from http.d/brotli_conf.\nbrotli on;\nbrotli_comp_level 4;\n' > "$bt/http.d/brotli.conf"
 ( NGINX_TEST_BIN=nb_filter ensure_nginx_compression "$bt" ) >/dev/null 2>&1 || true
-check "brotli.conf from the template has no brotli_static" not grep -q 'brotli_static' "$bt/http.d/brotli.conf"
 check "brotli.conf from the template keeps dynamic Brotli at the profile level" \
   bash -c 'grep -qx "brotli on;" "$1" && grep -qx "brotli_comp_level 1;" "$1"' _ "$bt/http.d/brotli.conf"
 rm -f "$bt/http.d/brotli_conf"
@@ -5781,7 +5735,7 @@ check "TLS reject guard: an operator-edited catch-all is still switched off" \
 check_tree "TLS reject guard: the shipped tree names no front proxy (every plain host keeps the rejection)" \
   bash -c 'test -z "$1"' _ "$(tls_reject_front_proxies "$NGINX_TREE")"
 check "SSL_REJECT_UNKNOWN_SNI survives a profile reset" \
-  grep -qE '^  CPU_MITIGATIONS .*SSL_REJECT_UNKNOWN_SNI' "$ROOT/lib/overrides.sh"
+  grep -qE '^  XF_MEMBER_GZIP .*SSL_REJECT_UNKNOWN_SNI' "$ROOT/lib/overrides.sh"
 
 # --purge others leaves units that were enabled before setup.sh touched them.
 unit_state_dir=$STATE_DIR
@@ -6106,28 +6060,10 @@ printf 'GRUB_CMDLINE_LINUX_DEFAULT="${GRUB_CMDLINE_LINUX_DEFAULT} quiet"\n' > "$
 printf 'GRUB_CMDLINE_LINUX_DEFAULT="nosplash"\n' > "$mo/zzzz-assigns.cfg"
 check "overrider scan: only plain assignments sorted after ours are listed" \
   test "$(CPU_MITIGATIONS_DROPIN=$mo/zz-setup-mitigations.cfg cpu_mitigations_overriders)" = "$mo/zzzz-assigns.cfg"
-check "CPU_MITIGATIONS and XF_MEMBER_GZIP survive the --optimize pin reset" \
-  bash -c 'printf "%s\n" "${@}" | grep -qx CPU_MITIGATIONS && printf "%s\n" "${@}" | grep -qx XF_MEMBER_GZIP' _ "${RESET_KEEP_PINS[@]}"
+check "XF_MEMBER_GZIP survives the --optimize pin reset" \
+  bash -c 'printf "%s\n" "${@}" | grep -qx XF_MEMBER_GZIP' _ "${RESET_KEEP_PINS[@]}"
 check "--purge basic removes the mitigations drop-in" \
   bash -c 'sed -n "/^purge_basic()/,/^}/p" "$1" | grep -qF "CPU_MITIGATIONS_DROPIN"' _ "$ROOT/lib/purge.sh"
-# --- audit 1.21.58: os-purge
-# --purge basic must also drop the CPU_MITIGATIONS pin: setup.sh sources
-# /etc/default/setup-tuning on every run, so a leftover CPU_MITIGATIONS=off made
-# the next --optimize/--basic write the drop-in again.
-check "--purge basic clears the CPU_MITIGATIONS pin" \
-  bash -c 'sed -n "/^purge_basic()/,/^}/p" "$1" | grep -q "^[[:space:]]*purge_cpu_mitigations_pin"' _ "$ROOT/lib/purge.sh"
-mkdir -p "$TMP/mitpin"
-printf 'NODE_ALLOW_MAJOR_UPGRADE="1"\nCPU_MITIGATIONS="off"\nexport CPU_MITIGATIONS=off\nNODE_MAJOR="22"\n' > "$TMP/mitpin/setup-tuning"
-mitpin_out=$( (info() { :; }; warn() { :; }; CPU_MITIGATIONS=off; purge_cpu_mitigations_pin "$TMP/mitpin/setup-tuning"; printf '%s' "$CPU_MITIGATIONS") )
-check "the CPU_MITIGATIONS pin (plain and export form) is removed" \
-  not grep -q CPU_MITIGATIONS "$TMP/mitpin/setup-tuning"
-check "other pins survive the CPU_MITIGATIONS removal" \
-  bash -c 'grep -qx "NODE_ALLOW_MAJOR_UPGRADE=\"1\"" "$1" && grep -qx "NODE_MAJOR=\"22\"" "$1"' _ "$TMP/mitpin/setup-tuning"
-check "the running process forgets CPU_MITIGATIONS after the purge" test -z "$mitpin_out"
-# Called in this shell, not via bash -c: the lib functions are sourced, not exported.
-check "clearing the pin without a pin file is a no-op" \
-  purge_cpu_mitigations_pin "$TMP/mitpin/missing"
-check "no pin file is created when none existed" test ! -e "$TMP/mitpin/missing"
 check "--basic and --optimize both apply the mitigations choice" \
   bash -c 'sed -n "/^install_basic()/,/^}/p" "$1" | grep -q configure_cpu_mitigations && sed -n "/^run_os_tuning()/,/^}/p" "$2" | grep -q configure_cpu_mitigations' \
   _ "$ROOT/lib/os.sh" "$ROOT/lib/restart.sh"
@@ -7030,12 +6966,6 @@ check_tree "proxy guest cache: every proxy_no_cache/proxy_cache_bypass carries t
   bash -c 'bad=$(grep -rhE "^[[:space:]]*proxy_(no_cache|cache_bypass)[[:space:]]" "$1/h5bp" "$1/conf.d" | grep -v guest_cookie_unlisted || true); [[ -z $bad ]] || { printf "%s\n" "$bad"; exit 1; }' _ "$NGINX_TREE"
 
 # ---------------------------------------------------------------------------
-# Anubis removal (1.21.62; the host guard and teardown tool went in 1.22.36)
-# ---------------------------------------------------------------------------
-check "the lib module is gone" test ! -e "$ROOT/lib/anubis.sh"
-check "the teardown tool is gone" test ! -e "$ROOT/tools/remove-anubis.sh"
-
-# ---------------------------------------------------------------------------
 # nginx tree: no per-request PCRE hidden in an `if`
 # ---------------------------------------------------------------------------
 # An `if` is only cheap when its condition is a 0/1 variable test: `return`
@@ -7050,12 +6980,6 @@ check_tree "the Chevereto redirect is a string compare" \
   grep -qxF 'if ($request_uri = "$uri$is_args$args") { return 301 /$is_args$args; }' "$NGINX_TREE/h5bp/php_chev_cache.conf"
 check_tree "the Chevereto redirect carries no regex in the non-cached include" \
   bash -c '! grep -q "request_uri ~" "$1/h5bp/php_chev.conf"' _ "$NGINX_TREE"
-check_tree "the dead referer map is gone" \
-  test ! -e "$NGINX_TREE/http.d/referer_map.conf"
-check "the deploy retires the removed http.d perf files (1.22.5)" \
-  bash -c 'for f in ppa_eilander_conf http_trim_filter_conf reverse_proxy_conf; do grep -qF "\"\$target/http.d/$f\"" "$1" || exit 1; done' _ "$ROOT/lib/web.sh"
-check_tree "the cookie allowlist no longer names the removed filter" \
-  bash -c '! grep -qi "anubis" "$1/http.d/fastcgi_cache.conf"' _ "$NGINX_TREE"
 check_tree "no unix: peer is trusted for forwarded headers" \
   bash -c '! grep -qE "^[[:space:]]*\"unix:" "$1/http.d/https_map.conf"' _ "$NGINX_TREE"
 # 1.6.58: PHP strips \v/\f before a cookie name, the allowlist regex and
@@ -7372,8 +7296,6 @@ check "no 1.21 build-mode function is left (php/nginx/valkey _build_mode, _valid
   bash -c 'for f in php_build_mode php_build_validate php_build_apply php_build_persist nginx_build_mode nginx_build_validate nginx_build_apply valkey_build_mode valkey_build_validate valkey_build_apply php_fpm_modules_apply php_fpm_modules_persist; do grep -qE "^$f\(\)" "$1" && { echo "$f"; exit 1; }; done; exit 0' _ "$ALL_SRC"
 check "no module writes an APT hook (DPkg::Post-Invoke) or calls phpenmod/phpdismod" \
   bash -c '! grep -nE "^[^#]*(DPkg::Post-Invoke|phpenmod|phpdismod)" "$1"/setup.sh "$1"/lib/*.sh "$1"/tools/php-build.sh "$1"/tools/nginx-build.sh' _ "$ROOT"
-check "the 1.21 tools are gone (php-fpm-build.sh, angie-build.sh)" \
-  bash -c '[[ ! -e $1/tools/php-fpm-build.sh && ! -e $1/tools/angie-build.sh ]]' _ "$ROOT"
 pb_rebuild_unit=$(php_build_rebuild_unit_text)
 check "the rebuild unit runs the installed tool for the instance version, at idle I/O priority" \
   bash -c 'grep -qF "ExecStart=$2 rebuild %i" <<<"$1" && grep -qx "IOSchedulingClass=idle" <<<"$1" && grep -qx "Type=oneshot" <<<"$1"' _ "$pb_rebuild_unit" "$PHP_BUILD_TOOL"
@@ -7893,7 +7815,7 @@ check "mirror: SETUP_BUILD_MIRROR=off never asks the mirror" \
 check "build-common: every component download names its mirror release (FETCH_NAME)" \
   bash -c 'sed -n "/^fetch_component()/,/^}/p" "$1" | grep -q "FETCH_NAME=\$1"' _ "$ROOT/tools/build-common.sh"
 check "BOLT never uses -use-gnu-stack (it turned PT_GNU_STACK into a LOAD: executable stack, and Valkey's MemoryDenyWriteExecute unit refused to start)" \
-  bash -c '! grep -h -- "-use-gnu-stack" "$1"/tools/*.sh "$1"/tests/bench-php-matrix/bolt-php.sh | grep -qv "^[[:space:]]*#" && for t in php nginx valkey; do grep -q "bolt_stack_check" "$1/tools/$t-build.sh" || exit 1; done' _ "$ROOT"
+  bash -c '! grep -h -- "-use-gnu-stack" "$1"/tools/*.sh | grep -qv "^[[:space:]]*#" && for t in php nginx valkey; do grep -q "bolt_stack_check" "$1/tools/$t-build.sh" || exit 1; done' _ "$ROOT"
 bsc_case() { # readelf GNU_STACK flags -> ok|refused
   ( # shellcheck disable=SC1090,SC1091
     . "$ROOT/tools/build-common.sh"; set +eE; trap - ERR; say() { :; }

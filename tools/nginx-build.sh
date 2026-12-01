@@ -165,53 +165,20 @@ conf_value() { # key default
 # `pre` (nginx.service ExecStartPre) included, so it is recorded in
 # CONF_INVALID and the default is used; build and check refuse it
 # (conf_invalid_die), pre and status only warn.
-# A value or option removed in 1.22.5 (TLS_LIB=openssl|boringssl, MALLOC,
-# BOLT_NOLBR) is not invalid: it is noted in CONF_REMOVED, warned about once
-# (below) and the default is used; build and check go on, and `check`
-# reports a build made with it stale.
 CONF_INVALID=""
-CONF_REMOVED=""
 conf_invalid_die() { [[ -z $CONF_INVALID ]] || die "nginx-build.conf: ${CONF_INVALID%; }"; }
 tls_setup() { # lib
   TLS_LIB=${1:-aws-lc}
   case $TLS_LIB in
     aws-lc) ;;
-    openssl) CONF_REMOVED+="TLS_LIB=openssl|AWS-LC is the only TLS library built|aws-lc;"; TLS_LIB=aws-lc ;;
-    # No OCSP stapling, one certificate per server block.
-    boringssl) CONF_REMOVED+="TLS_LIB=boringssl|AWS-LC is the only TLS library built|aws-lc;"; TLS_LIB=aws-lc ;;
     *) CONF_INVALID+="TLS_LIB=$TLS_LIB: expected aws-lc; "; TLS_LIB=aws-lc ;;
   esac
 }
 tls_setup "${NGINX_BUILD_TLS_LIB:-$(conf_value TLS_LIB aws-lc)}"
 
-# nginx always links glibc's malloc: MALLOC=mimalloc|jemalloc was removed in
-# 1.22.5 (a build that recorded another malloc= is stale), and so was
-# BOLT_NOLBR=1 (a plain-cycles BOLT profile where perf has no branch
-# samples).  A conf or environment that still sets either only draws the
-# warning.
-CONF_MALLOC=${NGINX_BUILD_MALLOC:-$(conf_value MALLOC glibc)}
-[[ $CONF_MALLOC == glibc ]] || CONF_REMOVED+="MALLOC=$CONF_MALLOC|nginx links glibc malloc|glibc;"
-CONF_NOLBR=${NGINX_BUILD_BOLT_NOLBR:-$(conf_value BOLT_NOLBR 0)}
-[[ $CONF_NOLBR == 0 ]] || CONF_REMOVED+="BOLT_NOLBR=$CONF_NOLBR|BOLT uses branch samples only|no BOLT without branch samples;"
-unset CONF_MALLOC CONF_NOLBR
-# One warning per option per run (say: stderr and the journal).
-conf_removed_warn() {
-  local e what why def
-  local -a items=()
-  IFS=';' read -r -a items <<<"$CONF_REMOVED"
-  for e in ${items[@]+"${items[@]}"}; do
-    IFS='|' read -r what why def <<<"$e"
-    opt_removed "nginx: $what" "$why" "$def"
-  done
-}
-conf_removed_warn
 
-# build.info tls_opts=: the hash of the library name.  An aws-lc build keeps
-# the key it recorded before 1.22.5 (sha256 of "aws-lc"), so it is not
-# rebuilt; an openssl build (its key also hashed ktls=0 and the
-# OpenSSL configure options), a BoringSSL build or one with no tls_opts=
-# (before the TLS arms, always openssl) keys differently and is reported
-# stale by `check`, then rebuilt on AWS-LC.
+# build.info tls_opts=: the hash of the library name (sha256 of "aws-lc");
+# `check` reports a build whose recorded key differs stale.
 tls_key() { # lib
   printf '%s' "$1" | sha256sum | cut -c1-16
 }
@@ -599,13 +566,11 @@ nginx_source() { # version src
 # build: resolve (or, for "cpu", read build.info), fetch, patch, compile,
 # verify, stage in ROOT/staging.  Nothing that serves changes.
 cmd_build() { # [normal|cpu]
-  local how=${1:-normal} work src n j line flags ld lto="" fb fail="" stamp rec
+  local how=${1:-normal} work src n j line flags ld lto="" fb fail="" stamp
   # CI runners build as an ordinary user (ensure_packages uses sudo there).
   host_mode && need_root
   ensure_packages ca-certificates curl git xz-utils bzip2 make cmake ninja-build perl gpgv binutils autoconf automake libtool build-essential
   # CPU-change rebuild: the conf's values, valid or not, do not apply to it.
-  # The TLS library is always AWS-LC (1.22.5); a build that recorded another
-  # one (openssl, boringssl, or none before the TLS arms) is rebuilt on it.
   if [[ $how == cpu ]]; then CONF_INVALID=""; fi
   conf_invalid_die
   mkdir -p "$SRC_CACHE/src" "$LOGS"; chmod 700 "$SRC_CACHE"
@@ -620,14 +585,6 @@ cmd_build() { # [normal|cpu]
     # lookup; the same version patches with the same counts.
     for line in "${COMPONENTS[@]}"; do
       n=$(info_get "$line")
-      # A build on a TLS library removed in 1.22.5 (openssl, boringssl;
-      # openssl when none is recorded) recorded no aws-lc=: its version is
-      # resolved (the cached lookup, else upstream).
-      rec=$(info_get tls_lib); rec=${rec:-openssl}
-      if [[ -z $n && $line == aws-lc && $rec != aws-lc ]]; then
-        n=$(resolve aws-lc) || n=""
-        if [[ -n $n ]]; then say "nginx: the recorded TLS library $rec was removed in 1.22.5; rebuilding with aws-lc $n"; fi
-      fi
       [[ -n $n ]] || die "build.info records no $line version; run setup.sh --optimize"
       VERS[$line]=$n
     done
@@ -1043,9 +1000,7 @@ cmd_bolt() {
   install -m 600 "$work/nginx.fdata" "$STATE/nginx.fdata"
   install_stripped "$work/nginx.bolt" "$work/nginx.run"
   info=$work/build.info.bolt
-  # A bolt_mode= left by the removed plain-cycles profile goes: this one is
-  # a branch-record profile.
-  sed -e 's/^bolt=.*/bolt=1/' -e '/^bolt_mode=/d' "$STATE/build.info" > "$info"
+  sed -e 's/^bolt=.*/bolt=1/' "$STATE/build.info" > "$info"
   swap_in "$work/nginx.run" "" "$info"
   rm -f "$STATE/build.info.prev"
   say "nginx: BOLT applied from ${samples} profiled functions"
@@ -1101,22 +1056,13 @@ cmd_check() { # [info]
   conf_invalid_die
   [[ $(info_get recipe "$info") == "$BUILD_RECIPE" ]] || stale+="recipe $(info_get recipe "$info") -> $BUILD_RECIPE, "
   [[ $(info_get ci "$info") != 1 ]] || stale+="CI build, "
-  # The TLS library: a build.info without tls_opts= (before the TLS arms,
-  # always openssl) or with an openssl/BoringSSL key is stale (1.22.5: AWS-LC
-  # only) and is rebuilt on AWS-LC.
+  # The TLS library: a build.info whose tls_opts= key differs is stale.
   have=$(info_get tls_opts "$info")
   want=$(tls_key "$TLS_LIB")
   if [[ $have != "$want" ]]; then
     have=$(info_get tls_lib "$info")
     stale+="TLS options ${have:-openssl} -> $TLS_LIB, "
   fi
-  # Options removed in 1.22.5: a build made with another allocator than
-  # glibc's (MALLOC=, none recorded before 1.22.5) or BOLTed from the
-  # plain-cycles profile (bolt_mode=nolbr) is rebuilt on the default.  An
-  # OpenSSL or BoringSSL build is stale through tls_opts= above.
-  n=$(info_get malloc "$info")
-  [[ ${n:-glibc} == glibc ]] || stale+="malloc $n -> glibc (removed in 1.22.5), "
-  [[ $(info_get bolt_mode "$info") != nolbr ]] || stale+="BOLT profile without branch samples (removed in 1.22.5), "
   bcpu=$(info_get cpu "$info")
   cpu_fingerprint_matches "$bcpu" "$(info_get cpu_info "$info")" || stale+="cpu ${bcpu:-unknown} -> $(cpu_fingerprint), "
   n=$(info_get llvm "$info")

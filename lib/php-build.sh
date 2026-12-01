@@ -522,7 +522,6 @@ php_build_effective_exts() { # [X.Y]
 # in SET.  Prints the missing "app|root|ext" lines; status 1 when any.
 php_build_requirements_missing() { # set-csv [X.Y]
   local s=",$1," ver=${2:-} app root name rc=0
-  declare -F php_upgrade_app_required_extensions >/dev/null || return 0
   [[ ${SETUP_PHP_ALLOW_MISSING_EXT:-0} == 1 ]] && return 0
   while IFS=$'\t' read -r app root; do
     [[ -n $app && $app != php ]] || continue
@@ -569,10 +568,8 @@ php_build_ext_option() { # list
   cur=$( (( ${#extra[@]} )) && printf '%s\n' "${!extra[@]}" | sort | paste -sd, - || true)
   PHP_EXT_EXTRA=$cur
   export PHP_EXT_EXTRA PHP_BUILD_EXT_RESET
-  if declare -F persist_tuning_var >/dev/null; then
-    persist_tuning_var PHP_EXT_EXTRA "$cur"
-    _pb_note "PHP: PHP_EXT_EXTRA=${cur:-(none)} persisted in /etc/default/setup-tuning"
-  fi
+  persist_tuning_var PHP_EXT_EXTRA "$cur"
+  _pb_note "PHP: PHP_EXT_EXTRA=${cur:-(none)} persisted in /etc/default/setup-tuning"
   return 0
 }
 
@@ -686,7 +683,7 @@ php_build_install_support() {
   # The CPU-change chain and the daily refresh timer are shared by every
   # compiled component (lib/nginx-build.sh): a host with PHP and no compiled
   # nginx needs them too, or a CPU change leaves PHP down for good.
-  if declare -F setup_build_install_shared_units >/dev/null; then setup_build_install_shared_units || true; fi
+  setup_build_install_shared_units || true
   return 0
 }
 
@@ -1199,8 +1196,7 @@ php_build_start() { # X.Y OUT
     # keeps the socket bound.  Only a changed unit file or drop-in needs the
     # restart (it removed the socket for a moment: nginx 502s, 7 requests on
     # a live board right after the activate's clean reload).
-    if (( ! PHP_BUILD_UNIT_CHANGED )) && declare -F php_fpm_reload_verified >/dev/null 2>&1 \
-       && php_fpm_reload_verified "$ver"; then
+    if (( ! PHP_BUILD_UNIT_CHANGED )) && php_fpm_reload_verified "$ver"; then
       :
     else
       systemctl restart "php${ver}-fpm" || { _pb_report "$out" "- **FAILED** PHP ${ver}: php${ver}-fpm did not restart (systemctl status php${ver}-fpm)"; return 1; }
@@ -1234,7 +1230,7 @@ php_build_ensure() { # X.Y MODE CONTEXT OUT
   local ver=$1 mode=${2:-full} context=${3:-optimize} out=${4:-info} exts log rc=0 missing
   _pb_valid_ver "$ver" || { _pb_report "$out" "- **FAILED** PHP: bad version '${ver}'"; return 1; }
   case $mode in build-only|activate|full) ;; *) _pb_report "$out" "- **FAILED** PHP ${ver}: unknown mode ${mode}"; return 1 ;; esac
-  if declare -F mem_gate_allows >/dev/null && ! mem_gate_allows php; then
+  if ! mem_gate_allows php; then
     _pb_report "$out" "- PHP ${ver}: refused on this host (under the 4 GB class: nginx only)"
     return 1
   fi
@@ -1247,9 +1243,7 @@ php_build_ensure() { # X.Y MODE CONTEXT OUT
     # the set, so the request takes effect whichever step builds first
     # (install_php runs this in run_service's subshell, --upgrade-php in an
     # async subshell): a caller that already applied it changes nothing.
-    if declare -F php_ext_request_apply >/dev/null; then
-      php_ext_request_apply
-    fi
+    php_ext_request_apply
     exts=$(php_build_effective_exts "$ver" 2>"${PHP_BUILD_LOG_DIR}/exts-${ver}.err") \
       || { _pb_report "$out" "- **FAILED** PHP ${ver}: $(cat "${PHP_BUILD_LOG_DIR}/exts-${ver}.err" 2>/dev/null)"; return 1; }
     # Warnings of a set that was computed (an uncertain SQLite scan, a
@@ -1388,9 +1382,7 @@ php_build_purge() { # [X.Y]
     # build lock go with the last remaining build of any kind.  Their
     # ExecStart names a build-common.sh copy; on a PHP-only host (or after
     # '--purge nginx,valkey') this purge removes the last one.
-    if declare -F setup_build_remove_shared_units_if_last >/dev/null; then
-      setup_build_remove_shared_units_if_last php
-    fi
+    setup_build_remove_shared_units_if_last php
     # Logs stay (operator evidence); the root goes when only they are left.
     rmdir "$PHP_BUILD_ROOT" 2>/dev/null || true
   fi

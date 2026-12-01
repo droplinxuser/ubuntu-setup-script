@@ -83,14 +83,18 @@ if command -v nginx >/dev/null 2>&1; then
 fi
 
 sec php
-for fpm in /usr/sbin/php-fpm[0-9]*; do
+# Every series tools/php-build.sh compiled: /usr/local/lib/setup-php/X.Y holds
+# the binaries, /etc/php/X.Y/{fpm,cli} the configuration.
+for fpm in /usr/local/lib/setup-php/*/sbin/php-fpm; do
   [[ -x $fpm ]] || continue
-  v=${fpm##*php-fpm}
-  "$fpm" -tt 2>&1 | sed -E 's/^\[[^]]*\] NOTICE:[[:space:]]*//' | grep -vE '^(configuration file|$)' | sed "s/^/fpm$v /"
+  d=${fpm%/sbin/php-fpm}; v=${d##*/}
+  [[ $v =~ ^[0-9]+\.[0-9]+$ ]] || continue
+  PHP_INI_SCAN_DIR="/etc/php/$v/fpm/conf.d" "$fpm" -tt -y "/etc/php/$v/fpm/php-fpm.conf" -c "/etc/php/$v/fpm/php.ini" 2>&1 \
+    | sed -E 's/^\[[^]]*\] NOTICE:[[:space:]]*//' | grep -vE '^(configuration file|$)' | sed "s/^/fpm$v /"
   # shellcheck disable=SC2016
-  PHP_INI_SCAN_DIR="/etc/php/$v/fpm/conf.d" "/usr/bin/php$v" -c "/etc/php/$v/fpm" -r 'foreach (ini_get_all(null,false) as $k=>$x) echo $k,"=",is_array($x)?json_encode($x):$x,"\n";' 2>/dev/null \
+  PHP_INI_SCAN_DIR="/etc/php/$v/fpm/conf.d" "$d/bin/php" -c "/etc/php/$v/fpm" -r 'foreach (ini_get_all(null,false) as $k=>$x) echo $k,"=",is_array($x)?json_encode($x):$x,"\n";' 2>/dev/null \
     | grep -vE '^(cli_server|html_errors|display_errors|register_argc_argv|max_execution_time|implicit_flush)' | sed "s/^/ini$v /"
-  "/usr/bin/php$v" -m 2>/dev/null | grep -v '^\[' | grep . | sort | tr '\n' ' ' | sed "s/^/modules$v /"; echo
+  "$d/bin/php" -m 2>/dev/null | grep -v '^\[' | grep . | sort | tr '\n' ' ' | sed "s/^/modules$v /"; echo
 done
 
 sec mariadb

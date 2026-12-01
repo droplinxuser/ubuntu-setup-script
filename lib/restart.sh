@@ -454,9 +454,7 @@ run_optimize() {
   # Read-only "Verify" and "Certificates" blocks (lib/diagnostics.sh): what
   # the host runs now (nginx/TLS library, PHP JIT, Valkey) and the
   # vhost certificate expiry.  Nothing is changed.
-  if declare -F opt_report_verify >/dev/null 2>&1; then
-    opt_report_verify || true
-  fi
+  opt_report_verify || true
 
   local report
   opt_report_tuning_drift
@@ -635,11 +633,7 @@ main() {
 
   if [[ -n ${UPGRADE_PHP:-} ]]; then
     printf '%s%sUbuntu %s PHP upgrade%s\n' "$C_BOLD" "$C_BLUE" "${VERSION_ID}" "$C_RESET"
-    if declare -F php_upgrade_run >/dev/null 2>&1; then
-      php_upgrade_run "$UPGRADE_PHP"
-    else
-      run_php_upgrade
-    fi
+    php_upgrade_run "$UPGRADE_PHP"
     exit 0
   fi
 

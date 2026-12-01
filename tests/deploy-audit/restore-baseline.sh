@@ -90,17 +90,6 @@ apt-get update > "$WORK/apt-update.log" 2>&1 || true
 apt-get clean
 
 echo "== service trees, data and state"
-# Benchmark-only trees: OpenLiteSpeed (bench-php-matrix/install-ols.sh) and the
-# source PHP arms (build-php-max.sh).  The openlitespeed package leaves its
-# lsadm account and parts of /usr/local/lsws behind (its repository and
-# keyring go with the others above, before the apt-get update).
-systemctl stop lshttpd >/dev/null 2>&1 || true
-for u in /etc/systemd/system/php-src-*.service; do
-  [[ -f $u ]] || continue
-  systemctl disable --now "$(basename "$u")" >/dev/null 2>&1 || true
-  rm -f "$u"
-done
-rm -rf /usr/local/lsws /etc/php-ols /etc/php-src /var/cache/ols /tmp/lshttpd /opt/php-*
 # In case --purge did not run or failed: the PHP builds, their source and
 # library cache and the apt.llvm.org source.
 rm -f /etc/apt/sources.list.d/setup-llvm.sources /etc/apt/preferences.d/setup-llvm.pref /etc/apt/keyrings/setup-llvm.asc

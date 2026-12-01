@@ -2,7 +2,7 @@
 # Seed the benchmark forum with 20k users, 10k threads and ~100k posts using
 # the Hampel Seeder add-on, then prepare a member cookie and thread URL.
 #
-# Writes /root/audit/bench-env.sh (bench-combo.sh) and, for the loopback
+# Writes /root/audit/bench-env.sh (bench-thread-tiers.sh) and, for the loopback
 # runners (loopback-tiers.sh, bench-php-sources.sh, bench-xf-php-series.sh),
 # the "xf-member" row of /root/audit/cookies/cookies.tsv (other rows kept)
 # and /root/audit/cookies/xf-thread.url: the thread with the median reply

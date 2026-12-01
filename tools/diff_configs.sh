@@ -47,7 +47,6 @@ config_files=(
     "${SETUP_REPO}/configs/system/sysctl.conf /etc/sysctl.conf"
     "${SETUP_REPO}/configs/system/limits.conf /etc/security/limits.d/99-setup.conf"
     "${SETUP_REPO}/configs/mariadb/limit_nofile.conf /etc/systemd/system/mariadb.service.d/limits.conf"
-    "${SETUP_REPO}/configs/mariadb/mariadb_server.cnf /etc/mysql/mariadb.conf.d/50-server.cnf"
     "${CONFIG_REPO}/nginx.conf /etc/nginx/nginx.conf"
     "${CONFIG_REPO}/http.d/brotli_conf /etc/nginx/http.d/brotli.conf"
     "${CONFIG_REPO}/h5bp/wordpress_cache.conf /etc/nginx/h5bp/wordpress_cache.conf"
