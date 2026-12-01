@@ -93,7 +93,7 @@ print_plan() {
         # refresh) follow AUTO_UPDATES, off by default since 1.22.38.  The word
         # "unattended" stays out of this line: the dry-run matrix asserts that
         # --others all never lists the removed unattended-upgrades package.
-        printf '  %-10s apt update, upgrade, dist-upgrade, autoremove --purge, autoclean, clean; cron/logrotate installed, %s\n' "" "$(auto_updates_plan_text)"
+        printf '  %-10s apt mirror failover; apt update, upgrade, dist-upgrade, autoremove --purge, autoclean, clean; cron/logrotate installed, %s\n' "" "$(auto_updates_plan_text)"
         printf '  %-10s CPU mitigations: %s\n' "" "$(cpu_mitigations_plan_text)"
         printf '  %-10s DNS resolvers 8.8.8.8/1.1.1.1, UFW default deny with SSH/80/443 allowed\n' ""
         printf '  %-10s OS profile (sysctl, PAM limits, governor, udev I/O rules) and the managed root crontab\n' ""

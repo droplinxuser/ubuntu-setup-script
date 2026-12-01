@@ -66,6 +66,7 @@ run_step() (
   apt_update() { echo "apt_update" >> "$LOG"; [[ $MODES != *" fail-update "* ]]; }
   apt_update_failure_hint() { printf 'hint'; }
   wait_for_systemd() { return 0; }
+  apt_mirror_failover() { echo "apt_mirror_failover" >> "$LOG"; }
   restart_outdated_services() { echo "restart_outdated_services" >> "$LOG"; }
   die() { echo "DIE $*" >> "$LOG"; exit 1; }
   apt-get() {
@@ -99,7 +100,7 @@ run_step() (
 # ---------------------------------------------------------------------------
 out=$(run_step); calls=$(grep -vE '^(WARN|needrestart)' "$LOG" | grep -v -- ' -s dist-upgrade' | sed -E 's/ NRS=[^ ]*//; s/^apt-get (-o [^ ]+ )?([a-z-]+).*/apt-get \2/' | tr '\n' ',')
 check "the steps run in the operator's order" \
-  test "$calls" = "apt_update,apt-get upgrade,apt-get dist-upgrade,apt-get autoremove,apt-get autoclean,apt-get clean,systemctl daemon-reload,"
+  test "$calls" = "apt_mirror_failover,apt_update,apt-get upgrade,apt-get dist-upgrade,apt-get autoremove,apt-get autoclean,apt-get clean,systemctl daemon-reload,"
 check "a normal run succeeds" has "$out" "rc=0"
 check "upgrade, dist-upgrade and autoremove use the shared non-interactive APT_OPTS" \
   bash -c '(( $(grep -cE "apt-get NRS=1 (upgrade|dist-upgrade|autoremove --purge) -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold " "$1") == 3 ))' _ "$LOG"
@@ -138,7 +139,7 @@ check "... before anything is upgraded" bash -c '! grep -qE "apt-get NRS=1 (upgr
 # The opt-out, the plan and the order inside --optimize
 # ---------------------------------------------------------------------------
 out=$(SETUP_OPTIMIZE_APT=0 run_step)
-check "SETUP_OPTIMIZE_APT=0 skips the step" bash -c '[[ $1 == *rc=0* && $1 == *"Skipped for this run (SETUP_OPTIMIZE_APT=0)"* ]] && [[ ! -s $2 ]]' _ "$out" "$LOG"
+check "SETUP_OPTIMIZE_APT=0 skips the upgrade (the failover is still applied)" bash -c '[[ $1 == *rc=0* && $1 == *"Skipped for this run (SETUP_OPTIMIZE_APT=0)"* ]] && [[ $(cat "$2") == apt_mirror_failover ]]' _ "$out" "$LOG"
 plan=$(apt-get() { [[ " $* " == *" -s dist-upgrade "* ]] && printf 'Inst a\nInst b\nInst c\n'; }; system_packages_update_plan_text)
 check "the dry run names the steps and the packages due" \
   bash -c '[[ $1 == *"autoremove --purge"* && $1 == *"3 package(s) due"* && $1 == *"not restarted"* ]]' _ "$plan"
@@ -157,7 +158,7 @@ check "--help documents the step and SETUP_OPTIMIZE_APT=0" has "$(usage)" "SETUP
 # ---------------------------------------------------------------------------
 out=$(MODE_ARG=install run_step); calls=$(grep -vE '^(WARN|needrestart)' "$LOG" | grep -v -- ' -s dist-upgrade' | sed -E 's/ NRS=[^ ]*//; s/^apt-get (-o [^ ]+ )?([a-z-]+).*/apt-get \2/' | tr '\n' ',')
 check "install: the same steps, then the outdated services are restarted" \
-  test "$calls" = "apt_update,apt-get upgrade,apt-get dist-upgrade,apt-get autoremove,apt-get autoclean,apt-get clean,systemctl daemon-reload,restart_outdated_services,"
+  test "$calls" = "apt_mirror_failover,apt_update,apt-get upgrade,apt-get dist-upgrade,apt-get autoremove,apt-get autoclean,apt-get clean,systemctl daemon-reload,restart_outdated_services,"
 check "install: needrestart is not used for a report list" bash -c '! grep -q "^needrestart" "$1"' _ "$LOG"
 out=$(MODE_ARG=install run_step fail-update)
 check "install: a failed apt-get update stops the install" \
@@ -168,6 +169,77 @@ check "install: a persistent upgrade failure warns and the install goes on" \
 out=$(SETUP_OPTIMIZE_APT=0 MODE_ARG=install run_step)
 check "install: SETUP_OPTIMIZE_APT=0 does not skip an install" grep -q "^apt-get NRS=1 dist-upgrade " "$LOG"
 check "--basic calls the install mode" has "$(declare -f install_basic)" "system_packages_update install"
+
+# ---------------------------------------------------------------------------
+# apt mirror failover (the real code on temp copies of both source formats)
+# ---------------------------------------------------------------------------
+MF=$TMP/mf; mkdir -p "$MF"
+mf_reset() {
+  rm -rf "${MF:?}"/* "${BACKUP_DIR:?}"/apt-*
+  cat > "$MF/ubuntu.sources" <<'SRC'
+Types: deb
+URIs: http://cloud-mirror.example.org/ubuntu/
+Suites: resolute resolute-updates resolute-backports
+Components: main universe restricted multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+
+Types: deb
+URIs: http://security.ubuntu.com/ubuntu
+Suites: resolute-security
+Components: main universe restricted multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+SRC
+  printf '# provider mirror\ndeb [arch=amd64] http://mirror.example.net/ubuntu jammy main\ndeb http://mirror.example.net/ubuntu jammy-security main\n' > "$MF/sources.list"
+}
+# mf_run [x86_64|aarch64] [ok|reject]: apt_mirror_failover on the fixtures.
+mf_run() (
+  APT_MIRROR_SOURCES="$MF/ubuntu.sources $MF/sources.list"
+  APT_MIRROR_ARCHIVE_LIST=$MF/setup-mirrors-archive.list
+  APT_MIRROR_SECURITY_LIST=$MF/setup-mirrors-security.list
+  m=${1:-x86_64} verdict=${2:-ok}
+  uname() { printf '%s\n' "$m"; }
+  apt-cache() { [[ $verdict == ok ]] || { echo "E: Malformed entry 1 in sources file" >&2; return 100; }; }
+  info() { :; }; warn() { echo "WARN $*"; }
+  OPT_REPORT=()
+  apt_mirror_failover
+  printf '%s\n' "${OPT_REPORT[@]}"
+)
+mf_reset; out=$(mf_run)
+check "failover: ubuntu.sources points the archive entry at the archive list" \
+  grep -qx "URIs: mirror+file:$MF/setup-mirrors-archive.list" "$MF/ubuntu.sources"
+check "failover: ... and the -security entry at the security list" \
+  grep -qx "URIs: mirror+file:$MF/setup-mirrors-security.list" "$MF/ubuntu.sources"
+check "failover: Suites, Components and Signed-By are kept" \
+  bash -c '(( $(grep -c "^Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg$" "$1") == 2 )) && grep -qx "Suites: resolute-security" "$1"' _ "$MF/ubuntu.sources"
+check "failover: a one-line sources.list keeps its options and comments" \
+  bash -c 'grep -qx "deb \[arch=amd64\] mirror+file:$2/setup-mirrors-archive.list jammy main" "$1" && grep -qx "deb mirror+file:$2/setup-mirrors-security.list jammy-security main" "$1" && grep -qx "# provider mirror" "$1"' _ "$MF/sources.list" "$MF"
+check "failover: the archive list has the configured mirrors first, then the fallbacks in order" \
+  test "$(grep -v '^#' "$MF/setup-mirrors-archive.list" | tr '\t' ' ' | tr '\n' ,)" = "http://cloud-mirror.example.org/ubuntu/ priority:1,http://mirror.example.net/ubuntu/ priority:1,http://archive.ubuntu.com/ubuntu/ priority:2,http://mirrors.edge.kernel.org/ubuntu/ priority:3,"
+check "failover: the security list has the configured security hosts first" \
+  test "$(grep -v '^#' "$MF/setup-mirrors-security.list" | tr '\t' ' ' | head -n 2 | tr '\n' ,)" = "http://security.ubuntu.com/ubuntu/ priority:1,http://mirror.example.net/ubuntu/ priority:1,"
+check "failover: the original sources are recorded for --purge basic" \
+  bash -c 'grep -q "^URIs: http://cloud-mirror.example.org/ubuntu/$" "$1/apt-ubuntu.sources" && [[ $(cat "$1/apt-ubuntu.sources.recorded") == present ]]' _ "$BACKUP_DIR"
+check "failover: the report says so" has "$out" "apt mirror failover: configured mirror first"
+cp "$MF/ubuntu.sources" "$MF/u1"; cp "$MF/setup-mirrors-archive.list" "$MF/a1"
+mf_run >/dev/null
+check "failover: a second run changes nothing (the configured mirror comes from the record)" \
+  bash -c 'cmp -s "$1/u1" "$1/ubuntu.sources" && cmp -s "$1/a1" "$1/setup-mirrors-archive.list"' _ "$MF"
+sed -i 's#^URIs: mirror+file:.*setup-mirrors-archive.list$#URIs: http://de.archive.ubuntu.com/ubuntu/#' "$MF/ubuntu.sources"
+sed -i 's#^URIs: mirror+file:.*setup-mirrors-security.list$#URIs: http://security.ubuntu.com/ubuntu/#' "$MF/ubuntu.sources"
+mf_run >/dev/null
+check "failover: a file the operator replaced becomes the new original" \
+  bash -c 'grep -q "^http://de.archive.ubuntu.com/ubuntu/	priority:1$" "$1/setup-mirrors-archive.list" && grep -q "^URIs: http://de.archive.ubuntu.com/ubuntu/$" "$2/apt-ubuntu.sources"' _ "$MF" "$BACKUP_DIR"
+mf_reset; out=$(mf_run x86_64 reject)
+check "failover: sources apt rejects are put back at once" \
+  bash -c 'grep -q "^URIs: http://cloud-mirror.example.org/ubuntu/$" "$1/ubuntu.sources" && grep -q "jammy main$" "$1/sources.list" && ! grep -q mirror+file "$1/sources.list"' _ "$MF"
+check "failover: ... with a warning in the run and the report" bash -c '[[ $1 == *"WARN apt mirror failover: apt rejected"* && $1 == *"failover not applied"* ]]' _ "$out"
+mf_reset; cp "$MF/ubuntu.sources" "$MF/u0"; mf_run aarch64 >/dev/null
+check "failover: a non-x86 host (ports archive) is left as it is" \
+  bash -c 'cmp -s "$1/u0" "$1/ubuntu.sources" && [[ ! -e $1/setup-mirrors-archive.list ]]' _ "$MF"
+check "failover: purge_basic restores both sources files and both lists" \
+  bash -c '[[ $1 == *"restore_original \"\$apt_src\" \"apt-\${apt_src##*/}\""* && $1 == *apt-setup-mirrors-archive.list* && $1 == *apt-setup-mirrors-security.list* ]]' _ "$(declare -f purge_basic)"
+check "failover: the package step applies it before apt-get update" \
+  bash -c 'a=$(grep -n "apt_mirror_failover" <<<"$1" | head -1 | cut -d: -f1); b=$(grep -n "apt_update" <<<"$1" | head -1 | cut -d: -f1); [[ -n $a && -n $b ]] && (( a < b ))' _ "$(declare -f system_packages_update)"
 
 printf '\nTOTAL: %d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

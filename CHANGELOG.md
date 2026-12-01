@@ -18,6 +18,19 @@ filter were deleted from the tree on 2026-11-23 for the same reason;
   and libraries.  One function serves both (`system_packages_update
   install|optimize` in `lib/os.sh`); `update_system`, which ran only
   `update` and `upgrade` for `--basic`, is gone.
+  - **apt mirror failover.**  The step first points the Ubuntu entries of
+    `ubuntu.sources` / `sources.list` at two mirror lists (apt's
+    `mirror+file:` method, tried per file in priority order): the host's
+    configured mirror, then `archive.ubuntu.com`, then
+    `mirrors.edge.kernel.org`; the security list starts with the configured
+    security host.  A mirror that is down or answers 503 is skipped, for this
+    step and for the build tools' package installs.  The test install that
+    shipped this release failed on exactly that: the provider's cloud mirror
+    answered 503 for the build packages.  Signatures are Ubuntu's own, so
+    any mirror is safe; third-party sources are untouched; x86_64 only.  A
+    rewrite apt cannot parse is put back at once; `--purge basic` restores
+    the original sources.  `SETUP_OPTIMIZE_APT=0` skips the upgrade but
+    still applies the failover.
   - Install (`--basic`): a failed `apt-get update` stops the install, an
     upgrade that still fails after the repair lets it go on with a warning,
     and the services still on an upgraded library are restarted afterwards

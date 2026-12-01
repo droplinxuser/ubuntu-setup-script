@@ -146,7 +146,7 @@ What `--basic` does:
 | Step | Detail |
 |---|---|
 | DNS | drop-in with `8.8.8.8`, `1.1.1.1` and `Domains=~.`, so they are the default route rather than only a fallback |
-| Packages | the same OS package step as `--optimize` (1.22.44): `apt-get update`, `upgrade`, `dist-upgrade`, `autoremove --purge`, `autoclean`, `clean`, `systemctl daemon-reload`, then the services still on an upgraded library are restarted (needrestart; nothing serves yet on a new host); a failed `apt-get update` stops the install; installs the basic tools, `cron` and `logrotate` (`unattended-upgrades` only with `auto_updates=on`) |
+| Packages | the apt mirror failover (configured mirror, then `archive.ubuntu.com` and `mirrors.edge.kernel.org`, see `--optimize` step 0), then the same OS package step as `--optimize` (1.22.44): `apt-get update`, `upgrade`, `dist-upgrade`, `autoremove --purge`, `autoclean`, `clean`, `systemctl daemon-reload`, then the services still on an upgraded library are restarted (needrestart; nothing serves yet on a new host); a failed `apt-get update` stops the install; installs the basic tools, `cron` and `logrotate` (`unattended-upgrades` only with `auto_updates=on`) |
 | OS profile | sysctl, PAM limits, governor, THP `madvise`, udev I/O rules (see [Hardware profile](#hardware-profile)) |
 | Root crontab | ownership repair of `/var/www` that skips logs and `wp-config.php`; Cloudflare IP refresh; MariaDB backup at 03:03 and a monthly `mariadb-check -a` (ANALYZE, online; logged to `/var/www/logs/mariadb/check.log`); `wp-cron.php` every 5 minutes |
 | Firewall (UFW) | deny in, allow out, `ufw limit` on every effective SSH port, 80/443 open |
@@ -935,6 +935,17 @@ marked FAILED in the report, the run continues with the next service, and
 the run exits non-zero; a tuner must therefore check its own writes, because
 `set -e` does not stop it halfway.  Steps:
 
+0. apt mirror failover (1.22.44): the Ubuntu entries of
+   `/etc/apt/sources.list.d/ubuntu.sources` and `/etc/apt/sources.list`
+   point at `/etc/apt/setup-mirrors-archive.list` and
+   `setup-mirrors-security.list` (apt's `mirror+file:` method): the host's
+   configured mirror first, then `archive.ubuntu.com` and
+   `mirrors.edge.kernel.org`, tried per file in that order, so a mirror that
+   is down or answers 503 is skipped.  Ubuntu's archive signatures verify
+   every file whichever mirror served it; third-party sources are not
+   touched; x86_64 only (ports.ubuntu.com has other mirrors).  A rewrite apt
+   cannot parse is put back at once, and `--purge basic` restores the
+   original sources.
 0. OS packages (1.22.44, the same step every install runs in `--basic`),
    before any source build: `apt-get update`,
    `upgrade`, `dist-upgrade`, `autoremove --purge`, `autoclean`, `clean`,

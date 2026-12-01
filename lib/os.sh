@@ -36,6 +36,147 @@ include <abstractions/${abs}>
 EOF
 }
 
+# apt mirror failover (1.22.44).  The Ubuntu entries of the distribution's own
+# source files (/etc/apt/sources.list.d/ubuntu.sources, /etc/apt/sources.list)
+# point at mirror lists instead of one host, so a mirror that is down or
+# answers 503 (a provider's cloud mirror did, mid-install) is skipped per file
+# by apt's own mirror method.  The archive list holds the host's configured
+# mirror(s) first, then archive.ubuntu.com and mirrors.edge.kernel.org; the
+# security list holds the configured security host first, then the same two
+# (they carry the -security pocket).  Ubuntu's archive signatures verify every
+# file whichever mirror served it.  Third-party sources are never touched.
+# The original file is recorded for --purge basic and is the source of the
+# configured mirrors on later runs; an operator-replaced file becomes the new
+# original.  A rewrite apt cannot parse is put back at once.  Not on non-x86
+# hosts (ports.ubuntu.com has other mirrors).
+APT_MIRROR_FALLBACKS=(http://archive.ubuntu.com/ubuntu/ http://mirrors.edge.kernel.org/ubuntu/)
+APT_MIRROR_ARCHIVE_LIST=${APT_MIRROR_ARCHIVE_LIST:-/etc/apt/setup-mirrors-archive.list}
+APT_MIRROR_SECURITY_LIST=${APT_MIRROR_SECURITY_LIST:-/etc/apt/setup-mirrors-security.list}
+APT_MIRROR_SOURCES=${APT_MIRROR_SOURCES:-/etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list}
+
+# "archive URI" / "security URI" for each http(s) Ubuntu entry of a sources
+# file (deb822 or one-line).  An entry whose suites are all -security is a
+# security entry.
+apt_mirror_scan() { # file
+  awk '
+    function flush(   i, n, u, sec) {
+      if (uris == "") return
+      sec = 1; n = split(suites, s, " ")
+      for (i = 1; i <= n; i++) if (s[i] !~ /-security$/) sec = 0
+      if (n == 0) sec = 0
+      n = split(uris, u, " ")
+      for (i = 1; i <= n; i++) if (u[i] ~ /^https?:\/\//) print (sec ? "security" : "archive"), u[i]
+      uris = ""; suites = ""
+    }
+    /^[[:space:]]*#/ { next }
+    /^(deb|deb-src)[[:space:]]/ {
+      i = 2; if ($2 ~ /^\[/) { while (i <= NF && $i !~ /\]$/) i++; i++ }
+      if ($i ~ /^https?:\/\//) print (($(i+1) ~ /-security$/) ? "security" : "archive"), $i
+      next }
+    /^[[:space:]]*$/ { flush(); next }
+    tolower($1) == "uris:" { uris = ""; for (j = 2; j <= NF; j++) uris = uris " " $j }
+    tolower($1) == "suites:" { suites = ""; for (j = 2; j <= NF; j++) suites = suites " " $j }
+    END { flush() }
+  ' "$1"
+}
+
+# The sources file with every http(s) Ubuntu entry pointed at its list.
+apt_mirror_rewrite() { # file archive-list security-list
+  awk -v al="mirror+file:$2" -v sl="mirror+file:$3" '
+    function flush(   i, n, sec) {
+      if (!nb) return
+      sec = 1; n = split(suites, s, " ")
+      for (i = 1; i <= n; i++) if (s[i] !~ /-security$/) sec = 0
+      if (n == 0) sec = 0
+      for (i = 1; i <= nb; i++) {
+        if (i == uline && http) print "URIs: " (sec ? sl : al); else print buf[i]
+      }
+      nb = 0; uline = 0; http = 0; suites = ""
+    }
+    /^(deb|deb-src)[[:space:]]/ {
+      flush()
+      i = 2; if ($2 ~ /^\[/) { while (i <= NF && $i !~ /\]$/) i++; i++ }
+      if ($i ~ /^https?:\/\//) { $i = (($(i+1) ~ /-security$/) ? sl : al) }
+      print; next }
+    /^[[:space:]]*$/ { flush(); print; next }
+    { buf[++nb] = $0
+      if (tolower($1) == "uris:") { uline = nb; http = ($2 ~ /^https?:\/\//) }
+      if (tolower($1) == "suites:") { suites = ""; for (j = 2; j <= NF; j++) suites = suites " " $j } }
+    END { flush() }
+  ' "$1"
+}
+
+# A mirror list: the configured URIs first (priority 1), then the fallbacks.
+apt_mirror_list_text() { # kind uri...
+  local kind=$1 u n p=2 seen=" "; shift
+  printf '# setup.sh managed: Ubuntu %s mirrors, tried in priority order (lowest first).\n' "$kind"
+  printf '# The configured mirror comes first; --purge basic restores the original sources.\n'
+  for u in "$@"; do
+    n=${u%/}/
+    [[ $seen == *" $n "* ]] && continue
+    seen+="$n "; printf '%s\tpriority:1\n' "$n"
+  done
+  for u in "${APT_MIRROR_FALLBACKS[@]}"; do
+    [[ $seen == *" $u "* ]] && continue
+    seen+="$u "; printf '%s\tpriority:%d\n' "$u" "$p"; p=$(( p + 1 ))
+  done
+}
+
+apt_mirror_failover() {
+  local f name src tmp err changed=0
+  local -a arch=() sec=()
+  [[ $(uname -m) == x86_64 ]] || return 0
+  ensure_state
+  for f in $APT_MIRROR_SOURCES; do
+    [[ -f $f ]] || continue
+    name=apt-${f##*/}
+    if { grep -qF "mirror+file:$APT_MIRROR_ARCHIVE_LIST" "$f" || grep -qF "mirror+file:$APT_MIRROR_SECURITY_LIST" "$f"; } \
+       && [[ -f ${BACKUP_DIR}/${name} ]]; then
+      src=${BACKUP_DIR}/${name}
+    else
+      # First conversion, or the operator replaced the file since: this file
+      # is the original.
+      cp -a "$f" "${BACKUP_DIR}/${name}"
+      printf 'present\n' > "${BACKUP_DIR}/${name}.recorded"
+      src=$f
+    fi
+    while read -r kind uri; do
+      [[ $kind == security ]] && sec+=("$uri") || arch+=("$uri")
+    done < <(apt_mirror_scan "$src")
+  done
+  (( ${#arch[@]} + ${#sec[@]} )) || return 0
+  (( ${#sec[@]} )) || sec=(http://security.ubuntu.com/ubuntu/)
+  (( ${#arch[@]} )) || arch=(http://archive.ubuntu.com/ubuntu/)
+  record_original "$APT_MIRROR_ARCHIVE_LIST" apt-setup-mirrors-archive.list
+  record_original "$APT_MIRROR_SECURITY_LIST" apt-setup-mirrors-security.list
+  tmp=$(tmp_file) || return 1
+  apt_mirror_list_text archive "${arch[@]}" > "$tmp"
+  commit_if_changed "$APT_MIRROR_ARCHIVE_LIST" "$tmp" && changed=1
+  tmp=$(tmp_file) || return 1
+  apt_mirror_list_text security "${sec[@]}" > "$tmp"
+  commit_if_changed "$APT_MIRROR_SECURITY_LIST" "$tmp" && changed=1
+  chmod 644 "$APT_MIRROR_ARCHIVE_LIST" "$APT_MIRROR_SECURITY_LIST"
+  for f in $APT_MIRROR_SOURCES; do
+    [[ -f $f ]] || continue
+    tmp=$(tmp_file) || return 1
+    apt_mirror_rewrite "${BACKUP_DIR}/apt-${f##*/}" "$APT_MIRROR_ARCHIVE_LIST" "$APT_MIRROR_SECURITY_LIST" > "$tmp"
+    commit_if_changed "$f" "$tmp" && changed=1
+  done
+  # A rewrite apt cannot parse is put back at once.
+  err=$(tmp_file) || err=/dev/null
+  if ! apt-cache policy >/dev/null 2>"$err" || grep -q '^E:' "$err" 2>/dev/null; then
+    warn "apt mirror failover: apt rejected the rewritten sources ($(grep -m1 '^E:' "$err" 2>/dev/null)); the original sources are back"
+    for f in $APT_MIRROR_SOURCES; do
+      [[ -f ${BACKUP_DIR}/apt-${f##*/} ]] && cp -a "${BACKUP_DIR}/apt-${f##*/}" "$f"
+    done
+    opt_report "- **WARNING** apt mirror failover not applied: apt rejected the rewritten sources"
+    return 0
+  fi
+  (( changed )) && info "apt mirror failover: ${arch[*]} then ${APT_MIRROR_FALLBACKS[*]} (security: ${sec[*]} first)"
+  opt_report "- apt mirror failover: configured mirror first, then ${APT_MIRROR_FALLBACKS[*]} (${APT_MIRROR_ARCHIVE_LIST##*/}, ${APT_MIRROR_SECURITY_LIST##*/})"
+  return 0
+}
+
 # Bring the OS packages up to date before any source build (1.22.44), the
 # sequence an operator ran by hand: update, upgrade, dist-upgrade, autoremove
 # --purge, autoclean, clean, then systemctl daemon-reload.  One function for
@@ -62,6 +203,9 @@ system_packages_update() { # install|optimize
   local -a outdated=()
   step "OS packages (apt)"
   opt_report "## OS packages"
+  # Before anything is fetched: this run and the build tools' package installs
+  # then fail over past a mirror that is down.
+  apt_mirror_failover || warn "apt mirror failover could not be applied; the configured mirrors stay"
   if [[ $mode == optimize && ${SETUP_OPTIMIZE_APT:-1} == 0 ]]; then
     info "OS packages: skipped (SETUP_OPTIMIZE_APT=0)"
     opt_report "- Skipped for this run (SETUP_OPTIMIZE_APT=0)"
@@ -126,7 +270,7 @@ system_packages_update_plan_text() {
     return 0
   fi
   n=$(apt-get -s dist-upgrade 2>/dev/null | grep -c '^Inst ' || true)
-  printf 'apt-get update, upgrade, dist-upgrade, autoremove --purge, autoclean, clean; systemctl daemon-reload (%s package(s) due by the cached lists; services on upgraded libraries are reported, not restarted; SETUP_OPTIMIZE_APT=0 skips)' "${n:-0}"
+  printf 'apt mirror failover (configured mirror, then archive.ubuntu.com and mirrors.edge.kernel.org); apt-get update, upgrade, dist-upgrade, autoremove --purge, autoclean, clean; systemctl daemon-reload (%s package(s) due by the cached lists; services on upgraded libraries are reported, not restarted; SETUP_OPTIMIZE_APT=0 skips the upgrade)' "${n:-0}"
 }
 
 # Wait (up to ~30 s) until PID 1 accepts systemctl calls again, e.g. after a

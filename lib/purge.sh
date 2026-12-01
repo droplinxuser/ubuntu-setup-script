@@ -224,6 +224,14 @@ purge_basic() {
   restore_original /etc/systemd/system/setup-sysctl-final.timer setup-sysctl-final.timer
   restore_original /etc/systemd/system/setup-sysctl-final.service setup-sysctl-final.service
   restore_original /etc/systemd/resolved.conf.d/dns_servers.conf dns_servers.conf
+  # 1.22.44: the Ubuntu sources go back to their configured mirrors before the
+  # mirror lists they point at are moved away.
+  local apt_src
+  for apt_src in $APT_MIRROR_SOURCES; do
+    restore_original "$apt_src" "apt-${apt_src##*/}"
+  done
+  restore_original "$APT_MIRROR_ARCHIVE_LIST" apt-setup-mirrors-archive.list
+  restore_original "$APT_MIRROR_SECURITY_LIST" apt-setup-mirrors-security.list
   systemctl disable --now setup-io-tuning.service 2>/dev/null || true
   restore_original /etc/systemd/system/setup-io-tuning.service setup-io-tuning.service
   restore_original /etc/udev/rules.d/60-setup-io.rules udev-60-setup-io.rules
