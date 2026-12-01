@@ -2,8 +2,8 @@
 # Unit tests for the 1.22.5 nginx/network lane: kTLS stays removed (the
 # 16384 tcp_notsent_lowat stays managed), the ipfrag purge order, the
 # qdisc report, nginx CPU pinning guards (cpuset, NUMA), SETUP_WP_GUEST_CACHE=0 undoing the marked include, and the
-# server-configs-nginx changes (XenForo search/contact limiter, QUIC
-# catch-all listener, HTTP/3 snippet, XenForo private trees, cloudflare.sh).
+# server-configs-nginx changes (XenForo search/contact limiter, HTTP/3
+# removed in 1.22.47, XenForo private trees, cloudflare.sh).
 # No root, no services and no system changes are required: every function
 # that would touch the host runs in a subshell with stubs, and scratch data
 # stays under /tmp.
@@ -250,83 +250,97 @@ check "F31: the default (=1) still installs zone, map and snippet (fixture is li
   bash -c 'grep -q ZONE-CREATED <<<"$1" && grep -q zz-setup-wordpress-cache-map <<<"$1" && grep -q "h5bp/wordpress_cache.conf" <<<"$1"' _ "$out"
 
 # ---------------------------------------------------------------------------
-# F1/F8/F14/F21/F28: operator QUIC listen lines lose their socket options
-# (the catch-all owns them) before the synced tree is tested
+# HTTP/3 removed (1.22.47, tune_vhost_http3_remove): deployed vhosts lose the
+# http3.conf include, QUIC listens, http3/quic_* and Alt-Svc lines before the
+# build without the HTTP/3 module is fitted, tested or activated
 # ---------------------------------------------------------------------------
-Q=$TMP/quic
-mkdir -p "$Q/conf.d/templates"
-cat > "$Q/conf.d/1.https.default.conf" <<'EOF'
+Q=$TMP/h3rm
+mkdir -p "$Q/conf.d/templates" "$Q/h5bp/tls" "$Q/ssl/x"; : > "$Q/nginx.conf"
+h3rm_tree() {
+  cat > "$Q/conf.d/site.conf" <<EOF
 server {
-  listen      443 quic default_server reuseport rcvbuf=4m sndbuf=4m;
-  listen [::]:443 quic default_server reuseport rcvbuf=4m sndbuf=4m;
+    listen      443 ssl;
+    listen [::]:443 ssl;
+    ${NGINX_HTTP3_MARK}
+    include h5bp/tls/http3.conf;
+    server_name a.example.com;
 }
-EOF
-cp "$Q/conf.d/1.https.default.conf" "$Q/catchall.orig"
-cat > "$Q/conf.d/site.conf" <<'EOF'
 server {
-  listen 443 ssl;
-  listen 443 quic reuseport;
-  listen [::]:443 quic reuseport rcvbuf=1m;
-  # listen 443 quic reuseport;
-  listen 192.0.2.10:443 quic reuseport backlog=511 fastopen=256 so_keepalive=on ipv6only=on deferred bind ; # h3
-  listen 8443 quic reuseport;
-  listen 443 ssl reuseport;
-  server_name example.com;
+    listen 443 ssl;
+    #include h5bp/tls/http3.conf;
+    server_name off.example.com;
 }
-EOF
-cat > "$Q/conf.d/templates/sample_http3.conf" <<'EOF'
-    listen 443 quic reuseport;
-EOF
-cat > "$Q/conf.d/clean.conf" <<'EOF'
 server {
-  listen 443 quic;
-  listen [::]:443 quic;
+    listen 443 ssl;
+    ${NGINX_QUIC_OPTS_MARK}listen 443 quic reuseport;
+    listen 443 quic;
+    listen [::]:443 quic; # h3
+    # listen 443 quic reuseport;
+    listen 8443 quic reuseport;
+    http3 on;
+    http3_hq off;
+    quic_gso on;
+    quic_retry on;
+    add_header Alt-Svc 'h3=":443"; ma=86400';
+    add_header X-Quic-Note "quic";
+    listen 443 ssl reuseport;
+    server_name own.example.com;
 }
 EOF
-cp "$Q/conf.d/clean.conf" "$Q/clean.orig"
-cp "$Q/conf.d/site.conf" "$Q/site.pre"
-pre_conflicts=$(nginx_quic_listen_conflicts "$Q")
-out=$(TUNE_CHANGES=(); tune_vhost_quic_listen_options "$Q" 2>&1; printf '%s\n' "${TUNE_CHANGES[@]}")
-S=$Q/conf.d/site.conf
-check "QUIC: 'listen 443 quic reuseport;' becomes 'listen 443 quic;'" grep -qx '  listen 443 quic;' "$S"
-check "QUIC: '[::]:443 quic reuseport rcvbuf=1m' becomes '[::]:443 quic'" grep -qx '  listen \[::\]:443 quic;' "$S"
-check "QUIC: every listed option goes, the trailing comment stays" grep -qx '  listen 192.0.2.10:443 quic; # h3' "$S"
-check "QUIC: the original line is kept as a setup.sh comment" \
-  grep -qxF "  ${NGINX_QUIC_OPTS_MARK}listen 443 quic reuseport;" "$S"
-check "QUIC: the marker is not the build-off one (nginx-build.sh restore must not bring it back)" \
-  bash -c '! grep -q "setup-nginx-build-off" "$1"' _ "$S"
-check "QUIC: a commented listen line is untouched" grep -qx '  # listen 443 quic reuseport;' "$S"
-check "QUIC: a non-443 quic listen and TCP 443 listens keep their options" \
-  bash -c 'grep -qx "  listen 8443 quic reuseport;" "$1" && grep -qx "  listen 443 ssl reuseport;" "$1" && grep -qx "  listen 443 ssl;" "$1"' _ "$S"
-check "QUIC: conf.d/templates/*.conf is migrated too" grep -qx '    listen 443 quic;' "$Q/conf.d/templates/sample_http3.conf"
-check "QUIC: the managed catch-all is untouched" cmp -s "$Q/conf.d/1.https.default.conf" "$Q/catchall.orig"
-check "QUIC: a vhost without options is untouched" cmp -s "$Q/conf.d/clean.conf" "$Q/clean.orig"
-check "QUIC: each changed file is reported (info and tune note)" \
-  bash -c 'grep -q "conf.d/site.conf: QUIC listen socket options removed" <<<"$1" && grep -q "conf.d/templates/sample_http3.conf: HTTP/3 listen socket options removed" <<<"$1" && ! grep -q "clean.conf" <<<"$1"' _ "$out"
-check "QUIC: the conflict scan found the lines before and none after" \
-  bash -c 'grep -q "conf.d/site.conf:3$" <<<"$1" && grep -q "sample_http3.conf:1$" <<<"$1" && ! grep -q "1.https.default.conf" <<<"$1" && [[ -z $2 ]]' _ "$pre_conflicts" "$(nginx_quic_listen_conflicts "$Q")"
-cp "$S" "$Q/site.once"
-tune_vhost_quic_listen_options "$Q" >/dev/null 2>&1
-check "QUIC: a second run changes nothing" cmp -s "$S" "$Q/site.once"
-# nginx -t-like check: per address, at most one active quic listen carries
-# socket options (nginx: "duplicate listen options").
-quic_dup_opts() { # files... -> status 1 on a duplicate
-  awk '
-    /^[[:space:]]*listen[[:space:]]/ && / quic/ {
-      line = $0; sub(/;.*/, "", line); sub(/^[[:space:]]+/, "", line); n = split(line, t, /[[:space:]]+/)
-      a = t[2] ~ /^[0-9]+$/ ? "0.0.0.0:" t[2] : t[2]
-      for (i = 3; i <= n; i++) if (t[i] ~ /^(reuseport|deferred|bind|(rcvbuf|sndbuf|backlog|fastopen|so_keepalive|ipv6only)=.*)$/) { if (seen[a]++) bad = 1; break }
-    }
-    END { exit bad }
-  ' "$@"
+  printf 'server {\n    listen 443 ssl;\n    server_name clean.example.com;\n    add_header X-Frame-Options SAMEORIGIN;\n}\n' > "$Q/conf.d/clean.conf"
+  printf 'listen 443 quic;\nquic_gso on;\n' > "$Q/h5bp/tls/op-snippet.conf"
+  printf 'listen 443 quic;\n' > "$Q/ssl/x/not-a-vhost.conf"
+  printf '# HTTP/3 (QUIC): removed\n# do not add quic directives here\n' > "$Q/h5bp/tls/http3.conf"
+  cp "$Q/conf.d/clean.conf" "$Q/clean.orig"
+  cp "$Q/h5bp/tls/http3.conf" "$Q/stub.orig"
 }
-fails() { ! "$@"; }
-check "QUIC: the nginx -t-like check flags the pre-migration fixture" \
-  fails quic_dup_opts "$Q/catchall.orig" "$Q/site.pre"
-check "QUIC: after migration only the catch-all carries options per address" \
-  quic_dup_opts "$Q/conf.d/1.https.default.conf" "$S" "$Q/conf.d/templates/sample_http3.conf" "$Q/conf.d/clean.conf"
-check "deploy_nginx_tree runs the QUIC migration before nginx -t and names conflicts on failure" \
-  bash -c 'b=$(sed -n "/^deploy_nginx_tree()/,/^}/p" "$1"); m=$(grep -n "tune_vhost_quic_listen_options \"\$target\"" <<<"$b" | cut -d: -f1); r=$(grep -n "^  rsync -a" <<<"$b" | cut -d: -f1); t=$(grep -n "if ! nginx_test_tree" <<<"$b" | cut -d: -f1); [[ -n $m && -n $r && -n $t ]] && (( r < m && m < t )) && grep -q "nginx_quic_listen_conflicts \"\$target\"" <<<"$b"' _ "$ROOT/lib/web.sh"
+h3rm_run() ( # nginx -t result after the edit (0 = pass), then the notes and warnings
+  tune_note() { printf 'NOTE %s\n' "$*"; }
+  info() { printf 'INFO %s\n' "$*"; }
+  warn() { printf 'WARN %s\n' "$*"; }
+  H3_RC=${1:-0}
+  nginx_test_tree() { return "$H3_RC"; }
+  tune_vhost_http3_remove "$Q"
+)
+h3rm_tree; h3_ino=$(stat -c %i "$Q/conf.d/site.conf")
+h3_out=$(h3rm_run 0)
+S=$Q/conf.d/site.conf; h3_body=$(cat "$S")
+check "HTTP/3 removal: the http3.conf include and the setup.sh marker above it are deleted" \
+  bash -c '! grep -q "http3.conf" <<<"$1" && ! grep -qF "$2" <<<"$1"' _ "$h3_body" "$NGINX_HTTP3_MARK"
+check "HTTP/3 removal: a commented-out include goes too" \
+  bash -c '! grep -q "#include h5bp/tls/http3.conf" <<<"$1"' _ "$h3_body"
+check "HTTP/3 removal: the old QUIC-options comment lines are deleted" \
+  bash -c '! grep -qF "$2" <<<"$1"' _ "$h3_body" "$NGINX_QUIC_OPTS_MARK"
+check "HTTP/3 removal: every active QUIC listen is commented out (any port, trailing comment kept)" \
+  bash -c 'grep -qxF "    $2listen 443 quic;" <<<"$1" && grep -qxF "    $2listen [::]:443 quic; # h3" <<<"$1" && grep -qxF "    $2listen 8443 quic reuseport;" <<<"$1" && ! grep -qE "^[[:space:]]*listen[^#]*quic" <<<"$1"' _ "$h3_body" "$NGINX_HTTP3_OFF"
+check "HTTP/3 removal: http3*, quic_* and Alt-Svc lines are commented out" \
+  bash -c 'for l in "http3 on;" "http3_hq off;" "quic_gso on;" "quic_retry on;"; do grep -qxF "    $2$l" <<<"$1" || exit 1; done; grep -qF "    $2add_header Alt-Svc " <<<"$1" && [[ $(grep -cF "    $2" <<<"$1") -eq 8 ]]' _ "$h3_body" "$NGINX_HTTP3_OFF"
+check "HTTP/3 removal: the marker is not the build-off one (nginx-build.sh restore must not bring it back)" \
+  bash -c '! grep -q "setup-nginx-build-off" <<<"$1"' _ "$h3_body"
+check "HTTP/3 removal: TCP listens, an already commented line and other headers stay" \
+  bash -c 'grep -qx "    listen 443 ssl reuseport;" <<<"$1" && grep -qx "    listen      443 ssl;" <<<"$1" && grep -qx "    # listen 443 quic reuseport;" <<<"$1" && grep -qx "    add_header X-Quic-Note \"quic\";" <<<"$1"' _ "$h3_body"
+check "HTTP/3 removal: operator snippets outside conf.d are cleaned too" \
+  bash -c '! grep -qE "^(listen|quic_gso)" "$1"' _ "$Q/h5bp/tls/op-snippet.conf"
+check "HTTP/3 removal: ssl/ is never read, the empty stub and a clean vhost are untouched" \
+  bash -c 'grep -qx "listen 443 quic;" "$1/ssl/x/not-a-vhost.conf" && cmp -s "$1/h5bp/tls/http3.conf" "$1/stub.orig" && cmp -s "$1/conf.d/clean.conf" "$1/clean.orig"' _ "$Q"
+check "HTTP/3 removal: the file keeps its inode" test "$(stat -c %i "$S")" = "$h3_ino"
+check "HTTP/3 removal: each changed file is reported, the clean ones are not" \
+  bash -c 'grep -q "NOTE conf.d/site.conf: HTTP/3 removed" <<<"$1" && grep -q "NOTE h5bp/tls/op-snippet.conf: HTTP/3 removed" <<<"$1" && ! grep -qE "clean.conf|http3.conf: HTTP/3" <<<"$1"' _ "$h3_out"
+h3_before=$(cat "$S"); h3_out=$(h3rm_run 0)
+check "HTTP/3 removal: a second run changes nothing and reports nothing" \
+  bash -c '[[ "$1" == "$2" && -z $3 ]]' _ "$h3_before" "$(cat "$S")" "$h3_out"
+check "HTTP/3 removal: nginx_http3_leftovers is empty afterwards" test -z "$(nginx_http3_leftovers "$Q")"
+h3rm_tree; h3_orig=$(cat "$S"); h3_out=$(h3rm_run 1)
+check "HTTP/3 removal: nginx -t failing afterwards puts every file back" \
+  bash -c '[[ "$1" == "$2" ]] && grep -qx "listen 443 quic;" "$3"' _ "$h3_orig" "$(cat "$S")" "$Q/h5bp/tls/op-snippet.conf"
+check "HTTP/3 removal: and warns with the file names" \
+  bash -c 'grep -q "WARN nginx: removing HTTP/3 made nginx -t fail; 2 file(s)" <<<"$1" && grep -q "conf.d/site.conf" <<<"$1"' _ "$h3_out"
+check "deploy_nginx_tree removes HTTP/3 after the rsync and before the build fit and nginx -t" \
+  bash -c 'b=$(sed -n "/^deploy_nginx_tree()/,/^}/p" "$1"); m=$(grep -n "tune_vhost_http3_remove \"\$target\"" <<<"$b" | cut -d: -f1); r=$(grep -n "^  rsync -a" <<<"$b" | cut -d: -f1); f=$(grep -n "nginx_build_fit info" <<<"$b" | head -1 | cut -d: -f1); t=$(grep -n "if ! nginx_test_tree" <<<"$b" | cut -d: -f1); [[ -n $m && -n $r && -n $f && -n $t ]] && (( r < m && m < f && f < t ))' _ "$ROOT/lib/web.sh"
+check "the HTTP/3 default and the QUIC listen-option migration are gone" \
+  bash -c '! grep -qE "tune_vhost_http3_default|tune_vhost_quic_listen_options|nginx_quic_listen_conflicts|_nginx_http3_include_awk" "$1"/lib/*.sh' _ "$ROOT"
+check "--basic opens TCP 80/443 only and replaces the any-protocol rules" \
+  bash -c 'b=$(sed -n "/^configure_ufw()/,/^}/p" "$1"); grep -q "ufw allow \"\${web_port}/tcp\"" <<<"$b" && grep -q "ufw delete allow \"\$web_port\"" <<<"$b" && ! grep -qE "ufw allow (80|443)( |\$)" <<<"$b"' _ "$ROOT/lib/os.sh"
 
 # ---------------------------------------------------------------------------
 # server-configs-nginx
@@ -354,31 +368,29 @@ if [[ -f $SCN/http.d/limit_req.conf ]]; then
   check "limit_req: the uss fixture mirrors server-configs-nginx" cmp -s "$LR" "$ROOT/tests/fixtures/nginx/http.d/limit_req.conf"
 
   D=$SCN/conf.d/1.https.default.conf
-  check "QUIC catch-all: IPv4 listen has reuseport rcvbuf=4m sndbuf=4m" \
-    grep -qE '^[[:space:]]*listen[[:space:]]+443 quic default_server reuseport rcvbuf=4m sndbuf=4m;' "$D"
-  check "QUIC catch-all: IPv6 listen has reuseport rcvbuf=4m sndbuf=4m" \
-    grep -qE '^[[:space:]]*listen[[:space:]]+\[::\]:443 quic default_server reuseport rcvbuf=4m sndbuf=4m;' "$D"
-  check "QUIC catch-all: the comment says 443/udp is open" grep -q '443/udp is open' "$D"
-  H=$SCN/h5bp/tls/http3.conf
-  check "http3.conf: quic_gso on" grep -qx 'quic_gso on;' "$H"
-  check "http3.conf: its listen lines carry no socket options" \
-    bash -c '[[ $(grep -cE "^[[:space:]]*listen[[:space:]]+(\[::\]:)?443 quic;$" "$1") -eq 2 ]] && ! grep -qE "^[[:space:]]*listen.*(reuseport|rcvbuf|sndbuf|default_server)" "$1"' _ "$H"
-  check "http3.conf: no longer tells the operator to open UDP 443 / says it is open" \
-    bash -c '! grep -q "ufw allow 443/udp" "$1" && grep -q "UDP 443 is already open" "$1"' _ "$H"
-  # 1.7.4: HTTP/3 is on by default: every TLS server block of every vhost
-  # template includes http3.conf (once), and the catch-all never does.
-  check "templates: every TLS server includes http3.conf (HTTP/3 on by default)" \
-    bash -c 'for f in "$1"/conf.d/templates/*.conf; do
-      awk "/^[[:space:]]*server[[:space:]]*\\{/{s++; tls[s]=0; h3[s]=0}
-           /^[[:space:]]*listen[[:space:]]+(\\[::\\]:)?443[[:space:]]+ssl;/{tls[s]=1}
-           /^[[:space:]]*include[[:space:]]+h5bp\\/tls\\/http3.conf;/{h3[s]++}
-           END{for(i=1;i<=s;i++) if ((tls[i] && h3[i]!=1) || (!tls[i] && h3[i])) exit 1}" "$f" || { echo "$f" >&2; exit 1; }
-    done' _ "$SCN"
-  check "templates: the HTTP/3 include is in at least the WordPress, XenForo and Chevereto templates" \
-    bash -c 'for t in sample_wordpress sample_xf sample_chev; do [[ $(grep -c "include h5bp/tls/http3.conf;" "$1/conf.d/templates/$t.conf") -ge 1 ]] || exit 1; done' _ "$SCN"
-  check "QUIC catch-all does not include http3.conf" bash -c '! grep -q "http3.conf;" "$1"' _ "$D"
-  check "no vhost or snippet repeats QUIC socket options" \
-    bash -c '! grep -rlE "^[[:space:]]*listen[^;#]*quic[^;#]*(reuseport|rcvbuf|sndbuf)" "$1/conf.d" "$1/h5bp" | grep -v "1.https.default.conf"' _ "$SCN"
+  # 1.7.7 (ubuntu-setup-script 1.22.47): no HTTP/3 anywhere in the tree.
+  check "no HTTP/3: the catch-all has no QUIC listen and still refuses unknown SNI" \
+    bash -c '! grep -qE "^[[:space:]]*listen[^#;]*quic" "$1" && grep -qx "  ssl_reject_handshake on;" "$1" && grep -qE "^[[:space:]]*listen[[:space:]]+443 ssl default_server" "$1"' _ "$D"
+  check "no HTTP/3: h5bp/tls/http3.conf is a comment-only stub (old includes stay valid)" \
+    bash -c '[[ -f $1 ]] && ! grep -vE "^[[:space:]]*(#|$)" "$1"' _ "$SCN/h5bp/tls/http3.conf"
+  check "no HTTP/3: no template includes http3.conf" \
+    bash -c '! grep -rq "http3.conf" "$1/conf.d"' _ "$SCN"
+  check "no HTTP/3: no QUIC listen, http3/quic_* directive or Alt-Svc header in the tree" \
+    bash -c '! grep -rhE "^[[:space:]]*(listen[[:space:]][^;#]*[[:space:]]quic([[:space:];]|\$)|(http3|quic)_?[a-z_]*[[:space:]]|add_header[[:space:]]+Alt-Svc)" "$1/nginx.conf" "$1/conf.d" "$1/h5bp" "$1/http.d" "$1/snippets"' _ "$SCN"
+  check "no HTTP/3: the CI guard rejects HTTP/3 lines" \
+    grep -q 'HTTP/3 (QUIC) directive' "$SCN/scripts/ci-guards.sh"
+  # 1.7.7: an encoded route in the query string (XenForo's default URL
+  # style) is an encoded request too, and the XenForo gate keeps encoded
+  # requests on the uncached path (Set-Cookie intact).
+  FC=$SCN/http.d/fastcgi_cache.conf
+  enc_res=$(sed -n '/^map \$request_uri \$req_encoded_path {/,/^}/p' "$FC" | sed -n 's/^[[:space:]]*"~\(.*\)"[[:space:]]*1;$/\1/p')
+  enc_m() { local r; while IFS= read -r r; do [[ -n $r ]] && printf '%s\n' "$1" | grep -qP -- "$r" && return 0; done <<<"$enc_res"; return 1; }
+  check "req_encoded_path: an encoded route in the query string is encoded (/index.php?%6cogin/, /?%72egister)" \
+    bash -c "$(declare -f enc_m); enc_res=\$1; enc_m '/index.php?%6cogin/' && enc_m '/?%72egister/' && enc_m '/%77hats-new/'" _ "$enc_res"
+  check "req_encoded_path: encoded parameter values and plain routes are not (?q=%20, &x=%41, ?threads/x.1/)" \
+    bash -c "$(declare -f enc_m); enc_res=\$1; ! enc_m '/search/?q=%20a' && ! enc_m '/index.php?threads/x.1/&x=%41' && ! enc_m '/index.php?threads/x.1/' && ! enc_m '/'" _ "$enc_res"
+  check "XenForo gate: a percent-encoded request is never sent to @xf_guest_cache" \
+    bash -c 'grep -qF ":\$xf_xhr:\$req_encoded_path\" \$xf_guest_cacheable {" "$1" && grep -qx "    \"1:0:0:0:0:0\" 1;" "$1"' _ "$FC"
   X=$SCN/h5bp/xf2.conf
   check "xf2.conf: private trees keep a trailing slash plus exact matches" \
     bash -c 'for l in "location ^~ /internal_data/ { internal; }" "location = /internal_data { internal; }" "location ^~ /src/ { internal; }" "location = /src { internal; }"; do grep -qF "$l" "$1" || exit 1; done; ! grep -qE "location \^~ /(src|internal_data) \{" "$1"' _ "$X"
@@ -458,78 +470,8 @@ check "diff_configs.sh: no removed http.d perf files in the comparison list" \
 check "README: CONFIG_REPO_REF default is main" \
   bash -c '! grep -q "git ref (default \`nginx\`)" "$1" && grep -q "git ref (default \`main\`)" "$1"' _ "$ROOT/README.md"
 check "README: reserved ports include 9000" grep -q '3306, 6379, 9000, 9200, 9300' "$ROOT/README.md"
-check "README: says 443/udp is already open" grep -q '443/udp is already open' "$ROOT/README.md"
-check "SECURITY-PERFORMANCE: HTTP/3 is on by default per vhost" grep -q 'HTTP/3 (on by default since 1.22.5' "$ROOT/SECURITY-PERFORMANCE.md"
-
-# ---------------------------------------------------------------------------
-# HTTP/3 on by default in existing vhosts (tune_vhost_http3_default)
-# ---------------------------------------------------------------------------
-H3=$TMP/h3; mkdir -p "$H3/conf.d/templates" "$H3/h5bp/tls"; : > "$H3/h5bp/tls/http3.conf"; : > "$H3/nginx.conf"
-h3_site() { cat > "$H3/conf.d/site.conf" <<'EOF'
-upstream x { server 127.0.0.1:9000; }
-server {
-    listen      80;
-    return 301 https://a$request_uri;
-}
-server {
-    listen      443 ssl;
-    listen [::]:443 ssl;
-    server_name a.example.com;
-    location ~ ^/x{1,3}$ { return 200; }
-}
-server {
-    listen 443 ssl;
-    #include h5bp/tls/http3.conf;
-    server_name off.example.com;
-}
-server {
-    listen 443 ssl;
-    listen 443 quic;
-    server_name own.example.com;
-}
-server {
-    listen 192.0.2.5:443 ssl;
-    server_name ip.example.com;
-}
-EOF
-  printf 'server {\n    listen 443 ssl default_server;\n    listen 443 quic default_server reuseport;\n}\n' > "$H3/conf.d/1.https.default.conf"
-  printf 'server {\n    listen 443 ssl;\n}\n' > "$H3/conf.d/templates/t.conf"; }
-h3_run() ( # nginx -t results before/after (0 = pass), then the notes and warnings
-  tune_note() { printf 'NOTE %s\n' "$*"; }
-  warn() { printf 'WARN %s\n' "$*"; }
-  H3_T=0; H3_RES=("$@")
-  nginx_test_tree() { local r=${H3_RES[$H3_T]:-0}; H3_T=$((H3_T + 1)); return "$r"; }
-  tune_vhost_http3_default "$H3"
-)
-h3_site; h3_ino=$(stat -c %i "$H3/conf.d/site.conf")
-h3_out=$(h3_run 0 0)
-h3_body=$(cat "$H3/conf.d/site.conf")
-check "HTTP/3 default: the plain TLS server gets the include once" \
-  test "$(grep -c '^    include h5bp/tls/http3.conf;' <<<"$h3_body")" = 1
-check "HTTP/3 default: the include follows the last 443 ssl listen of that server" \
-  bash -c 'grep -A2 "^    listen \\[::\\]:443 ssl;" <<<"$1" | grep -q "include h5bp/tls/http3.conf;"' _ "$h3_body"
-check "HTTP/3 default: a commented-out include keeps HTTP/3 off" \
-  bash -c 'awk "/off.example.com/{f=1} f" <<<"$1" | head -1 >/dev/null; [[ $(grep -c "include h5bp/tls/http3.conf;" <<<"$1") -eq 2 ]]' _ "$h3_body"
-check "HTTP/3 default: a server with its own QUIC listen and an address-specific 443 are left alone" \
-  bash -c '[[ $(grep -c "^    include h5bp/tls/http3.conf;" <<<"$1") -eq 1 ]]' _ "$h3_body"
-check "HTTP/3 default: the file keeps its inode" test "$(stat -c %i "$H3/conf.d/site.conf")" = "$h3_ino"
-check "HTTP/3 default: the change is reported" grep -q 'NOTE conf.d/site.conf: HTTP/3 enabled' <<<"$h3_out"
-check "HTTP/3 default: catch-all and templates are never edited" \
-  bash -c '! grep -q http3 "$1/conf.d/1.https.default.conf" && ! grep -q http3 "$1/conf.d/templates/t.conf"' _ "$H3"
-h3_before=$(cat "$H3/conf.d/site.conf"); h3_out=$(h3_run 0 0)
-check "HTTP/3 default: a second run changes nothing and reports nothing" \
-  bash -c '[[ "$1" == "$2" && -z $3 ]]' _ "$h3_before" "$(cat "$H3/conf.d/site.conf")" "$h3_out"
-h3_site; h3_orig=$(cat "$H3/conf.d/site.conf"); h3_out=$(h3_run 0 1)
-check "HTTP/3 default: nginx -t failing afterwards puts the vhost back" test "$(cat "$H3/conf.d/site.conf")" = "$h3_orig"
-check "HTTP/3 default: and warns" grep -q 'WARN nginx: adding HTTP/3' <<<"$h3_out"
-h3_out=$(h3_run 1)
-check "HTTP/3 default: a tree that already fails nginx -t is not touched" \
-  bash -c '[[ "$1" == "$2" ]] && grep -q "fails nginx -t without it" <<<"$3"' _ "$h3_orig" "$(cat "$H3/conf.d/site.conf")" "$h3_out"
-check "HTTP/3 default: runs before the sync's nginx -t" \
-  bash -c 'grep -B4 "# Validate before anything reloads" "$1" | grep -q "tune_vhost_http3_default"' _ "$ROOT/lib/web.sh"
-printf 'server {\n    listen 443 ssl\n        http2;\n    server_name m.example.com;\n}\n' > "$TMP/h3-multi.conf"
-h3_multi=$(_nginx_http3_include_awk "$TMP/h3-multi.conf")
-check "HTTP/3 default: a listen continued on the next line leaves the server block alone" lacks "$h3_multi" "http3.conf"
+check "README: no HTTP/3 since 1.22.47, TCP 80/443 only" bash -c 'grep -q "No HTTP/3 (since 1.22.47)" "$1" && ! grep -q "443/udp is already open" "$1"' _ "$ROOT/README.md"
+check "SECURITY-PERFORMANCE: no HTTP/3, UDP 443 closed" bash -c 'grep -q "no HTTP/3 since 1.22.47" "$1" && ! grep -q "HTTP/3 (on by default" "$1"' _ "$ROOT/SECURITY-PERFORMANCE.md"
 
 # ---------------------------------------------------------------------------
 # Compiled-in error page takeover (nginx_error_page_takeover, 1.22.45)

@@ -15,11 +15,12 @@
 # (+3.6 to +6.1 % before it); gzip CPU per page -21 % (zlib-ng).
 #
 # Lean: only what server-configs-nginx uses: the http core with SSL, HTTP/2,
-# HTTP/3 (QUIC), realip, stub_status (the metrics script polls it on
+# realip, stub_status (the metrics script polls it on
 # 127.0.0.1), threads (aio threads), auth_basic, limit_req and dynamic Brotli
 # (the ngx_brotli filter; gzip_static and brotli_static are left out since
 # 1.22.1: no precompressed siblings, dynamic gzip and Brotli only).
-# No mail, stream, DAV, mp4/flv, sub, SSI, uwsgi, scgi, grpc, memcached,
+# No HTTP/3 (QUIC, left out since 1.22.47: Cloudflare reaches origins over
+# TCP only), no mail, stream, DAV, mp4/flv, sub, SSI, uwsgi, scgi, grpc, memcached,
 # limit_conn, referer, userid, autoindex, split_clients, empty_gif, browser
 # or mirror.  A directive of a left-out module that only transforms or
 # limits responses (sub_filter, ssi, limit_conn, ...) is commented out in the
@@ -29,8 +30,8 @@
 # running nginx keeps serving.
 #
 # Branding: after unpacking, before configure, the source is patched so no
-# response names the server: no default Server header (HTTP/1.1, HTTP/2,
-# HTTP/3) and error pages that end with </body></html>.  Every patch is
+# response names the server: no default Server header (HTTP/1.1, HTTP/2)
+# and error pages that end with </body></html>.  Every patch is
 # counted; when a new mainline moved one of the patched lines, install and
 # migration build the newest known-good version instead (NGINX_FALLBACK in
 # nginx-build.conf, or this host's last patched build), and the daily
@@ -116,7 +117,8 @@ BUILD_COMMON=${NGINX_BUILD_COMMON:-$(dirname "$SELF")/build-common.sh}
 # 6 = 1.22.45: the neutral error page compiled in (error_page_patch) for
 # 401/403/404/500/502/503/504; a recipe-5 host rebuilds the same way.
 # 7 = 1.22.46: application (PHP) HTML 404s get the same page (app404_patch).
-BUILD_RECIPE=7
+# 8 = 1.22.47: no HTTP/3 (--with-http_v3_module left out).
+BUILD_RECIPE=8
 NGINX_FALLBACK_DEFAULT=1.31.10
 if [[ $CI == 1 ]]; then
   COMPONENTS=(nginx aws-lc pcre2 zlib-ng brotli ngx-brotli)
@@ -138,7 +140,10 @@ LOG_FILE=""
 # out is reported as a removed security control, never silently.
 # gzip_static and brotli_static (left out since 1.22.1) only choose a
 # precompressed sibling over dynamic compression; dynamic gzip/Brotli serve on.
-DROPPABLE_RE='^(gzip_static|brotli_static|sub_filter(_once|_types|_last_modified)?|ssi(_[a-z_]+)?|addition_types|add_before_body|add_after_body|limit_conn(_zone|_status|_log_level|_dry_run)?|userid(_[a-z_]+)?|autoindex(_[a-z_]+)?|random_index|gunzip(_buffers)?|mp4(_[a-z_]+)?|flv)$'
+# http3* and quic_* (HTTP/3 left out since 1.22.47) only tune a transport
+# nothing listens on any more (`listen ... quic` itself is removed from
+# conf.d by setup.sh before the build is activated).
+DROPPABLE_RE='^(gzip_static|brotli_static|sub_filter(_once|_types|_last_modified)?|ssi(_[a-z_]+)?|addition_types|add_before_body|add_after_body|limit_conn(_zone|_status|_log_level|_dry_run)?|userid(_[a-z_]+)?|autoindex(_[a-z_]+)?|random_index|gunzip(_buffers)?|mp4(_[a-z_]+)?|flv|http3(_[a-z_]+)?|quic_[a-z_]+)$'
 # Directives of modules this build does not have that are NOT droppable
 # (access control, content handlers, left-out modules nginx never builds by
 # default): a configuration using one blocks the activation.
@@ -324,13 +329,13 @@ ports_taken() {
 }
 
 # ------------------------------------------------------------------ branding
-BRAND_HEADER_FILES=(src/http/ngx_http_header_filter_module.c src/http/v2/ngx_http_v2_filter_module.c src/http/v3/ngx_http_v3_filter_module.c)
+BRAND_HEADER_FILES=(src/http/ngx_http_header_filter_module.c src/http/v2/ngx_http_v2_filter_module.c)
 BRAND_PAGES_FILE=src/http/ngx_http_special_response.c
 
 # Patch the unpacked source in DIR.  Every count is checked BEFORE anything
 # is changed (an upstream refactor is noticed, and the tree is never left
 # half-patched), and again after.
-#   header filters (HTTP/1.1, HTTP/2, HTTP/3): each `r->headers_out.server
+#   header filters (HTTP/1.1, HTTP/2): each `r->headers_out.server
 #     == NULL` (2 per file: length and write) becomes `0 && ...`, so no
 #     default Server header is sent whatever server_tokens says; a Server
 #     header an upstream sent (proxy_pass_header) is untouched.
@@ -927,7 +932,7 @@ EOF
 # CI binary and the fleet's accept the same directives).
 CONFIGURE_MODULES=(
   --with-threads --with-file-aio
-  --with-http_ssl_module --with-http_v2_module --with-http_v3_module
+  --with-http_ssl_module --with-http_v2_module
   --with-http_realip_module --with-http_stub_status_module
   --without-http_ssi_module --without-http_userid_module --without-http_autoindex_module
   --without-http_split_clients_module --without-http_memcached_module --without-http_empty_gif_module

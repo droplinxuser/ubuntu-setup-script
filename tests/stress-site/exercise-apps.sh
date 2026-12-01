@@ -18,7 +18,9 @@ expect() {
     FAIL=$(( FAIL + 1 ))
   fi
 }
-PW=$(cat /root/audit/test-admin-pass); V=$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')
+# The three-app deploy writes the admin password here; the XenForo-only
+# deploy (deploy-xf.sh) uses the bench default.  PW= overrides both.
+PW=${PW:-$(cat /root/audit/test-admin-pass 2>/dev/null || echo 'BenchPass123!')}; V=$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')
 # Address used to reach the vhosts.  Some applications (Chevereto) reject a
 # loopback X-Real-IP, so a run through a front proxy must pass
 # TARGET_IP=<host LAN address> to exercise the same path as a client.
@@ -26,6 +28,10 @@ TIP=${TARGET_IP:-127.0.0.1}
 J=/root/audit/cookies; mkdir -p $J; rm -f $J/*.jar
 LOG=/var/www/logs/php/php-error.log
 WP=/var/www/wp.test.local/public; XF=/var/www/xf.test.local/public; CH=/var/www/chev.test.local/public
+# APPS: the audit apps on this host (default all three); a XenForo-only host
+# runs APPS=xf (the WordPress and Chevereto sections are skipped).
+APPS=${APPS:-wp xf chev}
+has() { [[ " $APPS " == *" $1 "* ]]; }
 # Functional test: keep the production error_reporting (E_ALL & ~E_DEPRECATED)
 # and only route the central log.  Forcing E_ALL here made applications that
 # convert any PHP error into an exception (Chevereto with debug enabled)
@@ -38,13 +44,15 @@ systemctl reload php$V-fpm; : > $LOG; chmod 666 $LOG
 q() { local h=$1; shift; curl -sk -o /tmp/ex.body -w '%{http_code}' --resolve $h:443:${TIP} "$@"; }
 st() { printf '%-34s %s\n' "$1" "$2"; }
 # member passwords
-(cd $WP && runuser -u www-data -- php -r 'require "wp-load.php"; $u=get_user_by("login","bench1"); wp_set_password($argv[1],$u->ID); echo "wp bench1 id=$u->ID\n";' "$PW")
+has wp && (cd $WP && runuser -u www-data -- php -r 'require "wp-load.php"; $u=get_user_by("login","bench1"); wp_set_password($argv[1],$u->ID); echo "wp bench1 id=$u->ID\n";' "$PW")
 cat > $XF/p.php <<'PHP'
 <?php require __DIR__."/src/XF.php"; \XF::start(__DIR__); $app=\XF::setupApp("XF\Cli\App");
 $u=\XF::finder("XF:User")->where("user_id",">",1)->order("user_id")->fetchOne(); $a=$u->Auth; $a->setPassword($argv[1]); $a->save(); echo "xf member=", $u->username, "\n";
+$ad=\XF::em()->find("XF:User", 1); if ($ad) { $aa=$ad->Auth; $aa->setPassword($argv[1]); $aa->save(); }
 PHP
 XFM=$(cd $XF && runuser -u www-data -- php p.php "$PW" | sed -n 's/^xf member=//p'); rm -f $XF/p.php; echo "xf member: $XFM"
 # ---- WordPress
+if has wp; then
 for who in admin bench1; do
   q wp.test.local -c $J/wp-$who.jar https://wp.test.local/wp-login.php >/dev/null
   LOGIN=$(q wp.test.local -b $J/wp-$who.jar -c $J/wp-$who.jar --data-urlencode log=$who --data-urlencode "pwd=$PW" -d 'wp-submit=Log+In&testcookie=1&redirect_to=https%3A%2F%2Fwp.test.local%2Fwp-admin%2F' https://wp.test.local/wp-login.php)
@@ -56,6 +64,7 @@ for u in / "${POST#https://wp.test.local}" /wp-admin/profile.php; do st "wp memb
 for u in /wp-admin/ /wp-admin/edit.php /wp-admin/post-new.php /wp-admin/upload.php /wp-admin/themes.php /wp-admin/plugins.php /wp-admin/users.php /wp-admin/options-general.php /wp-admin/site-health.php /wp-admin/edit-comments.php /wp-admin/site-editor.php /wp-admin/update-core.php; do st "wp admin $u" "$(q wp.test.local -b $J/wp-admin.jar "https://wp.test.local$u")"; done
 st "wp comment POST" "$(PID=$(curl -sk --resolve wp.test.local:443:${TIP} "$POST" | grep -oE "comment_post_ID' value='[0-9]+" | grep -oE '[0-9]+$' | head -1); q wp.test.local -b $J/wp-bench1.jar -d "comment=audit+comment+$RANDOM&comment_post_ID=$PID&comment_parent=0" https://wp.test.local/wp-comments-post.php)"
 ( cd $WP && runuser -u www-data -- php wp-cron.php ); st "wp-cron cli" $?
+fi
 # ---- XenForo
 xflogin() { local who=$1 jar=$J/xf-$2.jar t
   # Save the body to a file before grep: piping curl into `head` makes curl
@@ -104,6 +113,7 @@ for u in '' '?users/list' '?options/' '?nodes/' '?add-ons/' '?styles/' '?tools/r
 (cd $XF && runuser -u www-data -- php cmd.php xf:run-jobs --max-execution-time=20 >/dev/null 2>&1); st "xf run-jobs cli" $?
 (cd $XF && runuser -u www-data -- php cmd.php xf-rebuild:threads -n >/dev/null 2>&1); st "xf rebuild cli" $?
 # ---- Chevereto
+if has chev; then
 # The login_cookie unique key has one-second resolution: a second login for
 # the same user in the same second raises SQLSTATE 23000 and Chevereto renders
 # a 500. Clear the previous audit's cookies first so repeated runs stay clean.
@@ -137,10 +147,13 @@ t=$(curl -sk --resolve chev.test.local:443:${TIP} -b $J/ch-admin.jar https://che
 st "chev upload POST" "$(q chev.test.local -b $J/ch-admin.jar -F "source=@/tmp/ex.png" -F type=file -F action=upload -F "auth_token=$t" -F nsfw=0 https://chev.test.local/json) $(head -c 120 /tmp/ex.body | tr -d '\n')"
 IMG=$(grep -oE '"url_viewer":"[^"]+' /tmp/ex.body | head -1 | sed 's/.*:"//; s#\\/#/#g'); [ -n "$IMG" ] && { echo "$IMG" > $J/ch-image.url; st "chev image page" "$(q chev.test.local "$IMG")"; }
 (cd $CH && runuser -u www-data -- php app/bin/legacy -C cron >/dev/null 2>&1); st "chev cron cli" $?
+fi
 # Path handling: a raw dot-segment (curl --path-as-is) must never reach PHP,
 # and a direct front controller on Chevereto must redirect instead of 500.
+if has chev; then
 DOT=$(q chev.test.local --path-as-is https://chev.test.local/foo/../index.php); st "chev rejected dot segment" "$DOT"; expect "chev dot segment" "$DOT" 400
 IDX=$(q chev.test.local --path-as-is https://chev.test.local/index.php); st "chev canonical /index.php" "$IDX"; expect "chev canonical /index.php" "$IDX" 301
+fi
 XDOT=$(q xf.test.local --path-as-is https://xf.test.local/foo/../index.php); st "xf rejected dot segment" "$XDOT"; expect "xf dot segment" "$XDOT" 400
 # Uncached XenForo pages are compressed by nginx, not by XenForo's level-9
 # gzip in the PHP worker (1.21.63): a member asking for "br, gzip" (what
@@ -152,6 +165,7 @@ st "xf member encoding (br, gzip)" "${XENC:-none} member=$XMEM"; expect "xf memb
 sleep 1
 echo "=== PHP $V diagnostics (unique, by app) ==="
 for app in wp.test.local xf.test.local chev.test.local; do
+  has "${app%%.*}" || continue
   echo "-- $app: deprecated=$(grep -c "Deprecated.*$app" $LOG) warning=$(grep -c "Warning.*$app" $LOG) notice=$(grep -c "Notice.*$app" $LOG) fatal=$(grep -cE "(Fatal|Parse) error.*$app" $LOG)"
   grep "$app" $LOG | sed -E 's/^\[[^]]*\] //; s/ in \/var\/www\/[^ ]+\/public\// in /' | sort | uniq -c | sort -rn | head -${TOP:-12} | cut -c1-230
 done

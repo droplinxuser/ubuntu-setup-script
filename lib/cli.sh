@@ -397,7 +397,7 @@ kv_set() {
     php:ver|php:ext) ;;
     # Removed in 1.22.41: set from the hardware on every run.
     basic:server|basic:swap|basic:mitigations|php:children|php:max_requests)
-      removed_option "-- =" ;;
+      removed_option "--${ctx} ${key}=" ;;
     mariadb:user|mariadb:pass|mariadb:size|mariadb:bind) ;;
     valkey:ram|valkey:policy) ;;
     elastic:host|elastic:ram) ;;
@@ -449,8 +449,8 @@ NORMALIZED_ARGS=()
 # Options removed in 1.22.41 (server type, swap, mitigations, PHP worker
 # count and recycle count): each is derived from the hardware on every run,
 # so install and --optimize always agree.
-removed_option() {
-  die " was removed in 1.22.41: it is set automatically from the hardware (see --help)"
+removed_option() { # option
+  die "${1:-this option} was removed in 1.22.41: it is set automatically from the hardware (see --help)"
 }
 
 normalize_cli_args() {
@@ -572,7 +572,7 @@ parse_args() {
             ext=*)    OPT[php.ext]=${1#*=} ;;
             # 1.22.38: unattended-upgrades and the build refresh timer.
             auto_updates=*) AUTO_UPDATES_CLI=${1#*=}; AUTO_UPDATES_CLI=${AUTO_UPDATES_CLI:-(empty)} ;;
-            *)        removed_option mitigations= ;;
+            *)        removed_option "--optimize mitigations=" ;;
           esac
           shift
         done
@@ -605,7 +605,7 @@ parse_args() {
         done
         ;;
       --dry-run|--check) DRY_RUN=1; shift ;;
-      mitigations=*) removed_option mitigations= ;;
+      mitigations=*) removed_option "mitigations=" ;;
       auto_updates=*)
         # Accepted after another flag too (`--optimize --dry-run
         # auto_updates=off`): validate_all checks that --basic or --optimize

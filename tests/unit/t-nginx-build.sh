@@ -82,7 +82,7 @@ tnb_brand_case() ( # variant -> "rc=N patched=a,b,c tails=N body=N unchanged=0|1
   case $1 in
     ok) ;;
     twice) brand_patch "$d" >/dev/null 2>&1 ;;
-    header) tnb_break_count "$d/src/http/v3/ngx_http_v3_filter_module.c" ;;
+    header) tnb_break_count "$d/src/http/ngx_http_header_filter_module.c" ;;
     extra) printf '    if (r->headers_out.server == NULL) { }\n' >> "$d/src/http/v2/ngx_http_v2_filter_module.c" ;;
     pages)
       awk '!done && /^"<hr><center>/ { done = 1; next } { print }' "$d/src/http/ngx_http_special_response.c" > "$NB/p" \
@@ -95,7 +95,7 @@ tnb_brand_case() ( # variant -> "rc=N patched=a,b,c tails=N body=N unchanged=0|1
     p+="$( { grep -oF '0 && r->headers_out.server == NULL' "$d/$f" 2>/dev/null || true; } | wc -l | tr -d ' '),"
   done
   case $1 in
-    header) grep -q 'ngx_http_v3_filter_module.c has 1 .*expected 2' "$NB/err" && msg=1 ;;
+    header) grep -q 'ngx_http_header_filter_module.c has 1 .*expected 2' "$NB/err" && msg=1 ;;
     extra) grep -q 'ngx_http_v2_filter_module.c has 3 .*expected 2' "$NB/err" && msg=1 ;;
     pages) grep -q "has 2 .*expected 3" "$NB/err" && msg=1 ;;
     missing) grep -q 'ngx_http_v2_filter_module.c is missing' "$NB/err" && msg=1 ;;
@@ -108,15 +108,15 @@ tnb_brand_case() ( # variant -> "rc=N patched=a,b,c tails=N body=N unchanged=0|1
     "$(diff -r "$NB/before" "$d" >/dev/null 2>&1 && echo 1 || echo 0)" "$msg"
 )
 check "brand_patch: the fixture source is patched (2 Server-header tests per filter, no error page tail)" \
-  test "$(tnb_brand_case ok)" = "rc=0 patched=2,2,2 tails=0 body=3 unchanged=0 msg=1"
+  test "$(tnb_brand_case ok)" = "rc=0 patched=2,2 tails=0 body=3 unchanged=0 msg=1"
 check "brand_patch: an already patched tree is refused, never patched twice" \
-  test "$(tnb_brand_case twice)" = "rc=1 patched=2,2,2 tails=0 body=3 unchanged=1 msg=1"
+  test "$(tnb_brand_case twice)" = "rc=1 patched=2,2 tails=0 body=3 unchanged=1 msg=1"
 check "brand_patch: a moved Server-header test (count 1) is refused and the tree is left untouched" \
-  test "$(tnb_brand_case header)" = "rc=1 patched=0,0,0 tails=3 body=3 unchanged=1 msg=1"
+  test "$(tnb_brand_case header)" = "rc=1 patched=0,0 tails=3 body=3 unchanged=1 msg=1"
 check "brand_patch: an extra Server-header test (count 3) is refused and the tree is left untouched" \
-  test "$(tnb_brand_case extra)" = "rc=1 patched=0,0,0 tails=3 body=3 unchanged=1 msg=1"
+  test "$(tnb_brand_case extra)" = "rc=1 patched=0,0 tails=3 body=3 unchanged=1 msg=1"
 check "brand_patch: two error page tails instead of three is refused before any header file changes" \
-  test "$(tnb_brand_case pages)" = "rc=1 patched=0,0,0 tails=2 body=3 unchanged=1 msg=1"
+  test "$(tnb_brand_case pages)" = "rc=1 patched=0,0 tails=2 body=3 unchanged=1 msg=1"
 check "brand_patch: a missing filter source is refused" \
   bash -c '[[ $1 == rc=1\ *unchanged=1\ msg=1 ]]' _ "$(tnb_brand_case missing)"
 
@@ -283,7 +283,7 @@ tnb_build_case() ( # ci context how version bad-versions [patched_ok] [master] -
   fetch_unpack() { # name version dir
     if [[ $1 == nginx ]]; then
       mkdir -p "$3" && cp -R "$TNB_SRC/." "$3/"
-      [[ " $bad " == *" $2 "* ]] && tnb_break_count "$3/src/http/v3/ngx_http_v3_filter_module.c"
+      [[ " $bad " == *" $2 "* ]] && tnb_break_count "$3/src/http/ngx_http_header_filter_module.c"
       return 0
     fi
     printf '%s' "${VERS[nginx]}" > "$NB/reached"
@@ -338,9 +338,10 @@ check "configure-args: no gzip_static and no ngx_brotli static module (removed i
   bash -c '! grep -q -- "gzip_static" <<<"$1" && ! grep -q -- "ngx_brotli/static" <<<"$1"' _ "$TNB_ARGS"
 check "configure-args: the filter form still matches the static-Brotli checks (*--add-module=*ngx_brotli*)" \
   bash -c 'v=$(tr "\n" " " <<<"$1"); [[ $v == *--add-module=*ngx_brotli* ]]' _ "$TNB_ARGS"
-check "configure-args: SSL, HTTP/2, HTTP/3, realip, threads and stub_status are built" \
-  tnb_args_have --with-http_ssl_module --with-http_v2_module --with-http_v3_module --with-http_realip_module \
+check "configure-args: SSL, HTTP/2, realip, threads and stub_status are built" \
+  tnb_args_have --with-http_ssl_module --with-http_v2_module --with-http_realip_module \
     --with-threads --with-http_stub_status_module
+check "configure-args: no HTTP/3 (left out since 1.22.47)" tnb_args_lack --with-http_v3_module
 check "configure-args: auth_basic and limit_req stay in the build (never --without-...)" \
   tnb_args_lack --without-http_auth_basic_module --without-http_limit_req_module
 check "configure-args: limit_conn, SSI, userid, autoindex, referer and the unused handlers are left out" \
@@ -381,10 +382,10 @@ tnb_res_ok() {
   return 0
 }
 check "directive classes: limit_conn/ssi/gzip_static/brotli_static droppable, auth_request blocks, auth_basic/limit_req/brotli/gzip are built in" tnb_res_ok
-check "the tool's droppable list includes gzip_static and brotli_static" \
-  bash -c 'v=$(sed -n "s/^DROPPABLE_RE='"'"'\(.*\)'"'"'\$/\1/p" "$1" | sed -n 1p); [[ gzip_static =~ $v && brotli_static =~ $v ]]' _ "$TNB_REPO/tools/nginx-build.sh"
-check "build recipe 7 (1.22.46): a host built with recipe 6 is stale and rebuilds with the application 404 patch" \
-  grep -qx 'BUILD_RECIPE=7' "$TNB_REPO/tools/nginx-build.sh"
+check "the tool's droppable list includes gzip_static, brotli_static and the HTTP/3 directives" \
+  bash -c 'v=$(sed -n "s/^DROPPABLE_RE='"'"'\(.*\)'"'"'\$/\1/p" "$1" | sed -n 1p); [[ gzip_static =~ $v && brotli_static =~ $v && http3 =~ $v && http3_hq =~ $v && quic_gso =~ $v ]]' _ "$TNB_REPO/tools/nginx-build.sh"
+check "build recipe 8 (1.22.47): a host built with recipe 7 is stale and rebuilds without HTTP/3" \
+  grep -qx 'BUILD_RECIPE=8' "$TNB_REPO/tools/nginx-build.sh"
 
 # ---------------------------------------------------------------------------
 # nginx.service and tmpfiles.d (lib/nginx-build.sh)

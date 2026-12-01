@@ -8,6 +8,109 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.47 (2026-12-02)
+
+- **nginx is built without HTTP/3 (behaviour change, operator decision).**
+  Every origin sits behind Cloudflare, which reaches origins over TCP only
+  and serves HTTP/3 to visitors itself, so the QUIC listeners only answered
+  probes on UDP 443.  `--with-http_v3_module` is left out (build recipe 8:
+  every host rebuilds nginx on its next `--optimize`); the HTTP/3 header
+  filter is no longer patched either.
+  - **Existing vhosts are cleaned before the new build is activated.**
+    `--nginx` and `--optimize` (in the tree sync, after the rsync and before
+    the build fit and `nginx -t`) delete the `include h5bp/tls/http3.conf;`
+    lines 1.22.5-1.22.46 added (with their marker line, and the commented
+    copies that kept a vhost off) and the old "QUIC socket options are set
+    by ..." comment lines, and comment out an operator's own `listen ...
+    quic`, `http3*`/`quic_*` and `add_header Alt-Svc` lines with
+    `# setup.sh: HTTP/3 removed (1.22.47): `.  Every `*.conf` under
+    /etc/nginx except `ssl/` is scanned.  The edited tree must pass
+    `nginx -t` with the running binary, or every file is put back and the
+    report names them (the new build then stops at its own test and the
+    running nginx keeps serving).  Replaces `tune_vhost_http3_default` and
+    the QUIC listen-option migration of 1.22.5.
+  - `http3*` and `quic_*` are droppable for the build's `fit` (an operator
+    file the cleanup could not edit is commented out at activation with a
+    report line instead of blocking it).
+  - **UFW: TCP only.**  `--basic` opens `80/tcp` and `443/tcp` and replaces
+    the any-protocol `80`/`443` rules older releases added (they also opened
+    UDP).  `--optimize` still never touches the firewall: on existing hosts
+    the old rule stays, with nothing listening on UDP.
+  - server-configs-nginx 1.7.7: no QUIC listener in the catch-all, no
+    template includes `h5bp/tls/http3.conf` (kept as an empty stub so an
+    old include still passes), and `scripts/ci-guards.sh` rejects any QUIC
+    listen, `http3*`/`quic_*` directive or `Alt-Svc` header.
+  - Unit tests: `tests/unit/t-net.sh` (the cleanup, its rollback, idempotency,
+    the tree, the guard), `t-nginx-build.sh` (no v3 module, recipe 8, the
+    two remaining header filters, droppable list).
+- **No more false "restart PHP-FPM" line after every `--optimize`.**  The
+  OS package step listed `php8.5-fpm` as "still running an upgraded
+  library" with 0 packages upgraded, and an install restarted PHP-FPM for
+  it.  needrestart counts any deleted executable mapping, and the OPcache
+  JIT buffer on huge pages (`opcache.huge_code_pages`) is an executable
+  anonymous mapping the kernel names `/anon_hugepage (deleted)`.  A managed
+  drop-in, `/etc/needrestart/conf.d/setup-anon-hugepage.conf` (written by
+  the package step where needrestart is installed; `--purge basic` removes
+  it), ignores that mapping only: replaced libraries and binaries are still
+  reported.  Checked with the host's needrestart 3.11: `php8.5-fpm` listed
+  before, not after.  Unit tests in `tests/unit/t-optimize-apt.sh` (the
+  pattern against the mapping, a replaced library and a replaced binary).
+- **Guest-cache fixes (server-configs-nginx 1.7.7), each with a regression
+  probe.**
+  - A route percent-encoded in the query string (`/index.php?%6cogin/`,
+    XenForo's default URL style) was stored by the XenForo guest cache under
+    that URL; it is now treated as an encoded request and never cached.
+  - A percent-encoded XenForo request now stays on the uncached PHP path
+    (it was never stored, but went through `@xf_guest_cache`, which hides
+    `Set-Cookie`, so the page lost XenForo's CSRF cookie).
+  - `tests/stress-site/security-probe.sh`: the query-string encoded route is
+    never cached, and an encoded route keeps XenForo's CSRF cookie (both
+    failed on 1.22.46's tree, pass on 1.7.7); `tests/unit/t-net.sh` checks
+    the maps and the gate.
+- **Test harness:** `exercise-apps.sh` and `compat-php.sh` take `APPS=`
+  (a XenForo-only host runs `APPS=xf`), and `exercise-apps.sh` falls back to
+  the bench password and resets the XenForo admin's password too, so a
+  XenForo-only deploy logs in as admin and member.
+- **Smaller fixes from the audit.**
+  - A removed option (1.22.41) is named in the error: `--basic swap= was
+    removed in 1.22.41 ...` instead of ` was removed ...` (the option name
+    was lost).  Dry-run matrix cases check the names.
+  - `--optimize` no longer reports "**FAILED**: nginx: the build check
+    failed (exit 2)" when a release lookup fails but the build is current
+    (`nginx-build.sh check` exit 2); it reports the build as current.  Unit
+    test in `t-build-bolt.sh`.
+- **Tested** on the Xeon E-2236 test host (Ubuntu 26.04, kernel 7.0):
+  - Pristine host, 1.22.46: test-tuning 3,928 pass, 0 fail; dry-run matrix
+    278 pass, 0 fail.  Full install (`--basic --nginx --php --mariadb
+    --valkey --elastic --others all --domain`) SUCCESS in 13 min 11 s;
+    reboot with `mitigations=off`; `--upgrade-php=8.5`, two `--optimize`
+    runs, `--diagnostics` and `--restart-all` all SUCCESS.
+  - 1.22.47 over that install: `--optimize` SUCCESS (3 min 28 s): the
+    XenForo vhost lost only its two http3.conf includes, nginx was rebuilt
+    (recipe 7 -> 8) and swapped in; UDP 443 sockets 16 -> 0, TCP 443 and
+    HTTP/2 unchanged, unknown SNI still refused, no journal errors.  A
+    second `--optimize` changed nothing.  `--basic` replaced the
+    any-protocol UFW rules with `80/tcp` and `443/tcp`.
+  - XenForo 2.3.14 (seeded: 20k users, 10k threads, 100k posts; XFES,
+    XFMG, SV Redis add-ons): guest cache MISS -> HIT, member and AJAX
+    BYPASS; security probe 38 pass, 0 fail (the two new probes failed on
+    1.22.46's tree); guest-cache cookie test 60 pass, 0 fail; production
+    run 0 unexpected responses, 0 PHP deprecations, warnings or fatals.
+  - PHP 8.5 compatibility: production clean; XenForo 2.3.14's debug mode
+    answers 500 on PHP 8.5 (its own `src/XF/App.php` hits 8.5's "null as
+    an array offset" deprecation, which debug mode turns into an
+    exception), so XenForo debug mode needs 8.4.  Lint: 59 deprecations,
+    nearly all in bundled vendor libraries, plus two vendor files that do
+    not parse and are never loaded (laminas `Null` transport, braintree
+    `Digest.php`).
+- **Not measured:** no 1.22.46 -> 1.22.47 throughput A/B was run before
+  this release (the cycle was paused for other work on the test host).  The
+  request-path changes are leaving the HTTP/3 module out (no code on the TCP
+  path) and one more variable in the XenForo guest-cache gate map key.
+  Baseline for the next A/B (BOLTed 1.22.47, 3.6 GHz, 5 rounds, median
+  req/s): cached home 144,360, cached thread 106,300, uncached guest home
+  393, uncached guest thread 297, member home 349, member thread 231.
+
 ## 1.22.46 (2026-12-02)
 
 - **Application 404 pages get the neutral page too.**  A 404 page that

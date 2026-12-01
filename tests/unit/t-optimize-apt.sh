@@ -67,6 +67,7 @@ run_step() (
   apt_update_failure_hint() { printf 'hint'; }
   wait_for_systemd() { return 0; }
   apt_mirror_failover() { echo "apt_mirror_failover" >> "$LOG"; }
+  configure_needrestart_ignore() { echo "configure_needrestart_ignore" >> "$LOG"; }
   restart_outdated_services() { echo "restart_outdated_services" >> "$LOG"; }
   die() { echo "DIE $*" >> "$LOG"; exit 1; }
   apt-get() {
@@ -100,7 +101,7 @@ run_step() (
 # ---------------------------------------------------------------------------
 out=$(run_step); calls=$(grep -vE '^(WARN|needrestart)' "$LOG" | grep -v -- ' -s dist-upgrade' | sed -E 's/ NRS=[^ ]*//; s/^apt-get (-o [^ ]+ )?([a-z-]+).*/apt-get \2/' | tr '\n' ',')
 check "the steps run in the operator's order" \
-  test "$calls" = "apt_mirror_failover,apt_update,apt-get upgrade,apt-get dist-upgrade,apt-get autoremove,apt-get autoclean,apt-get clean,systemctl daemon-reload,"
+  test "$calls" = "apt_mirror_failover,configure_needrestart_ignore,apt_update,apt-get upgrade,apt-get dist-upgrade,apt-get autoremove,apt-get autoclean,apt-get clean,systemctl daemon-reload,"
 check "a normal run succeeds" has "$out" "rc=0"
 check "upgrade, dist-upgrade and autoremove use the shared non-interactive APT_OPTS" \
   bash -c '(( $(grep -cE "apt-get NRS=1 (upgrade|dist-upgrade|autoremove --purge) -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold " "$1") == 3 ))' _ "$LOG"
@@ -139,7 +140,7 @@ check "... before anything is upgraded" bash -c '! grep -qE "apt-get NRS=1 (upgr
 # The opt-out, the plan and the order inside --optimize
 # ---------------------------------------------------------------------------
 out=$(SETUP_OPTIMIZE_APT=0 run_step)
-check "SETUP_OPTIMIZE_APT=0 skips the upgrade (the failover is still applied)" bash -c '[[ $1 == *rc=0* && $1 == *"Skipped for this run (SETUP_OPTIMIZE_APT=0)"* ]] && [[ $(cat "$2") == apt_mirror_failover ]]' _ "$out" "$LOG"
+check "SETUP_OPTIMIZE_APT=0 skips the upgrade (the failover and the needrestart drop-in are still applied)" bash -c '[[ $1 == *rc=0* && $1 == *"Skipped for this run (SETUP_OPTIMIZE_APT=0)"* ]] && [[ $(tr "\n" , < "$2") == apt_mirror_failover,configure_needrestart_ignore, ]]' _ "$out" "$LOG"
 plan=$(apt-get() { [[ " $* " == *" -s dist-upgrade "* ]] && printf 'Inst a\nInst b\nInst c\n'; }; system_packages_update_plan_text)
 check "the dry run names the steps and the packages due" \
   bash -c '[[ $1 == *"autoremove --purge"* && $1 == *"3 package(s) due"* && $1 == *"not restarted"* ]]' _ "$plan"
@@ -158,7 +159,7 @@ check "--help documents the step and SETUP_OPTIMIZE_APT=0" has "$(usage)" "SETUP
 # ---------------------------------------------------------------------------
 out=$(MODE_ARG=install run_step); calls=$(grep -vE '^(WARN|needrestart)' "$LOG" | grep -v -- ' -s dist-upgrade' | sed -E 's/ NRS=[^ ]*//; s/^apt-get (-o [^ ]+ )?([a-z-]+).*/apt-get \2/' | tr '\n' ',')
 check "install: the same steps, then the outdated services are restarted" \
-  test "$calls" = "apt_mirror_failover,apt_update,apt-get upgrade,apt-get dist-upgrade,apt-get autoremove,apt-get autoclean,apt-get clean,systemctl daemon-reload,restart_outdated_services,"
+  test "$calls" = "apt_mirror_failover,configure_needrestart_ignore,apt_update,apt-get upgrade,apt-get dist-upgrade,apt-get autoremove,apt-get autoclean,apt-get clean,systemctl daemon-reload,restart_outdated_services,"
 check "install: needrestart is not used for a report list" bash -c '! grep -q "^needrestart" "$1"' _ "$LOG"
 out=$(MODE_ARG=install run_step fail-update)
 check "install: a failed apt-get update stops the install" \
@@ -240,6 +241,30 @@ check "failover: purge_basic restores both sources files and both lists" \
   bash -c '[[ $1 == *"restore_original \"\$apt_src\" \"apt-\${apt_src##*/}\""* && $1 == *apt-setup-mirrors-archive.list* && $1 == *apt-setup-mirrors-security.list* ]]' _ "$(declare -f purge_basic)"
 check "failover: the package step applies it before apt-get update" \
   bash -c 'a=$(grep -n "apt_mirror_failover" <<<"$1" | head -1 | cut -d: -f1); b=$(grep -n "apt_update" <<<"$1" | head -1 | cut -d: -f1); [[ -n $a && -n $b ]] && (( a < b ))' _ "$(declare -f system_packages_update)"
+
+# ---------------------------------------------------------------------------
+# needrestart drop-in (1.22.47): the OPcache JIT huge-page mapping is not a
+# replaced library
+# ---------------------------------------------------------------------------
+NR=$TMP/needrestart; mkdir -p "$NR/conf.d"
+NEEDRESTART_SETUP_CONF=$NR/conf.d/setup-anon-hugepage.conf configure_needrestart_ignore
+NRF=$NR/conf.d/setup-anon-hugepage.conf
+check "needrestart drop-in: written where needrestart is installed" test -s "$NRF"
+nr_match() { # path -> 0 when the drop-in's pattern ignores it
+  perl -e 'our %nrconf = (blacklist_mappings => []); do $ARGV[0] or die "load: $@ $!"; exit((grep { $ARGV[1] =~ $_ } @{$nrconf{blacklist_mappings}}) ? 0 : 1)' "$NRF" "$1"
+}
+check "needrestart drop-in: ignores the anonymous huge-page mapping (with and without '(deleted)')" \
+  bash -c "$(declare -f nr_match); NRF=\$1; nr_match '/anon_hugepage (deleted)' && nr_match '/anon_hugepage'" _ "$NRF"
+check "needrestart drop-in: still reports a replaced library or binary" \
+  bash -c "$(declare -f nr_match); NRF=\$1; ! nr_match '/usr/lib/x86_64-linux-gnu/libssl.so.3 (deleted)' && ! nr_match '/usr/local/lib/setup-php/8.5/sbin/php-fpm (deleted)' && ! nr_match '/tmp/anon_hugepage (deleted)'" _ "$NRF"
+nr_ino=$(stat -c %i "$NRF" 2>/dev/null || stat -f %i "$NRF")
+NEEDRESTART_SETUP_CONF=$NRF configure_needrestart_ignore
+check "needrestart drop-in: a second run leaves the file alone" \
+  test "$(stat -c %i "$NRF" 2>/dev/null || stat -f %i "$NRF")" = "$nr_ino"
+NEEDRESTART_SETUP_CONF=$TMP/none/conf.d/x.conf configure_needrestart_ignore
+check "needrestart drop-in: nothing is written without needrestart" test ! -e "$TMP/none"
+check "needrestart drop-in: --purge basic removes it" \
+  bash -c '[[ $1 == *"rm -f \"\$NEEDRESTART_SETUP_CONF\""* ]]' _ "$(declare -f purge_basic)"
 
 printf '\nTOTAL: %d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

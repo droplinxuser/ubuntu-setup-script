@@ -36,6 +36,28 @@ include <abstractions/${abs}>
 EOF
 }
 
+# needrestart reports a process as running an upgraded library when any
+# executable mapping is "(deleted)".  PHP-FPM's OPcache JIT buffer on huge
+# pages (opcache.huge_code_pages) is an executable anonymous huge-page
+# mapping the kernel names "/anon_hugepage (deleted)", so every --optimize
+# reported "php8.5-fpm still running an upgraded library; restart it" with
+# no package changed (and an install restarted PHP-FPM for it).  This drop-in
+# ignores that mapping only; real library and binary replacements are still
+# found.  Written only where needrestart is installed.
+NEEDRESTART_SETUP_CONF=${NEEDRESTART_SETUP_CONF:-/etc/needrestart/conf.d/setup-anon-hugepage.conf}
+configure_needrestart_ignore() {
+  [[ -d ${NEEDRESTART_SETUP_CONF%/*} ]] || return 0
+  local tmp
+  tmp=$(tmp_file) || return 1
+  cat > "$tmp" <<'EOF'
+# Managed by setup.sh: the OPcache JIT buffer on huge pages is an executable
+# anonymous mapping, not a replaced library.
+push(@{$nrconf{blacklist_mappings}}, qr(^/anon_hugepage( \(deleted\))?$));
+EOF
+  [[ -f $NEEDRESTART_SETUP_CONF ]] && cmp -s "$tmp" "$NEEDRESTART_SETUP_CONF" && return 0
+  install -m 644 "$tmp" "$NEEDRESTART_SETUP_CONF"
+}
+
 # apt mirror failover (1.22.44).  The Ubuntu entries of the distribution's own
 # source files (/etc/apt/sources.list.d/ubuntu.sources, /etc/apt/sources.list)
 # point at mirror lists instead of one host, so a mirror that is down or
@@ -206,6 +228,7 @@ system_packages_update() { # install|optimize
   # Before anything is fetched: this run and the build tools' package installs
   # then fail over past a mirror that is down.
   apt_mirror_failover || warn "apt mirror failover could not be applied; the configured mirrors stay"
+  configure_needrestart_ignore || warn "needrestart: the anon_hugepage drop-in could not be written"
   if [[ $mode == optimize && ${SETUP_OPTIMIZE_APT:-1} == 0 ]]; then
     info "OS packages: skipped (SETUP_OPTIMIZE_APT=0)"
     opt_report "- Skipped for this run (SETUP_OPTIMIZE_APT=0)"
@@ -1839,8 +1862,16 @@ configure_ufw() {
     fi
   done < <(sshd_listen_ports)
   fi
-  ufw allow 80 || true
-  ufw allow 443 || true
+  # TCP only (1.22.47): nginx is built without HTTP/3, so nothing serves UDP
+  # 80/443.  The any-protocol rules older releases added (`ufw allow 80`,
+  # `ufw allow 443`, which also opened UDP) are replaced by the TCP ones.
+  local web_port
+  for web_port in 80 443; do
+    ufw allow "${web_port}/tcp" || true
+    if ufw status 2>/dev/null | grep -qE "^${web_port}( \(v6\))?[[:space:]]+ALLOW"; then
+      ufw delete allow "$web_port" >/dev/null 2>&1 || true
+    fi
+  done
   ufw --force enable
   # ufw only exists from here on: the same align inside configure_sysctl runs
   # before the package is installed on a pristine host, so without this call a

@@ -479,6 +479,10 @@ nginx_build_ensure() {
         if (( rc == 10 )); then
           need=1
           "$out" "- $(build_reason_line nginx "$("$NGINX_BUILD_TOOL" status 2>/dev/null | sed -n 1p | sed 's/^nginx: //')" "$chk")"
+        elif (( rc == 2 )); then
+          # 1.22.47: "current, but a version lookup failed" (the tool's
+          # documented exit 2): the build is current, not a failure.
+          "$out" "- nginx: build is current (a release lookup failed; the next run checks again)"
         elif (( rc != 0 )); then
           # 1.22.5: e.g. an invalid TLS_LIB in nginx-build.conf;
           # the installed build keeps serving.

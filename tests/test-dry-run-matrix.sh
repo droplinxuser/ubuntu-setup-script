@@ -441,6 +441,10 @@ for removed in "--basic server=dedi" "--basic swap=8G" "--basic mitigations=off"
 done
 run_msg "was removed in 1.22.41" --optimize --dry-run mitigations=off
 run_msg "was removed in 1.22.41" --dry-run mitigations=off
+# 1.22.47: the message names the option (it printed " was removed ...").
+run_msg "--basic swap= was removed in 1.22.41" --dry-run --basic swap=8G
+run_msg "--php children= was removed in 1.22.41" --dry-run --basic --php children=8
+run_msg "--optimize mitigations= was removed in 1.22.41" --optimize mitigations=off --dry-run
 # 1.22.38: automatic updates are off by default; auto_updates=on|off on
 # --basic and --optimize, SETUP_AUTO_UPDATES=0|1.
 run_warn "automatic updates off" --dry-run --basic

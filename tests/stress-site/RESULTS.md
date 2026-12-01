@@ -7,6 +7,33 @@ every one is still in git history, for example
 `git show b066be9:tests/stress-site/RESULTS.md` (sections back to 1.19.1)
 or `git show b066be9:tests/stress-site/AUDIT-20261130-1.22.36.md`.
 
+## 1.22.47 — Xeon E-2236 (2026-12-02)
+
+HTTP/3 removed, guest-cache fixes; functional tests only (the cycle was
+paused before its A/B).  Baseline recorded for the next A/B: XenForo
+2.3.14 (seeded: 20k users, 10k threads, 100k posts; XFES, SV Redis), PHP
+8.5.13, nginx recipe 8, nginx and PHP BOLTed, clock pinned at 3.6 GHz,
+5 rounds (`ab-rounds.sh`, `xf-audit.tiers`, 100 connections, 10 s).
+
+| Tier | req/s [min-max] | p99 |
+|---|---:|---|
+| guest home (cached) | 144,360 [140,952-147,932] | 0.77 ms |
+| guest thread (cached) | 106,300 [105,266-108,923] | 1.34 ms |
+| guest home (uncached) | 393 [391-395] | 336 ms |
+| guest thread (uncached) | 297 [296-301] | 435 ms |
+| member home | 349 [346-351] | 360 ms |
+| member thread | 231 [230-232] | 654 ms |
+
+The thread tiers are below 1.22.41's because this seed's median thread is
+a heavier page; compare within one host state only.
+
+- Suites: test-tuning 3,928/0 and dry-run matrix 278/0 (1.22.46, pristine
+  host); security probe 38/0 and guest-cache cookie test 60/0 (APPS=xf,
+  1.22.47 tree); production exercise 0 unexpected responses.
+- `--optimize` 1.22.46 -> 1.22.47: UDP 443 sockets 16 -> 0, vhost edit
+  limited to the two http3.conf includes, nginx recipe 7 -> 8; repeat run
+  changes nothing.
+
 ## 1.22.46 — Xeon E-2236 (2026-12-02)
 
 Application 404s through the compiled-in page (`app404_patch`).  XenForo

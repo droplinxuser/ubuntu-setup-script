@@ -212,6 +212,18 @@ enc="/%77hats-new/?probe=$RANDOM"
 s1=$(cache_status "$XF" "$enc"); s2=$(cache_status "$XF" "$enc")
 if [[ $s1 == BYPASS && $s2 == BYPASS ]]; then ok "xf percent-encoded route bypasses the guest cache"
 else bad "xf percent-encoded route bypasses the guest cache" "$s1/$s2"; fi
+# 1.22.47: a route encoded in the query string (XenForo's default URL style,
+# /index.php?%6cogin/ is the login page) is never stored either; before, only
+# "?login" was known and the guest login page was cached under that URL.
+qenc="/index.php?%6cogin/&probe=$RANDOM"
+s1=$(cache_status "$XF" "$qenc"); s2=$(cache_status "$XF" "$qenc"); s3=$(cache_status "$XF" "$qenc")
+if [[ "$s1$s2$s3" != *HIT* && "$s1$s2$s3" != *MISS* ]]; then ok "xf query-string encoded route is never cached ($s1/$s2/$s3)"
+else bad "xf query-string encoded route is never cached" "$s1/$s2/$s3"; fi
+# ... and an encoded request is rendered on the uncached path, which keeps
+# XenForo's Set-Cookie (the guest-cache location hides it).
+sc=$(curl -sk --max-time 20 --path-as-is --resolve "$XF:443:$IP" -o /dev/null -D - "https://$XF/%77hats-new/?probe=$RANDOM" | tr -d '\r' | grep -ci '^set-cookie: [^=]*csrf=')
+if (( sc >= 1 )); then ok "xf percent-encoded route keeps XenForo's CSRF cookie (uncached path)"
+else bad "xf percent-encoded route keeps XenForo's CSRF cookie (uncached path)" "no csrf Set-Cookie"; fi
 
 echo "################ Credential limiter per IPv6 /64 (1.21.67)"
 # Keyed on the full 16-byte address, one /64 rotated through 2^64 buckets of

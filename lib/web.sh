@@ -1493,159 +1493,93 @@ tune_vhost_route_anchors() {
   return 0
 }
 
-# The QUIC catch-all (conf.d/1.https.default.conf, server-configs-nginx
-# 1.7.4) sets reuseport rcvbuf=4m sndbuf=4m on UDP 443.  nginx accepts socket
-# options on only one listen per address, so a vhost made from an older
-# template or the pre-1.7.4 h5bp/tls/http3.conf (`listen 443 quic
-# reuseport;`) fails nginx -t with "duplicate listen options" after the
-# sync.  Strip the socket options from such operator lines (every *.conf
-# under conf.d/, templates included, never the managed catch-all) and keep
-# the original line as a '# setup.sh: ' comment above it.  Not the
-# '# setup-nginx-build-off: ' marker: `nginx-build.sh restore` uncomments
-# that one, which would bring the duplicate back.  MODE scan prints
-# FILE:LINE for each line that still carries options and changes nothing.
-NGINX_QUIC_OPTS_MARK='# setup.sh: QUIC socket options are set by conf.d/1.https.default.conf: '
-_nginx_quic_listen_awk() { # mode file
-  awk -v mode="$1" -v mark="$NGINX_QUIC_OPTS_MARK" '
-    function keep() { if (mode != "scan") print }
-    {
-      semi = index($0, ";")
-      if ($0 !~ /^[[:space:]]*listen[[:space:]]/ || !semi) { keep(); next }
-      match($0, /^[[:space:]]*/); ind = substr($0, 1, RLENGTH)
-      body = substr($0, RLENGTH + 1, semi - RLENGTH - 1); rest = substr($0, semi)
-      n = split(body, t, /[[:space:]]+/)
-      if (n < 3 || t[2] !~ /(^|:)443$/) { keep(); next }
-      q = 0
-      for (i = 3; i <= n; i++) if (t[i] == "quic") q = 1
-      if (!q) { keep(); next }
-      out = t[1] " " t[2]; dropped = 0
-      for (i = 3; i <= n; i++) {
-        if (t[i] == "") continue
-        if (t[i] ~ /^(reuseport|deferred|bind)$/ \
-            || t[i] ~ /^(rcvbuf|sndbuf|backlog|fastopen|so_keepalive|ipv6only)=/) { dropped = 1; continue }
-        out = out " " t[i]
-      }
-      if (!dropped) { keep(); next }
-      if (mode == "scan") { print FILENAME ":" FNR; next }
-      print ind mark substr($0, length(ind) + 1)
-      print ind out rest
-    }
-  ' "$2"
-}
-
-tune_vhost_quic_listen_options() {
-  local target=${1:-/etc/nginx} file tmp
-  [[ -d $target/conf.d ]] || return 0
-  while IFS= read -r file; do
-    [[ $file == "$target/conf.d/1.https.default.conf" ]] && continue
-    grep -qE '^[[:space:]]*listen[[:space:]][^#]*quic' "$file" 2>/dev/null || continue
-    tmp=$(tmp_file) || return 1
-    _nginx_quic_listen_awk fix "$file" > "$tmp" || continue
-    if commit_if_changed "$file" "$tmp"; then
-      info "nginx: ${file#"$target"/}: QUIC listen socket options removed (set by the catch-all in conf.d/1.https.default.conf; original kept as a comment)"
-      tune_note "${file#"$target"/}: HTTP/3 listen socket options removed (owned by the QUIC catch-all)"
-    fi
-  done < <(find "$target/conf.d" -type f -name '*.conf' 2>/dev/null | sort)
-  return 0
-}
-
-# HTTP/3 on by default (1.22.5, server-configs-nginx 1.7.4): the templates
-# include h5bp/tls/http3.conf in every TLS server; existing vhosts get the
-# same line from --optimize.  A server block qualifies when it listens on
-# plain 443 (or [::]:443) with ssl, has no QUIC listen of its own and no
-# http3.conf include, active or commented out.  Commenting the include out
-# (`#include h5bp/tls/http3.conf;`) keeps HTTP/3 off for that vhost; a deleted
-# line comes back on the next run.  Only top-level conf.d/*.conf files are
-# edited (not the catch-alls, not templates/, which the sync owns).
+# HTTP/3 removed (1.22.47).  nginx is built without the HTTP/3 module: the
+# fleet sits behind Cloudflare, which reaches origins over TCP only.  A
+# deployed tree may still carry what 1.22.5-1.22.46 added or allowed:
+#   - `include h5bp/tls/http3.conf;` (with the setup.sh marker line above
+#     it) in every TLS vhost, or a commented-out copy that kept it off;
+#   - an operator's own `listen ... quic ...;` lines, or the original lines
+#     an older run kept as '# setup.sh: QUIC socket options are set by ...'
+#     comments;
+#   - http3* / quic_* directives and `add_header Alt-Svc ...` lines.
+# The includes and the old setup.sh comment lines are deleted (setup.sh
+# wrote them); every other line is kept, commented out with
+# NGINX_HTTP3_OFF in front (not the '# setup-nginx-build-off: ' marker,
+# which `nginx-build.sh restore` would uncomment).  Only whole one-line
+# directives are touched.  h5bp/tls/http3.conf itself is an empty stub since
+# server-configs-nginx 1.7.7, so an include this misses still passes.
+# Every *.conf under the tree is scanned (the synced repository files carry
+# none of these, so in practice operator vhosts and snippets change).
+NGINX_HTTP3_OFF='# setup.sh: HTTP/3 removed (1.22.47): '
 NGINX_HTTP3_MARK='# setup.sh: HTTP/3 on by default; comment this line out to turn it off'
-_nginx_http3_include_awk() { # file
-  awk -v mark="$NGINX_HTTP3_MARK" '
+NGINX_QUIC_OPTS_MARK='# setup.sh: QUIC socket options are set by conf.d/1.https.default.conf: '
+_nginx_http3_remove_awk() { # file
+  awk -v off="$NGINX_HTTP3_OFF" -v mark="$NGINX_HTTP3_MARK" -v optsmark="$NGINX_QUIC_OPTS_MARK" '
+    function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
     function code(s) { sub(/#.*/, "", s); return s }
-    function opens(s,   t) { t = code(s); return gsub(/\{/, "{", t) }
-    function closes(s,   t) { t = code(s); return gsub(/\}/, "}", t) }
-    function flush(   i, last, tls, quic, inc, n, tok, j, ssl, port) {
-      tls = 0; quic = 0; inc = 0; last = 0
-      for (i = 1; i <= nb; i++) {
-        if (buf[i] ~ /^[[:space:]]*#?[[:space:]]*include[[:space:]]+h5bp\/tls\/http3\.conf;/) inc = 1
-        if (bdepth[i] != 1 || code(buf[i]) !~ /^[[:space:]]*listen([[:space:]]|$)/) continue
-        # A listen directive continued on the next line: inserting after
-        # this line would split it, so leave the whole server block alone.
-        if (index(code(buf[i]), ";") == 0) { quic = 1; continue }
-        n = split(code(buf[i]), tok, /[[:space:];]+/)
-        ssl = 0; port = ""
-        for (j = 1; j <= n; j++) {
-          if (tok[j] == "listen" && port == "") { port = tok[j + 1] }
-          if (tok[j] == "quic") quic = 1
-          if (tok[j] == "ssl") ssl = 1
-        }
-        if (ssl && (port == "443" || port == "[::]:443")) { tls = 1; last = i }
-      }
-      for (i = 1; i <= nb; i++) {
-        print buf[i]
-        if (i == last && tls && !quic && !inc) {
-          match(buf[i], /^[[:space:]]*/)
-          print substr(buf[i], 1, RLENGTH) mark
-          print substr(buf[i], 1, RLENGTH) "include h5bp/tls/http3.conf;"
-        }
-      }
-      nb = 0
-    }
+    function flush_mark() { if (held != "") print held; held = "" }
     {
-      if (!inserver && depth == 0 && code($0) ~ /^[[:space:]]*server[[:space:]]*\{/) { inserver = 1 }
-      if (inserver) { nb++; buf[nb] = $0; bdepth[nb] = depth }
-      else print
-      depth += opens($0) - closes($0)
-      if (inserver && depth <= 0) { depth = 0; inserver = 0; flush() }
+      line = $0; t = trim(line)
+      # The marker setup.sh wrote above its include: held until the next line
+      # shows whether that include goes too.
+      if (t == mark) { flush_mark(); held = line; next }
+      if (index(t, optsmark) == 1) { flush_mark(); next }
+      if (t ~ /^#?[[:space:]]*include[[:space:]]+h5bp\/tls\/http3\.conf;[[:space:]]*(#.*)?$/) { held = ""; next }
+      flush_mark()
+      c = trim(code(line))
+      if (c ~ /^listen[[:space:]][^;]*;$/ && c ~ /[[:space:]]quic([[:space:]]|;)/ \
+          || c ~ /^(http3(_[a-z_]+)?|quic_[a-z_]+)[[:space:]][^;]*;$/ \
+          || c ~ /^add_header[[:space:]]+[Aa]lt-[Ss]vc[[:space:]].*;$/) {
+        # (Alt-Svc values carry a ";" inside their quotes: h3=":443"; ma=...)
+        match(line, /^[[:space:]]*/)
+        print substr(line, 1, RLENGTH) off substr(line, RLENGTH + 1)
+        next
+      }
+      print
     }
-    END { if (nb) for (i = 1; i <= nb; i++) print buf[i] }
+    END { flush_mark() }
   ' "$1"
 }
 
-# FILE... -> the files under TARGET/conf.d (top level) the HTTP/3 default
-# would change.  Read-only.
-nginx_http3_candidates() {
+# FILE... -> the files under TARGET the removal would change.  Read-only.
+nginx_http3_leftovers() {
   local target=${1:-/etc/nginx} file tmp
-  [[ -f $target/h5bp/tls/http3.conf ]] || return 0
-  for file in "$target"/conf.d/*.conf; do
-    [[ -f $file ]] || continue
-    case ${file##*/} in 1.http.default.conf|1.https.default.conf) continue ;; esac
-    grep -qE '^[[:space:]]*listen[[:space:]][^#;]*[[:space:]]ssl' "$file" 2>/dev/null || continue
+  [[ -d $target ]] || return 0
+  while IFS= read -r file; do
+    grep -qE 'http3|quic|[Aa]lt-[Ss]vc' "$file" 2>/dev/null || continue
     tmp=$(tmp_file) || return 1
-    _nginx_http3_include_awk "$file" > "$tmp" || continue
+    _nginx_http3_remove_awk "$file" > "$tmp" || continue
     cmp -s "$file" "$tmp" || printf '%s\n' "$file"
-  done
+  done < <(find "$target" -path "$target/ssl" -prune -o -type f -name '*.conf' -print 2>/dev/null | sort)
   return 0
 }
 
-# Add the include to every qualifying vhost, but only on a tree that passes
-# nginx -t before and after: the edit is undone (inode kept) when the test
-# fails afterwards, so an unusual vhost (an indirect QUIC listen, an
-# address-specific 443 elsewhere) can never block --optimize.
-tune_vhost_http3_default() {
-  local target=${1:-/etc/nginx} file tmp bak
+# Before the sync's nginx -t (deploy_nginx_tree), so the build without HTTP/3
+# can be activated afterwards.  Self-testing: the edited tree must pass
+# nginx -t with the running binary, or every file is put back (inode kept)
+# and the report says which vhosts still carry HTTP/3 (activating the new
+# build then stops at its own test while the running nginx keeps serving).
+tune_vhost_http3_remove() {
+  local target=${1:-/etc/nginx} file tmp bak i
   local -a files=() baks=()
-  mapfile -t files < <(nginx_http3_candidates "$target")
+  mapfile -t files < <(nginx_http3_leftovers "$target")
   (( ${#files[@]} )) || return 0
-  if ! nginx_test_tree "$target/nginx.conf" >/dev/null 2>&1; then
-    tune_note "nginx: HTTP/3 not added to ${#files[@]} vhost(s): the tree fails nginx -t without it"
-    return 0
-  fi
   for file in "${files[@]}"; do
     tmp=$(tmp_file) || return 1
     bak=$(tmp_file) || return 1
     cat "$file" > "$bak"
-    _nginx_http3_include_awk "$file" > "$tmp" && cat "$tmp" > "$file"
+    _nginx_http3_remove_awk "$file" > "$tmp" && cat "$tmp" > "$file"
     baks+=("$bak")
   done
   if nginx_test_tree "$target/nginx.conf" >/dev/null 2>&1; then
     for file in "${files[@]}"; do
-      tune_note "${file#"$target"/}: HTTP/3 enabled (include h5bp/tls/http3.conf; comment it out to turn it off)"
+      info "nginx: ${file#"$target"/}: HTTP/3 removed (QUIC listen, http3/quic and Alt-Svc lines commented out, http3.conf include deleted)"
+      tune_note "${file#"$target"/}: HTTP/3 removed (nginx is built without it since 1.22.47)"
     done
     return 0
   fi
-  local i
   for i in "${!files[@]}"; do cat "${baks[$i]}" > "${files[$i]}"; done
-  warn "nginx: adding HTTP/3 (h5bp/tls/http3.conf) made nginx -t fail; ${#files[@]} vhost(s) left unchanged: ${files[*]#"$target"/}"
+  warn "nginx: removing HTTP/3 made nginx -t fail; ${#files[@]} file(s) left unchanged, remove their QUIC/HTTP/3 lines by hand: ${files[*]#"$target"/}"
   return 0
 }
 
@@ -1733,19 +1667,6 @@ nginx_error_page_takeover() { # out [target] [binary]
   if systemctl is-active --quiet nginx 2>/dev/null; then
     systemctl reload nginx 2>/dev/null || "$out" "- **nginx: reload after the error_page change failed** (systemctl status nginx)"
   fi
-  return 0
-}
-
-# After a failed nginx -t: name every listen line under TARGET (outside the
-# catch-all) that still sets socket options on QUIC 443, so the failure says
-# what to edit instead of only "configuration test failed".
-nginx_quic_listen_conflicts() {
-  local target=${1:-/etc/nginx} file
-  while IFS= read -r file; do
-    [[ $file == "$target/conf.d/1.https.default.conf" ]] && continue
-    grep -qE '^[[:space:]]*listen[[:space:]][^#]*quic' "$file" 2>/dev/null || continue
-    _nginx_quic_listen_awk scan "$file"
-  done < <(find "$target" -type f -name '*.conf' 2>/dev/null | sort)
   return 0
 }
 
@@ -3797,9 +3718,10 @@ deploy_nginx_tree() {
   # tuner's migration in nginx_apply_profile would run.  Point such includes
   # at the generic h5bp/php.conf first; the server-level include stays.
   nginx_migrate_guest_cache_includes "$target" || warn "Nested guest-cache include migration reported a problem"
-  # The QUIC catch-all now owns the UDP 443 socket options; an operator
-  # vhost that still sets them would fail the test below.
-  tune_vhost_quic_listen_options "$target" || true
+  # HTTP/3 is no longer built (1.22.47): QUIC listens, http3/quic
+  # directives and the http3.conf includes leave the vhosts before the build
+  # without it is fitted, tested or activated.
+  tune_vhost_http3_remove "$target" || true
 
   # Normalise ownership/modes for everything except operator certificates and
   # stream configs.  scripts/*.sh stay executable for the Cloudflare cron job.
@@ -3884,19 +3806,11 @@ deploy_nginx_tree() {
     nginx_build_fit info "" "$target/nginx.conf" || true
   fi
 
-  # HTTP/3 on by default in existing vhosts too (self-testing: it only
-  # changes a tree that passes nginx -t before and after).
-  tune_vhost_http3_default "$target" || true
 
   # Validate before anything reloads.  A stopped service is valid (the tree is
   # applied at the next start); reload only when the unit is active.
   if ! nginx_test_tree "$target/nginx.conf"; then
     warn "nginx configuration test failed; live service left untouched"
-    local quic_hit
-    while IFS= read -r quic_hit; do
-      [[ -n $quic_hit ]] || continue
-      warn "nginx: ${quic_hit#"$target"/} sets socket options on a QUIC 443 listen; conf.d/1.https.default.conf owns reuseport/rcvbuf/sndbuf for UDP 443 (\"duplicate listen options\"): remove them from that line"
-    done < <(nginx_quic_listen_conflicts "$target")
     return 1
   fi
   # The install and --optimize paths tune the synced tree before they reload

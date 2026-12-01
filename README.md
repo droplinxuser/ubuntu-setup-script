@@ -344,16 +344,17 @@ zlib-ng, Brotli and nginx; PCRE2 is built by nginx's configure at the
 same flags without LTO), then rewritten by LLVM BOLT from a 60 s perf sample of live traffic (at least
 150 profiled functions; an idle server is skipped).  Only the modules
 `server-configs-nginx` uses are built: the http core with SSL, HTTP/2,
-HTTP/3 (QUIC), realip, stub_status (the metrics script polls it on
+realip, stub_status (the metrics script polls it on
 127.0.0.1), threads, dynamic Brotli, `limit_req` (the login limiter, which
 since 1.22.5 also covers XenForo search and contact-form POSTs) and
-`auth_basic` (password-protected areas).  Mail, stream, ACME, DAV, mp4/flv,
+`auth_basic` (password-protected areas).  HTTP/3 (QUIC, since 1.22.47: Cloudflare
+reaches origins over TCP only), mail, stream, ACME, DAV, mp4/flv,
 sub, SSI, uwsgi, scgi, grpc, memcached, userid, autoindex, split_clients,
 empty_gif, browser, mirror, `limit_conn`, referer, `gzip_static` and
 `brotli_static` (both removed in 1.22.1) are left out.
 
 **Branding strip.**  Before configure, the source is patched so no response
-names the server: no default `Server` header on HTTP/1.1, HTTP/2 or HTTP/3,
+names the server: no default `Server` header on HTTP/1.1 or HTTP/2,
 and error pages that end with `</body></html>` (no `<hr><center>nginx` line).
 The configuration also keeps `server_tokens off`, and `fastcgi.conf` passes
 `SERVER_SOFTWARE nginx` without a version, except `nginx/<version>` on
@@ -1009,7 +1010,10 @@ the run exits non-zero; a tuner must therefore check its own writes, because
    suspended and nothing is restarted by the run: services still mapping an
    upgraded library are listed in the report, with a "Reboot needed" line
    when the kernel or core libraries changed (restart them with
-   `--restart-all`, or reboot).  A package's own maintainer script may still
+   `--restart-all`, or reboot).  PHP-FPM's OPcache JIT buffer on huge pages
+   is not counted as a replaced library (1.22.47:
+   `/etc/needrestart/conf.d/setup-anon-hugepage.conf` ignores the
+   `/anon_hugepage` mapping only).  A package's own maintainer script may still
    restart its service during the upgrade (`mariadb-server`,
    `elasticsearch`), as with any apt upgrade.  A failure is repaired once
    (`dpkg --configure -a`) and retried; if it still fails, the report says
@@ -1499,17 +1503,17 @@ The nginx configuration, the MariaDB backup utility (`mysqlbackup`, since
   direct TLS, use an external ACME client (the nginx build has no ACME
   module).  Behind Cloudflare the real-IP list (`http.d/cloudflare.conf`,
   refreshed daily by `scripts/cloudflare.sh`) is generated automatically, so
-  the login limiter keys on the visitor.  HTTP/3 is on by default for every
-  vhost created from a template since 1.22.5 (each TLS server includes
-  `h5bp/tls/http3.conf`; delete that line to turn it off for one vhost).
-  Behind Cloudflare it is idle today (Cloudflare reaches the origin over
-  TCP).  `--optimize` adds the same include to existing vhosts (each server
-  block that listens on plain 443 with ssl and has no QUIC listen of its
-  own), only when the tree passes `nginx -t` before and after; comment the
-  line out (`#include h5bp/tls/http3.conf;`) to keep a vhost off: a deleted
-  line comes back on the next run.  443/udp is already open, because `ufw
-  allow 443` admits TCP and UDP; the catch-all refuses every QUIC handshake
-  for an unknown name.
+  the login limiter keys on the visitor.  No HTTP/3 (since 1.22.47): nginx
+  is built without the HTTP/3 module, because Cloudflare reaches origins
+  over TCP only and serves HTTP/3 to visitors itself.  Nothing listens on
+  UDP 443, and `--basic` opens only 80/tcp and 443/tcp (it replaces the
+  any-protocol `80`/`443` rules older releases added).  `--nginx` and
+  `--optimize` remove HTTP/3 from deployed vhosts before the new build is
+  activated: the `include h5bp/tls/http3.conf;` lines are deleted, and an
+  operator's `listen ... quic`, `http3*`/`quic_*` and `add_header Alt-Svc`
+  lines are commented out (`# setup.sh: HTTP/3 removed (1.22.47): `), only
+  when the edited tree passes `nginx -t`; otherwise nothing changes and the
+  report names the files.
 - PHP: one pool and user per tenant with `open_basedir` in a dedicated pool
   (never via `fastcgi_param`); extend `disable_functions` where no app needs
   process execution.

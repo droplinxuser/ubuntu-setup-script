@@ -238,6 +238,7 @@ purge_basic() {
   udevadm control --reload-rules 2>/dev/null || true
   systemctl daemon-reload || true
   apparmor_local_clear who 'who nameservice'
+  rm -f "$NEEDRESTART_SETUP_CONF"
   # mitigations=off drop-in: back to the kernel default at the next boot.
   if [[ -e $CPU_MITIGATIONS_DROPIN ]]; then
     rm -f "$CPU_MITIGATIONS_DROPIN"

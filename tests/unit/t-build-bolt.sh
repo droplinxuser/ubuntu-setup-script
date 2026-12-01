@@ -247,6 +247,8 @@ check "lib nginx_build_ensure: a failing check is reported as FAILED with the to
   bash -c '[[ $1 == *"FAILED: nginx: the build check failed (exit 1: nginx-build.conf: TLS_LIB=libressl"* && $1 != *STAGE* ]]' _ "$out"
 check "lib nginx_build_ensure: a current build (check 0) reports no failure" \
   bash -c '[[ $1 != *FAILED* && $1 == *"build is current"* ]]' _ "$(nbe 0)"
+check "lib nginx_build_ensure: check 2 (current, a lookup failed) is current, not FAILED (1.22.47)" \
+  bash -c '[[ $1 != *FAILED* && $1 == *"a release lookup failed"* && $1 != *STAGE* && $1 == *rc=0* ]]' _ "$(nbe 2)"
 out=$(nbe 10)
 check "lib nginx_build_ensure: a stale build names the serving version and the reason (1.22.41)" \
   bash -c '[[ $1 == *"report - nginx: rebuilding (now: build 1.29.0) because nginx 1.29.0 -> 1.29.1"* && $1 == *STAGE* ]]' _ "$out"

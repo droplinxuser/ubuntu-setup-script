@@ -7029,7 +7029,7 @@ unset -f xf_guest_cookie_hits xf_ck_all
 check_tree "XenForo: only = /index.php hands guests to the cache (no 418 in the generic .php location)" \
   bash -c '[[ $(grep -c "return 418" "$1") == 1 ]] && awk "/^location = \\/index\\.php/{f=1} f&&/return 418/{ok=1} /^}/{f=0} END{exit !ok}" "$1"' _ "$NGINX_TREE/h5bp/php_xf.conf"
 check_tree "XenForo: X-Requested-With keeps a request out of the guest cache" \
-  bash -c 'grep -qF "map \$http_x_requested_with \$xf_xhr" "$1" && grep -qF ":\$xf_xhr\" \$xf_guest_cacheable" "$1" && grep -qF "\"1:0:0:0:0\" 1;" "$1"' _ "$NGINX_TREE/http.d/fastcgi_cache.conf"
+  bash -c 'grep -qF "map \$http_x_requested_with \$xf_xhr" "$1" && grep -qF ":\$xf_xhr:\$req_encoded_path\" \$xf_guest_cacheable" "$1" && grep -qF "\"1:0:0:0:0:0\" 1;" "$1"' _ "$NGINX_TREE/http.d/fastcgi_cache.conf"
 xf_set_cookie_session() { # Set-Cookie value -> 1 when the shipped map flags it
   /usr/bin/env perl -e '
     my ($f, $v) = @ARGV; open my $h, "<", $f or exit 2; my $in = 0;
@@ -7478,11 +7478,11 @@ check "nginx-build.conf ships beside setup.sh with every component the tool buil
   bash -c 'for k in NGINX LLVM AWS_LC PCRE2 ZLIB_NG BROTLI NGX_BROTLI; do grep -qx "${k}_VERSION=latest" "$1/nginx-build.conf" || exit 1; done; grep -qx "TLS_LIB=aws-lc" "$1/nginx-build.conf"' _ "$ROOT"
 nginx_modules=$(sed -n '/^CONFIGURE_MODULES=(/,/^)/p' "$ROOT/tools/nginx-build.sh")
 check "nginx-build: only the modules server-configs-nginx uses (no mail/stream/ssi/grpc ...)" \
-  bash -c 'for w in http_v3_module http_realip_module http_stub_status_module with-threads without-http_ssi_module without-http_grpc_module; do grep -q -- "$w" <<<"$1" || exit 1; done; ! grep -qE -- "--with-(mail|stream|http_dav|http_mp4|http_sub|http_acme|http_gzip_static)" <<<"$1"' _ "$nginx_modules"
+  bash -c 'for w in http_realip_module http_stub_status_module with-threads without-http_ssi_module without-http_grpc_module; do grep -q -- "$w" <<<"$1" || exit 1; done; ! grep -qE -- "--with-(mail|stream|http_dav|http_mp4|http_sub|http_acme|http_gzip_static|http_v3)" <<<"$1"' _ "$nginx_modules"
 check "nginx-build: only the Brotli filter is compiled in statically (--add-module=ngx_brotli/filter, no brotli_static, never a dynamic module)" \
   bash -c 'grep -qF -- "--add-module=\"\$work/ngx_brotli/filter\"" "$1" && ! grep -qF -- "--add-module=\"\$work/ngx_brotli\"" "$1" && ! grep -qE -- "^[^#]*--add-dynamic-module" "$1"' _ "$ROOT/tools/nginx-build.sh"
-check "nginx-build: auth_basic and limit_req compiled in, limit_conn left out; recipe 7" \
-  bash -c '! grep -q -- "--without-http_auth_basic_module" <<<"$1" && ! grep -q -- "--without-http_limit_req_module" <<<"$1" && grep -q -- "--without-http_limit_conn_module" <<<"$1" && grep -q "^BUILD_RECIPE=7" "$2"' \
+check "nginx-build: auth_basic and limit_req compiled in, limit_conn left out; recipe 8" \
+  bash -c '! grep -q -- "--without-http_auth_basic_module" <<<"$1" && ! grep -q -- "--without-http_limit_req_module" <<<"$1" && grep -q -- "--without-http_limit_conn_module" <<<"$1" && grep -q "^BUILD_RECIPE=8" "$2"' \
   _ "$nginx_modules" "$ROOT/tools/nginx-build.sh"
 unset nginx_modules
 # install_stripped under set -euo pipefail with no GitHub toolchain directory
