@@ -531,5 +531,74 @@ printf 'server {\n    listen 443 ssl\n        http2;\n    server_name m.example.
 h3_multi=$(_nginx_http3_include_awk "$TMP/h3-multi.conf")
 check "HTTP/3 default: a listen continued on the next line leaves the server block alone" lacks "$h3_multi" "http3.conf"
 
+# ---------------------------------------------------------------------------
+# Compiled-in error page takeover (nginx_error_page_takeover, 1.22.45)
+# ---------------------------------------------------------------------------
+EP=$TMP/ep; mkdir -p "$EP/conf.d/templates"; : > "$EP/nginx.conf"
+printf '#!/bin/sh\n# aria-label="Error page actions"\n' > "$TMP/ep-nginx-new"; chmod 755 "$TMP/ep-nginx-new"
+printf '#!/bin/sh\n# stock pages\n' > "$TMP/ep-nginx-old"; chmod 755 "$TMP/ep-nginx-old"
+ep_site() { cat > "$EP/conf.d/site.conf" <<'EOS'
+server {
+    listen 443 ssl;
+    error_page 500 502 503 504 =503 /5xx.html;
+    error_page 404 /404.html;
+    error_page 403 /errors/denied.htm; # operator page
+    location ^~ /images/ {
+        error_page 404 /content/images/system/default/404.png;
+    }
+    error_page 404 = @backend;
+    error_page 404 /index.php;
+    error_page 404 =200 /empty.html;
+    error_page 404 = /fallback.html;
+    error_page 418 = @xf_guest_cache;
+    error_page 429 /busy.html;
+    error_page 404 418 /mixed.html;
+    error_page 502 https://status.example.com/;
+    error_page 404 /$host.html;
+    error_page 401 /login.html; # keep
+    #error_page 404 /old.html;
+    error_page 503
+        /split.html;
+}
+EOS
+  printf 'server {\n    error_page 404 /x.html;\n}\n' > "$EP/conf.d/1.https.default.conf"
+  printf 'server {\n    error_page 404 /x.html;\n}\n' > "$EP/conf.d/templates/t.conf"; }
+ep_run() ( # binary nginx-t-status
+  info() { printf 'OUT %s\n' "$*"; }
+  systemctl() { printf 'SYSTEMCTL %s\n' "$*"; return 1; }
+  EP_RC=$2
+  nginx_test_tree() { return "$EP_RC"; }
+  nginx_error_page_takeover info "$EP" "$1"
+)
+ep_site; ep_ino=$(stat -c %i "$EP/conf.d/site.conf"); ep_orig=$(cat "$EP/conf.d/site.conf")
+ep_out=$(ep_run "$TMP/ep-nginx-old" 0)
+check "error page takeover: nothing changes while the running binary has nginx's stock pages" \
+  bash -c '[[ "$1" == "$2" && -z $3 ]]' _ "$ep_orig" "$(cat "$EP/conf.d/site.conf")" "$ep_out"
+ep_out=$(ep_run "$TMP/ep-nginx-new" 0)
+ep_body=$(cat "$EP/conf.d/site.conf")
+ep_off() { grep -qxF -- "$2" <<<"$1"; }
+check "error page takeover: cosmetic static pages for the seven codes are commented out (=503 override, .html/.htm/.png, location level)" \
+  bash -c 'for l in "    # setup-error-page-off: error_page 500 502 503 504 =503 /5xx.html;" "    # setup-error-page-off: error_page 404 /404.html;" "    # setup-error-page-off: error_page 403 /errors/denied.htm; # operator page" "        # setup-error-page-off: error_page 404 /content/images/system/default/404.png;"; do grep -qxF -- "$l" <<<"$1" || exit 1; done' _ "$ep_body"
+check "error page takeover: routing and other codes stay (@named, /index.php, =200, bare =, 418, 429, mixed codes, redirect URL, variables, # keep, split lines)" \
+  bash -c '[[ $(grep -c "^ *error_page" <<<"$1") == 11 ]] && ! grep -q "setup-error-page-off: error_page \(404 =\|404 /index\|404 =200\|418\|429\|404 418\|502 https\|404 /\$host\|401\|503$\)" <<<"$1"' _ "$ep_body"
+check "error page takeover: an already commented line is left as it was" ep_off "$ep_body" "    #error_page 404 /old.html;"
+check "error page takeover: the file keeps its inode" test "$(stat -c %i "$EP/conf.d/site.conf")" = "$ep_ino"
+check "error page takeover: each commented line is reported with file and line number" \
+  bash -c '[[ $(grep -c "^OUT - nginx: conf.d/site.conf:[0-9]*: error_page .* commented out" <<<"$1") == 4 ]]' _ "$ep_out"
+check "error page takeover: catch-all and templates are never edited" \
+  bash -c '! grep -q setup-error-page-off "$1/conf.d/1.https.default.conf" "$1/conf.d/templates/t.conf"' _ "$EP"
+ep_before=$(cat "$EP/conf.d/site.conf"); ep_out=$(ep_run "$TMP/ep-nginx-new" 0)
+check "error page takeover: a second run changes and reports nothing" \
+  bash -c '[[ "$1" == "$2" && -z $3 ]]' _ "$ep_before" "$(cat "$EP/conf.d/site.conf")" "$ep_out"
+ep_site; ep_out=$(ep_run "$TMP/ep-nginx-new" 1)
+check "error page takeover: nginx -t failing afterwards puts the vhost back and says so" \
+  bash -c '[[ "$1" == "$2" ]] && grep -q "made nginx -t fail" <<<"$3"' _ "$ep_orig" "$(cat "$EP/conf.d/site.conf")" "$ep_out"
+check "error page takeover: runs after the build in --optimize and in --nginx" \
+  bash -c 'grep -A6 "nginx_build_ensure full optimize opt_report_live" "$1" | grep -q nginx_error_page_takeover && grep -q "^  nginx_error_page_takeover info /etc/nginx" "$2"' _ "$ROOT/lib/service-optimizers.sh" "$ROOT/lib/services.sh"
+if [[ -d $SCN/conf.d/templates ]]; then
+  check "error page takeover: no tree template keeps an active error_page line" \
+    bash -c '! grep -rqE "^[[:space:]]*error_page[[:space:]]" "$1/conf.d/templates"' _ "$SCN"
+fi
+
 printf '\nTOTAL pass=%d fail=%d\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]

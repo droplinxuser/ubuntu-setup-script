@@ -377,6 +377,9 @@ install_nginx() {
     rollback_nginx_tree "$nginx_backup"
     return 1
   fi
+  # 1.22.45: vhosts' cosmetic error_page lines give way to the compiled-in
+  # neutral page (self-testing; see lib/web.sh).
+  nginx_error_page_takeover info /etc/nginx || true
   if ! /etc/nginx/scripts/cloudflare.sh; then
     warn "Cloudflare IP update failed; keeping the existing cloudflare.conf"
     "$NGINX_BIN" -t && systemctl reload nginx || true

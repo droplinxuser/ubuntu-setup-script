@@ -8,6 +8,67 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.45 (2026-12-02)
+
+- **One neutral error page, compiled into nginx.**  The build patch that
+  strips the branding (`tools/nginx-build.sh`) now also replaces nginx's
+  built-in pages for 401, 403, 404, 500, 502, 503 and 504: the status code,
+  one line for that status, and two actions, Home (`/`) and Try again (the
+  same URL).  No site name, domain or branding, `noindex`, no JavaScript,
+  fonts, images or other requests, light and dark via
+  `prefers-color-scheme`, phone width; about 1.3 KB.  Every vhost, catch-all
+  and location serves it with no configuration, no file read and no
+  internal redirect, and it still renders when PHP-FPM, an upstream or the
+  config tree is broken.  Other codes keep nginx's unbranded page; pages PHP
+  renders (XenForo/WordPress 404s) are unchanged (`fastcgi_intercept_errors`
+  stays off).  `nginx-build.sh error-page CODE` prints a page byte for byte.
+  - **gzip once, at build time.**  Each page is also stored gzipped (about
+    730 bytes); a client nginx's own `ngx_http_gzip_ok` accepts gets those
+    bytes with `Content-Encoding: gzip`, so neither gzip nor Brotli
+    compresses an error page per request.
+  - **502 and 504 go out as 503** (the title and text still say Bad gateway
+    / Gateway timeout).  Cloudflare replaces an origin's 502 and 504 with its
+    own branded page but passes 500 and 503 through, so visitors behind it
+    now see this page.  Only nginx's own 502/504 pages change: an upstream
+    that sends its own 502 body is passed through untouched.  Access logs
+    show 503 for these; `$upstream_status` and the error log keep the cause.
+  - Shape-checked like the branding patch, before any file changes: an
+    upstream release that moves a page block or the send function is
+    refused and the known-good fallback version is built instead.  The
+    build's own check compares a live 404 (plain and gzip) and 502 (sent as
+    503) with the page.
+  - Build recipe 6: every host rebuilds nginx on its next `--optimize` (or
+    the daily refresh with `AUTO_UPDATES=1`).
+- **Vhost `error_page` lines that would hide the page are commented out.**
+  After the build step of `--nginx` and `--optimize`, once the running
+  binary carries the page, a cosmetic line (one whole directive, every code
+  and any `=CODE` among the seven, target a static `.html`, `.htm`,
+  `.shtml`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.svg` or `.webp` path) becomes
+  `# setup-error-page-off: error_page ...` and is reported with file and
+  line.  Routing stays: named locations (`= @backend`), `/index.php`,
+  redirect URLs, `=` and `=200`, variables, other codes (the guest caches'
+  418 hop, 429).  `# keep` on a line keeps it.  The edited tree must pass
+  `nginx -t` or every file is put back; only `conf.d/*.conf` (not the
+  catch-alls or `templates/`).  On the test host a legacy vhost's
+  `error_page 500 502 503 504 =503 /5xx.html` pointed at a missing file, so
+  an upstream outage answered 404; after `--optimize` it answers 503 with
+  the Bad gateway page.  server-configs-nginx 1.7.6 comments out the same
+  lines in the Chevereto and Pingvin templates.
+- **Measured** (Xeon E-2236, clock pinned at 3.6 GHz, 5 rounds, rotated arm
+  order, random-URL floods, nginx's stock page vs this one):
+
+  | Flood | req/s | p99 | nginx CPU / request |
+  |---|---|---|---|
+  | 404, `Accept-Encoding: gzip, deflate, br` | 143,179 -> 186,998 (+30.6 %) | 0.74 -> 0.38 ms | -42.6 % |
+  | 403, same | 150,224 -> 185,938 (+23.8 %) | 0.64 -> 0.39 ms | |
+  | 404, no `Accept-Encoding` | 194,155 -> 190,071 (-2.1 %, ranges overlap) | 0.38 -> 0.38 ms | +0.6 % (ranges overlap) |
+
+  A first 1.9 KB page compressed per request lost 17-21 % on the gzip
+  floods and 2.3 % CPU on plain ones; the build-time gzip and the 1.3 KB
+  page fixed both.  Valid responses (200 plain/gzip/br, HEAD, 304, 206,
+  large files, 301, 405, 418, upstream bodies with their own 502/404, a
+  routed `error_page` fallback) are byte for byte the same as before.
+
 ## 1.22.44 (2026-12-01)
 
 - **Every install and every `--optimize` upgrade the OS packages first

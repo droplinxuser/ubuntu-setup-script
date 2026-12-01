@@ -7,6 +7,26 @@ every one is still in git history, for example
 `git show b066be9:tests/stress-site/RESULTS.md` (sections back to 1.19.1)
 or `git show b066be9:tests/stress-site/AUDIT-20261130-1.22.36.md`.
 
+## 1.22.45 — Xeon E-2236 (2026-12-02)
+
+Compiled-in neutral error page vs nginx's stock page.  nginx 1.31.10 LTO
+builds (`build-arm`, no BOLT), same tree (`switch-nginx-arm.sh ngtree-*`),
+clock pinned at 3.6 GHz, 5 rounds with rotated arm order, wrk 4 threads /
+64 connections / 15 s on loopback, a random URL per request (no file cache
+help for either arm).
+
+| Flood | stock | neutral page | p99 | nginx CPU / request |
+|---|---:|---:|---|---|
+| 404, gzip/br client | 143,179 | 186,998 (+30.6 %) | 0.74 -> 0.38 ms | 53.6 -> 30.8 ms/kreq (-42.6 %) |
+| 403, gzip/br client | 150,224 | 185,938 (+23.8 %) | 0.64 -> 0.39 ms | |
+| 404, no Accept-Encoding | 194,155 | 190,071 (-2.1 %, ranges overlap) | 0.38 -> 0.38 ms | 30.80 -> 30.99 ms/kreq (+0.6 %, ranges overlap) |
+
+- Rejected on the way: a 1.9 KB page compressed per request (gzip floods
+  -17 to -21 % req/s; plain +2.3 % CPU, ranges apart).
+- Valid responses (20 cases) are identical between the two binaries; a
+  live `--optimize` commented out the cosmetic vhost `error_page` lines and
+  kept the routing ones.  test-tuning 3926/0, t-net 118/0.
+
 ## 1.22.41 — Xeon E-2236 (2026-12-01)
 
 Full report: `AUDIT-20261201-1.22.41.md`.  XenForo 2.3.14 only (seeded: 20k

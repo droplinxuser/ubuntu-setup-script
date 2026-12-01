@@ -1649,6 +1649,93 @@ tune_vhost_http3_default() {
   return 0
 }
 
+# Compiled-in error page takeover (1.22.45).  The build replaces nginx's own
+# 401/403/404/500/502/503/504 pages (tools/nginx-build.sh error_page_patch),
+# so a vhost's cosmetic `error_page` line (a static page or image for those
+# codes) would only hide the neutral page.  Such lines are commented out
+# with NGINX_ERROR_PAGE_OFF in front, once the running binary carries the
+# page.  A line qualifies only when it is one whole directive on one line,
+# every code is one of the seven, an `=CODE` override is one of them too,
+# and the target is a static file under the docroot (/...html, .htm, .shtml,
+# .png, .jpg, .jpeg, .gif, .svg, .webp).  Everything that routes stays:
+# named locations (`= @backend`), PHP fallbacks (/index.php), redirects,
+# `=` or `=200`, variables, and other codes (418 guest-cache hops, 429).
+# A line with a `# keep` comment stays too (the way to opt a vhost out:
+# uncomment it and append `# keep`).  Only top-level conf.d/*.conf files
+# are edited (not the catch-alls, not templates/, which the sync owns).
+NGINX_ERROR_PAGE_OFF='# setup-error-page-off: '
+_nginx_error_page_awk() { # file report-file
+  awk -v mark="$NGINX_ERROR_PAGE_OFF" -v rep="$2" -v name="$1" '
+    function cosmetic(s,   n, t, i, codes, tok) {
+      if (s !~ /^[[:space:]]*error_page[[:space:]][^;]*;[[:space:]]*$/) return 0
+      sub(/;[[:space:]]*$/, "", s); sub(/^[[:space:]]+/, "", s)
+      n = split(s, t, /[[:space:]]+/)
+      if (n < 3 || t[1] != "error_page") return 0
+      if (t[n] !~ /^\/[^$?@]*\.(html?|shtml|png|jpe?g|gif|svg|webp)$/) return 0
+      codes = 0
+      for (i = 2; i < n; i++) {
+        tok = t[i]
+        if (tok ~ /^=/) { sub(/^=/, "", tok); if (tok == "" || i != n - 1) return 0 }
+        else codes++
+        if (tok !~ /^(401|403|404|500|502|503|504)$/) return 0
+      }
+      return codes > 0
+    }
+    {
+      line = $0; code = line; cmt = ""
+      if (index(line, "#")) { code = substr(line, 1, index(line, "#") - 1); cmt = substr(line, index(line, "#")) }
+      if (cmt !~ /#[[:space:]]*keep([[:space:]]|$)/ && cosmetic(code)) {
+        match(line, /^[[:space:]]*/)
+        print substr(line, 1, RLENGTH) mark substr(line, RLENGTH + 1)
+        sub(/^[[:space:]]+/, "", line)
+        print name ":" NR ": " line > rep
+        next
+      }
+      print
+    }
+  ' "$1"
+}
+
+# After the build step of install and --optimize.  OUT reports.  Nothing
+# changes unless the running binary carries the page; the edited tree must
+# pass nginx -t, or every file is put back (inode kept) with a warning.
+# A running nginx is reloaded once when something changed.
+nginx_error_page_takeover() { # out [target] [binary]
+  local out=${1:-info} target=${2:-/etc/nginx} bin=${3:-${NGINX_BIN:-$NGINX_WEB_BIN_DEFAULT}}
+  local file tmp rep i
+  local -a files=() baks=() lines=()
+  nginx_bin_usable "$bin" || return 0
+  # The page's aria-label is in the binary only when error_page_patch ran.
+  grep -qaF 'aria-label="Error page actions"' "$bin" 2>/dev/null || return 0
+  rep=$(tmp_file) || return 1
+  for file in "$target"/conf.d/*.conf; do
+    [[ -f $file ]] || continue
+    case ${file##*/} in 1.http.default.conf|1.https.default.conf) continue ;; esac
+    grep -qE '^[[:space:]]*error_page[[:space:]]' "$file" 2>/dev/null || continue
+    tmp=$(tmp_file) || return 1
+    _nginx_error_page_awk "$file" "$rep" > "$tmp" || continue
+    cmp -s "$file" "$tmp" && continue
+    baks+=("$(tmp_file)") || return 1
+    cat "$file" > "${baks[-1]}"
+    cat "$tmp" > "$file"
+    files+=("$file")
+  done
+  (( ${#files[@]} )) || return 0
+  mapfile -t lines < "$rep"
+  if ! NGINX_TEST_BIN=$bin nginx_test_tree "$target/nginx.conf" >/dev/null 2>&1; then
+    for i in "${!files[@]}"; do cat "${baks[$i]}" > "${files[$i]}"; done
+    "$out" "- **nginx: commenting out vhost error_page lines made nginx -t fail; ${#files[@]} vhost(s) left unchanged: ${files[*]#"$target"/}**"
+    return 0
+  fi
+  for i in "${lines[@]}"; do
+    "$out" "- nginx: ${i#"$target"/} commented out: the compiled-in error page serves this code (uncomment it and append \`# keep\` to keep your page)"
+  done
+  if systemctl is-active --quiet nginx 2>/dev/null; then
+    systemctl reload nginx 2>/dev/null || "$out" "- **nginx: reload after the error_page change failed** (systemctl status nginx)"
+  fi
+  return 0
+}
+
 # After a failed nginx -t: name every listen line under TARGET (outside the
 # catch-all) that still sets socket options on QUIC 443, so the failure says
 # what to edit instead of only "configuration test failed".

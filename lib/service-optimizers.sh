@@ -223,6 +223,11 @@ optimize_nginx() {
   if (( rc == 0 )) && ! nginx_build_ensure full optimize opt_report_live; then
     rc=1
   fi
+  # 1.22.45: the build carries the neutral error page; comment out the
+  # vhosts' cosmetic error_page lines that would hide it (self-testing).
+  if (( rc == 0 )); then
+    nginx_error_page_takeover opt_report_live /etc/nginx || true
+  fi
   return "$rc"
 }
 

@@ -77,6 +77,7 @@
 #   nginx-build.sh rebuild              build, activate, wait for traffic, bolt
 #   nginx-build.sh rebuild-cpu          CPU-change rebuild (offline, recorded versions)
 #   nginx-build.sh refresh              daily timer: rebuild when stale, BOLT when due
+#   nginx-build.sh error-page CODE      print the compiled-in page for 401/403/404/500/502/503/504
 #   nginx-build.sh check [INFO]         0 when current, 10 when a rebuild is due (INFO: another build.info)
 #   nginx-build.sh versions | status | pre | remove | configure-args | directive-res
 #   nginx-build.sh fit [CONF [BIN]] | restore   comment out / restore directives of left-out modules
@@ -112,7 +113,9 @@ BUILD_COMMON=${NGINX_BUILD_COMMON:-$(dirname "$SELF")/build-common.sh}
 # own unit and paths (1-3 were the opt-in builds of 1.21.70-1.21.71).
 # 5 = 1.22.1: no gzip_static, only the ngx_brotli filter (no brotli_static);
 # a host on recipe 4 rebuilds on its next --optimize or refresh.
-BUILD_RECIPE=5
+# 6 = 1.22.45: the neutral error page compiled in (error_page_patch) for
+# 401/403/404/500/502/503/504; a recipe-5 host rebuilds the same way.
+BUILD_RECIPE=6
 NGINX_FALLBACK_DEFAULT=1.31.10
 if [[ $CI == 1 ]]; then
   COMPONENTS=(nginx aws-lc pcre2 zlib-ng brotli ngx-brotli)
@@ -332,6 +335,8 @@ BRAND_PAGES_FILE=src/http/ngx_http_special_response.c
 #     header an upstream sent (proxy_pass_header) is untouched.
 #   special responses: the three `"<hr><center>` tail lines (NGINX_VER,
 #     NGINX_VER_BUILD, "nginx") are deleted: error pages end with </body></html>.
+#   error pages: error_page_patch replaces the 401/403/404/50x pages (its
+#     shape check runs with the counts above, before any file changes).
 # Status 1 with the reason on stderr when a count differs.
 brand_patch() { # dir
   local d=$1 f n
@@ -348,6 +353,7 @@ brand_patch() { # dir
   [[ -f $d/$BRAND_PAGES_FILE ]] || { say "branding: $BRAND_PAGES_FILE is missing"; return 1; }
   n=$(grep -c '^"<hr><center>' "$d/$BRAND_PAGES_FILE" || true)
   (( n == 3 )) || { say "branding: $BRAND_PAGES_FILE has $n '\"<hr><center>' tail lines (expected 3)"; return 1; }
+  error_page_check "$d" || return 1
   for f in "${BRAND_HEADER_FILES[@]}"; do
     sed -i 's/r->headers_out\.server == NULL/0 \&\& r->headers_out.server == NULL/g' "$d/$f"
     n=$( { grep -oF '0 && r->headers_out.server == NULL' "$d/$f" || true; } | wc -l)
@@ -356,6 +362,289 @@ brand_patch() { # dir
   sed -i '/^"<hr><center>/d' "$d/$BRAND_PAGES_FILE"
   n=$(grep -c '<hr><center>' "$d/$BRAND_PAGES_FILE" || true)
   (( n == 0 )) || { say "branding: $BRAND_PAGES_FILE still has $n '<hr><center>' lines"; return 1; }
+  error_page_patch "$d"
+}
+
+# ------------------------------------------------------------- error pages
+# The built-in pages of the codes below are replaced with one neutral page
+# (1.22.45): status code, one line per status, a generic hint, and two
+# actions (Home = "/", Try again = the same URL).  Compiled in, so every
+# vhost, catch-all and location gets it with no configuration, it costs no
+# file read or internal redirect, and it still renders when PHP-FPM, an
+# upstream or the config tree's own files are broken.  An `error_page` in a
+# vhost (Pingvin's 5xx page, Chevereto's 404 image) and pages PHP renders
+# itself (fastcgi_intercept_errors stays off) are unchanged.  The status is
+# the real one, except that the 502 and 504 pages go out as 503 (their text
+# still says Bad gateway / Gateway timeout): Cloudflare replaces an origin's
+# 502 and 504 with its own branded page but passes 500 and 503 through
+# (below Enterprise "Origin Error Pages"), so a visitor behind it sees this
+# page.  Access logs show 503 for them; $upstream_status and the error log
+# keep the cause.  Rules for the page: no external fonts, scripts, images or
+# requests; no site name, domain or branding; noindex; no JavaScript; light
+# and dark via prefers-color-scheme; the body tail (</body></html>) is
+# nginx's own, left by brand_patch.  Every other code keeps nginx's page.
+ERROR_PAGE_CODES=(
+  "401|Sign-in required|You need to sign in to view this page."
+  "403|Access denied|You do not have permission to view this page."
+  "404|Page not found|The page you asked for does not exist or has moved."
+  "500|Something went wrong|The server ran into an unexpected problem."
+  "502|Bad gateway|The server could not get a valid response in time."
+  "503|Temporarily unavailable|The site is busy or down for maintenance."
+  "504|Gateway timeout|The server took too long to respond."
+)
+
+# The page for CODE up to </main> (nginx appends the tail).
+error_page_html() { # code
+  local row code="" title="" line=""
+  for row in "${ERROR_PAGE_CODES[@]}"; do
+    [[ ${row%%|*} == "$1" ]] || continue
+    IFS='|' read -r code title line <<<"$row"
+  done
+  [[ -n $code ]] || return 1
+  cat <<EOF
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>$code $title</title>
+<style>
+:root{color-scheme:light dark;--b:#f6f6f4;--f:#1c1c1e;--m:#5c5f66;--l:#d9dade}
+@media(prefers-color-scheme:dark){:root{--b:#141517;--f:#ececee;--m:#a3a6ad;--l:#3a3c42}}
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px 16px;box-sizing:border-box;background:var(--b);color:var(--f);font:16px/1.55 system-ui,sans-serif;text-align:center}
+b{display:block;font-size:clamp(64px,20vw,96px);font-weight:200;line-height:1;color:var(--m)}
+main{max-width:440px}
+h1{margin:20px 0 8px;font-size:22px;font-weight:600}
+p{margin:0 0 32px;color:var(--m)}
+a{display:inline-block;min-width:96px;margin:6px;padding:11px 20px;border:1px solid var(--l);border-radius:99px;color:var(--f);font-weight:500;text-decoration:none}
+a:first-child{background:var(--f);border-color:var(--f);color:var(--b)}
+</style>
+</head>
+<body>
+<main>
+<b>$code</b>
+<h1>$title</h1>
+<p>$line Please try again, or go back home.</p>
+<nav aria-label="Error page actions"><a href="/">Home</a><a href="">Try again</a></nav>
+</main>
+EOF
+}
+
+# The whole document as a client receives it, byte for byte: CRLF line
+# ends (error_page_c) and brand_patch's tail appended.  `nginx-build.sh
+# error-page CODE` prints it for previews and tests.
+error_page_document() { # code
+  local l
+  error_page_html "$1" >/dev/null || return 1
+  while IFS= read -r l; do printf '%s\r\n' "$l"; done < <(error_page_html "$1")
+  printf '</body>\r\n</html>\r\n'
+}
+
+# The C initializer of ngx_http_error_CODE_page: one string literal per
+# line, " and \ escaped, lines ending in CRLF like nginx's own pages.
+error_page_c() { # code
+  local l
+  printf 'static char ngx_http_error_%s_page[] =\n' "$1"
+  while IFS= read -r l; do
+    l=${l//\\/\\\\}; l=${l//\"/\\\"}
+    printf '"%s" CRLF\n' "$l"
+  done < <(error_page_html "$1")
+  printf ';\n'
+}
+
+# The served document gzipped once (-9 -n: no name, no time, so the bytes
+# and the build are reproducible) as a C byte array.
+error_page_gz_c() { # code
+  local hex
+  hex=$(error_page_document "$1" | gzip -9 -n -c | od -An -v -tx1 | tr -s ' \n' ' ')
+  printf 'static u_char ngx_setup_error_%s_gz[] = {\n' "$1"
+  # shellcheck disable=SC2086 # one word per byte
+  printf '0x%s,\n' $hex | paste -d' ' - - - - - - - - - - - - - - - -
+  printf '};\n'
+}
+
+# Sending side, put in front of ngx_http_send_special_response: a client
+# that accepts gzip (nginx's own ngx_http_gzip_ok: Accept-Encoding,
+# gzip_http_version, gzip_proxied, gzip_disable) gets the bytes compressed
+# at build time with Content-Encoding: gzip, so neither the gzip nor the
+# Brotli filter compresses the page again on every request (they skip a
+# response that already has a Content-Encoding).  Measured in 1.22.45: on a
+# random-URL 404 flood with "Accept-Encoding: gzip, deflate, br", compressing
+# the 1.9 KB page per request cost about 22 % req/s against nginx's 150-byte
+# page; this path is the fix.  Other clients get the plain page.  Like
+# gzip_static, `gzip off` does not stop it.
+error_page_sender_c() {
+  local row code first=1
+  printf '%s\n' '/* setup-nginx-build: neutral error page, gzip variants */'
+  for row in "${ERROR_PAGE_CODES[@]}"; do error_page_gz_c "${row%%|*}"; done
+  cat <<'EOF'
+
+#if (NGX_HTTP_GZIP)
+static ngx_uint_t
+ngx_setup_error_page_gz(ngx_http_request_t *r, ngx_uint_t err, ngx_int_t *rc)
+{
+    u_char           *page, *gz;
+    size_t            len;
+    ngx_buf_t        *b;
+    ngx_chain_t       out;
+    ngx_table_elt_t  *h;
+
+    page = ngx_http_error_pages[err].data;
+EOF
+  for row in "${ERROR_PAGE_CODES[@]}"; do
+    code=${row%%|*}
+    if (( first )); then printf '    if'; first=0; else printf '    } else if'; fi
+    printf ' (page == (u_char *) ngx_http_error_%s_page) {\n' "$code"
+    printf '        gz = ngx_setup_error_%s_gz;\n        len = sizeof(ngx_setup_error_%s_gz);\n\n' "$code" "$code"
+  done
+  cat <<'EOF'
+    } else {
+        return 0;
+    }
+
+    r->gzip_vary = 1;
+
+    if (ngx_http_gzip_ok(r) != NGX_OK) {
+        return 0;
+    }
+
+    h = ngx_list_push(&r->headers_out.headers);
+    if (h == NULL) {
+        *rc = NGX_ERROR;
+        return 1;
+    }
+
+    h->hash = 1;
+    h->next = NULL;
+    ngx_str_set(&h->key, "Content-Encoding");
+    ngx_str_set(&h->value, "gzip");
+    r->headers_out.content_encoding = h;
+
+    r->headers_out.content_length_n = len;
+    r->headers_out.content_type_len = sizeof("text/html") - 1;
+    ngx_str_set(&r->headers_out.content_type, "text/html");
+    r->headers_out.content_type_lowcase = NULL;
+
+    if (r->headers_out.content_length) {
+        r->headers_out.content_length->hash = 0;
+        r->headers_out.content_length = NULL;
+    }
+
+    ngx_http_clear_accept_ranges(r);
+    ngx_http_clear_last_modified(r);
+    ngx_http_clear_etag(r);
+
+    *rc = ngx_http_send_header(r);
+
+    if (*rc == NGX_ERROR || r->header_only) {
+        return 1;
+    }
+
+    b = ngx_calloc_buf(r->pool);
+    if (b == NULL) {
+        *rc = NGX_ERROR;
+        return 1;
+    }
+
+    b->memory = 1;
+    b->pos = gz;
+    b->last = gz + len;
+    b->last_buf = 1;
+    b->last_in_chain = 1;
+
+    out.buf = b;
+    out.next = NULL;
+
+    *rc = ngx_http_output_filter(r, &out);
+    return 1;
+}
+#endif
+
+
+EOF
+}
+
+# The shape error_page_patch expects in DIR's special response module,
+# checked by brand_patch before it changes any file: every listed page is a
+# `static char ngx_http_error_CODE_page[] =` block of four string lines
+# opening with "<html>" and closing with a lone `;`.  Status 1 (reason on
+# stderr) when upstream moved one; the version is then refused like a
+# branding count mismatch.
+error_page_check() { # dir
+  local f=$1/$BRAND_PAGES_FILE row code n
+  [[ -f $f ]] || { say "error pages: $BRAND_PAGES_FILE is missing"; return 1; }
+  for row in "${ERROR_PAGE_CODES[@]}"; do
+    code=${row%%|*}
+    n=$(grep -cx "static char ngx_http_error_${code}_page\[\] =" "$f" || true)
+    (( n == 1 )) || { say "error pages: $BRAND_PAGES_FILE has $n ngx_http_error_${code}_page blocks (expected 1)"; return 1; }
+    n=$(awk -v h="static char ngx_http_error_${code}_page[] =" '
+      $0 == h { on = 1; next }
+      on && $0 == ";" { print lines "/" first; exit }
+      on { lines++; if (lines == 1) first = ($0 == "\"<html>\" CRLF") }
+    ' "$f")
+    [[ $n == 4/1 ]] || { say "error pages: ngx_http_error_${code}_page is not the expected 4-line <html> block (${n:-unterminated})"; return 1; }
+  done
+  # The two anchors of the gzip sending side (error_page_sender_c).
+  n=$(grep -cx '    msie_padding = 0;' "$f" || true)
+  (( n == 1 )) || { say "error pages: $BRAND_PAGES_FILE has $n '    msie_padding = 0;' lines (expected 1)"; return 1; }
+  n=$(grep -B1 -x 'ngx_http_send_special_response(ngx_http_request_t \*r,' "$f" | grep -cx 'static ngx_int_t' || true)
+  (( n == 1 )) || { say "error pages: ngx_http_send_special_response is not defined as expected"; return 1; }
+  if grep -q 'setup-nginx-build: neutral error page' "$f"; then say "error pages: $BRAND_PAGES_FILE is already patched"; return 1; fi
+  return 0
+}
+
+# Replace each listed page (error_page_check has passed).  The patched copy
+# is built aside and checked before it replaces the file.
+error_page_patch() { # dir
+  local f=$1/$BRAND_PAGES_FILE row code n tmp
+  tmp=$(mktemp) || return 1
+  cp "$f" "$tmp"
+  for row in "${ERROR_PAGE_CODES[@]}"; do
+    code=${row%%|*}
+    # ENVIRON, not -v: awk -v would undo the C escapes (\" and \\).
+    EP_REPL=$(error_page_c "$code") awk -v h="static char ngx_http_error_${code}_page[] =" '
+      $0 == h { skip = 1; print "/* setup-nginx-build: neutral error page */"; print ENVIRON["EP_REPL"]; next }
+      skip { if ($0 == ";") skip = 0; next }
+      { print }
+    ' "$tmp" > "$tmp.n" && mv "$tmp.n" "$tmp" || { rm -f "$tmp" "$tmp.n"; return 1; }
+  done
+  # The gzip variants and their sender go in front of the function; the
+  # hook goes first in it, before nginx computes the plain page's length.
+  EP_REPL=$(error_page_sender_c) awk '
+    NR > 1 {
+      if (!done && prev == "static ngx_int_t" && $0 == "ngx_http_send_special_response(ngx_http_request_t *r,") {
+        print ENVIRON["EP_REPL"]; done = 1
+      }
+      print prev
+    }
+    { prev = $0 }
+    END { if (NR) print prev }
+  ' "$tmp" > "$tmp.n" && mv "$tmp.n" "$tmp" || { rm -f "$tmp" "$tmp.n"; return 1; }
+  awk '
+    $0 == "    msie_padding = 0;" && !done {
+      print "    /* setup-nginx-build: neutral error page: 502/504 go out as 503 */"
+      print "    if (ngx_http_error_pages[err].data == (u_char *) ngx_http_error_502_page"
+      print "        || ngx_http_error_pages[err].data == (u_char *) ngx_http_error_504_page)"
+      print "    {"
+      print "        r->err_status = NGX_HTTP_SERVICE_UNAVAILABLE;"
+      print "    }"
+      print ""
+      print "#if (NGX_HTTP_GZIP)"
+      print "    if (ngx_setup_error_page_gz(r, err, &rc)) {"
+      print "        return rc;"
+      print "    }"
+      print "#endif"
+      print ""
+      done = 1
+    }
+    { print }
+  ' "$tmp" > "$tmp.n" && mv "$tmp.n" "$tmp" || { rm -f "$tmp" "$tmp.n"; return 1; }
+  n=$(grep -c 'setup-nginx-build: neutral error page' "$tmp" || true)
+  if (( n != ${#ERROR_PAGE_CODES[@]} + 2 )) || (( $(grep -c '^static u_char ngx_setup_error_[0-9]*_gz\[\] = {$' "$tmp") != ${#ERROR_PAGE_CODES[@]} )); then
+    rm -f "$tmp"; say "error pages: $n markers after patching (expected $(( ${#ERROR_PAGE_CODES[@]} + 2 )))"; return 1
+  fi
+  cat "$tmp" > "$f"; rm -f "$tmp"
   return 0
 }
 
@@ -376,7 +665,8 @@ choose_fallback() { # fail
 SKIP_FILE=$ROOT/patch-skip
 
 # Start the candidate on 127.0.0.1 with a throwaway configuration and check a
-# 404, a 502 and stub_status over HTTP/1.1 (and HTTP/2 cleartext when curl
+# 404 (plain and the build-time gzip), a 502 (the neutral 502 page, sent as
+# 503) and stub_status over HTTP/1.1 (and HTTP/2 cleartext when curl
 # has it): status right, page complete, "nginx" in neither headers nor body
 # (server_tokens on: proving the patch, not the configuration).  `brotli on`
 # proves the static module.  Temp paths and the error log go to the temp dir
@@ -432,7 +722,12 @@ EOF
   }
   if ! brand_probe "http://127.0.0.1:$port/missing" 404; then rc=1
   elif ! grep -q '</html>' "$t/b"; then out="the 404 page is incomplete"; rc=1
-  elif ! brand_probe "http://127.0.0.1:$port/e" 502; then rc=1
+  elif ! cmp -s "$t/b" <(error_page_document 404); then out="the 404 page is not the neutral page (error_page_patch)"; rc=1
+  elif ! brand_probe "http://127.0.0.1:$port/missing" 404 -H 'Accept-Encoding: gzip, deflate, br'; then rc=1
+  elif ! grep -qix 'content-encoding: gzip.' "$t/h" || ! cmp -s <(gzip -dc "$t/b" 2>/dev/null) <(error_page_document 404); then
+    out="the gzip 404 is not the build-time gzip of the neutral page"; rc=1
+  elif ! brand_probe "http://127.0.0.1:$port/e" 503; then rc=1
+  elif ! cmp -s "$t/b" <(error_page_document 502); then out="a 502 is not the neutral 502 page sent as 503 (error_page_patch)"; rc=1
   else
     st=$(curl -s --max-time 5 "http://127.0.0.1:$port/s" 2>/dev/null || true)
     if [[ $st != *"Active connections"* ]]; then out="stub_status does not answer"; rc=1
@@ -1201,7 +1496,8 @@ main() {
     remove)         need_root; cmd_remove ;;
     configure-args) configure_paths; printf '%s\n' "${CONFIGURE_MODULES[@]}" --add-module=ngx_brotli/filter ;;
     directive-res)  printf 'droppable=%s\nunbuilt=%s\n' "$DROPPABLE_RE" "$UNBUILT_RE" ;;
-    *) die "usage: $0 build|build-only|build-arm DIR|activate|bolt [S]|rebuild|rebuild-cpu|refresh|check|versions|status|pre|fit [CONF [BIN]]|restore|remove|configure-args|directive-res" ;;
+    error-page)     error_page_document "${2:-}" || die "error-page: one of ${ERROR_PAGE_CODES[*]%%|*}" ;;
+    *) die "usage: $0 build|build-only|build-arm DIR|activate|bolt [S]|rebuild|rebuild-cpu|refresh|check|versions|status|pre|fit [CONF [BIN]]|restore|remove|configure-args|directive-res|error-page CODE" ;;
   esac
 }
 

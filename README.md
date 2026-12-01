@@ -368,6 +368,48 @@ or the next `--optimize` keeps the running binary and retries.  The verify step 
 of a 404/502 contain "nginx".  Measured on a fresh 1.22.0 install: no
 `Server` or `X-Powered-By` header, and the 404 page has no "nginx".
 
+**Neutral error page** (1.22.45).  The same patch replaces nginx's built-in
+pages for 401, 403, 404, 500, 502, 503 and 504 with one neutral page: the
+status code, one line for that status, a generic hint and two actions, Home
+(`/`) and Try again (the same URL).  It carries no site name, domain or
+branding, has `noindex`, needs no JavaScript, fonts, images or other requests,
+follows the system light/dark setting and fits a phone screen; each page is
+about 1.3 KB.  Each page is also gzipped once at build time (about 730
+bytes): a client that accepts gzip (nginx's own rules: `Accept-Encoding`,
+`gzip_http_version`, `gzip_proxied`, `gzip_disable`) gets those bytes with
+`Content-Encoding: gzip`, so neither gzip nor Brotli compresses an error page
+per request (like `gzip_static`, `gzip off` does not stop it); every other
+client gets the plain page.  The 502 and 504 pages go out with status 503
+(the text still says Bad gateway / Gateway timeout): Cloudflare replaces an
+origin's 502 and 504 with its own branded page but passes 500 and 503
+through (below Enterprise "Origin Error Pages"), so visitors behind it see
+this page.  Access logs record 503 for them; `$upstream_status` and the error
+log keep the cause.  Errors Cloudflare generates itself (520-527: origin
+down or unreachable, timeouts) never reach the origin; those need
+Cloudflare's own Custom Errors.  Because it is compiled in, every
+vhost, catch-all and location serves it with no configuration, with the real
+status code, no file read and no internal redirect, and it still renders
+when PHP-FPM, an upstream or the config tree's own files are broken.  Other
+codes keep nginx's unbranded page.  `/usr/local/lib/setup-nginx/nginx-build.sh
+error-page 404` prints the page byte for byte (as served); the build's own
+check compares a live 404 and 502 with it.  Pages an application renders
+through PHP (XenForo and WordPress 404s, maintenance pages) are unchanged:
+`fastcgi_intercept_errors` stays off.  An `error_page` that routes (a named
+location such as `= @backend`, `/index.php`, a redirect URL, `=` or `=200`, a
+variable, other codes such as the guest caches' 418 hop or 429) keeps
+working.  Install and `--optimize` comment out a vhost's cosmetic lines once
+the running binary has the page: one whole `error_page` directive on one
+line whose codes (and any `=CODE`) are all among the seven and whose target
+is a static `.html`, `.htm`, `.shtml`, `.png`, `.jpg`, `.jpeg`, `.gif`,
+`.svg` or `.webp` path.  They become `# setup-error-page-off: error_page ...`
+and are reported; the edited tree must pass `nginx -t`, or every file is
+put back.  To keep your own page, uncomment the line and append `# keep`.
+Only `conf.d/*.conf` vhosts are edited (not the catch-alls or `templates/`).
+A host built before 1.22.45 (build recipe 5) rebuilds on its next
+`--optimize`, which comments out the vhost lines in the same run (after a
+rebuild by the daily refresh with `AUTO_UPDATES=1`, the next `--optimize`
+does it).
+
 **Why nginx.**  Compiled nginx 1.31.10 against compiled Angie 1.12.5 with
 the same flags, libraries, modules and files, 5 rotated rounds on the Xeon
 E-2236 test host: cached pages +0.5 to +1.5 % for nginx (XenForo home
@@ -1006,6 +1048,11 @@ the run exits non-zero; a tuner must therefore check its own writes, because
      as a warning.
    - `SETUP_CF_SELF_SIGNED=0` (persisted as `CF_SELF_SIGNED=0`) skips all
      of it.
+   **Compiled-in error page** (1.22.45): after the build step, once the
+   running binary carries the neutral page, a vhost's cosmetic `error_page`
+   lines are commented out with `# setup-error-page-off: ` in front, so the
+   page serves those codes (see "Neutral error page" above).  The same step
+   runs at the end of `--nginx`.
 4. PHP-FPM: every `/etc/php/<ver>/fpm` tree; a live TCP pool used through the
    `local_php` upstream is migrated to the Unix socket (graceful reload, or
    a short explicit restart when SIGUSR2 cannot open the listener).  The pool

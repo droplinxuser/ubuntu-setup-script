@@ -121,6 +121,82 @@ check "brand_patch: a missing filter source is refused" \
   bash -c '[[ $1 == rc=1\ *unchanged=1\ msg=1 ]]' _ "$(tnb_brand_case missing)"
 
 # ---------------------------------------------------------------------------
+# error_page_patch (1.22.45): the neutral page compiled into the 401/403/404/
+# 500/502/503/504 slots; shape checked with brand_patch's counts
+# ---------------------------------------------------------------------------
+tnb_ep_case() ( # variant -> "rc=N pages=N n400=N unchanged=0|1 msg=0|1 same=0|1"
+  local NB=$TMP/tnb-ep d rc=0 msg=0 same=0 f
+  tnb_env "$NB"
+  . "$TNB_REPO/tools/nginx-build.sh"
+  tnb_quiet
+  d=$NB/src
+  cp -R "$TNB_SRC" "$d"
+  f=$d/src/http/ngx_http_special_response.c
+  case $1 in
+    ok) ;;
+    shape) # upstream added a line to the 502 page
+      awk '{ print } $0 == "static char ngx_http_error_502_page[] =" { print "\"<!-- x -->\" CRLF" }' "$f" > "$NB/p" && mv -f "$NB/p" "$f" ;;
+    gone) sed -i 's/ngx_http_error_503_page/ngx_http_error_503_moved/' "$f" ;;
+  esac
+  cp -R "$d" "$NB/before"
+  brand_patch "$d" 2>"$NB/err" || rc=$?
+  case $1 in
+    ok) [[ ! -s $NB/err ]] && msg=1
+        # The C block of 404 decodes back to the page, byte for byte.
+        awk '$0 == "static char ngx_http_error_404_page[] =" { on = 1; next } on && $0 == ";" { exit } on { print }' "$f" \
+          | sed -e 's/^"//' -e 's/" CRLF$//' -e 's/\\"/"/g' -e 's/\\\\/\\/g' > "$NB/dec"
+        # The gzip variant (bytes in front of the send function) is the
+        # served document, and the hook sits before the plain page's length.
+        awk '$0 == "static u_char ngx_setup_error_404_gz[] = {" { on = 1; next } on && $0 == "};" { exit } on { print }' "$f" \
+          | grep -o '0x[0-9a-f][0-9a-f]' | sed 's/^0x//' | tr -d '\n' | perl -ne 'print pack("H*", $_)' > "$NB/gz"
+        local hook def
+        hook=$(grep -B12 -x '    msie_padding = 0;' "$f" || true)
+        def=$(grep -A3 -x '#endif' "$f" || true)
+        if cmp -s "$NB/dec" <(error_page_html 404) && cmp -s <(gzip -dc "$NB/gz") <(error_page_document 404) \
+          && [[ $hook == *'ngx_setup_error_page_gz(r, err, &rc)'* && $def == *$'\nstatic ngx_int_t'* ]] \
+          && [[ $hook == *'ngx_http_error_504_page)'*'r->err_status = NGX_HTTP_SERVICE_UNAVAILABLE;'* ]]; then same=1; else same=0; fi ;;
+    shape) grep -q 'ngx_http_error_502_page is not the expected 4-line' "$NB/err" && msg=1 ;;
+    gone) grep -q 'has 0 ngx_http_error_503_page blocks' "$NB/err" && msg=1 ;;
+  esac
+  printf 'rc=%s pages=%s n400=%s unchanged=%s msg=%s same=%s' "$rc" \
+    "$(grep -c 'setup-nginx-build: neutral error page' "$f" || true)" \
+    "$(grep -c '400 Bad Request' "$f" || true)" \
+    "$(diff -r "$NB/before" "$d" >/dev/null 2>&1 && echo 1 || echo 0)" "$msg" "$same"
+)
+check "error_page_patch: all seven pages replaced, 400 keeps nginx's page, the C string and the gzip bytes decode to the page, the hook precedes the plain path, 502/504 go out as 503" \
+  test "$(tnb_ep_case ok)" = "rc=0 pages=9 n400=2 unchanged=0 msg=1 same=1"
+check "error_page_patch: a page of another shape is refused before any file changes" \
+  test "$(tnb_ep_case shape)" = "rc=1 pages=0 n400=2 unchanged=1 msg=1 same=0"
+check "error_page_patch: a missing page block is refused before any file changes" \
+  test "$(tnb_ep_case gone)" = "rc=1 pages=0 n400=2 unchanged=1 msg=1 same=0"
+
+tnb_ep_pages() ( # every page as served: "code bytes" per line, then the checks' failures
+  local NB=$TMP/tnb-ep2 c doc
+  tnb_env "$NB"
+  . "$TNB_REPO/tools/nginx-build.sh"
+  tnb_quiet
+  for c in 401 403 404 500 502 503 504; do
+    doc=$(error_page_document "$c")
+    printf '%s %s\n' "$c" "${#doc}"
+    (( ${#doc} <= 4096 )) || echo "BAD $c: over 4 KB"
+    [[ $doc == '<!doctype html>'* && $doc == *'</body>'*'</html>'* ]] || echo "BAD $c: not a complete document"
+    [[ $doc == *"<title>$c "* && $doc == *"<b>$c</b>"* ]] || echo "BAD $c: status missing"
+    [[ $doc == *'<meta name="robots" content="noindex">'* ]] || echo "BAD $c: no noindex"
+    [[ $doc == *'prefers-color-scheme:dark'* && $doc == *'name="viewport"'* ]] || echo "BAD $c: no dark mode / viewport"
+    [[ $doc == *'<a href="/">Home</a>'* && $doc == *'<a href="">Try again</a>'* ]] || echo "BAD $c: actions"
+    [[ $(grep -o '<a ' <<<"$doc" | wc -l) == 2 ]] || echo "BAD $c: more than two actions"
+    grep -qiE 'https?:|//[a-z]|<script|<img|<link|@import|url\(|src=|nginx' <<<"$doc" && echo "BAD $c: external reference, script or server name"
+  done
+  error_page_document 418 >/dev/null 2>&1 && echo "BAD 418 has a page"
+  return 0
+)
+TNB_EP=$(tnb_ep_pages)
+check "error pages: 401/403/404/500/502/503/504 are complete, small (<= 4 KB), noindex, light/dark, two actions, no external request or server name" \
+  bash -c '[[ $(grep -c "^[0-9]" <<<"$1") == 7 ]] && ! grep -q "^BAD" <<<"$1"' _ "$TNB_EP"
+check "error pages: the build's own check compares the served 404 and 502 with the page" \
+  bash -c 'grep -q "cmp -s \"\$t/b\" <(error_page_document 404)" "$1" && grep -q "cmp -s \"\$t/b\" <(error_page_document 502)" "$1"' _ "$TNB_REPO/tools/nginx-build.sh"
+
+# ---------------------------------------------------------------------------
 # choose_fallback: the newest known-good version that is older than the
 # refused one (this host's patched_ok, NGINX_FALLBACK, the built-in default)
 # ---------------------------------------------------------------------------
@@ -269,8 +345,8 @@ tnb_res_ok() {
 check "directive classes: limit_conn/ssi/gzip_static/brotli_static droppable, auth_request blocks, auth_basic/limit_req/brotli/gzip are built in" tnb_res_ok
 check "the tool's droppable list includes gzip_static and brotli_static" \
   bash -c 'v=$(sed -n "s/^DROPPABLE_RE='"'"'\(.*\)'"'"'\$/\1/p" "$1" | sed -n 1p); [[ gzip_static =~ $v && brotli_static =~ $v ]]' _ "$TNB_REPO/tools/nginx-build.sh"
-check "build recipe 5 (1.22.1): a host built with recipe 4 is stale and rebuilds without gzip_static/brotli_static" \
-  grep -qx 'BUILD_RECIPE=5' "$TNB_REPO/tools/nginx-build.sh"
+check "build recipe 6 (1.22.45): a host built with recipe 5 is stale and rebuilds with the neutral error page" \
+  grep -qx 'BUILD_RECIPE=6' "$TNB_REPO/tools/nginx-build.sh"
 
 # ---------------------------------------------------------------------------
 # nginx.service and tmpfiles.d (lib/nginx-build.sh)
