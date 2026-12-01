@@ -305,22 +305,14 @@ sysctl_target_somaxconn() {
   printf '%s' "$val"
 }
 
-# True on a virtual machine or container.  --basic server=dedi|vps wins so an
-# operator can pin a host; otherwise systemd-detect-virt/DMI decide.  The
-# result is cached because the tuners call it many times per run.
+# True on a virtual machine or container: systemd-detect-virt/DMI decide on
+# every run (no server= option since 1.22.41), so install and --optimize
+# always agree.  The result is cached because the tuners call it many times
+# per run.
 HOST_SERVER_TYPE=""
 host_server_type() {
   if [[ -z $HOST_SERVER_TYPE ]]; then
-    case ${OPT[basic.server]:-} in
-      dedi|vps) HOST_SERVER_TYPE=${OPT[basic.server]} ;;
-      *)
-        # A pinned class from the install (record_explicit_options) wins over
-        # detection so install and --optimize use the same formulas.
-        HOST_SERVER_TYPE=$(explicit_option server_type 2>/dev/null || true)
-        [[ $HOST_SERVER_TYPE == dedi || $HOST_SERVER_TYPE == vps ]] \
-          || HOST_SERVER_TYPE=$(detect_server_type)
-        ;;
-    esac
+    HOST_SERVER_TYPE=$(detect_server_type)
     [[ $HOST_SERVER_TYPE == vps ]] || HOST_SERVER_TYPE=dedi
   fi
   printf '%s' "$HOST_SERVER_TYPE"
@@ -361,13 +353,6 @@ app_type_at_root() {
 # ---------------------------------------------------------------------------
 # Server configuration repository
 # ---------------------------------------------------------------------------
-cleanup_configs() {
-  # Downloaded configuration scratch data lives under /tmp.  It is deliberately
-  # not removed: the operating system expires it, and setup.sh never deletes
-  # files it did not just create in /tmp.
-  :
-}
-
 # Download/extract server-configs-nginx once for the whole run.  Only the
 # nginx installer consumes this tree; PHP-FPM templates are local configs/php.
 fetch_server_configs() {

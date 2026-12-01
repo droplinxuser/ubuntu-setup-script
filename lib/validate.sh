@@ -744,18 +744,7 @@ validate_all() {
     warn "SETUP_MEM_TOTAL_MB is ignored outside --dry-run; the memory class comes from the host (${MEM_GATE_MIN_MB} MB = 4 GB class)"
   fi
 
-  # mitigations=off is the default since 1.22.5 (--basic and --optimize
-  # apply it on every run).  mitigations=off and SETUP_CPU_MITIGATIONS=off
-  # are accepted and change nothing; any other value is refused.
-  if (( ${CPU_MITIGATIONS_LOOSE:-0} )) && (( ! OPTIMIZE )) && (( ${ENABLED[basic]:-0} != 1 )); then
-    die "mitigations= is only valid with --basic or --optimize"
-  fi
-  if [[ -n ${CPU_MITIGATIONS_SETTING:-} ]]; then
-    case ${CPU_MITIGATIONS_SETTING,,} in
-      off|no|0|false) CPU_MITIGATIONS_SETTING=off ;;
-      *) die "mitigations= accepts only off, the default (got '${CPU_MITIGATIONS_SETTING}')" ;;
-    esac
-  fi
+  # mitigations=off on every --basic and --optimize (no option since 1.22.41).
   # shellcheck disable=SC2034  # read by the plan and report (runner.sh, service-optimizers.sh)
   CPU_MITIGATIONS=off
 
@@ -880,26 +869,9 @@ validate_all() {
     (( other == 0 )) || die "--basic is required when installing services other than --domain"
   fi
 
-  if [[ -n ${OPT[basic.server]:-} ]]; then
-    [[ ${OPT[basic.server]} == dedi || ${OPT[basic.server]} == vps ]] \
-      || die "--basic server= must be 'dedi' or 'vps'"
-  fi
   if [[ -n ${OPT[basic.host]:-} ]]; then
     validate_hostname "${OPT[basic.host]}" \
       || die "--basic host='${OPT[basic.host]}' is not a valid hostname"
-  fi
-  if [[ -n ${OPT[basic.swap]:-} ]]; then
-    local swap=${OPT[basic.swap]^^}
-    # The value was upper-cased above, so the optional binary suffix is "I".
-    [[ $swap =~ ^[1-9][0-9]*([KMGTP]I?)?$ ]] \
-      || die "--basic swap='${OPT[basic.swap]}' is invalid (use e.g. 8G)"
-    # Reject what mkswap cannot use before DNS/hostname/timezone are touched;
-    # install_basic used to die on 1M only after changing the host.
-    local swap_bytes
-    swap_bytes=$(numfmt --from=iec "${swap%I}" 2>/dev/null || echo 0)
-    (( swap_bytes >= 64 * 1024 * 1024 )) \
-      || die "--basic swap='${OPT[basic.swap]}' is too small (mkswap needs at least 64M)"
-    OPT[basic.swap]=$swap
   fi
   local tz=${OPT[basic.time]:-}
   if [[ -z $tz ]]; then
@@ -1006,14 +978,6 @@ validate_all() {
          && [[ -z $(php_build_release "${OPT[php.ver]}") ]]; then
         die "--php ver=${OPT[php.ver]}: php.net lists no stable release of that series (or php.net and GitHub could not be reached)"
       fi
-    fi
-    if [[ -n ${OPT[php.children]:-} ]]; then
-      [[ ${OPT[php.children]} == auto || ${OPT[php.children]} =~ ^[1-9][0-9]*$ ]] \
-        || die "--php children='${OPT[php.children]}' is invalid (use auto or a positive integer)"
-    fi
-    if [[ -n ${OPT[php.max_requests]:-} ]]; then
-      [[ ${OPT[php.max_requests]} =~ ^[1-9][0-9]*$ ]] \
-        || die "--php max_requests='${OPT[php.max_requests]}' is invalid (use a positive integer)"
     fi
   fi
 

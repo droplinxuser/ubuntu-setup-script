@@ -553,15 +553,6 @@ install_php() {
   for change in "${TUNE_MISSES[@]}"; do
     warn "Not applied: ${change}"
   done
-  # Explicit --php children=/max_requests= were recorded by
-  # record_explicit_options before the plan; tune_php_fpm_version applied
-  # them, so only report them here.
-  if [[ -n ${OPT[php.children]:-} && ${OPT[php.children]} != auto ]]; then
-    info "PHP max_children overridden to ${OPT[php.children]}"
-  fi
-  if [[ -n ${OPT[php.max_requests]:-} ]]; then
-    info "PHP max_requests overridden to ${OPT[php.max_requests]}"
-  fi
   ensure_log_dirs
 
   # Our unit already carries the limits, KillSignal and UMask the 1.21
@@ -1487,9 +1478,10 @@ install_mariadb() {
   # visible to every local user in the process list for as long as it runs.
   mariadb_ensure_local_user "$user" "$pass" 'ALL ON *.*' 'WITH GRANT OPTION'
 
-  # MySQL Tuner (embedded)
-  blob_mysqltuner > /root/mysqltuner.pl
-  chmod +x /root/mysqltuner.pl
+  # MySQLTuner 2.9.3, shipped compressed in the checkout (1.22.41; it was a
+  # 190 KB base64 blob that every run parsed).
+  gzip -dc "${SCRIPT_DIR}/configs/tools/mysqltuner.pl.gz" > /root/mysqltuner.pl
+  chmod 700 /root/mysqltuner.pl
 
   install_mysqlbackup "$user" "$pass"
 
@@ -1508,6 +1500,8 @@ install_mariadb() {
 # disagree about maxmemory, backlog, lazy-free or I/O settings.
 #
 # io-threads is pinned to 1 (1.22.5: the io_threads opt-in was removed).
+# io-threads-do-reads is not written (1.22.41): Valkey 8+ ignores it (reads
+# follow io-threads); the writer's delete list still drops an old line.
 valkey_tuning_lines() {
   local max_mb=$1 policy=$2
   cat <<EOF
@@ -1520,7 +1514,6 @@ timeout 0
 tcp-keepalive 300
 hz 10
 io-threads 1
-io-threads-do-reads yes
 lazyfree-lazy-eviction yes
 lazyfree-lazy-expire yes
 lazyfree-lazy-server-del yes
@@ -2249,14 +2242,13 @@ install_others() {
         smartctl --version | head -n 1 || true
         ;;
       nvme)
-        local stype=${OPT[basic.server]:-$(detect_server_type)}
-        if [[ $stype == dedi ]] && is_nvme_storage; then
+        if ! host_is_vps && is_nvme_storage; then
           info "Installing nvme-cli (dedicated server with NVMe storage)"
           pkg_record_origin nvme-cli
           apt_install nvme-cli
           nvme version || true
         else
-          info "Skipping nvme-cli: requires a dedicated server with NVMe storage (server=${stype})"
+          info "Skipping nvme-cli: requires a dedicated server with NVMe storage (server=$(host_server_type))"
         fi
         ;;
       gif)

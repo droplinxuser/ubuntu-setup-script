@@ -584,7 +584,6 @@ run_purge() {
   # all of it with basic or the last enabled managed service.
   watchdog_purge_targets "${PURGE_ORDER[@]}"
 
-  apt_clean
   info "Purge stopped services and removed only the compiled nginx/PHP/Valkey builds; configuration, data, log and backup files were preserved"
   printf '\n%sPurge complete (configuration, data and logs were kept).%s\n' "$C_GREEN" "$C_RESET"
 }

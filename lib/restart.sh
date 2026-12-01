@@ -475,6 +475,7 @@ run_optimize() {
 
 on_exit() {
   local rc=$?
+  heartbeat_stop
   # A hard failure mid-run (set -e, a die, or a provider console reset) would
   # otherwise leave no diagnostic report.  Write what was collected so far.
   if (( ${OPTIMIZE:-0} )) && (( ${OPT_REPORT_STARTED:-0} )) \
@@ -501,7 +502,6 @@ on_exit() {
     rm -f -- "$DIAG_TMP" || true
     DIAG_TMP=""
   fi
-  cleanup_configs
   release_run_lock
   finish_run_log "$rc"
   return "$rc"
@@ -522,7 +522,13 @@ on_exit() {
 # run on an existing host resets the profile as --optimize does.
 run_post_domain_optimize() {
   [[ ${SETUP_DOMAIN_OPTIMIZE:-1} != 0 ]] || return 0
-  [[ ${SVC_STATUS[domain]:-} == OK ]] || return 0
+  if [[ ${SVC_STATUS[domain]:-} != OK ]]; then
+    # 1.22.41: say so, or a partial install silently differs from
+    # "install, then --optimize".
+    [[ ${ENABLED[domain]:-0} -eq 1 ]] \
+      && warn "Closing --optimize pass skipped because --domain failed; run setup.sh --optimize after fixing it"
+    return 0
+  fi
   local svc keep=0
   for svc in basic nginx php mariadb valkey elastic; do
     [[ ${ENABLED[$svc]:-0} -eq 1 ]] && keep=1
@@ -591,7 +597,6 @@ main() {
       php_upgrade_plan
       exit 0
     fi
-    [[ ${ENABLED[basic]:-0} -eq 1 ]] && resolve_basic_defaults
     print_plan
     exit 0
   fi
@@ -660,11 +665,11 @@ main() {
   fi
 
   if [[ ${ENABLED[basic]:-0} -eq 1 ]]; then
-    resolve_basic_defaults
+    info "Auto-detected server type: $(host_server_type)"
     printf '%s%sUbuntu %s server setup%s\n' "$C_BOLD" "$C_BLUE" "${VERSION_ID}" "$C_RESET"
-    printf 'Host: %s  Server type: %s  Timezone: %s  Swap: %s\n' \
-      "${OPT[basic.host]:-auto}" "${OPT[basic.server]:-auto}" \
-      "${OPT[basic.time]:-Asia/Manila}" "${OPT[basic.swap]:-auto (50% of RAM)}"
+    printf 'Host: %s  Server type: %s  Timezone: %s  Swap: auto (half of RAM, 1-8 GB)\n' \
+      "${OPT[basic.host]:-auto}" "$(host_server_type)" \
+      "${OPT[basic.time]:-Asia/Manila}"
   else
     printf '%s%sUbuntu %s domain setup%s\n' "$C_BOLD" "$C_BLUE" "${VERSION_ID}" "$C_RESET"
   fi
@@ -743,7 +748,6 @@ main() {
   # After the summary: a failed tuner exits through on_exit (report written,
   # paused web tier resumed) exactly as a standalone --optimize would.
   run_post_domain_optimize
-  cleanup_configs
   if (( summary_ok )); then
     printf '\n%sAll installations completed successfully.%s\n' "$C_GREEN" "$C_RESET"
     exit 0

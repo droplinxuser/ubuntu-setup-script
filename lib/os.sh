@@ -529,38 +529,6 @@ swapfile_active() {
   swapon --show=NAME --noheadings 2>/dev/null | grep -qx '/swapfile'
 }
 
-configure_swap() {
-  local size=$1
-  local desired existing
-  step "Swap (${size})"
-
-  # The validator accepts 8G and 8Gi; numfmt's iec mode only knows the
-  # one-letter form, so drop the "i" before parsing.
-  local size_iec=${size^^}
-  size_iec=${size_iec%I}
-  desired=$(numfmt --from=iec "$size_iec") \
-    || die "Could not parse swap size '${size}'"
-  (( desired >= 64 * 1024 * 1024 )) \
-    || die "--basic swap='${size}' is too small (mkswap needs at least 64M)"
-
-  if [[ -f /swapfile ]]; then
-    existing=$(stat -c %s /swapfile 2>/dev/null || echo 0)
-    if [[ $existing -eq $desired ]] && swapfile_active; then
-      info "Swap file already present with the requested size"
-      ensure_swap_fstab
-      mark_swap_managed
-      swapon --show
-      return 0
-    fi
-    # Do not release the live file first: create_swap_file builds and activates
-    # the replacement beside it and only then swaps the old one out, so a
-    # failed write can never leave the host with no swap.
-  fi
-
-  create_swap_file "$desired"
-  swapon --show
-}
-
 # Swap target: half of RAM, but never below 1 GiB and never above 8 GiB on a
 # dedicated host (4 GiB on a VPS).  Half of a 256 GB host is a 128 GB file
 # that only prolongs an OOM situation.
@@ -1714,16 +1682,8 @@ configure_ufw() {
 }
 
 install_basic() {
-  local server=${OPT[basic.server]:-}
   local host=${OPT[basic.host]:-}
   local tz=${OPT[basic.time]:-Asia/Manila}
-  local swap=${OPT[basic.swap]:-}
-
-  if [[ -z $server ]]; then
-    server=$(detect_server_type)
-    OPT[basic.server]=$server
-    info "Auto-detected server type: ${server}"
-  fi
 
   configure_dns
   # Before the first apt run: needrestart's who(1) call follows every one.
@@ -1753,11 +1713,7 @@ install_basic() {
   configure_hostname "$host"
   configure_timezone "$tz"
 
-  if [[ -n $swap ]]; then
-    configure_swap "$swap"
-  else
-    configure_swap_auto
-  fi
+  configure_swap_auto
 
   configure_sysctl
   configure_limits
@@ -1773,7 +1729,6 @@ install_basic() {
   apt_install ufw
   configure_ufw
 
-  apt_clean
   ok "Basic server setup complete"
 }
 

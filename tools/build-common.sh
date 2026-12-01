@@ -557,11 +557,14 @@ conf_get() {
 # host costs under a minute before the next source is tried.  A stalled
 # transfer (under 1 KB/s for 30 s) counts as failed too: zlib.net once
 # stopped after 200 KB and --max-time alone would have waited 30 minutes.
+# HTTPS only, redirects included (1.22.41): a redirect to plain http is
+# refused, never followed.
+CURL_HTTPS=(--proto '=https' --proto-redir '=https')
 http_get() { # url [out]
   if [[ -n ${2:-} ]]; then
-    curl -fsSL --retry 2 --retry-delay 3 --connect-timeout 15 --speed-limit 1024 --speed-time 30 --max-time 1800 -o "$2" "$1"
+    curl -fsSL "${CURL_HTTPS[@]}" --retry 2 --retry-delay 3 --connect-timeout 15 --speed-limit 1024 --speed-time 30 --max-time 1800 -o "$2" "$1"
   else
-    curl -fsSL --retry 2 --retry-delay 3 --connect-timeout 15 --speed-limit 1024 --speed-time 30 --max-time 120 "$1"
+    curl -fsSL "${CURL_HTTPS[@]}" --retry 2 --retry-delay 3 --connect-timeout 15 --speed-limit 1024 --speed-time 30 --max-time 120 "$1"
   fi
 }
 
@@ -588,7 +591,7 @@ codename() { (. /etc/os-release && printf '%s' "${VERSION_CODENAME:-}"); }
 llvm_suite_ok() { # major: apt.llvm.org carries it for this Ubuntu release
   local c
   c=$(codename)
-  [[ -n $c ]] && curl -fsI --connect-timeout 15 --max-time 45 -o /dev/null \
+  [[ -n $c ]] && curl -fsI "${CURL_HTTPS[@]}" --connect-timeout 15 --max-time 45 -o /dev/null \
     "https://apt.llvm.org/$c/dists/llvm-toolchain-$c-$1/Release"
 }
 
@@ -832,7 +835,7 @@ gh_digest() { # repo tag asset
   local -a auth=()
   [[ $BUILD_OFFLINE == 1 ]] && return 0
   [[ -n ${GITHUB_TOKEN:-} ]] && auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
-  json=$(curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 "${auth[@]}" \
+  json=$(curl -fsSL "${CURL_HTTPS[@]}" --retry 2 --connect-timeout 15 --max-time 60 "${auth[@]}" \
     "https://api.github.com/repos/$1/releases/tags/$2" 2>/dev/null) || return 0
   json_eval 'for my $x (ref $d eq "HASH" && ref $d->{assets} eq "ARRAY" ? @{$d->{assets}} : ()) {
       if (($x->{name} // "") eq $ARGV[0]) { my $s = $x->{digest} // ""; $s =~ s/^sha256://; print $s; last } }' "$json" "$3" \

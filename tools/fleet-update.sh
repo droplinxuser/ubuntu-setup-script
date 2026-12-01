@@ -127,9 +127,9 @@ say "Fetching setup.sh (${REF})"
 STAGE=$(mktemp -d "${WORKDIR}.new.XXXXXX")
 ARCHIVE=$(mktemp /tmp/setup-sh-src.XXXXXX.tgz)
 if command -v curl >/dev/null 2>&1; then
-  curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 -o "$ARCHIVE" "$ARCHIVE_URL"
+  curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 300 -o "$ARCHIVE" "$ARCHIVE_URL"
 else
-  wget -q --tries=3 --timeout=30 -O "$ARCHIVE" "$ARCHIVE_URL"
+  wget -q --https-only --tries=3 --timeout=30 -O "$ARCHIVE" "$ARCHIVE_URL"
 fi
 tar -tzf "$ARCHIVE" >/dev/null || { echo "downloaded archive is not a valid tar.gz: $ARCHIVE" >&2; exit 1; }
 tar -xzf "$ARCHIVE" --strip-components=1 -C "$STAGE"

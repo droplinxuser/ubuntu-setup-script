@@ -247,9 +247,10 @@ nbe() { # check-exit -> report lines
   local d=$TMP/nbe-$RANDOM
   mkdir -p "$d/build" "$d/sbin"
   : > "$d/build/build.info"; printf '#!/bin/sh\nexit 0\n' > "$d/sbin/nginx"; chmod +x "$d/sbin/nginx"
-  printf '#!/bin/sh\ncase $1 in check) [ "%s" = 1 ] && { echo "ERROR: nginx-build.conf: TLS_LIB=libressl: expected aws-lc" >&2; exit 1; }; exit %s ;; status) echo "nginx: build 1.29.0" ;; esac\nexit 0\n' "$1" "$1" > "$d/tool"
+  printf '#!/bin/sh\ncase $1 in check) [ "%s" = 1 ] && { echo "ERROR: nginx-build.conf: TLS_LIB=libressl: expected aws-lc" >&2; exit 1; }; [ "%s" = 10 ] && echo "stale: nginx 1.29.0 -> 1.29.1"; exit %s ;; status) echo "nginx: build 1.29.0" ;; esac\nexit 0\n' "$1" "$1" "$1" > "$d/tool"
   chmod +x "$d/tool"
   bash -c 'eval "$(sed -n "/^nginx_build_ensure() {/,/^}/p" "$1/lib/nginx-build.sh")"
+    eval "$(sed -n "/^build_reason_line() {/,/^}/p" "$1/lib/common.sh")"
     NGINX_ROOT=$2 NGINX_BIN=$2/sbin/nginx NGINX_BUILD_TOOL=$2/tool
     for f in nginx_build_install_tools _nginx_build_lock _nginx_build_report_disabled nginx_build_install_units \
       _nginx_build_enable_if_running _nginx_build_disabled_seen _nginx_build_unlock _nginx_build_bolt; do eval "$f() { :; }"; done
@@ -263,6 +264,34 @@ check "lib nginx_build_ensure: a failing check is reported as FAILED with the to
   bash -c '[[ $1 == *"FAILED: nginx: the build check failed (exit 1: nginx-build.conf: TLS_LIB=libressl"* && $1 != *STAGE* ]]' _ "$out"
 check "lib nginx_build_ensure: a current build (check 0) reports no failure" \
   bash -c '[[ $1 != *FAILED* && $1 == *"build is current"* ]]' _ "$(nbe 0)"
+out=$(nbe 10)
+check "lib nginx_build_ensure: a stale build names the serving version and the reason (1.22.41)" \
+  bash -c '[[ $1 == *"report - nginx: rebuilding (now: build 1.29.0) because nginx 1.29.0 -> 1.29.1"* && $1 == *STAGE* ]]' _ "$out"
+
+brl() { bash -c 'eval "$(sed -n "/^build_reason_line() {/,/^}/p" "$1/lib/common.sh")"; build_reason_line "$2" "$3" "$4"' _ "$ROOT" "$@"; }
+check "build_reason_line: a fresh host says none installed" test "$(brl "PHP 8.5" "" "stale: no build")" = "PHP 8.5: building (none installed)"
+check "build_reason_line: a stale build names what serves and why" \
+  test "$(brl Valkey "valkey 9.0.4" "stale: valkey 9.0.4 -> 9.0.5")" = "Valkey: rebuilding (now: valkey 9.0.4) because valkey 9.0.4 -> 9.0.5"
+check "build_reason_line: the serving line drops its own prefix and the extension list" \
+  test "$(brl "PHP 8.5" "PHP 8.5: build 8.5.13 (clang 23), bolt=1, exts=ctype,curl" "stale: redis none -> 6.3.0")" = "PHP 8.5: rebuilding (now: build 8.5.13 (clang 23), bolt=1) because redis none -> 6.3.0"
+
+# 1.22.41: the heartbeat prints while a long step runs, stops at once, and a
+# caller inside $(...) does not wait for it.
+hb() {
+  bash -c '_timestamp() { :; }; C_BLUE=; C_RESET=
+    eval "$(sed -n "/^info() /p" "$1/lib/common.sh")"
+    eval "$(awk "/^HEARTBEAT_PID=/{f=1} f{print} f&&/^heartbeat_stop\\(\\)/{g=1} g&&/^}/{exit}" "$1/lib/common.sh")"
+    SETUP_HEARTBEAT_SECS=1
+    x=$( heartbeat_start "PHP 8.5: build" /x.log; sleep 2.5; heartbeat_stop; echo captured )
+    echo "x=$x"; t=$(date +%s); heartbeat_start t; heartbeat_stop; echo "stop=$(( $(date +%s) - t ))"' _ "$ROOT" 2>&1
+}
+out=$(hb)
+check "heartbeat: prints the label, elapsed seconds and log while running" \
+  bash -c '[[ $1 == *"PHP 8.5: build: still running (1 s; log: /x.log)"* ]]' _ "$out"
+check "heartbeat: a caller in \$(...) returns its own output" bash -c '[[ $1 == *"x=captured"* ]]' _ "$out"
+check "heartbeat: stop returns at once" bash -c '[[ $1 == *"stop=0"* ]]' _ "$out"
+check "--optimize passes the live reporter to the three build ensures" \
+  test "$(grep -cE '(nginx_build_ensure full|php_build_ensure "\$ver" full|valkey_build_ensure full) optimize opt_report_live' "$ROOT/lib/service-optimizers.sh")" -eq 3
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

@@ -352,7 +352,9 @@ nginx_build_run_tool() { # context action [args...]
   local context=$1 action=$2 rc=0 f; shift 2
   install -d -m 755 "${NGINX_ROOT}/logs"
   f="${NGINX_ROOT}/logs/setup-${action}.out"
+  case $action in build|bolt|rebuild) heartbeat_start "nginx: ${action}" "$f" ;; esac
   NGINX_BUILD_CONTEXT=$context "$NGINX_BUILD_TOOL" "$action" "$@" > "$f" 2>&1 || rc=$?
+  heartbeat_stop
   NGINX_BUILD_LAST_OUT=$(cat "$f" 2>/dev/null || true)
   return "$rc"
 }
@@ -474,7 +476,9 @@ nginx_build_ensure() {
         need=1
       else
         chk=$("$NGINX_BUILD_TOOL" check 2>/dev/null) || rc=$?
-        if (( rc == 10 )); then need=1; "$out" "- nginx: build ${chk}"
+        if (( rc == 10 )); then
+          need=1
+          "$out" "- $(build_reason_line nginx "$("$NGINX_BUILD_TOOL" status 2>/dev/null | sed -n 1p | sed 's/^nginx: //')" "$chk")"
         elif (( rc != 0 )); then
           # 1.22.5: e.g. an invalid TLS_LIB in nginx-build.conf;
           # the installed build keeps serving.
@@ -542,6 +546,7 @@ _nginx_build_bolt() { # out
     nolbr)  "$out" "- nginx: BOLT not possible on this host (no branch samples: bolt=nolbr); the ThinLTO build serves"; return 0 ;;
   esac
   systemctl is-active -q nginx.service || return 0
+  "$out" "- nginx: BOLT: sampling live traffic for ${SETUP_NGINX_BUILD_BOLT_SECONDS:-60} s, then relinking"
   nginx_build_run_tool optimize bolt "${SETUP_NGINX_BUILD_BOLT_SECONDS:-60}" || rc=$?
   case $rc in
     0) "$out" "- nginx: BOLT applied from live traffic (in-place upgrade)" ;;

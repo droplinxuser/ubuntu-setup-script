@@ -20,6 +20,10 @@ if [[ -z ${CHEV_PW:-} && -r /root/audit/test-admin-pass ]]; then
   CHEV_PW=$(cat /root/audit/test-admin-pass)
 fi
 CHEV_PW=${CHEV_PW:-$PW}
+# APPS: the audit apps on this host (default all three); a XenForo-only host
+# runs APPS=xf.  The cross-app sections test the apps listed.
+APPS=${APPS:-xf chev wp}
+has()  { [[ " $APPS " == *" $1 "* ]]; }
 ok()   { P=$((P+1)); printf 'PASS  %s\n' "$1"; }
 bad()  { F=$((F+1)); printf 'FAIL  %s   [%s]\n' "$1" "$2"; }
 chk()  { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "got '$2' want '$3'"; fi; }
@@ -137,6 +141,17 @@ fi
 chk "XF logout is accepted (303)" "$ST" 303
 chk "XF logout (GET with token, no-cache URI) passes its Set-Cookie headers" "$([ "$(ncook xout)" -ge 1 ] && echo y)" y
 
+# 1.22.41: only the front controller feeds the guest cache, and an AJAX
+# request never reads or fills it.
+for _ in 1 2 3; do req xj "$X/job.php"; done
+chk "XF a guest GET to another script (job.php) is never cached" "$(hdr xj x-cache-status | sed -E 's/^(BYPASS|)$/uncached/')" uncached
+u="$X/whats-new/?xhr=$RANDOM"
+for _ in 1 2 3; do req xx -H 'X-Requested-With: XMLHttpRequest' "$u"; done
+chk "XF an AJAX request is never served from the guest cache" "$(hdr xx x-cache-status | sed -E 's/^(BYPASS|)$/uncached/')" uncached
+req xxg "$u"
+chk "XF an AJAX request never filled the guest entry" "$(hdr xxg x-cache-status)" MISS
+
+if has chev; then
 echo "################ Chevereto"
 C=https://chev.test.local
 req cg1 "$C/explore"; req cg2 "$C/explore"; req cg3 "$C/explore"
@@ -196,6 +211,8 @@ chk "Chevereto /json POST is not cached" "$(hdr cjson x-cache-status)" BYPASS
 req c404 "$C/nope.php"
 chk "Chevereto unknown .php is 404" "$ST" 404
 
+fi
+if has wp; then
 echo "################ WordPress"
 W=https://wp.test.local
 req wg1 "$W/?p=1&t=$RANDOM"
@@ -235,11 +252,17 @@ req wn4 -H 'Cookie: wordpress_test_cookie=WP%20Cookie%20check; _ga=GA1.1.999.999
 req wn5 -H 'Cookie: wordpress_test_cookie=WP%20Cookie%20check; _ga=GA1.1.999.9993' "$u"
 chk "WordPress neutral guest cookies stay cacheable" "$(hdr wn3 x-cache-status):$(hdr wn5 x-cache-status | sed -E 's/^(HIT|STALE|UPDATING)$/CACHED/')" "MISS:CACHED"
 
+fi
+# The cross-app sections below test the apps in APPS.
+URLS=()
+has xf && URLS+=("$X/whats-new/?enc=$RANDOM")
+has wp && URLS+=("${W:-https://wp.test.local}/?enc=$RANDOM")
+has chev && URLS+=("${C:-https://chev.test.local}/explore/?enc=$RANDOM")
 echo "################ Encoding variants (1.21.59)"
 # One cached entry per encoding, shared by every client header: with Vary
 # honoured, Chrome, Safari and Cloudflare each filled their own copy.  The
 # body must follow the key: "deflate" alone or "gzip;q=0" get a plain page.
-for u in "$X/whats-new/?enc=$RANDOM" "$W/?enc=$RANDOM" "${C:-https://chev.test.local}/explore/?enc=$RANDOM"; do
+for u in "${URLS[@]}"; do
   n=${u#https://}; n=${n%%/*}
   for _ in 1 2; do req ec -H 'Accept-Encoding: gzip, deflate, br, zstd' "$u"; done
   req es -H 'Accept-Encoding: gzip, deflate, br' "$u"
@@ -259,7 +282,7 @@ echo "################ Control characters in Cookie (1.21.67)"
 # $cookie_* lookup did not.  "_ga=1;\vxf_language_id=2" rendered language 2
 # under the default key, and "\vsso=..." an unseen login cookie.  Two
 # requests each (min_uses 2): neither may be stored or served from the cache.
-for u in "$X/whats-new/?cc=$RANDOM" "$W/?cc=$RANDOM" "${C:-https://chev.test.local}/explore/?cc=$RANDOM"; do
+for u in "${URLS[@]//enc=/cc=}"; do
   n=${u#https://}; n=${n%%/*}
   for ck in $'_ga=1;\vxf_language_id=2' $'_ga=1;\fxf_style_id=2' $'\vsso_token=abc123'; do
     for _ in 1 2 3; do req cc -H "Cookie: $ck" "$u"; done

@@ -42,7 +42,7 @@ umask 022
 export LC_ALL=C.UTF-8
 
 readonly SCRIPT_NAME="${0##*/}"
-readonly SCRIPT_VERSION="1.22.40"
+readonly SCRIPT_VERSION="1.22.41"
 # Congestion control and qdisc for the OS profile.  BBR is a good default on
 # lossy long-haul links, but it can regress a busy reverse proxy badly (a
 # 40% throughput drop was measured on one host).  Operators can pin a host
@@ -150,15 +150,10 @@ fi
 # CPU vulnerability mitigations (Spectre/Meltdown/MDS/Retbleed...).  Since
 # 1.22.5 every --basic and --optimize adds `mitigations=off` to the kernel
 # command line through a managed GRUB drop-in (effective after the next
-# reboot; lib/os.sh configure_cpu_mitigations).  mitigations= and
-# SETUP_CPU_MITIGATIONS accept only off (validate_all).  --purge basic
-# removes it.
+# reboot; lib/os.sh configure_cpu_mitigations).  There is no option (1.22.41);
+# --purge basic removes it.
 # Measured on the Xeon E-2236 (PTI + IBRS): see tests/stress-site/RESULTS.md.
 CPU_MITIGATIONS="${CPU_MITIGATIONS:-}"
-CPU_MITIGATIONS_SETTING=""
-if [[ -n ${SETUP_CPU_MITIGATIONS+x} ]]; then
-  CPU_MITIGATIONS_SETTING=$SETUP_CPU_MITIGATIONS
-fi
 # Node.js major installed by --others nodejs.  NodeSource publishes one APT
 # line per major, so this value decides what `apt-get install nodejs` resolves
 # to.  A major change swaps NODE_MODULE_VERSION (the native-addon ABI), so a
@@ -210,7 +205,13 @@ readonly CRON_END="# END setup.sh managed cron"
 # MariaDB, Valkey and Elasticsearch own subdirectories below /var/www/logs; a
 # blanket recursive chown changes their owner to www-data and their next start
 # or restart fails to open/rotate logs ("Permission denied", errno 13).
-readonly CRON_WWW_CHOWN='/usr/bin/find /var/www -mindepth 1 \( -path /var/www/logs -o -path /var/www/mysql_database -o -name "*.log" -o -name "wp-config.php" \) -prune -o -exec /usr/bin/chown -h www-data:www-data {} +'
+# 1.22.41: -execdir, not -exec.  The job runs as root over a tree www-data
+# can write; with -exec, chown resolved each full path again, so a www-data
+# process that swapped a parent directory for a symlink between find's read
+# and the chown could have root chown any file (/etc/shadow) to www-data.
+# -execdir runs chown from the file's own directory (./name, -h: never the
+# link target), and only entries not already www-data:www-data are touched.
+readonly CRON_WWW_CHOWN='/usr/bin/find /var/www -mindepth 1 \( -path /var/www/logs -o -path /var/www/mysql_database -o -name "*.log" -o -name "wp-config.php" \) -prune -o \( ! -user www-data -o ! -group www-data \) -execdir /usr/bin/chown -h www-data:www-data {} +'
 # WordPress ships its own pseudo-cron.  When the hardening step disables it
 # (DISABLE_WP_CRON), this managed entry runs every site's wp-cron.php as the
 # PHP user so scheduled posts, updates and plugin jobs still fire.

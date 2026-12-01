@@ -20,7 +20,6 @@
 # Interfaces (callers: install_valkey, optimize_valkey, purge, diagnostics,
 # the dry-run plan):
 #   valkey_build_ensure MODE CONTEXT OUT   MODE full
-#   valkey_build_layout                    user, dirs, valkey.conf seed, unit, links
 #   valkey_build_plan                      one dry-run line
 #   valkey_build_status                    read-only state (diagnostics)
 #   valkey_build_purge                     --purge valkey
@@ -184,14 +183,6 @@ valkey_build_install_support() {
   return 0
 }
 
-# User/group, /var/lib/valkey, the log directory, /etc/valkey (valkey.conf
-# seeded only when missing), our unit (enabled, not started) and the
-# /usr/local/bin links.  Needs an installed tool; never starts the service.
-valkey_build_layout() {
-  valkey_build_install_support || return 1
-  VALKEY_LIMIT_NOFILE=$(nofile_unit valkey 2>/dev/null || printf 524288) "$VALKEY_BUILD_TOOL" layout >/dev/null
-}
-
 # Run one tool command; its output goes to ROOT/logs/ensure-<cmd>.log (the
 # compile itself logs to ROOT/logs/valkey-<version>-<stamp>.log).
 valkey_build_run() { # out command [args]
@@ -199,10 +190,12 @@ valkey_build_run() { # out command [args]
   shift 2
   install -d -m 750 "$VALKEY_BUILD_LOG_DIR"
   f="${VALKEY_BUILD_LOG_DIR}/ensure-${cmd}.log"
+  case $cmd in build|bolt|fetch|rebuild) heartbeat_start "Valkey: ${cmd}" "$f" ;; esac
   env VALKEY_LIMIT_NOFILE="$(nofile_unit valkey 2>/dev/null || printf 524288)" \
     VALKEY_BUILD_NO_START="${VALKEY_BUILD_NO_START_FLAG:-0}" \
     VALKEY_BUILD_DEFER_RESTART="${VALKEY_BUILD_DEFER_FLAG:-0}" VALKEY_BUILD_CONFIG_PENDING="${VALKEY_BUILD_CONFIG_FLAG:-0}" \
     "$VALKEY_BUILD_TOOL" "$cmd" "$@" > "$f" 2>&1 || rc=$?
+  heartbeat_stop
   if (( rc != 0 )); then
     tail -n 8 "$f" >&2 2>/dev/null || true
     valkey_build_report "$out" "- **FAILED** Valkey ${cmd} (log: $(valkey_build_last_log || true); tool output: ${f})"
@@ -235,7 +228,8 @@ valkey_build_ensure() {
     2)  valkey_build_report "$out" "- Valkey: upstream version lookup failed (offline?); the current build stays" ;;
     11) valkey_build_report "$out" "- Valkey: ${chk}; fetching it"
         valkey_build_run "$out" fetch || valkey_build_report "$out" "- Valkey: cache not completed; a CPU change would need the network" ;;
-    *)  [[ $chk == stale:* ]] && valkey_build_report "$out" "- Valkey: build ${chk}"
+    *)  [[ $chk == stale:* ]] \
+          && valkey_build_report "$out" "- $(build_reason_line Valkey "$("$VALKEY_BUILD_TOOL" status 2>/dev/null | sed -n 1p)" "$chk")"
         valkey_build_report "$out" "- Valkey: building from its upstream release (about 2 minutes)"
         valkey_build_run "$out" build || return 1
         valkey_build_report "$out" "- Valkey: $(grep -m1 'built with clang' "${VALKEY_BUILD_LOG_DIR}/ensure-build.log" 2>/dev/null || echo 'build verified and staged')" ;;
@@ -287,7 +281,10 @@ valkey_build_ensure() {
   else
     rc=0
     install -d -m 750 "$VALKEY_BUILD_LOG_DIR"
+    valkey_build_report "$out" "- Valkey: BOLT: profiling a benchmark run, then relinking"
+    heartbeat_start "Valkey: BOLT" "${VALKEY_BUILD_LOG_DIR}/ensure-bolt.log"
     VALKEY_BUILD_CONFIG_PENDING=$VALKEY_BUILD_CONFIG_FLAG VALKEY_BUILD_NO_START=${VALKEY_BUILD_NO_START_FLAG:-0} "$VALKEY_BUILD_TOOL" bolt > "${VALKEY_BUILD_LOG_DIR}/ensure-bolt.log" 2>&1 || rc=$?
+    heartbeat_stop
     case $rc in
       0) valkey_build_report "$out" "- Valkey: BOLT applied (profile of a valkey-benchmark run)" ;;
       3) why=$(grep -m1 -oE 'no branch samples[^;]*|perf cannot sample[^;]*|[0-9]+ functions profiled[^:]*' "${VALKEY_BUILD_LOG_DIR}/ensure-bolt.log" 2>/dev/null || true)

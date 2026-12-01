@@ -74,7 +74,7 @@ with a real password (it is also written to `/etc/mysqlbkup.cnf`, mode 600).
 ```bash
 # Full stack
 sudo bash setup.sh \
-  --basic server=dedi host=web1.example.com time=Asia/Manila swap=8G \
+  --basic host=web1.example.com time=Asia/Manila \
   --nginx --php ver=8.5 \
   --mariadb user=demo pass=temp size=auto bind=127.0.0.1 \
   --valkey --elastic host=localhost ram=4g --others all
@@ -106,15 +106,15 @@ took 10 min 15 s, including building nginx 1.31.10, PHP 8.5.13 and Valkey
 
 | Command | Purpose | Details |
 |---|---|---|
-| `--basic [server=] [host=] [swap=] [time=] [mitigations=] [auto_updates=]` | OS baseline; required for every install | [`--basic`](#--basic) |
+| `--basic [host=] [time=] [auto_updates=]` | OS baseline; required for every install | [`--basic`](#--basic) |
 | `--nginx` | nginx built from source and its configuration tree | [nginx](#nginx---nginx) |
-| `--php [ver=] [ext=] [children=] [max_requests=]` | PHP-FPM and the PHP CLI, built from source | [PHP](#php---php) |
+| `--php [ver=] [ext=]` | PHP-FPM and the PHP CLI, built from source | [PHP](#php---php) |
 | `--mariadb user= pass= [size=] [bind=]` | MariaDB | [MariaDB](#mariadb---mariadb) |
 | `--valkey [ram=] [policy=]` | Valkey cache, built from source | [Valkey](#valkey---valkey) |
 | `--elastic [host=] [ram=]` | Elasticsearch | [Elasticsearch](#elasticsearch---elastic) |
 | `--others ITEM... \| all` | helper packages | [Other packages](#other-packages---others) |
 | `--domain DOMAIN [app=] [db=] [user=] [pass=] [sql=]` | vhost, certificate and optional database | [Domains](#domains---domain) |
-| `--optimize [mitigations=] [ext=] [auto_updates=]` | tune the OS and every installed service in place, rebuild stale source builds. Recorded tuning overrides are always ignored; a host still in a 1.21 state is refused | [`--optimize`](#--optimize), [Upgrading from 1.21.x](#upgrading-from-121x) |
+| `--optimize [ext=] [auto_updates=]` | tune the OS and every installed service in place, rebuild stale source builds. Recorded tuning overrides are always ignored; a host still in a 1.21 state is refused | [`--optimize`](#--optimize), [Upgrading from 1.21.x](#upgrading-from-121x) |
 | `--upgrade-php=X.Y` | switch PHP to another series in place | [`--upgrade-php`](#--upgrade-phpxy) |
 | `--diagnostics` | write a redacted `diagnostics.log`; read-only | [Maintenance](#--diagnostics---restart-all---purge) |
 | `--restart-all` | ordered restart of every active service | [Maintenance](#--diagnostics---restart-all---purge) |
@@ -135,12 +135,12 @@ reported, instead of failing `nginx -t`.
 
 | Option | Default | Effect |
 |---|---|---|
-| `server=dedi\|vps` | auto (`systemd-detect-virt`, DMI, cgroups) | `dedi` sets the `performance` CPU governor; this is an install-time hint, `--optimize` re-detects the class from the hardware |
 | `host=FQDN` | `<threads>c-<RAM_GB>g-<storage>` (e.g. `8c-32g-1T`) | hostname via `hostnamectl`; a repeat `--basic` without `host=` keeps the current name.  Where cloud-init is installed, `/etc/cloud/cloud.cfg.d/99-setup-hostname.cfg` records the name, so a provider's `manage_etc_hosts` rewrite of `/etc/hosts` at boot keeps it (`--optimize` adds it to hosts renamed before 1.22.4; `--purge basic` removes it) |
-| `swap=SIZE` | add swap only when total swap is 0 or below 50% of RAM, up to 50% of RAM (1-8 GiB, 4 GiB on a VPS) | `/swapfile` of exactly that size (`8G`, `8Gi`, `512M`) |
 | `time=REGION/CITY` | `Asia/Manila` | timezone; a repeat `--basic` without `time=` keeps the current zone |
-| `mitigations=off` | `off` (default since 1.22.5) | every `--basic` and `--optimize` adds `mitigations=off` to the kernel command line (managed `/etc/default/grub.d/zz-setup-mitigations.cfg`, sourced after provider drop-ins such as Hetzner's `hetzner.cfg`, the provider's options kept, `update-grub`), effective at the next reboot (the `--optimize` report says when the running kernel still lacks it); the run checks that the generated boot menu really carries it and names any drop-in that overrides it.  Skipped in containers and without GRUB (reported).  `mitigations=off` is accepted and changes nothing; any other value is refused.  `--purge basic` removes the drop-in and restores the distribution default.  Trade-off: no kernel protection between local processes (Spectre/Meltdown/MDS class), which suits single-tenant hosts administered with SSH keys only.  Measured on a Xeon E-2236: guest-cache hits +14-25 %, PHP tiers +5-7 % (1.21.36); +8-50 % cached and +15 % XenForo member/Chevereto uncached (1.21.38).  `preempt=none` does not exist on the 7.0 kernel (it runs `lazy`) |
+| (automatic) CPU mitigations | always off | every `--basic` and `--optimize` adds `mitigations=off` to the kernel command line (managed `/etc/default/grub.d/zz-setup-mitigations.cfg`, sourced after provider drop-ins such as Hetzner's `hetzner.cfg`, the provider's options kept, `update-grub`), effective at the next reboot (the `--optimize` report says when the running kernel still lacks it); the run checks that the generated boot menu really carries it and names any drop-in that overrides it.  Skipped in containers and without GRUB (reported).  `--purge basic` removes the drop-in and restores the distribution default.  Trade-off: no kernel protection between local processes (Spectre/Meltdown/MDS class), which suits single-tenant hosts administered with SSH keys only.  Measured on a Xeon E-2236: guest-cache hits +14-25 %, PHP tiers +5-7 % (1.21.36); +8-50 % cached and +15 % XenForo member/Chevereto uncached (1.21.38).  `preempt=none` does not exist on the 7.0 kernel (it runs `lazy`) |
 | `auto_updates=on\|off` | `off` (default since 1.22.38) | the automatic updaters: unattended-upgrades (apt packages) and the daily `setup-build-refresh.timer` (rebuilds and activates a newer nginx, PHP or Valkey release).  `off` writes `/etc/apt/apt.conf.d/20auto-upgrades` with `APT::Periodic::Update-Package-Lists "0"` and `APT::Periodic::Unattended-Upgrade "0"` (`AutocleanInterval "7"` stays: it only trims `/var/cache/apt`), disables and stops `unattended-upgrades.service` (the package stays) and limits the daily `setup-build-refresh.timer` to retrying a CPU-change rebuild the boot chain gave up on (it installs no newer release); Ubuntu's `apt-daily` timers are left alone (with both values at 0 they do nothing).  `on` writes both values as `"1"`, installs unattended-upgrades (`--basic` only) and enables it, and the refresh timer installs newer releases again.  Recorded as `AUTO_UPDATES` in `/etc/default/setup-tuning` (also `SETUP_AUTO_UPDATES=0\|1`); every `--basic`, `--optimize` and `--domain` run converges the host to it, so without `AUTO_UPDATES=1` a host is switched off by its next run.  Trade-off: with it off nothing patches the host on its own (no automatic security fixes for apt packages or the compiled builds' libraries); run `apt update && apt upgrade` and `--optimize` (which rebuilds stale builds) regularly, or turn it on for hosts without a maintenance routine.  `setup-build-cpu.service` (the rebuild after a CPU change) and the refresh timer's retry of a failed one are not updates and run either way.  `--purge basic` restores the original `20auto-upgrades` and unit state |
+| (automatic) server type | detected on every run (`systemd-detect-virt`, DMI, cgroups) | a dedicated host gets the `performance` CPU governor, deeper backlogs and one PHP worker per logical CPU; install and `--optimize` detect the same class |
+| (automatic) swap | half of RAM, 1-8 GiB (4 GiB on a VPS) | a `/swapfile` is added only when total swap is below the target |
 
 What `--basic` does:
 
@@ -440,8 +440,7 @@ Notes:
 |---|---|---|
 | `ver=X.Y` | the newest series php.net has released | PHP series to build; any series from 8.1 on.  The newest X.Y.Z release of that series is built, never an RC |
 | `ext=LIST` | none | optional extensions added to the per-application set, comma-separated (`ext=intl,gmp`); `-NAME` drops one you added earlier, `none` clears the list.  Persisted as `PHP_EXT_EXTRA`.  A name the source build cannot compile is refused before anything changes. |
-| `children=auto\|N` | `auto` (shared memory plan and CPU count) | `pm.max_children`; an explicit value wins over every rule below |
-| `max_requests=N` | threads x 1024 | recycle a worker after N requests |
+| (automatic) workers | logical CPUs x the blocking factor (see Hardware profile) | `pm = static`, `pm.max_children`; `pm.max_requests` = threads x 1024 |
 
 Environment options:
 
@@ -616,7 +615,11 @@ Cacheable guest requests are served from a named location
 (`@xf_guest_cache`) that never forwards `Set-Cookie`, so one visitor's
 `xf_csrf` cookie is not replayed to the next; XenForo's own JavaScript
 fetches a fresh token from `/login/keep-alive` when the cookie is missing.
-Members, POSTs and no-cache URIs stay in the uncached PHP location.
+Members, POSTs, AJAX requests (`X-Requested-With`) and no-cache URIs stay
+in the uncached PHP location.  Only the front controller (`/index.php`)
+feeds the guest cache; any other script (`job.php`, add-on or payment
+endpoints) is never cached, and a response that sets a XenForo session,
+user or 2FA-trust cookie is never stored (1.22.41).
 
 Uncached XenForo pages (members, guest bypass, `admin.php`, `job.php`) are
 compressed by nginx, not by XenForo: the uncached handler
@@ -734,7 +737,7 @@ Installed:
 |---|---|
 | Packages | `mariadb-server`, `mariadb-client` |
 | Service files | systemd `LimitNOFILE` drop-in; the AppArmor capability override Ubuntu 26.04 needs for `mariadb-install-db` |
-| Tools | embedded `mysqltuner.pl`; the `mysqlbackup` utility, downloaded from [droplinxuser/mysqlbackup](https://github.com/droplinxuser/mysqlbackup) (`MYSQLBACKUP_REPO_REF`, default `master`) on every install (`/etc/mysqlbkup.cnf`; 7 dumps kept per database, a week of nightly backups, older ones deleted after each verified dump; a re-run keeps an existing `/etc/mysqlbkup.config`, and `--basic`/`--optimize` move a count left at an old default (3, 5 or 30) to 7; a dump that fails or is cut short never replaces the good ones; a failed download warns and keeps an installed script; every `--optimize` replaces `/usr/local/bin/mysqlbkup.sh` with the repository version when it differs, never touching `/etc/mysqlbkup.cnf` or `/etc/mysqlbkup.config`) |
+| Tools | `mysqltuner.pl` (from `configs/tools/mysqltuner.pl.gz`); the `mysqlbackup` utility, downloaded from [droplinxuser/mysqlbackup](https://github.com/droplinxuser/mysqlbackup) (`MYSQLBACKUP_REPO_REF`, default `master`) on every install (`/etc/mysqlbkup.cnf`; 7 dumps kept per database, a week of nightly backups, older ones deleted after each verified dump; a re-run keeps an existing `/etc/mysqlbkup.config`, and `--basic`/`--optimize` move a count left at an old default (3, 5 or 30) to 7; a dump that fails or is cut short never replaces the good ones; a failed download warns and keeps an installed script; every `--optimize` replaces `/usr/local/bin/mysqlbkup.sh` with the repository version when it differs, never touching `/etc/mysqlbkup.cnf` or `/etc/mysqlbkup.config`) |
 | Validation | the generated files are checked with `mariadbd --help --verbose` before any restart |
 
 Base block (`50-server.cnf`):
@@ -922,7 +925,6 @@ a non-zero exit and the optimize report, exactly like `--optimize`.
 | Option | Effect |
 |---|---|
 | `--optimize` | tune the OS and every installed service in place (Ubuntu 22.04, 24.04, 26.04) |
-| `--optimize mitigations=off` | the same (`mitigations=off` is the default and changes nothing, see `--basic`) |
 | `--optimize auto_updates=on\|off` | the same, after recording `AUTO_UPDATES` (see `auto_updates=` under `--basic`).  Without it every `--optimize` switches unattended-upgrades off (and the build refresh to CPU-change recovery only) unless `/etc/default/setup-tuning` holds `AUTO_UPDATES=1` (kept by the profile reset) |
 | `--optimize ext=LIST` | the same, after changing the PHP extension set exactly like `--php ext=` (`NAME` adds, `-NAME` drops one added earlier, `none` clears the list, `minimal` (1.22.15) keeps only imagick of the extras so the build carries just what the detected applications need; persisted as `PHP_EXT_EXTRA`); the source build is rebuilt when the set changed.  Works on 22.04 and 24.04, where `--php` is refused.  An extension a detected application needs stays (1.22.13) |
 | `--optimize --dry-run` | print the planned OS and service values and the build plan; runs as a normal user |
@@ -935,13 +937,20 @@ gpgv, perf from `linux-tools` for the running kernel, the apt.llvm.org
 toolchain); the only packages
 it may remove are certbot, once nothing uses it (see Cloudflare-proxied
 sites below).  A host still in a 1.21 state is refused (see
-[Upgrading from 1.21.x](#upgrading-from-121x)).  The drivers run with
-`set -e` live, so a failed write inside a tuner aborts the run with its line
-number instead of being skipped.  Steps:
+[Upgrading from 1.21.x](#upgrading-from-121x)).  The driver runs with
+`set -e` live.  Each service tuner (nginx, PHP, MariaDB, Valkey,
+Elasticsearch, hardening, cron) is called as one unit: a tuner that fails is
+marked FAILED in the report, the run continues with the next service, and
+the run exits non-zero; a tuner must therefore check its own writes, because
+`set -e` does not stop it halfway.  Steps:
 
 1. Source builds: a build whose release, recipe, CPU or extension set is
    stale is rebuilt while the running binary serves; after the tuning, each
    build that has not been BOLTed yet gets its BOLT pass from live traffic.
+   Each step is printed as it starts, with what serves now and why it is
+   rebuilt ("PHP 8.5: rebuilding (now: build 8.5.13 ...) because redis none
+   -> 6.3.0"), and a long build or BOLT pass prints a line every 30 s with
+   the elapsed time and its log (`SETUP_HEARTBEAT_SECS`; 1.22.41).
 2. OS profile (governor, PAM limits, sysctls) and the security pass.
 3. nginx: `/etc/nginx` is synced from `server-configs-nginx`, the WordPress
    and XenForo guest caches are enabled or repaired (shared `fastcgicache`
@@ -1031,12 +1040,11 @@ number instead of being skipped.  Steps:
 Below the 4 GB class, `--optimize` tunes nginx and leaves PHP and Valkey as
 they are (reported).
 
-Explicit values (`--basic server=`, `--php children=`/`max_requests=`,
-`--mariadb size=`, `--valkey ram=`, `--elastic ram=`) are recorded in
-`/var/lib/setup.sh/explicit-options.conf` for the installation run. They are
+Explicit values (`--mariadb size=`, `--valkey ram=`, `--elastic ram=`) are
+recorded in `/var/lib/setup.sh/explicit-options.conf` for the installation run. They are
 not a permanent override: `--optimize` always moves that file to `/tmp` and
-recomputes workers, pool sizes and the dedi/vps class from the current
-hardware, so a fleet with the same hardware converges on one profile.  The
+recomputes pool sizes from the current hardware, so a fleet with the same
+hardware converges on one profile.  The
 one exception is the closing tuning pass of a run that installs services and
 adds a `--domain` in the same command: that pass keeps the run's own explicit
 values and `SETUP_*` tuning (a domain-only run resets like `--optimize`). An
@@ -1103,7 +1111,7 @@ What the reset does on every `--optimize`:
 | Moved/ignored | Detail |
 |---|---|
 | `/etc/default/setup-tuning` | rewritten with only host facts/feature choices: `XF_JOB_CRON`, `NODE_MAJOR`, `NODE_ALLOW_MAJOR_UPGRADE`, `PHP_EXT_EXTRA`, `AUTO_UPDATES`, ... Old `TCP_CC`, `QDISC`, `STORAGE_CLASS`, compression/JIT/page-cache and rate-limit pins no longer survive |
-| `/var/lib/setup.sh/explicit-options.conf` | moved to `/tmp`; recorded `php_children`/`max_requests`, MariaDB/Valkey/ES sizes and the dedi/vps pin are dropped and the shared memory plan recomputes them |
+| `/var/lib/setup.sh/explicit-options.conf` | moved to `/tmp`; recorded MariaDB/Valkey/ES sizes are dropped and the shared memory plan recomputes them |
 | tuning environment | `SETUP_TCP_CC`, `SETUP_QDISC`, `SETUP_STORAGE_CLASS`, `SETUP_PHP_WORKERS_PER_CPU`, `SETUP_BROTLI_LEVEL`, `SETUP_NGINX_COMPRESSION`, `SETUP_MARIADB_IO_CAPACITY`, `SETUP_PHP_PAGE_GZIP`, `SETUP_PHP_JIT_WORDPRESS` are unset for the run and listed in the report/warning |
 
 Feature choices are not performance overrides and still apply: `NODE_MAJOR`,
@@ -1241,7 +1249,7 @@ data directory (NVMe / SSD / HDD) and the host class (`dedi`/`vps`).
 
 | Area | Rule |
 |---|---|
-| PHP-FPM | `pm = static`, `pm.max_children` = logical CPUs x the host's blocking factor (1.0 for a local database on flash, 1.5 for a shared/virtual CPU or a remote database, 2.0 for spinning disks), bounded by the RAM plan; a pool sized by hand is normalised to the same count, so a fresh install and `--optimize` write the same value (a 64-thread board left on 512 static workers is set to 64). `SETUP_PHP_WORKERS_PER_CPU` pins the factor for an install/one run; an explicit `--php children=` wins during that run and is clamped to floor..max(512, 2 x CPUs); `--optimize` ignores both and uses the hardware count. `pm.max_requests = threads x 1024`, `request_terminate_timeout 300s`, slow log at 10 s, `rlimit_files 524288`, systemd `LimitNOFILE=524288`/`UMask=0027`/`KillSignal=SIGQUIT`. `opcache.max_accelerated_files` = PHP files under the vhost roots x 1.5 (16384..128256), written as the OPcache hash-table prime PHP rounds it up to (32531, 65407 or 130987), so the ini only changes when the file count crosses a step; 130987 when no root is found; `memory_limit`, OPcache, JIT buffer and realpath sizes from one RAM profile shared with the dry run |
+| PHP-FPM | `pm = static`, `pm.max_children` = logical CPUs x the host's blocking factor (1.0 for a local database on flash, 1.5 for a shared/virtual CPU or a remote database, 2.0 for spinning disks), bounded by the RAM plan; a pool sized by hand is normalised to the same count, so a fresh install and `--optimize` write the same value (a 64-thread board left on 512 static workers is set to 64). `SETUP_PHP_WORKERS_PER_CPU` pins the factor for an install/one run; `--optimize` ignores it and uses the hardware count. `pm.max_requests = threads x 1024`, `request_terminate_timeout 300s`, slow log at 10 s, `rlimit_files 524288`, systemd `LimitNOFILE=524288`/`UMask=0027`/`KillSignal=SIGQUIT`. `opcache.max_accelerated_files` = PHP files under the vhost roots x 1.5 (16384..128256), written as the OPcache hash-table prime PHP rounds it up to (32531, 65407 or 130987), so the ini only changes when the file count crosses a step; 130987 when no root is found; `memory_limit`, OPcache, JIT buffer and realpath sizes from one RAM profile shared with the dry run |
 | MariaDB | see the service section: pool = live data +5% (128 MB minimum, shrunk online when larger), floor `clamp(RAM/16, 256 MB, 4 GB)` only for a fresh install with nothing to measure, io_capacity by disk x host, thread pool, connections from the PHP pool, table caches from connections, Aria page cache `clamp(RAM/128, 16, 256) MB`; the memory plan books the non-pool memory (log buffer + Aria page cache + 32 MB key buffer, plus `thread_pool_size` active queries x (2.5 MB session buffers + `tmp_table_size`/2)) from the room PHP leaves, never by cutting PHP workers; when it does not fit, `tmp_table_size`/`max_heap_table_size` are capped (16 MB steps, 16 MB minimum) and the rest is named in the report and stays in the 20% OS margin |
 | Elasticsearch | heap = store/4 (512 MB..25% RAM..31 GB); `node.processors` = effective CPUs; search threads cpus/2 (max 16), write threads cpus/4 (max 8); `xpack.ml.enabled: false` (no machine-learning controller on a search-only node; static, applied by the restart the changed block already causes) |
 | Valkey | maxmemory = live +20% (128 MB minimum, shrunk online when more than 10% larger), floor `clamp(RAM/64, 128 MB, 1 GB)` only on a fresh install with nothing to measure; maxclients from the PHP pool; io-threads 1 (fixed; `io_threads=` was removed in 1.22.5) |
@@ -1278,7 +1286,6 @@ Feature choices (honoured by `--optimize`):
 | `SETUP_XF_MEMBER_GZIP` | `nginx\|xenforo` | who compresses XenForo pages for visitors with a session (default `nginx`) |
 | `SETUP_CF_SELF_SIGNED` | `0\|1` | Cloudflare-proxied vhosts on the self-signed origin certificate and certbot retirement (`--optimize`); persisted as `CF_SELF_SIGNED` |
 | `SETUP_SSL_REJECT_UNKNOWN_SNI` | `auto\|0\|1` | catch-all HTTPS server refuses handshakes with an unknown or missing SNI (`ssl_reject_handshake on`, hides the origin host name from IP scanners). `auto` (default) leaves it off while a loaded vhost trusts a reverse proxy outside the Cloudflare ranges (`set_real_ip_from`), since such a proxy may connect without the site name as SNI and every request would answer 502; `1` once every proxy in front sends it (`proxy_ssl_server_name on; proxy_ssl_name $host;`); read from `SSL_REJECT_UNKNOWN_SNI` in `/etc/default/setup-tuning` |
-| `SETUP_CPU_MITIGATIONS` | `off` | accepted and changes nothing (`mitigations=off` is the default since 1.22.5); `on` was removed and is refused; a persisted `CPU_MITIGATIONS=on` moves to `off` |
 | `SETUP_NODE_MAJOR` | major number | Node.js major installed by `--others nodejs` |
 | `SETUP_NODE_ALLOW_MAJOR_UPGRADE` | `1` | allows a one-off Node.js major switch |
 | `SETUP_UFW_SSH_LIMIT` | `0\|1` | 1 (default) rate-limits the SSH port with `ufw limit` (6 new connections per 30 s per address); 0 writes a plain `ufw allow` rule for automation hosts (see troubleshooting) |
@@ -1361,9 +1368,10 @@ current builds reloads and restarts nothing.
 
 ## Embedded payloads
 
-`sysctl.conf`, `mysqltuner.pl` and the Elastic/NodeSource signing keys are
-embedded for offline, single-file use
-and verified by the tests; the nginx.org signing-key fingerprints are pinned
+`sysctl.conf` and the Elastic/NodeSource signing keys are embedded and
+verified by the tests; MySQLTuner ships beside them as
+`configs/tools/mysqltuner.pl.gz` (1.22.41; until then a base64 blob every run
+parsed); the nginx.org signing-key fingerprints are pinned
 in `tools/build-common.sh`.  There is no Angie key or Sury keyring any more.
 The nginx configuration, the MariaDB backup utility (`mysqlbackup`, since
 1.22.40), Cloudflare IP ranges and the build sources are downloaded.
@@ -1503,7 +1511,7 @@ The nginx configuration, the MariaDB backup utility (`mysqlbackup`, since
 | `/etc/systemd/system/<unit>.service.d/limits.conf` | fd/memlock drop-ins for MariaDB and Elasticsearch (nginx, PHP-FPM and Valkey carry their limits in their own units) |
 | `/etc/sysctl.d/90-setup-network.conf`, `/etc/security/limits.d/99-setup.conf`, `/etc/udev/rules.d/60-setup-io.rules`, `setup-io-tuning.service` | OS profile |
 | `/var/www/logs/<service>/` | one log tree for every service (rotated by `/etc/logrotate.d/setup-logs`) |
-| `/usr/local/bin/mysqlbkup.sh`, `/etc/mysqlbkup.cnf`, `/root/mysqltuner.pl` | cron helpers and embedded tools |
+| `/usr/local/bin/mysqlbkup.sh`, `/etc/mysqlbkup.cnf`, `/root/mysqltuner.pl` | cron helpers and bundled tools |
 | `/var/log/setup-optimize-*.md`, `/var/log/setup-php-upgrade-*.md`, `diagnostics.log`, `setup_*.log` | reports and run logs |
 
 Credentials are never stored in the repository; the MariaDB password is written

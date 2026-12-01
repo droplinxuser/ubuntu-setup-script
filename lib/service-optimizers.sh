@@ -220,7 +220,7 @@ optimize_nginx() {
   # in-place upgrade, start nginx if it is down, then BOLT from live traffic.
   # It runs after the tune so the build's live-config test sees the tuned
   # tree.  A failed build keeps the running binary serving and marks the run.
-  if (( rc == 0 )) && ! nginx_build_ensure full optimize opt_report; then
+  if (( rc == 0 )) && ! nginx_build_ensure full optimize opt_report_live; then
     rc=1
   fi
   return "$rc"
@@ -422,7 +422,7 @@ optimize_php_services() {
     # an older layout wrote.  A failed build keeps the running one serving:
     # it fails the run (build_rc) but does not stop the tune or the socket
     # handover to nginx below.
-    if [[ $ver == "$build_ver" ]] && ! php_build_ensure "$ver" full optimize opt_report; then
+    if [[ $ver == "$build_ver" ]] && ! php_build_ensure "$ver" full optimize opt_report_live; then
       build_rc=1
     fi
     active=0
@@ -1410,7 +1410,7 @@ optimize_valkey() {
   VALKEY_RESTART_DEFER=1
   optimize_valkey_tune || rc=$?
   VALKEY_RESTART_DEFER=0
-  if (( rc == 0 )) && ! valkey_build_ensure full optimize opt_report; then
+  if (( rc == 0 )) && ! valkey_build_ensure full optimize opt_report_live; then
     if (( VALKEY_RESTART_BY_BUILD == 2 )); then
       warn "Valkey: the restart of the build step failed (see the report)"
     else
@@ -3243,17 +3243,6 @@ optimize_plan() {
   # The run moves explicit-options.conf away before planning; plan without
   # it here too (the dry run exits after the preview, so it is never reset).
   OPT_PLAN_RESET_PENDING=1
-  # host_server_type (util.sh) reads the recorded server_type pin directly
-  # and caches its answer for the run.  The real run resolves it only after
-  # the pin is moved, so it detects the class; a preview that kept a pinned
-  # vps/dedi would show other workers per CPU, backlogs, io_capacity and
-  # governor.  Resolve the cache once here through the same function with the
-  # pin hidden, so every later caller gets the post-reset class.
-  HOST_SERVER_TYPE=$(
-    explicit_option() { return 1; }
-    HOST_SERVER_TYPE=""
-    host_server_type
-  )
   if (( ${#OPTIMIZE_IGNORED_ENV[@]} > 0 )); then
     printf '  Ignored tuning environment: %s\n' "${OPTIMIZE_IGNORED_ENV[*]}"
   fi
@@ -3349,30 +3338,21 @@ optimize_plan() {
   fi
   printf '  Applications: audit WordPress/XenForo persistent MariaDB and Valkey socket settings\n'
   if [[ ${OPT_DETECTED[*]} == *php:* ]]; then
-    # Same inputs as tune_php_fpm_version after the profile reset: a live
-    # pool keeps its count; the explicit --php children=/max_requests= the
-    # run moves away are not read (plan_explicit_option).
-    local live_children explicit_children explicit_requests
-    live_children=$(php_pool_max_children)
-    explicit_children=$(plan_explicit_option php_children 2>/dev/null || true)
-    explicit_requests=$(plan_explicit_option php_max_requests 2>/dev/null || true)
-    local plan_allowance
-    plan_allowance=$(php_worker_allowance_mb 2>/dev/null || true)
-    [[ $plan_allowance =~ ^[0-9]+$ ]] && (( plan_allowance > 0 )) || plan_allowance=64
-    max_children=$(php_plan_max_children "$nproc" "$ram_mb" "$live_children" "$explicit_children" "${OPT_PHP_BUDGET_MB:-0}" "$plan_allowance")
+    # Same rule as tune_php_fpm_version: the hardware target.
+    local max_requests=$(( nproc * 1024 ))
+    max_children=$(php_children_floor "$ram_mb" "$nproc")
     # tune_php_fpm_version splits the planned pool across running FPM versions
-    # (each runs its own static pool) unless --php children= pins it; preview
-    # the per-version share it will write, not the whole pool.
+    # (each runs its own static pool); preview the per-version share it will
+    # write, not the whole pool.
     local plan_active_versions=0 plan_split_note=""
     plan_active_versions=$(php_fpm_active_versions | grep -c . || true)
-    if [[ -z $explicit_children ]] && (( plan_active_versions > 1 )) \
+    if (( plan_active_versions > 1 )) \
        && systemctl is-active --quiet "php$(php_primary_version 2>/dev/null || true)-fpm" 2>/dev/null; then
       max_children=$(php_split_children "$max_children" "$plan_active_versions")
       plan_split_note=" (each of ${plan_active_versions} running PHP-FPM versions)"
     fi
-    [[ $explicit_requests =~ ^[0-9]+$ ]] || explicit_requests=$(( nproc * 1024 ))
     printf '  PHP-FPM:  max_children=%s%s max_requests=%s backlog=%s\n' \
-      "$max_children" "$plan_split_note" "$explicit_requests" "$backlog"
+      "$max_children" "$plan_split_note" "$max_requests" "$backlog"
     # Same helper as the ini writer, so the preview shows the JIT the run
     # would write (opcache.memory_consumption follows RAM/16, 128..512 MB).
     local plan_opcache_mb jit_mode jit_buffer_mb wp_roots

@@ -2,8 +2,8 @@
 # Unit tests for the 1.22.5 CPU mitigations default: mitigations=off is
 # applied on every --basic and --optimize (managed GRUB drop-in, boot menu
 # checked, reboot reported while the running kernel lacks it), still skipped
-# in containers and without GRUB, any mitigations= or SETUP_CPU_MITIGATIONS
-# value but off refused, and --purge basic still removing the drop-in.
+# in containers and without GRUB, the mitigations= option removed (1.22.41),
+# and --purge basic still removing the drop-in.
 # No root, no services and no system changes are required: the GRUB files,
 # update-grub, /proc/cmdline and the tuning file are stand-ins under /tmp.
 # Usage: bash tests/unit/t-mitigations.sh
@@ -68,7 +68,7 @@ mkdir -p "$B/grub.d"
 mit() {
   (
     MODE=$1
-    CPU_MITIGATIONS=${2:-} CPU_MITIGATIONS_SETTING=""
+    CPU_MITIGATIONS=${2:-}
     CPU_MITIGATIONS_DROPIN=$B/grub.d/zz-setup-mitigations.cfg
     CPU_MITIGATIONS_GRUBCFG=$B/grub.cfg
     CPU_MITIGATIONS_GRUB_DEFAULT=$B/grub
@@ -146,38 +146,28 @@ check "1: the drop-in comment no longer points at mitigations=on" \
 vbody=$(sed -n '/^validate_all()/,/^}/p' "$ALL_SRC_FILE")
 check "2: validate_all leaves CPU_MITIGATIONS=off for every run" \
   bash -c 'grep -qx "  CPU_MITIGATIONS=off" <<<"$1"' _ "$vbody"
-check "2: validate_all no longer maps any value to on" lacks "$vbody" "CPU_MITIGATIONS_SETTING=on"
+check "2: validate_all reads no mitigations setting" lacks "$vbody" "CPU_MITIGATIONS_SETTING"
 
 # ---------------------------------------------------------------------------
-# (2) only off is accepted, and it stays a no-op
+# (2) the mitigations= option is gone (1.22.41); the help says it is automatic
 # ---------------------------------------------------------------------------
-ms() { ( CPU_MITIGATIONS_SETTING=""; mitigations_set "$1"; printf 'SET=%s' "$CPU_MITIGATIONS_SETTING" ) 2>&1; }
-out=$(ms off); rc=$?
-check "2: mitigations=off is accepted" bash -c '[[ $1 == 0 && $2 == *"SET=off"* ]]' _ "$rc" "$out"
-out=$(ms ""); rc=$?
-check "2: an empty mitigations= is refused" test "$rc" -ne 0
-check "2: the help no longer offers mitigations=on" lacks "$(usage 2>&1)" "mitigations=on|off"
-check "2: the help names the default" has "$(usage 2>&1)" "always off (the default since 1.22.5)"
+check "2: the help no longer offers mitigations=" lacks "$(usage 2>&1)" "[mitigations="
+check "2: the help names it under Automatic" has "$(usage 2>&1)" "mitigations  always off"
 
 # End to end through the dry run (no root).
 # dr VAR=value ARGS...: setup.sh as a fresh process (not the sourced test mode),
 # without the 1.21-state guard (a CI runner image may serve php*-fpm).
 dr() { ( cd "$TMP" && env -u SETUP_TEST_SOURCE_ONLY -u SETUP_STATE_DIR SETUP_LEGACY_121_CHECK=0 "$1" bash "$ROOT/setup.sh" "${@:2}" 2>&1 ); }
-out=$(dr SETUP_CPU_MITIGATIONS=on --dry-run --optimize); rc=$?
-check "2: SETUP_CPU_MITIGATIONS=on is refused" test "$rc" -ne 0
-check "2: ... saying only off is accepted" has "$out" "accepts only off"
-out=$(dr X_UNUSED=1 --dry-run --basic mitigations=on); rc=$?
-check "2: --basic mitigations=on is refused" bash -c '[[ $1 != 0 && $2 == *"accepts only off"* ]]' _ "$rc" "$out"
-out=$(dr X_UNUSED=1 --optimize --dry-run mitigations=on); rc=$?
-check "2: a loose mitigations=on after --dry-run is refused" bash -c '[[ $1 != 0 && $2 == *"accepts only off"* ]]' _ "$rc" "$out"
-out=$(dr X_UNUSED=1 --dry-run --basic mitigations=sometimes); rc=$?
-check "2: an unknown value is refused, saying only off is accepted" \
-  bash -c '[[ $1 != 0 && $2 == *"accepts only off"* ]]' _ "$rc" "$out"
+for args in "--dry-run --basic mitigations=off" "--optimize --dry-run mitigations=off" "--dry-run --optimize mitigations=on"; do
+  # shellcheck disable=SC2086  # word-split on purpose
+  out=$(dr X_UNUSED=1 $args); rc=$?
+  check "2: $args is refused as removed" bash -c '[[ $1 != 0 && $2 == *"was removed in 1.22.41"* ]]' _ "$rc" "$out"
+done
+out=$(dr SETUP_CPU_MITIGATIONS=on --dry-run --basic); rc=$?
+check "2: a leftover SETUP_CPU_MITIGATIONS is ignored" test "$rc" -eq 0
 out=$(dr X_UNUSED=1 --dry-run --basic); rc=$?
-check "2: --basic --dry-run (no mitigations=) succeeds" test "$rc" -eq 0
+check "2: --basic --dry-run succeeds" test "$rc" -eq 0
 check "2: ... and plans mitigations=off" bash -c '[[ $1 == *"CPU mitigations:"*"mitigations=off"* ]]' _ "$out"
-out=$(dr SETUP_CPU_MITIGATIONS=off --dry-run --basic mitigations=off); rc=$?
-check "2: mitigations=off and SETUP_CPU_MITIGATIONS=off stay accepted" test "$rc" -eq 0
 
 # ---------------------------------------------------------------------------
 # Dry-run plan line

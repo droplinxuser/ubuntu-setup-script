@@ -13,6 +13,44 @@ warn() { printf '%s %s[WARN]%s %s\n' "$(_timestamp)" "$C_YELLOW" "$C_RESET" "$*"
 die()  { trap - ERR; printf '%s %s[FAIL]%s %s\n' "$(_timestamp)" "$C_RED" "$C_RESET" "$*" >&2; exit 1; }
 step() { printf '\n%s%s==> %s%s\n' "$C_BOLD" "$C_BLUE" "$*" "$C_RESET"; }
 
+# The line a source build prints before it starts (1.22.41): what serves now
+# and why it is rebuilt, or that there is nothing yet.
+build_reason_line() { # component now reason
+  local what=$1 now=$2 why=${3#stale: }
+  now=${now#"$what: "}; now=${now%%, exts=*}
+  if [[ -z $now || $why == "no build"* ]]; then printf '%s: building (none installed)' "$what"
+  else printf '%s: rebuilding (now: %s) because %s' "$what" "$now" "$why"
+  fi
+}
+
+# Long build and BOLT steps print a line every SETUP_HEARTBEAT_SECS (30 s) so
+# a run that compiles for minutes never looks hung (1.22.41).  The ticker
+# writes to stderr only, so a caller inside $(...) does not wait for it.
+HEARTBEAT_PID=""
+heartbeat_start() { # label [log]
+  heartbeat_stop
+  local label=$1 log=${2:-} secs=${SETUP_HEARTBEAT_SECS:-30} t0
+  [[ $secs =~ ^[1-9][0-9]*$ ]] || return 0
+  t0=$(date +%s)
+  # sleep runs detached from the run log's pipe (an orphaned sleep would
+  # hold tee open), and the TERM trap ends it at once.
+  ( trap - ERR
+    s=""
+    trap '[[ -n $s ]] && kill "$s" 2>/dev/null; exit 0' TERM
+    while :; do
+      sleep "$secs" >/dev/null 2>&1 & s=$!
+      wait "$s"
+      info "${label}: still running ($(( $(date +%s) - t0 )) s${log:+; log: ${log}})"
+    done ) >&2 &
+  HEARTBEAT_PID=$!
+}
+heartbeat_stop() {
+  [[ -n $HEARTBEAT_PID ]] || return 0
+  kill "$HEARTBEAT_PID" 2>/dev/null || true
+  wait "$HEARTBEAT_PID" 2>/dev/null || true
+  HEARTBEAT_PID=""
+}
+
 # ---------------------------------------------------------------------------
 # Full run log
 # ---------------------------------------------------------------------------
@@ -118,8 +156,8 @@ log_selection() {
       "${OPT[mariadb.user]:-}" "${OPT[mariadb.size]:-}" "${OPT[mariadb.bind]:-}"
   fi
   if [[ ${ENABLED[php]:-0} -eq 1 ]]; then
-    printf 'PHP          : version=%s ext=%s children=%s max_requests=%s\n' \
-      "${OPT[php.ver]:-auto}" "${OPT[php.ext]:-unchanged}" "${OPT[php.children]:-auto}" "${OPT[php.max_requests]:-auto}"
+    printf 'PHP          : version=%s ext=%s\n' \
+      "${OPT[php.ver]:-auto}" "${OPT[php.ext]:-unchanged}"
   fi
   if [[ ${ENABLED[valkey]:-0} -eq 1 ]]; then
     printf 'Valkey       : ram=%s policy=%s\n' \
@@ -548,9 +586,3 @@ apt_install() {
   # --no-remove aborts instead of letting APT uninstall a conflicting package.
   apt-get install --no-remove "${APT_OPTS[@]}" --no-install-recommends "$@"
 }
-apt_clean() {
-  # Intentionally a no-op.  autoremove/autoclean/clean permanently delete
-  # packages and cached archives, which setup.sh must never do on a live host.
-  :
-}
-

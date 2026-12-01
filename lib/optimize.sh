@@ -26,6 +26,19 @@ OPT_WEB_PAUSED_PHP=()
 OPT_DETECT_NOTES=()
 
 opt_report() { OPT_REPORT+=("$*"); }
+# The source-build steps (nginx, PHP, Valkey) also go to the terminal and the
+# run log as they happen (1.22.41): a stale build compiles for minutes, and
+# --optimize used to show nothing until the report was written.
+opt_report_live() {
+  opt_report "$@"
+  local line=$*
+  line=${line//\*\*/}
+  line=${line#- }
+  case $line in
+    FAILED*) warn "$line" ;;
+    *) info "$line" ;;
+  esac
+}
 
 # Absolute paths of our builds (R2.1: every binary from one variable).  The
 # defaults match lib/nginx-build.sh and lib/valkey-build.sh, so a caller that
@@ -689,8 +702,7 @@ plan_memory_budget() {
   # A fresh install has no pool to measure.  It plans at the 64 MB floor that
   # php_worker_allowance_mb measures for a freshly started, idle pool, so the
   # first --optimize after the install reserves the same PHP budget.
-  local cpu=1 allowance=64 php_capacity=0 php_floor=0 php_budget=0 children=0 php_explicit_children=0
-  local php_explicit_over=0
+  local cpu=1 allowance=64 php_capacity=0 php_floor=0 php_budget=0 children=0
   local maria_target=0 valkey_target=0 es_target=0
   local maria_alloc=0 valkey_alloc=0 es_alloc=0
   local maria_fixed=0 valkey_fixed=0 es_fixed=0
@@ -769,36 +781,16 @@ plan_memory_budget() {
         [[ $php_allowance =~ ^[0-9]+$ ]] && allowance=$php_allowance
       fi
     fi
-    local live_children=""
-    if (( ! OPT_INSTALL_PLAN )); then
-      live_children=$(php_pool_max_children)
-    fi
     local php_floor_children
-    explicit=$(plan_explicit_option php_children 2>/dev/null || true)
-    php_capacity=$(php_children_ceiling "$cpu" "$total" "$live_children" "$explicit")
+    # The pool is always the hardware target (no worker-count option since
+    # 1.22.41): the writer starts exactly php_children_floor workers.
     php_floor_children=$(php_children_floor "$total" "$cpu")
-    # The pool writer always writes an explicit --php children= count; the
-    # Elasticsearch page-cache step below must neither shrink it on paper
-    # nor count a smaller pool.
-    # php_capacity is that count after the writer's own clamp (2..max(512,
-    # 2 x CPUs)), i.e. exactly what lands in the pool.
-    php_explicit_children=0
-    [[ $explicit =~ ^[0-9]+$ ]] && (( explicit > 0 )) && php_explicit_children=$php_capacity
-    # The floor is the explicit count in both directions.  Below the hardware
-    # target it stops the plan lifting the pool back to the target; above it,
-    # the data-tier split must reserve every worker the writer starts, or
-    # MariaDB/Valkey/Elasticsearch are sized into RAM those workers use.
-    if (( php_explicit_children > 0 )); then
-      php_floor_children=$php_explicit_children
-    fi
+    php_capacity=$php_floor_children
     php_floor=$(( php_floor_children * allowance ))
     (( php_floor < 256 )) && php_floor=256
     # The half-budget cap keeps the hardware floor from starving the data
-    # tier.  An explicit pool is not capped: those workers start whatever the
-    # plan says, so a capped reservation would hand their RAM to the flexible
-    # data services (a 200 x 100 MB pool on a 32 GB host left a large
-    # database 13 GB that the trim loop below would otherwise reclaim).
-    if (( php_explicit_children == 0 && php_floor > svc_usable / 2 )); then
+    # tier.
+    if (( php_floor > svc_usable / 2 )); then
       php_floor=$(( svc_usable / 2 ))
     fi
   fi
@@ -1071,7 +1063,6 @@ plan_memory_budget() {
   # below the floor the split itself enforces, so the floor wins and the
   # overcommit check reports the difference.
   local maria_cap=$data_pool
-  (( php_explicit_children > 0 && maria_cap < 256 )) && maria_cap=256
   (( maria_fixed == 0 && maria_target > maria_cap )) && maria_target=$maria_cap
   flex_pool=$(( data_pool - fixed_sum ))
   (( flex_pool < 0 )) && flex_pool=0
@@ -1212,7 +1203,7 @@ plan_memory_budget() {
     # ceiling (the unbooked part of it); it must not be counted twice.
     es_cache_room=$(( total - usable - total / 10 - $(es_direct_credit_used_mb "$es_alloc" "$es_op_direct" "$es_book" "$es_credit") ))
     (( es_cache_room < 0 )) && es_cache_room=0
-    if (( es_cache_need > es_cache_room && php_explicit_children == 0 )); then
+    if (( es_cache_need > es_cache_room )); then
       remaining=$(( remaining - (es_cache_need - es_cache_room) ))
       (( remaining < 0 )) && remaining=0
     fi
@@ -1229,15 +1220,6 @@ plan_memory_budget() {
       children=$(( remaining / allowance ))
       (( children < floor_children )) && children=$floor_children
       php_budget=$(( children * allowance ))
-    fi
-    # An explicit count is booked as written (the floor above is that count),
-    # even when it does not fit: the overcommit check below then reports it.
-    # Name the cause, or the warning blames the service floors.
-    # The data tier has already been trimmed toward its floors for this
-    # pool, so what is left is all the services can give up.
-    if (( php_explicit_children > 0 && php_budget > remaining )); then
-      php_explicit_over=1
-      warn "Memory plan: --php children=${php_explicit_children} needs ${php_budget} MB (${allowance} MB per worker) but only ${remaining} MB remain with the data services trimmed as far as their floors and explicit sizes allow; the pool is written as requested"
     fi
   fi
 
@@ -1328,7 +1310,7 @@ plan_memory_budget() {
   # per worker), far more than the 5% band, and page cache is reclaimable,
   # so an optimistic PHP figure costs a few cache misses, not an OOM.
   if (( OPT_ES_CACHE_MB > 0 )); then
-    local php_floor_mb=$(( (children > php_explicit_children ? children : php_explicit_children) * 64 ))
+    local php_floor_mb=$(( children * 64 ))
     (( php_floor_mb > php_budget )) && php_floor_mb=$php_budget
     OPT_ES_CACHE_FREE_MB=$(( total - (booked - php_budget + php_floor_mb) - total / 10 \
       - $(es_direct_credit_used_mb "$es_alloc" "$es_op_direct" "$es_book" "$es_credit") ))
@@ -1339,14 +1321,7 @@ plan_memory_budget() {
   fi
   if (( booked > usable )); then
     OPT_MEM_OVERCOMMIT_MB=$(( booked - usable ))
-    # When the explicit pool is the cause, the host is not "too small for the
-    # selected services": the operator's worker count is, and the note above
-    # already says so.  Record the figure without blaming the floors.
-    if (( php_explicit_over )); then
-      warn "Memory plan: the booked memory exceeds the ${usable} MB budget by ${OPT_MEM_OVERCOMMIT_MB} MB because of the explicit --php children=${php_explicit_children}"
-    else
-      warn "Memory plan: service floors and reserved memory (Elasticsearch direct ${es_book} MB, huge pages ${hp_mb} MB) exceed the ${usable} MB budget by ${OPT_MEM_OVERCOMMIT_MB} MB; this host is too small for the selected services"
-    fi
+    warn "Memory plan: service floors and reserved memory (Elasticsearch direct ${es_book} MB, huge pages ${hp_mb} MB) exceed the ${usable} MB budget by ${OPT_MEM_OVERCOMMIT_MB} MB; this host is too small for the selected services"
   fi
 
   OPT_MARIADB_BUDGET_MB=$maria_alloc
@@ -1429,26 +1404,6 @@ php_children_from_tenths() {
   printf '%s' "$n"
 }
 
-php_children_ceiling() {
-  local cpu=$1 ram_mb=$2 live=${3:-} explicit=${4:-}
-  local cap floor max_cap
-  (( cpu > 0 )) || cpu=1
-  floor=$(php_children_floor "$ram_mb" "$cpu")
-  cap=$floor
-  if [[ $explicit =~ ^[0-9]+$ ]] && (( explicit > 0 )); then
-    cap=$explicit
-    max_cap=$(( cpu * 2 ))
-    (( max_cap < 512 )) && max_cap=512
-    (( cap > max_cap )) && cap=$max_cap
-    # An explicit count is the operator's decision in both directions.  It
-    # used to be raised to the hardware target while the run log said
-    # "max_children overridden to 12" (the pool was written with 24).  Two is
-    # the only floor: one worker cannot answer a second request.
-    (( cap < 2 )) && cap=2
-  fi
-  printf '%s' "$cap"
-}
-
 # Minimum pool size: the hardware target, never below two workers (a pool of
 # one cannot answer a second request while the first is in the database).
 php_children_floor() {
@@ -1457,37 +1412,6 @@ php_children_floor() {
   (( cpu > 0 )) || cpu=1
   tenths=$(php_workers_per_cpu_tenths)
   php_children_from_tenths "$cpu" "$tenths"
-}
-
-# One decision tree for the PHP-FPM worker count, shared by the pool writer
-# and the dry run: an explicit --php children= wins, otherwise the hardware
-# rule above decides.  The live count is accepted so callers keep one call
-# shape, but it never overrides the plan (that is what keeps install and
-# --optimize byte-identical on a host whose pool was sized by hand).  A
-# standalone call without a plan uses the same rule; the PHP budget only
-# caps when it is below the hardware value.  `allowance` is the per-worker
-# reservation the plan used (php_worker_allowance_mb); dividing the budget by
-# the 64 MB install floor instead of it let a host whose workers measure
-# 96-192 MB write a pool two to three times the RAM the plan reserved.
-php_plan_max_children() {
-  local nproc=$1 ram_mb=$2 live=${3:-} explicit=${4:-} php_budget=${5:-0} allowance=${6:-64}
-  local cap
-  if [[ $explicit =~ ^[0-9]+$ ]] && (( explicit > 0 )); then
-    php_children_ceiling "$nproc" "$ram_mb" "" "$explicit"
-    return 0
-  fi
-  cap=$(php_children_ceiling "$nproc" "$ram_mb" "" "")
-  if [[ $php_budget =~ ^[0-9]+$ ]] && (( php_budget > 0 )); then
-    # The budget can only lower the pool to what its RAM reservation allows,
-    # never below the hardware floor.
-    [[ $allowance =~ ^[0-9]+$ ]] && (( allowance > 0 )) || allowance=64
-    local by_budget floor
-    by_budget=$(( php_budget / allowance ))
-    floor=$(php_children_floor "$ram_mb" "$nproc")
-    (( by_budget < floor )) && by_budget=$floor
-    (( by_budget < cap )) && cap=$by_budget
-  fi
-  printf '%s' "$cap"
 }
 
 # nginx worker limits shared by tune_nginx_configs and the dry run.
@@ -1825,25 +1749,16 @@ nginx_disk_free_mb() {
 # Record (or clear) the explicit operator sizes of this run before the memory
 # plan is built, so the plan reserves them and a later --optimize keeps them.
 # The installers used to write these after tuning, which left the first
-# install's plan blind to --php children=, --mariadb size=, --valkey ram= and
-# --elastic ram= and made the next --optimize re-split RAM.
+# install's plan blind to --mariadb size=, --valkey ram= and --elastic ram=
+# and made the next --optimize re-split RAM.
 record_explicit_options() {
   local v mb
-  # --basic server=dedi|vps is an operator decision about the host class;
-  # without it a later --optimize would re-detect and silently switch every
-  # dedi/vps formula (workers per core, backlogs, io_capacity, governor).
-  if [[ ${ENABLED[basic]:-0} -eq 1 ]]; then
-    case ${OPT[basic.server]:-} in
-      dedi|vps) explicit_option_set server_type "${OPT[basic.server]}" ;;
-      *) explicit_option_unset server_type ;;
-    esac
-  fi
-  if [[ ${ENABLED[php]:-0} -eq 1 ]]; then
-    v=${OPT[php.children]:-}
-    if [[ -n $v && $v != auto ]]; then explicit_option_set php_children "$v"; else explicit_option_unset php_children; fi
-    v=${OPT[php.max_requests]:-}
-    if [[ -n $v ]]; then explicit_option_set php_max_requests "$v"; else explicit_option_unset php_max_requests; fi
-  fi
+  # Keys of options removed in 1.22.41 (server type, PHP worker and recycle
+  # counts): an install run clears what an older release recorded, as
+  # --optimize does by moving the file away.
+  explicit_option_unset server_type
+  explicit_option_unset php_children
+  explicit_option_unset php_max_requests
   if [[ ${ENABLED[mariadb]:-0} -eq 1 ]]; then
     v=${OPT[mariadb.size]:-auto}
     if [[ ${v,,} != auto ]] && mb=$(size_to_mb "$v") && [[ -n $mb ]]; then

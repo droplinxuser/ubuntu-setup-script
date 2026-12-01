@@ -119,8 +119,7 @@ run fail
 
 # Basic and every install service, individually and together.
 run ok   --dry-run --basic
-run ok   --dry-run --basic server=dedi
-run ok   --dry-run --basic server=vps host=test.example.com swap=4G time=UTC
+run ok   --dry-run --basic host=test.example.com time=UTC
 run ok   --dry-run --basic --nginx
 run ok   --dry-run --basic --php
 # --php is a first installation: on a host that already runs PHP-FPM only the
@@ -128,7 +127,7 @@ run ok   --dry-run --basic --php
 # ver= below follows the host.  The plan of a bare --php names that version.
 PHP_HOST_VER=$(bash "$SCRIPT_DIR/setup.sh" --dry-run --basic --php 2>&1 \
   | sed -nE 's/.*[[:space:]]version=([0-9]+\.[0-9]+)[[:space:]].*/\1/p' | head -n1)
-run ok   --dry-run --basic --php ver="${PHP_HOST_VER:-8.4}" children=32 max_requests=4096
+run ok   --dry-run --basic --php ver="${PHP_HOST_VER:-8.4}"
 run fail --dry-run --basic --php ver=
 run fail --dry-run --upgrade-php --dry-run
 if [[ -n $PHP_HOST_VER ]]; then
@@ -226,12 +225,7 @@ run ok   --dry-run --purge --php ver=8.4
 run ok   --dry-run --purge php mariadb
 
 # Invalid input must fail early.
-run fail --dry-run --basic server=cloud
 run fail --dry-run --basic host=-bad
-run fail --dry-run --basic swap=0
-run_msg "too small" --dry-run --basic swap=1M
-run ok   --dry-run --basic swap=64M
-run ok   --dry-run --basic swap=8Gi
 run ok   --dry-run --purge others
 run fail --dry-run --basic time=Nowhere/Nothing
 run fail --dry-run --basic --mariadb user=u size=4gb
@@ -256,7 +250,6 @@ run fail --dry-run --domain example.com db=performance_schema
 run fail --dry-run --domain example.com db=appdb user=root pass=x
 run fail --dry-run --domain example.com db=appdb user=Mysql pass=x
 run ok   --dry-run --domain example.com db=mysql_app user=sysop pass=x
-run fail --dry-run --basic --php children=0
 run fail --dry-run --basic --valkey policy=bogus
 run fail --dry-run --basic --valkey ram=0
 run fail --dry-run --basic --elastic ram=x
@@ -295,9 +288,7 @@ run ok   --dry-run --basic --mariadb user=a pass=b bind=127.0.0.1,2.3.4.5
 run ok   --dry-run --basic --mariadb user=a pass=b size=512m
 run fail --dry-run --basic --mariadb user=a pass=b bind=1.2.3
 
-# --php children=auto, --valkey ram units and every eviction policy,
-# --elastic host= as IPv4.
-run ok   --dry-run --basic --php children=auto
+# --valkey ram units and every eviction policy, --elastic host= as IPv4.
 run ok   --dry-run --basic --valkey ram=2G
 run ok   --dry-run --basic --valkey ram=512m
 run ok   --dry-run --basic --valkey policy=allkeys-lru
@@ -438,23 +429,18 @@ run_env ok SETUP_PURGE_MALWARE=0 --dry-run --optimize
 # checked and a missing directory does not fail.
 run_env ok CONFIG_SOURCE_DIR=/nonexistent --dry-run --basic --nginx
 
-# CPU mitigations: off is the default since 1.22.5 and the only accepted
-# value (a no-op); anything else is refused.
-run ok   --dry-run --basic mitigations=off
-run_msg "accepts only off" --dry-run --basic mitigations=on
-run_msg "accepts only off" --dry-run --optimize mitigations=on
-run_msg "accepts only off" --dry-run --optimize mitigations=ON
+# 1.22.41: server=, swap=, mitigations=, children= and max_requests= were
+# removed (set from the hardware); each is refused with a pointer to --help.
+# CPU mitigations are always off and the plan says so.
 run_warn "CPU mitigations:" --dry-run --basic
-run ok   --dry-run --optimize mitigations=off
-run fail --dry-run --basic mitigations=maybe
-run fail --dry-run --optimize mitigations=
-# Any order: mitigations= after --dry-run used to be an unknown argument.
-run ok   --optimize --dry-run mitigations=off
-run_msg "accepts only off" --basic --dry-run mitigations=on
-run fail --optimize --dry-run mitigations=sometimes
-run fail --dry-run --php mitigations=off
-run fail --dry-run mitigations=off
-run_env ok   SETUP_CPU_MITIGATIONS=off --dry-run --optimize
+for removed in "--basic server=dedi" "--basic swap=8G" "--basic mitigations=off" \
+               "--optimize mitigations=off" "--basic --php children=8" \
+               "--basic --php max_requests=4096"; do
+  # shellcheck disable=SC2086  # word-split on purpose: flag and key=value
+  run_msg "was removed in 1.22.41" --dry-run $removed
+done
+run_msg "was removed in 1.22.41" --optimize --dry-run mitigations=off
+run_msg "was removed in 1.22.41" --dry-run mitigations=off
 # 1.22.38: automatic updates are off by default; auto_updates=on|off on
 # --basic and --optimize, SETUP_AUTO_UPDATES=0|1.
 run_warn "automatic updates off" --dry-run --basic
@@ -470,12 +456,12 @@ run fail --dry-run --php auto_updates=on
 run_env ok   SETUP_AUTO_UPDATES=1 --dry-run --optimize
 run_env_msg ok   SETUP_AUTO_UPDATES=on "automatic updates on" --dry-run --basic
 run_env_msg fail SETUP_AUTO_UPDATES=sometimes "SETUP_AUTO_UPDATES='sometimes' is invalid" --dry-run --optimize
-run_env fail SETUP_CPU_MITIGATIONS=sometimes --dry-run --optimize
-run_env_msg fail SETUP_CPU_MITIGATIONS=on "accepts only off" --dry-run --optimize
-run_env_msg fail SETUP_CPU_MITIGATIONS=1 "accepts only off" --dry-run --basic
+# 1.22.41: SETUP_CPU_MITIGATIONS is no longer read (mitigations are always off).
+run_env ok   SETUP_CPU_MITIGATIONS=on --dry-run --optimize
+run_env ok   SETUP_CPU_MITIGATIONS=1 --dry-run --basic
 # 1.22.13: --optimize ext=LIST changes the PHP extension set on any release.
 run ok   --dry-run --optimize ext=-calendar,-gettext,-shmop,-ftp,-pdo,-pdo_mysql,-xmlreader
-run ok   --dry-run --optimize mitigations=off ext=imagick
+run ok   --dry-run --optimize ext=imagick
 run ok   --dry-run --optimize ext=none
 run ok   --dry-run --optimize ext=minimal
 run ok   --dry-run --optimize ext=minimal,intl
@@ -505,7 +491,7 @@ run ok   --dry-run --basic --php ext=intl,gmp
 run ok   --dry-run --basic --php ext=INTL
 run ok   --dry-run --basic --php ext=-intl
 run ok   --dry-run --basic --php ext=none
-run ok   --dry-run --basic --php ext=redis,igbinary children=8
+run ok   --dry-run --basic --php ext=redis,igbinary
 run_msg 'requires a list'          --dry-run --basic --php ext=
 run_msg 'cannot be combined'       --dry-run --basic --php ext=none,intl
 run_msg 'is not an extension name' --dry-run --basic --php ext=intl.so

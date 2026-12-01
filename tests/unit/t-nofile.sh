@@ -306,7 +306,6 @@ elasticsearch_write_systemd_limits
 out=$(cat "$TMP/dropin")
 check "elasticsearch drop-in: LimitNOFILE from the plan" has "$out" $'\nLimitNOFILE=1048576\n'
 check "elasticsearch drop-in: same other lines as 1.22.4" has "$out" $'[Service]\nLimitMEMLOCK=infinity\nLimitNOFILE=1048576\nLimitNPROC=4096\nUMask=0027'
-check "valkey layout passes the plan to the tool" has "$(declare -f valkey_build_layout)" 'VALKEY_LIMIT_NOFILE=$(nofile_unit valkey'
 check "valkey tool runs get the plan" has "$(declare -f valkey_build_run)" 'VALKEY_LIMIT_NOFILE="$(nofile_unit valkey'
 
 # The Valkey tool's own unit.

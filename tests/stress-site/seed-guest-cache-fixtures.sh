@@ -32,9 +32,12 @@ if [[ -z $CHEV_PASSWORD && -r /root/audit/test-admin-pass ]]; then
 fi
 CHEV_PASSWORD=${CHEV_PASSWORD:-BenchPass123!}
 
-[[ -d $WP && -d $XF && -d $CH ]] || { echo "the three audit vhosts are required" >&2; exit 1; }
+# Each app is set up when its vhost exists (a XenForo-only audit host runs
+# guest-cache-cookie-test.sh with APPS=xf).
+[[ -d $WP || -d $XF || -d $CH ]] || { echo "no audit vhost found" >&2; exit 1; }
 
 # ---- WordPress: cookie-setting endpoint (mu-plugin, no activation needed)
+if [[ -d $WP ]]; then
 mu="$WP/wp-content/mu-plugins"
 mkdir -p "$mu"
 cat > "$mu/audit-guest-cookie.php" <<'PHP'
@@ -63,6 +66,7 @@ add_action('send_headers', static function (): void {
 PHP
 chown www-data:www-data "$mu/audit-guest-cookie.php"
 chmod 644 "$mu/audit-guest-cookie.php"
+fi
 
 # ---- bench5 in WordPress and XenForo with the documented password
 if [[ -f $WP/wp-load.php ]]; then
@@ -87,6 +91,9 @@ require __DIR__ . '/src/XF.php';
 \XF::start(__DIR__);
 $app = \XF::setupApp('XF\Cli\App');
 $pw = $argv[1];
+// The cookie test makes one failed login per run; enough runs lock the
+// account ("temporarily locked due to failed login attempts").
+\XF::db()->delete('xf_login_attempt', 'login = ?', 'bench5');
 $user = \XF::finder('XF:User')->where('username', 'bench5')->fetchOne();
 if ($user) {
     $auth = $user->Auth;
@@ -95,18 +102,13 @@ if ($user) {
     echo "xenforo bench5: password reset\n";
     exit(0);
 }
-$writer = $app->dataWriter('XF:User');
-$writer->bulkSet([
-    'username' => 'bench5',
-    'email'    => 'bench5@example.com',
-    'user_group_id' => 2,
-    'display_group_id' => 0,
-    'message_count' => 0,
-    'register_date' => \XF::$time,
-    'last_activity' => \XF::$time,
-]);
-$writer->setPassword($pw, false);
-$writer->save();
+// XenForo 2.x entity API (the earlier dataWriter() call is XenForo 1).
+$user = $app->repository('XF:User')->setupBaseUser();
+$user->username = 'bench5';
+$user->email = 'bench5@example.com';
+$user->user_state = 'valid';
+$user->Auth->setPassword($pw);
+$user->save();
 echo "xenforo bench5: created\n";
 PHP
   ( cd "$XF" && runuser -u www-data -- php audit-fixture-user.php "$BENCH_PASSWORD" )

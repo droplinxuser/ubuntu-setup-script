@@ -395,6 +395,7 @@ out=$(kv_probe io_threads 4 2>&1) && rc=0 || rc=$?
 check "V3: --valkey io_threads= is an unknown option" \
   bash -c '[[ $1 != 0 && $2 == *"unknown option '"'"'io_threads'"'"'"* ]]' _ "$rc" "$out"
 check "V3: the writer always writes io-threads 1" has "$(valkey_tuning_lines 512 allkeys-lru)" $'\nio-threads 1\n'
+check "V3: io-threads-do-reads is no longer written (1.22.41)" lacks "$(valkey_tuning_lines 512 allkeys-lru)" "io-threads-do-reads"
 vf=$TMP/v3.conf
 printf '# setup.sh managed valkey\nport 0\nio-threads 4\nio-threads-do-reads yes\n' > "$vf"
 check "V3: a managed file from an earlier --valkey io_threads=4 still reads 4" test "$(valkey_conf_get "$vf" io-threads)" = 4

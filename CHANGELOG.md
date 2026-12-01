@@ -8,6 +8,87 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.41 (2026-12-01)
+
+- **Five options removed; the values are derived from the hardware on every
+  run (behaviour change).**  `--basic server=`, `swap=` and `mitigations=`,
+  and `--php children=` and `max_requests=` are gone.  A command that still
+  passes one stops before anything changes, naming the option and the
+  release ("was removed in 1.22.41: it is set automatically from the
+  hardware").
+  - **Server type:** detected on every run (`systemd-detect-virt`, DMI,
+    cgroups).  Install and `--optimize` can no longer disagree about it: the
+    install-time `server_type` pin is gone, and an install clears one an
+    older release recorded.
+  - **Swap:** always the automatic rule (half of RAM, 1-8 GB, 4 GB on a VPS,
+    added only when swap is below that).
+  - **CPU mitigations:** always off, as since 1.22.5; `SETUP_CPU_MITIGATIONS`
+    is no longer read.
+  - **PHP-FPM workers:** always the hardware target (logical CPUs x the
+    blocking factor), `pm.max_requests` always threads x 1024.  The explicit
+    worker count is gone from the memory planner too, with its overcommit
+    branches; `php_children_ceiling` and `php_plan_max_children` collapsed
+    into `php_children_floor`.  A stale `php_children`/`php_max_requests`
+    line from an older install is ignored and cleared.
+  - **Existing hosts:** `--optimize` already ignored all five (it moves
+    the recorded values away and recomputes), so nothing changes on them.
+- **`--optimize` shows its source builds as they happen.**  Rebuilding nginx,
+  PHP or Valkey takes minutes, and the run used to print nothing until the
+  report was written, so it looked hung.
+  - Each build step now also goes to the terminal and the run log, before it
+    starts: "nginx: rebuilding (now: ...) because nginx 1.29.3 -> 1.29.4",
+    "PHP 8.5: rebuilding (now: ...) because cpu ...", "Valkey: building ...".
+  - A heartbeat line every 30 s while a build or a BOLT pass runs names the
+    step, the elapsed time and its log ("PHP 8.5: build: still running (90 s;
+    log: ...)").  `SETUP_HEARTBEAT_SECS` changes the interval.
+  - BOLT passes announce themselves ("sampling live traffic for 60 s").
+- **Security: the nightly ownership job can no longer be raced into chowning
+  a system file.**  The root cron `find /var/www ... -exec chown -h
+  www-data:www-data {} +` resolved each full path again, so a www-data
+  process (a compromised PHP app) that swapped a parent directory for a
+  symlink between the read and the chown could have root give it any file
+  (for example `/etc/shadow`).  The job now uses `-execdir` (chown runs from
+  the file's own directory on `./name`) and only touches entries that are not
+  already `www-data:www-data`.  The managed crontab picks it up on the next
+  run.
+- **XenForo guest cache (server-configs-nginx):**
+  - Only the front controller (`/index.php`) feeds the guest cache.  A guest
+    GET to any other script (`job.php`, add-on or payment endpoints) used to
+    be stored for 5 minutes, and its side effects skipped on every hit.
+  - A request carrying `X-Requested-With` (XenForo's AJAX) is never served
+    from or stored in the guest cache.
+  - A response that sets a XenForo session, user or 2FA-trust cookie is never
+    stored (`$xf_upstream_session`).
+  - Comments in `php_xf_proxy.conf` now say what it does (guests only);
+    the dead `http.d/untrusted_proxy_conf` template and the no-op keepalive
+    lines of the WebSocket upstreams are gone.
+- **Downloads are HTTPS-only, redirects included**
+  (`--proto-redir =https` for the build tools' curl calls, `--https-only`
+  for the fleet tool's wget).
+- **Leaner:**
+  - MySQLTuner ships as `configs/tools/mysqltuner.pl.gz` instead of a
+    190 KB base64 blob in `lib/payloads.sh`, which every run parsed
+    (`lib/payloads.sh` 199 KB -> 9 KB).
+  - Valkey's `io-threads-do-reads` is no longer written (Valkey 8+ ignores
+    it).  An existing line is removed and the change is applied online, with
+    no restart.
+  - Removed unused functions `php_build_buildable_exts` and
+    `valkey_build_layout`, and the no-op `apt_clean` and `cleanup_configs`.
+- **Docs:** README now says what `--optimize` does when a tuner fails (FAILED
+  in the report, the run goes on, exit non-zero).  A `--domain` that fails
+  now prints that the closing tuning pass was skipped.
+- **Measured, not shipped** (Xeon E-2236, `AUDIT-20261201-1.22.41.md`):
+  - Tengine's trim filter (HTML whitespace and comments): 7-10 % fewer bytes
+    on member pages, but -1.6 to -3.0 % on every PHP-rendered tier, and
+    cached guest pages can only be trimmed with XenForo's gzip off (-86 to
+    -94 %).  The build script and arm stay in `tests/`.
+  - The defaults held against every alternative tried: 12 PHP-FPM workers
+    (18, 24: -1 to -5 %), tracing JIT with 64 MB (function: -11 to -14 %;
+    128 MB: -3 %), 8 nginx workers (12: -5 % cached), MariaDB
+    pool-of-threads (per connection: -2.5 to -4.5 %).
+  - 1.22.41 against 1.22.40 on the same host: every tier within noise
+    (cached guest pages confirmed over 5 rounds: +0.7 % / -0.9 %).
+
 ## 1.22.40 (2026-12-01)
 
 - **Database dumps are kept for 7 days, not 30 (behaviour change).**  A

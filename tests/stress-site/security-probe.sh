@@ -13,6 +13,14 @@ IP=${IP:?set IP to the test host address}
 WP=${WP_DOMAIN:-wp.test.local}
 XF=${XF_DOMAIN:-xf.test.local}
 CH=${CH_DOMAIN:-chev.test.local}
+# APPS: the audit apps on this host (default all three).  A XenForo-only host
+# runs APPS=xf: the WordPress and Chevereto sections are skipped and the
+# host-level probes (methods, forwarded host, the IPv6 login limiter) target
+# XenForo and its /login/login endpoint.
+APPS=${APPS:-xf chev wp}
+has() { [[ " $APPS " == *" $1 "* ]]; }
+GEN=$WP; LOGIN_PATH=/wp-login.php; LOGIN_DATA='log=probe&pwd=probe'
+if ! has wp; then GEN=$XF; LOGIN_PATH=/login/login; LOGIN_DATA='login=probe&password=probe'; fi
 T=$(mktemp -d); P=0; F=0
 ok()  { P=$((P+1)); printf 'PASS  %s\n' "$1"; }
 bad() { F=$((F+1)); printf 'FAIL  %s   [%s]\n' "$1" "$2"; }
@@ -34,6 +42,7 @@ probe() {
 # 127.0.0.1 (curl against the LAN address of the same host sources it).
 EXT_IP=${EXT_IP:-$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' || true)}
 [[ -n $EXT_IP ]] || EXT_IP=$IP
+if has wp; then
 echo "################ WordPress ($WP)"
 # Hidden files, dumps and editor backup copies
 probe "wp .env is hidden"                 "$WP" /.env 403 404
@@ -85,6 +94,7 @@ probe "wp login page still works"         "$WP" /wp-login.php 200
 probe "wp REST API is reachable"          "$WP" /wp-json/ 200
 probe "wp admin-ajax works"                "$WP" /wp-admin/admin-ajax.php 200 400
 
+fi
 echo "################ XenForo ($XF)"
 probe "xf internal_data is internal"      "$XF" /internal_data/attachments/1.data 403 404
 probe "xf internal_data PHP is not run"   "$XF" /internal_data/audit.php 403 404
@@ -106,6 +116,7 @@ probe "xf encoded dot segment is rejected" "$XF" "/threads/%2e%2e/login" 400 404
 probe "xf css.php works"                  "$XF" /css.php 200 400
 probe "xf sitemap.xml redirects"          "$XF" /sitemap.xml 302
 
+if has chev; then
 echo "################ Chevereto ($CH)"
 probe "chev app/env.php is denied"        "$CH" /app/env.php 403 404
 probe "chev app PHP is not served"        "$CH" /app/audit.php 403 404
@@ -120,20 +131,21 @@ probe "chev PATH_INFO is not executed"    "$CH" /index.php/foo 404
 probe "chev dot segments are rejected"    "$CH" "/%2e%2e/%2e%2e/etc/passwd" 400 404
 probe "chev explore works"                "$CH" /explore 200
 
+fi
 echo "################ Request smuggling / cache-key forgery"
 # An unknown Host must land on the default server (or be rejected), never on
 # a managed vhost with attacker-controlled content.
 code=$(curl -sk --max-time 20 -o /dev/null -w '%{http_code}' --resolve "evil.example:443:$IP" "https://evil.example/")
 case $code in 000|404|421|444) ok "unknown Host is not served ($code)";; *) bad "unknown Host is not served" "got $code";; esac
 # An absolute-form request target must not bypass the vhost router.
-code=$(curl -sk --max-time 20 -o /dev/null -w '%{http_code}' --resolve "$WP:443:$IP" \
-         "https://$WP/" -H 'X-Forwarded-Host: evil.example' -H 'X-Real-IP: 127.0.0.1')
+code=$(curl -sk --max-time 20 -o /dev/null -w '%{http_code}' --resolve "$GEN:443:$IP" \
+         "https://$GEN/" -H 'X-Forwarded-Host: evil.example' -H 'X-Real-IP: 127.0.0.1')
 if [[ $code == 200 ]]; then ok "X-Forwarded-Host does not change the vhost ($code)"
 else bad "X-Forwarded-Host does not change the vhost" "got $code"; fi
 # Methods that must not be answered by a cache or a static handler.
-code=$(curl -sk --max-time 20 -o /dev/null -w '%{http_code}' --resolve "$WP:443:$IP" -X PUT "https://$WP/")
+code=$(curl -sk --max-time 20 -o /dev/null -w '%{http_code}' --resolve "$GEN:443:$IP" -X PUT "https://$GEN/")
 case $code in 405|403|400|501) ok "PUT is rejected ($code)";; *) bad "PUT is rejected" "got $code";; esac
-code=$(curl -sk --max-time 20 -o /dev/null -w '%{http_code}' --resolve "$WP:443:$IP" -X TRACE "https://$WP/")
+code=$(curl -sk --max-time 20 -o /dev/null -w '%{http_code}' --resolve "$GEN:443:$IP" -X TRACE "https://$GEN/")
 case $code in 405|403|400|501) ok "TRACE is rejected ($code)";; *) bad "TRACE is rejected" "got $code";; esac
 # A request with a body on GET must not poison the guest cache: the key is the
 # validated host/URI, so a second request without the body sees the same page.
@@ -217,8 +229,8 @@ if [[ $EUID -eq 0 ]] && command -v ip >/dev/null 2>&1 \
   for i in $(seq 1 40); do ip -6 addr add "$V6NET::$i/128" dev lo nodad 2>/dev/null || true; done
   first429=0
   for i in $(seq 1 40); do
-    code=$(curl -sk -6 --max-time 10 --interface "$V6NET::$i" --resolve "$WP:443:[$V6DST]" \
-             -o /dev/null -w '%{http_code}' -X POST --data 'log=probe&pwd=probe' "https://$WP/wp-login.php" || true)
+    code=$(curl -sk -6 --max-time 10 --interface "$V6NET::$i" --resolve "$GEN:443:[$V6DST]" \
+             -o /dev/null -w '%{http_code}' -X POST --data "$LOGIN_DATA" "https://$GEN$LOGIN_PATH" || true)
     if [[ $code == 429 ]]; then first429=$i; break; fi
     [[ $code == 000 ]] && { bad "one IPv6 /64 shares a login bucket" "address $V6NET::$i could not connect"; first429=-1; break; }
   done

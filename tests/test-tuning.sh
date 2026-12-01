@@ -386,6 +386,10 @@ check "safe cron chown excludes backups and log files" \
   cron_contains "$CRON_WWW_CHOWN" '/var/www/mysql_database'
 check "safe cron chown excludes log files" \
   cron_contains "$CRON_WWW_CHOWN" '*.log'
+check "safe cron chown uses -execdir, never -exec (parent-symlink race, 1.22.41)" \
+  bash -c '[[ $1 == *" -execdir /usr/bin/chown -h "* && $1 != *" -exec /usr/bin/chown"* ]]' _ "$CRON_WWW_CHOWN"
+check "safe cron chown only touches entries not already www-data" \
+  cron_contains "$CRON_WWW_CHOWN" '! -user www-data -o ! -group www-data'
 stripped_cron=$(printf '%s\n' \
   '1 2 * * * /etc/nginx/scripts/cloudflare.sh' \
   '2 2 * * * /bin/true' | cron_strip_legacy_jobs)
@@ -3353,11 +3357,12 @@ check "restart-all waits for MariaDB before resuming the web tiers" \
 # ---------------------------------------------------------------------------
 # Embedded payload integrity
 # ---------------------------------------------------------------------------
-for blob in blob_sysctl blob_mysqltuner \
-            blob_elastic_key blob_nodesource_key; do
+for blob in blob_sysctl blob_elastic_key blob_nodesource_key; do
   check "embedded ${blob} decodes" \
     bash -c 'source "$1"; "$2" >/dev/null' _ "$ROOT/setup.sh" "$blob"
 done
+check "MySQLTuner ships as configs/tools/mysqltuner.pl.gz, not a sourced blob (1.22.41)" \
+  bash -c 'gzip -dc "$1/configs/tools/mysqltuner.pl.gz" | head -n 2 | grep -q "mysqltuner.pl - Version" && ! grep -q "^blob_mysqltuner()" "$1/lib/payloads.sh"' _ "$ROOT"
 # 1.22.40: the backup utility is downloaded, never embedded.
 check "the mysqlbackup payload is gone" \
   bash -c '! grep -q "^blob_mysqlbackup()" "$1"' _ "$ROOT/lib/payloads.sh"
@@ -3746,23 +3751,17 @@ check "config fetch still prefers curl" \
 # separately at the end of this block.
 export SETUP_PHP_WORKERS_PER_CPU=2
 HOST_SERVER_TYPE=dedi
-check "php_children_ceiling: 2 per core on dedicated hardware" \
-  test "$(php_children_ceiling 16 65536 '' '')" -eq 32
+check "php_children_floor: 2 per core on dedicated hardware" \
+  test "$(php_children_floor 65536 16)" -eq 32
 HOST_SERVER_TYPE=vps
-check "php_children_ceiling: the same 2-per-core floor on a VPS" \
-  test "$(php_children_ceiling 16 65536 '' '')" -eq 32
-check "php_children_ceiling: the 2-per-CPU floor beats the RAM divisor" \
-  test "$(php_children_ceiling 16 2048 '' '')" -eq 32
+check "php_children_floor: the same 2-per-core pin on a VPS" \
+  test "$(php_children_floor 65536 16)" -eq 32
+check "php_children_floor: RAM does not lower the per-CPU count" \
+  test "$(php_children_floor 2048 16)" -eq 32
 check "php_children_floor: two workers per logical CPU" \
   test "$(php_children_floor 65536 16)" -eq 32
 check "php_children_floor: a 1-2 core VPS keeps 2 per CPU" \
   test "$(php_children_floor 1024 2)" -eq 4
-check "php_children_ceiling: a live pool is normalised to the plan" \
-  test "$(php_children_ceiling 4 65536 200 '')" -eq 8
-check "php_children_ceiling: explicit value wins but is clamped to the floor" \
-  test "$(php_children_ceiling 4 65536 200 600)" -eq 512
-check "php_children_ceiling: explicit value below the hardware target is kept" \
-  test "$(php_children_ceiling 8 65536 '' 4)" -eq 4
 
 # --- --upgrade-php parsing and extension mapping (1.20.0) ------------------
 check "upgrade parse: --upgrade-php=8.6" \
@@ -3900,8 +3899,8 @@ check "explicit Valkey size is reserved verbatim" test "$OPT_VALKEY_BUDGET_MB" -
 check "the flexible tiers absorb the squeeze" test "$OPT_ES_BUDGET_MB" -eq 512
 # --- audit 1.21.58: planner
 
-# An explicit --php children= is booked as written: the pool writer starts N
-# workers, so the data tier must not be sized into their RAM (c12).
+# 1.22.41: there is no --php children=; a php_children line an older release
+# recorded is ignored by the planner (the pool is the hardware target).
 # Arguments: reset pending (0/1), live MariaDB data MB.
 explicit_php_plan() {
   (
@@ -3921,41 +3920,35 @@ explicit_php_plan() {
 rm -f "$SETUP_STATE_DIR/explicit-options.conf"
 read -r base_kids _ _ _ <<<"$(explicit_php_plan 0)"
 printf 'php_children=200\nmariadb_size_mb=20000\n' > "$SETUP_STATE_DIR/explicit-options.conf"
-read -r ex_kids ex_budget ex_over _ <<<"$(explicit_php_plan 0)"
-check "plan: an explicit --php children= is booked in full (children and budget)" \
-  test "$ex_kids" -eq 200 -a "$ex_budget" -eq 20000
-check "plan: an explicit pool that does not fit is reported as an overcommit" \
-  test "$ex_over" -gt 0
-# More than half the 26214 MB service budget: a flexible (measured, 15000 MB)
-# MariaDB is trimmed to what the 200 x 100 MB pool leaves, not handed the
-# half-budget split, so nothing overcommits.
-printf 'php_children=200\n' > "$SETUP_STATE_DIR/explicit-options.conf"
-read -r fx_kids _ fx_over fx_maria <<<"$(explicit_php_plan 0 15000)"
-check "plan: a large explicit pool trims a flexible MariaDB instead of overcommitting" \
-  test "$fx_kids" -eq 200 -a "$fx_maria" -le $(( 32768 * 80 / 100 - 20000 )) -a "$fx_over" -eq 0
+read -r ex_kids _ _ ex_maria <<<"$(explicit_php_plan 0)"
+check "plan: a stale php_children= from an older release is ignored" \
+  test "$ex_kids" -eq "$base_kids" -a "$ex_kids" -ne 200
+check "plan: an explicit MariaDB size beside it is still reserved" \
+  test "$ex_maria" -eq 20000
 # --optimize --dry-run: the real run moves explicit-options.conf away before
 # planning, so the preview must plan without it (c8).
-read -r dry_kids _ _ _ <<<"$(explicit_php_plan 1)"
+read -r _ _ _ dry_maria <<<"$(explicit_php_plan 1)"
 check "plan: a pending profile reset hides explicit sizes from the preview" \
-  test "$dry_kids" -eq "$base_kids" -a "$dry_kids" -ne 200
+  test "$dry_maria" -ne 20000
 check "plan_explicit_option returns nothing while a reset is pending" \
-  test -z "$(OPT_PLAN_RESET_PENDING=1 plan_explicit_option php_children 2>/dev/null || true)"
+  test -z "$(OPT_PLAN_RESET_PENDING=1 plan_explicit_option mariadb_size_mb 2>/dev/null || true)"
 check "plan_explicit_option reads the file when no reset is pending" \
-  test "$(OPT_PLAN_RESET_PENDING=0 plan_explicit_option php_children)" = 200
+  test "$(OPT_PLAN_RESET_PENDING=0 plan_explicit_option mariadb_size_mb)" = 20000
 rm -f "$SETUP_STATE_DIR/explicit-options.conf"
 unset -f explicit_php_plan
 rm -f "$SETUP_STATE_DIR/explicit-options.conf"
 
 # record_explicit_options writes the sizes the installers used to record.
 ENABLED=([mariadb]=1 [valkey]=1 [elastic]=1 [php]=1)
-OPT=([mariadb.size]=4gb [valkey.ram]=512m [elastic.ram]=2g [php.children]=64)
+printf 'php_children=64\nphp_max_requests=4096\nserver_type=vps\n' > "$SETUP_STATE_DIR/explicit-options.conf"
+OPT=([mariadb.size]=4gb [valkey.ram]=512m [elastic.ram]=2g)
 record_explicit_options
 check "record_explicit_options stores MariaDB size in MB" \
   test "$(explicit_option mariadb_size_mb)" = 4096
 check "record_explicit_options stores Valkey and Elasticsearch sizes" \
   test "$(explicit_option valkey_mb)" = 512 -a "$(explicit_option elastic_mb)" = 2048
-check "record_explicit_options stores PHP children" \
-  test "$(explicit_option php_children)" = 64
+check "record_explicit_options clears the keys of removed options" \
+  bash -c "! grep -qE '^(php_children|php_max_requests|server_type)=' '$SETUP_STATE_DIR/explicit-options.conf'"
 OPT=([mariadb.size]=auto)
 record_explicit_options
 check "record_explicit_options clears a value that is now auto" \
@@ -4037,26 +4030,15 @@ check "cgroup_quota_cpus rounds 1.5 CPUs up to 2" \
 check "cgroup_quota_cpus returns 0 without a numeric quota" \
   test "$(cgroup_quota_cpus max 100000)" = 0
 
-# php_plan_max_children is the one decision tree for the pool writer and the
-# dry run.
+# php_children_floor is the one rule for the pool writer and the dry run
+# (1.22.41: no explicit count, no live-pool or budget override).
 host_is_vps() { return 1; }
-OPT_PHP_CHILDREN=0
-check "php_plan_max_children normalises a live pool to 2 per CPU" \
-  test "$(php_plan_max_children 16 27812 100 "")" = 32
-check "php_plan_max_children lets an explicit value win over the live pool" \
-  test "$(php_plan_max_children 16 27812 100 48)" = 48
-OPT_PHP_CHILDREN=72
-check "php_plan_max_children ignores the internal plan variable (deterministic)" \
-  test "$(php_plan_max_children 16 27812 "" "")" = 32
-OPT_PHP_CHILDREN=0
-check "php_plan_max_children bounds a standalone budget by the hardware ceiling" \
-  test "$(php_plan_max_children 16 27812 0 "" 4800)" = 32
-check "php_plan_max_children falls back to the 2-per-CPU rule" \
-  test "$(php_plan_max_children 16 27812 "" "" 0)" = 32
-check "php_plan_max_children gives a 64-thread host 128 workers" \
-  test "$(php_plan_max_children 64 131072 "" "" 0)" = 128
-check "php_plan_max_children gives a 2-core box 4 workers" \
-  test "$(php_plan_max_children 2 2048 "" "" 0)" = 4
+check "php_children_floor gives a 64-thread host 128 workers at the pinned factor" \
+  test "$(php_children_floor 131072 64)" = 128
+check "php_children_floor gives a 2-core box 4 workers at the pinned factor" \
+  test "$(php_children_floor 2048 2)" = 4
+check "the pool writer uses php_children_floor and no explicit option" \
+  bash -c 'b=$(sed -n "/^tune_php_fpm_version()/,/^}/p" "$1"); grep -q "max_children=\$(php_children_floor " <<<"$b" && ! grep -q "explicit_option php_" <<<"$b"' _ "$ALL_SRC"
 
 # Brotli level: explicit, else 1 (1.22.5) on every host size.
 effective_cpus() { printf 16; }
@@ -4103,26 +4085,13 @@ check "brotli.conf without a template still turns dynamic Brotli on" grep -qx 'b
 unset bt; unset -f nb_filter
 unset -f zt_no_install nb_static nb_dynamic nb_rc
 
-# --basic server= is persisted and honoured by host_server_type.
-# ENABLED is "declare -A" in lib/cli.sh (sourced at run time): the keys are
-# strings, not arithmetic variables (ShellCheck 0.11 reads them as such).
-# shellcheck disable=SC2154
-ENABLED=([basic]=1)
-OPT[basic.server]=vps
-record_explicit_options
-check "record_explicit_options persists --basic server=vps" \
-  test "$(explicit_option server_type)" = vps
-unset "OPT[basic.server]"
+# 1.22.41: no server= option; host_server_type always detects.
+HOST_SERVER_TYPE=""
+detect_server_type() { printf vps; }
+check "host_server_type follows detection" test "$(host_server_type)" = vps
 HOST_SERVER_TYPE=""
 detect_server_type() { printf dedi; }
-check "host_server_type prefers the pinned class over detection" \
-  test "$(host_server_type)" = vps
-OPT[basic.server]=""
-record_explicit_options
-HOST_SERVER_TYPE=""
-check "record_explicit_options clears the pin when server= is omitted" \
-  test "$(host_server_type)" = dedi
-unset "OPT[basic.server]"
+check "host_server_type maps anything but vps to dedi" test "$(host_server_type)" = dedi
 
 # MariaDB profile: table caches follow max_connections, the redo log is 25%
 # of the pool on every disk class (no cap).
@@ -4576,13 +4545,6 @@ check "SETUP_STORAGE_CLASS pins the data-path class too" \
 check "an invalid SETUP_STORAGE_CLASS is ignored" \
   test "$(SETUP_STORAGE_CLASS=floppy storage_class)" != floppy
 
-# An explicit --php children= is honoured below the hardware target as well.
-check "an explicit worker count below the hardware target is kept" \
-  test "$(php_children_ceiling 16 32768 "" 4)" = 4
-check "an explicit worker count of one is raised to two" \
-  test "$(php_children_ceiling 16 32768 "" 1)" = 2
-check "the plan helper returns the explicit worker count" \
-  test "$(php_plan_max_children 16 32768 "" 4 0)" = 4
 
 
 # ---------------------------------------------------------------------------
@@ -5168,7 +5130,7 @@ check "on_exit resumes a paused web tier" \
 # the host with no PHP at all; on_exit now rolls back while the flag is set.
 php_exit_probe() {
   ( OPTIMIZE=0 PHP_UPGRADE_IN_FLIGHT=$1 PHP_UPGRADE_OLD_VERSION=8.4
-    cleanup_configs() { :; }; release_run_lock() { :; }; finish_run_log() { :; }
+    release_run_lock() { :; }; finish_run_log() { :; }
     warn() { :; }; php_upgrade_rollback() { echo rolled; }
     set +eE; trap - ERR
     (exit "$2"); on_exit ) 2>/dev/null || true
@@ -6077,7 +6039,7 @@ check "the mitigations drop-in works on an empty default line" \
 mit_run() { # want -> "<file present 0/1> <update-grub calls>"
   (
     CPU_MITIGATIONS_DROPIN=$TMP/mit/grub.d/zz-setup-mitigations.cfg
-    CPU_MITIGATIONS=$1 CPU_MITIGATIONS_SETTING=""
+    CPU_MITIGATIONS=$1
     SETUP_TUNING_FILE=$TMP/mit/setup-tuning
     host_is_container() { return 1; }
     harden_note() { printf 'NOTE %s\n' "$*" >> "$TMP/mit/report"; }
@@ -6889,13 +6851,6 @@ base=$(esram_plan 16384 0 2000); with=$(esram_plan 16384 5000 2000)
 check "ES in RAM: the index comes off PHP's share, never MariaDB's" \
   test "$(sed -E 's/.* maria=([0-9]+).*/\1/' <<<"$base")" = "$(sed -E 's/.* maria=([0-9]+).*/\1/' <<<"$with")"
 check "ES in RAM: no index means no reservation" grep -q '^preload=0 cache=0 ' <<<"$base"
-esram_explicit() (
-  explicit_option() { [[ $1 == php_children ]] && printf '40'; }
-  esram_plan "$@"
-)
-base=$(esram_explicit 16384 0 2000); with=$(esram_explicit 16384 9000 2000)
-check "ES in RAM: an explicit --php children= pool is never shrunk for the index" \
-  test "$(sed -E 's/.* php=([0-9]+).*/\1/' <<<"$base")" = "$(sed -E 's/.* php=([0-9]+).*/\1/' <<<"$with")"
 check "ES credit: only the unbooked direct share is counted (heap 512, credit 400)" \
   test "$(es_direct_credit_used_mb 512 0 0 400)" = 256
 check "ES credit: never more than the credit" test "$(es_direct_credit_used_mb 2048 0 0 400)" = 400
@@ -7143,6 +7098,33 @@ check_tree "WooCommerce and EDD protected downloads are internal-only" \
 check_tree "no proxy path forwards the client's own X-Forwarded-For" \
   bash -c '! grep -rnE "X-Forwarded-For[[:space:]]+\\\$proxy_add_x_forwarded_for" "$1/h5bp" "$1/conf.d" && grep -qE "^map \\\$trusted_forwarder \\\$proxy_x_forwarded_for" "$1/http.d/https_map.conf"' _ "$NGINX_TREE"
 unset -f xf_guest_cookie_hits xf_ck_all
+# 1.22.41: only the front controller feeds the XenForo guest cache, an AJAX
+# request never does, and a response that starts a session is never stored.
+check_tree "XenForo: only = /index.php hands guests to the cache (no 418 in the generic .php location)" \
+  bash -c '[[ $(grep -c "return 418" "$1") == 1 ]] && awk "/^location = \\/index\\.php/{f=1} f&&/return 418/{ok=1} /^}/{f=0} END{exit !ok}" "$1"' _ "$NGINX_TREE/h5bp/php_xf.conf"
+check_tree "XenForo: X-Requested-With keeps a request out of the guest cache" \
+  bash -c 'grep -qF "map \$http_x_requested_with \$xf_xhr" "$1" && grep -qF ":\$xf_xhr\" \$xf_guest_cacheable" "$1" && grep -qF "\"1:0:0:0:0\" 1;" "$1"' _ "$NGINX_TREE/http.d/fastcgi_cache.conf"
+xf_set_cookie_session() { # Set-Cookie value -> 1 when the shipped map flags it
+  /usr/bin/env perl -e '
+    my ($f, $v) = @ARGV; open my $h, "<", $f or exit 2; my $in = 0;
+    while (<$h>) {
+      $in = 1 if /^map \$upstream_http_set_cookie \$xf_upstream_session\b/; next unless $in;
+      last if /^\}/;
+      if (/^\s*"~\*(.*)"\s+1;/) { my $re = $1; if ($v =~ /$re/i) { print 1; exit } }
+    }
+    print 0;' "$NGINX_TREE/http.d/fastcgi_cache.conf" "$1"
+}
+xf_sc_all() { # expected value... -> 0 when every Set-Cookie value gives EXPECTED
+  local expected=$1 v; shift
+  for v in "$@"; do [[ $(xf_set_cookie_session "$v") == "$expected" ]] || { echo "unexpected for: $v"; return 1; }; done
+}
+check_tree "XenForo: a response setting xf_session, xf_user or tfa_trust is never stored" \
+  xf_sc_all 1 "xf_session=abc; path=/; httponly" "xf_csrf=x; path=/, xf_user=1%2Cabc; path=/" "forum_tfa_trust=z; path=/"
+check_tree "XenForo: xf_csrf and analytics cookies alone keep the response cacheable" \
+  xf_sc_all 0 "xf_csrf=abc; path=/; secure" "_ga=1; path=/"
+check_tree "XenForo: the session guard is in fastcgi_no_cache" \
+  grep -qE '^fastcgi_no_cache .*\$xf_upstream_session;' "$NGINX_TREE/h5bp/php_xf.conf"
+unset -f xf_set_cookie_session xf_sc_all
 
 # 1.21.67: the closing --optimize pass of --domain ran inside run_service's
 # subshell (paused web tier invisible to on_exit, set -e suspended by
@@ -7332,8 +7314,6 @@ check "optimize_plan counts running PHP-FPM versions" \
   grep -q 'php_fpm_active_versions' <<<"$optimize_plan_body"
 check "optimize_plan splits the preview pool with php_split_children" \
   grep -q 'max_children=$(php_split_children "$max_children" "$plan_active_versions")' <<<"$optimize_plan_body"
-check "optimize_plan leaves an explicit --php children= unsplit" \
-  grep -q '\[\[ -z \$explicit_children \]\] && (( plan_active_versions > 1 ))' <<<"$optimize_plan_body"
 check "php_split_children halves a pool across two versions" \
   test "$(php_split_children 64 2)" = 32
 check "php_split_children keeps the pool for one version" \
@@ -7358,7 +7338,7 @@ check "JIT keeps jit_hot_side_exit=64 on a 4-CPU host" \
 # removes while set, and run_diagnostics clears it after the move.
 diag_exit_probe() {
   ( OPTIMIZE=0 PHP_UPGRADE_IN_FLIGHT=0 DIAG_TMP=$1
-    cleanup_configs() { :; }; release_run_lock() { :; }; finish_run_log() { :; }
+    release_run_lock() { :; }; finish_run_log() { :; }
     set +eE; trap - ERR
     (exit "$2"); on_exit ) 2>/dev/null || true
 }

@@ -64,13 +64,6 @@ print_summary() {
   return "$failed"
 }
 
-resolve_basic_defaults() {
-  if [[ -z ${OPT[basic.server]:-} ]]; then
-    OPT[basic.server]=$(detect_server_type)
-    info "Auto-detected server type: ${OPT[basic.server]}"
-  fi
-}
-
 print_plan() {
   local s bind_display dd
   printf '\n%sDRY RUN%s - validation only, no changes will be made.\n' "$C_BOLD" "$C_RESET"
@@ -91,9 +84,9 @@ print_plan() {
     [[ ${ENABLED[$s]:-0} -eq 1 ]] || continue
     case "$s" in
       basic)
-        printf '  %-10s server=%s host=%s time=%s swap=%s\n' "$s" \
-          "${OPT[basic.server]:-auto}" "${OPT[basic.host]:-auto-generated}" \
-          "${OPT[basic.time]:-Asia/Manila}" "${OPT[basic.swap]:-auto (50% of RAM)}"
+        printf '  %-10s server=%s host=%s time=%s swap=auto (half of RAM, 1-8 GB)\n' "$s" \
+          "$(host_server_type) (detected)" "${OPT[basic.host]:-auto-generated}" \
+          "${OPT[basic.time]:-Asia/Manila}"
         # The host-wide side effects the real run performs, so the preview is
         # not only the tunables.
         # Automatic updates (apt periodic upgrades and the daily compiled-build
@@ -115,9 +108,8 @@ print_plan() {
         printf '  %-10s the first build takes minutes (LLVM toolchain + compile); nothing serves until it passes\n' ""
         ;;
       php)
-        printf '  %-10s version=%s children=%s max_requests=%s\n' "$s" \
-          "${OPT[php.ver]:-auto (newest php.net release, compiled from source)}" \
-          "${OPT[php.children]:-auto}" "${OPT[php.max_requests]:-auto}"
+        printf '  %-10s version=%s workers=auto (hardware target)\n' "$s" \
+          "${OPT[php.ver]:-auto (newest php.net release, compiled from source)}"
         if declare -F php_build_plan >/dev/null 2>&1; then
           printf '  %-10s %s\n' "" "$(php_build_plan "${OPT[php.ver]:-}" 2>/dev/null || true)"
         fi

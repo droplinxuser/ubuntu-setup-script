@@ -130,7 +130,6 @@ php_build_app_exts() { # app
 }
 
 php_build_ext_buildable() { [[ " ${PHP_BUILDABLE_EXTS[*]} " == *" ${1,,} "* ]]; }
-php_build_buildable_exts() { printf '%s\n' "${PHP_BUILDABLE_EXTS[@]}"; }
 
 # PECL extensions whose newest release does not compile against a newer PHP
 # series yet: EXT=newest series it builds for.  redis 6.3.0 (the newest
@@ -1156,7 +1155,11 @@ _pb_run_build() { # X.Y
   log="${PHP_BUILD_LOG_DIR}/php-${ver}-$(date -u +%Y%m%d-%H%M%S).log"
   printf '%s' "$log"
   # The tool's own messages (and its reason on failure) land in the same log.
-  PHP_BUILD_LOG_FILE=$log "$PHP_BUILD_TOOL" build "$ver" >>"$log" 2>&1
+  local rc=0
+  heartbeat_start "PHP ${ver}: build" "$log"
+  PHP_BUILD_LOG_FILE=$log "$PHP_BUILD_TOOL" build "$ver" >>"$log" 2>&1 || rc=$?
+  heartbeat_stop
+  return "$rc"
 }
 
 # Enable and start (or restart, when something changed) the active version;
@@ -1254,7 +1257,8 @@ php_build_ensure() { # X.Y MODE CONTEXT OUT
     _pb_report "$out" "- PHP ${ver}: extension set ${exts//,/ }"
     [[ ,$exts, == *,intl,* ]] && _pb_report "$out" "- PHP ${ver}: intl is in the set: every site on PHP ${ver} shares the ICU-enlarged binary (measured: ~2x size, 4.5x data-TLB misses, slower XenForo pages)"
     if ! php_build_current "$ver"; then
-      [[ -n $PHP_BUILD_CHECK_OUT ]] && _pb_report "$out" "- PHP ${ver}: build ${PHP_BUILD_CHECK_OUT}"
+      [[ -n $PHP_BUILD_CHECK_OUT ]] \
+        && _pb_report "$out" "- $(build_reason_line "PHP ${ver}" "$("$PHP_BUILD_TOOL" status "$ver" 2>/dev/null | sed -n 1p)" "$PHP_BUILD_CHECK_OUT")"
       _pb_report "$out" "- PHP ${ver}: building FPM + CLI from upstream sources (about 5-8 minutes with the libraries, 3-4 when only PHP changed)"
       if log=$(_pb_run_build "$ver"); then
         _pb_report "$out" "- PHP ${ver}: built and verified (log: ${log})"
@@ -1302,7 +1306,10 @@ php_build_ensure() { # X.Y MODE CONTEXT OUT
     _pb_report "$out" "- PHP ${ver}: BOLT not possible on this host (bolt=$(php_build_bolt_state "$ver")); the ThinLTO build serves"
   elif [[ $context == optimize && $mode == full && $(php_active_version) == "$ver" ]] && ! php_build_bolted "$ver" \
      && [[ ${SETUP_PHP_BUILD_BOLT:-1} == 1 ]]; then
+    _pb_report "$out" "- PHP ${ver}: BOLT: sampling live traffic for ${SETUP_PHP_BUILD_BOLT_SECONDS:-60} s, then relinking php-fpm"
+    heartbeat_start "PHP ${ver}: BOLT" "${PHP_BUILD_LOG_DIR}/bolt-${ver}.log"
     "$PHP_BUILD_TOOL" bolt "$ver" "${SETUP_PHP_BUILD_BOLT_SECONDS:-60}" > "${PHP_BUILD_LOG_DIR}/bolt-${ver}.log" 2>&1 || rc=$?
+    heartbeat_stop
     case $rc in
       0) _pb_report "$out" "- PHP ${ver}: BOLT applied to php-fpm from live traffic" ;;
       3) if grep -q 'BOLT skipped until the next build' "${PHP_BUILD_LOG_DIR}/bolt-${ver}.log" 2>/dev/null; then

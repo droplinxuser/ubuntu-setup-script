@@ -87,9 +87,9 @@ check "opts: ... and names the accepted words" has "$out" "SETUP_AUTO_UPDATES='m
 # ---------------------------------------------------------------------------
 au_cli() { ( parse_args "$@" >/dev/null 2>&1 || exit 9; AUTO_UPDATES=0 AUTO_UPDATES_PERSIST=0; auto_updates_cli_apply >/dev/null 2>&1 || exit 8; printf '%s %s %s' "${AUTO_UPDATES_CLI:--}" "$AUTO_UPDATES" "$AUTO_UPDATES_PERSIST" ); }
 check "cli: --basic auto_updates=on turns it on and persists" eq "$(au_cli --basic auto_updates=on)" "on 1 1"
-check "cli: --basic server=vps auto_updates=off records the opt-out" eq "$(au_cli --basic server=vps auto_updates=off)" "off 0 1"
+check "cli: --basic host=x.example auto_updates=off records the opt-out" eq "$(au_cli --basic host=x.example auto_updates=off)" "off 0 1"
 check "cli: --optimize auto_updates=on" eq "$(au_cli --optimize auto_updates=on)" "on 1 1"
-check "cli: --optimize mitigations=off auto_updates=yes ext=imagick" eq "$(au_cli --optimize mitigations=off auto_updates=yes ext=imagick)" "yes 1 1"
+check "cli: --optimize auto_updates=yes ext=imagick" eq "$(au_cli --optimize auto_updates=yes ext=imagick)" "yes 1 1"
 check "cli: any order (--optimize --dry-run auto_updates=off)" eq "$(au_cli --optimize --dry-run auto_updates=off)" "off 0 1"
 check "cli: without the option nothing is recorded" eq "$(au_cli --optimize)" "- 0 0"
 check "cli: the option wins over the environment" \

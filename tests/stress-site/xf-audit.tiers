@@ -1,0 +1,10 @@
+# XenForo tiers of the audit cycles (loopback-tiers.sh TIERS_FILE).
+# label|url|cookie|marker|cache  -  url @NAME = /root/audit/cookies/NAME.url (seed-xf.sh)
+# The uncached guest tiers carry a bench session cookie, which bypasses the
+# guest cache ($xf_guest_cookie) and lets PHP render a guest page.
+guest home (cached)|https://xf.test.local/||id="XF"|HIT
+guest thread (cached)|@xf-thread||id="XF"|HIT
+guest home (uncached)|https://xf.test.local/|=xf_session=bench-bypass|data-logged-in="false"|BYPASS
+guest thread (uncached)|@xf-thread|=xf_session=bench-bypass|data-logged-in="false"|BYPASS
+member home|https://xf.test.local/|xf-member|data-logged-in="true"|BYPASS
+member thread|@xf-thread|xf-member|data-logged-in="true"|BYPASS

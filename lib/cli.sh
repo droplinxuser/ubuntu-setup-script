@@ -39,25 +39,22 @@ declare -A SVC_SECONDS=()
 usage() {
   cat <<'EOF'
 Usage:
-  setup.sh --basic [server=dedi|vps] [host=FQDN] [swap=SIZE] [time=REGION/CITY]
-                  [mitigations=off] [auto_updates=on|off] [SERVICES]
+  setup.sh --basic [host=FQDN] [time=REGION/CITY] [auto_updates=on|off] [SERVICES]
   setup.sh --domain DOMAIN [DOMAIN...]
 
 Basic (always required for an install; all values are optional):
-  --basic [server=dedi|vps] [host=custom.host] [swap=8G] [time=Asia/Manila]
-          [mitigations=off] [auto_updates=on|off]
-    server   auto-detected when omitted (systemd-detect-virt/DMI/cgroup)
+  --basic [host=custom.host] [time=Asia/Manila] [auto_updates=on|off]
+    Automatic (no option since 1.22.41):
+      server type  dedicated or VPS, detected (systemd-detect-virt/DMI/cgroup)
+      swap         added only when swap is below the target: half of RAM,
+                   1-8 GB (4 GB on a VPS)
+      mitigations  always off: every --basic and --optimize boots the host
+                   with mitigations=off (no PTI/IBRS/MDS clearing; for
+                   single-tenant, key-only hosts).  GRUB only, applied at
+                   the next reboot; --purge basic removes it.
     host     auto-generated when omitted: <threads>c-<RAM>g-<storage>
              e.g. 8c-32g-1T (8 threads, 32 GB RAM, 1 TB storage)
-    swap     auto when omitted: only adds swap if current swap is 0 or
-             below 50% of RAM; target total is 50% of RAM
     time     defaults to Asia/Manila
-    mitigations  always off (the default since 1.22.5): every --basic and
-             --optimize boots the host with mitigations=off (no PTI/IBRS/
-             MDS clearing: faster syscalls and context switches, no
-             protection between local processes; for single-tenant,
-             key-only hosts).  GRUB only, applied at the next reboot;
-             --purge basic removes it.
     auto_updates  off by default (1.22.38).  on enables unattended-upgrades
              (apt security upgrades) and the daily setup-build-refresh.timer
              rebuild and activation of a newer nginx/PHP/Valkey release;
@@ -76,15 +73,16 @@ Services (optional; only the ones listed are installed):
       configuration tree (server-configs-nginx layout under /etc/nginx).
       There is no bot filter: put Cloudflare or another CDN/WAF in front of
       the origin.
-  --php       [ver=8.5] [ext=LIST] [children=auto|N] [max_requests=N]
+  --php       [ver=8.5] [ext=LIST]
       ver          PHP series to build (default: the newest php.net release;
                    any series from 8.1 on)
       ext          extensions to add to the per-application set, comma-
                    separated (e.g. ext=intl,gmp); -NAME drops one you added,
                    none clears the list.  Persisted as PHP_EXT_EXTRA; names
                    the source build cannot compile are refused up front.
-      children     PHP-FPM worker count (default: auto from RAM/CPU)
-      max_requests recycle a worker after N requests (default: threads x 1024)
+      Automatic (no option since 1.22.41): the PHP-FPM worker count (static,
+      from CPUs, storage and where the database runs) and the worker recycle
+      count (threads x 1024).
   --mariadb   user=demo pass=temp [size=4gb|auto] [bind=127.0.0.1[,ADDR...]|IPV4]
       size     auto (default) = live data+index plus 5% from the shared
                memory plan (128 MB minimum; capped at 80% of RAM when
@@ -175,7 +173,7 @@ Domain setup (standalone; nginx + MariaDB must already be installed/running):
       no --purge for domains; remove the files/database manually.
 
 Optimize-only mode (Ubuntu 22.04, 24.04 or 26.04):
-  --optimize [mitigations=off] [ext=LIST] [auto_updates=on|off] [--dry-run]
+  --optimize [ext=LIST] [auto_updates=on|off] [--dry-run]
       auto_updates=on|off records AUTO_UPDATES like --basic auto_updates=.
       Without it every --optimize switches the automatic updates off unless
       /etc/default/setup-tuning holds AUTO_UPDATES=1.
@@ -369,7 +367,7 @@ Notes:
     v1.22.35 --optimize first.
 
 Examples:
-  bash setup.sh --basic server=dedi host=custom.host time=Asia/Manila swap=8G \
+  bash setup.sh --basic host=custom.host time=Asia/Manila \
       --nginx --php ver=8.5 --mariadb user=demo pass=temp size=4gb bind=127.0.0.1 \
       --valkey --elastic host=localhost ram=4g --others smartmon nvme gif nodejs
 
@@ -392,8 +390,11 @@ EOF
 kv_set() {
   local ctx=$1 key=$2 val=$3
   case "${ctx}:${key}" in
-    basic:server|basic:host|basic:time|basic:swap|basic:mitigations|basic:auto_updates) ;;
-    php:ver|php:ext|php:children|php:max_requests) ;;
+    basic:host|basic:time|basic:auto_updates) ;;
+    php:ver|php:ext) ;;
+    # Removed in 1.22.41: set from the hardware on every run.
+    basic:server|basic:swap|basic:mitigations|php:children|php:max_requests)
+      removed_option "-- =" ;;
     mariadb:user|mariadb:pass|mariadb:size|mariadb:bind) ;;
     valkey:ram|valkey:policy) ;;
     elastic:host|elastic:ram) ;;
@@ -442,12 +443,11 @@ NORMALIZED_ARGS=()
 # People paste commands from documentation into shells that keep typographic
 # dashes (em dash U+2014, en dash U+2013). Accept them instead of failing with
 # "Unknown argument" and rewrite them to ASCII "--".
-# mitigations= belongs to --basic and --optimize.  Only off (the default
-# since 1.22.5) is accepted, and it changes nothing; validate_all refuses
-# any other value.
-mitigations_set() {
-  [[ -n $1 ]] || die "mitigations= accepts only off, the default (the value is empty)"
-  CPU_MITIGATIONS_SETTING=$1
+# Options removed in 1.22.41 (server type, swap, mitigations, PHP worker
+# count and recycle count): each is derived from the hardware on every run,
+# so install and --optimize always agree.
+removed_option() {
+  die " was removed in 1.22.41: it is set automatically from the hardware (see --help)"
 }
 
 normalize_cli_args() {
@@ -468,9 +468,6 @@ parse_args() {
         ENABLED[basic]=1; shift
         kv_consume basic 0 "$@"
         shift "$KV_CONSUMED"
-        if [[ -n ${OPT[basic.mitigations]+x} ]]; then
-          mitigations_set "${OPT[basic.mitigations]}"
-        fi
         if [[ -n ${OPT[basic.auto_updates]+x} ]]; then
           AUTO_UPDATES_CLI=${OPT[basic.auto_updates]:-(empty)}
         fi
@@ -572,7 +569,7 @@ parse_args() {
             ext=*)    OPT[php.ext]=${1#*=} ;;
             # 1.22.38: unattended-upgrades and the build refresh timer.
             auto_updates=*) AUTO_UPDATES_CLI=${1#*=}; AUTO_UPDATES_CLI=${AUTO_UPDATES_CLI:-(empty)} ;;
-            *)        mitigations_set "${1#*=}" ;;
+            *)        removed_option mitigations= ;;
           esac
           shift
         done
@@ -605,17 +602,11 @@ parse_args() {
         done
         ;;
       --dry-run|--check) DRY_RUN=1; shift ;;
-      mitigations=*)
-        # Same for mitigations= after another flag: `--optimize --dry-run
-        # mitigations=off` used to die as an unknown argument although the
-        # same words in the documented order work.  validate_all checks
-        # that --basic or --optimize is present.
-        mitigations_set "${1#*=}"
-        CPU_MITIGATIONS_LOOSE=1
-        shift ;;
+      mitigations=*) removed_option mitigations= ;;
       auto_updates=*)
-        # The same any-order rule as mitigations=: validate_all checks that
-        # --basic or --optimize is present.
+        # Accepted after another flag too (`--optimize --dry-run
+        # auto_updates=off`): validate_all checks that --basic or --optimize
+        # is present.
         AUTO_UPDATES_CLI=${1#*=}; AUTO_UPDATES_CLI=${AUTO_UPDATES_CLI:-(empty)}
         AUTO_UPDATES_LOOSE=1
         shift ;;

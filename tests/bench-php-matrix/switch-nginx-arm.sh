@@ -49,6 +49,13 @@ case $ARM in
     [[ -x $BIN ]] || { echo "no $BIN" >&2; exit 1; }
     sed -E 's|^[[:space:]]*include[[:space:]]+/etc/nginx/modules-enabled/\*\.conf;|# (bench) modules compiled in|' \
       /etc/nginx/nginx.conf > "$SRC_CONF"
+    # src-trim*: the trim-filter arm (build-nginx-trim.sh); HTML only, inline
+    # JS and CSS left alone (trim_js/trim_css off: newline removal can break
+    # inline scripts).
+    if [[ $TAG == trim* ]]; then
+      sed -i -E '0,/^[[:space:]]*http[[:space:]]*\{/s/^([[:space:]]*http[[:space:]]*\{)/\1\n    trim on;\n    trim_js off;\n    trim_css off;/' "$SRC_CONF"
+      grep -q '^    trim on;' "$SRC_CONF" || { echo "could not turn trim on" >&2; exit 1; }
+    fi
     "$BIN" -t -q -c "$SRC_CONF" || { echo "$BIN rejects the configuration" >&2; exit 1; }
     mkdir -p "$DROPIN_DIR"
     printf '[Service]\nExecStartPre=\nExecStart=\nExecStart=%s -c %s\n' "$BIN" "$SRC_CONF" > "$DROPIN" ;;
@@ -56,6 +63,8 @@ case $ARM in
 esac
 
 systemctl daemon-reload
+# A/B runs switch many times in a few minutes: never trip StartLimitBurst.
+systemctl reset-failed nginx 2>/dev/null || true
 systemctl restart nginx
 for _ in $(seq 1 50); do
   systemctl is-active -q nginx && break

@@ -7,7 +7,35 @@ manifests and run logs these sections cite (`AUDIT-*.md`,
 removed from the tree on 2026-11-19 to keep the repository lean; every one
 is still in git history, for example
 `git show 84b0db5:tests/stress-site/AUDIT-20261117-1.21.30.md`.  The current
-cycle report is `AUDIT-20261130-1.22.36.md`.
+cycle report is `AUDIT-20261201-1.22.41.md`.
+
+## 1.22.41 — Xeon E-2236 (2026-12-01)
+
+Full report: `AUDIT-20261201-1.22.41.md`.  XenForo 2.3.14 only (seeded: 20k
+users, 10k threads, 100k posts, XFES on Elasticsearch), PHP 8.5.13, BOLTed
+builds, clock pinned at 3.6 GHz, 3 rounds with rotated arm order.
+
+- **Tengine trim filter: not shipped.**  Member pages 7-10 % smaller after
+  gzip/Brotli, but every PHP-rendered tier -1.6 to -3.0 % (ranges apart);
+  cached pages are reachable only with XenForo's gzip off (-86 to -94 %).
+- **Defaults held:** 12 PHP-FPM workers (18/24: -1 to -5 %), tracing JIT
+  64 MB (function -11 to -14 %, 128 MB -3 %), 8 nginx workers (12: -5 %
+  cached), MariaDB pool-of-threads (per connection -2.5 to -4.5 %).
+- **1.22.40 -> 1.22.41** (nginx tree only on the request path):
+
+  | Tier | 1.22.40 | 1.22.41 | p99 |
+  |---|---:|---:|---|
+  | guest home (cached, 5 rounds) | 143,978 | 144,993 (+0.7 %) | 0.78 -> 0.79 ms |
+  | guest thread (cached, 5 rounds) | 112,113 | 111,151 (-0.9 %) | 1.02 -> 1.08 ms |
+  | guest home (uncached) | 395 | 396 (+0.3 %) | 319 -> 325 ms |
+  | guest thread (uncached) | 401 | 399 (-0.5 %) | 312 -> 315 ms |
+  | member home | 352 | 353 (+0.3 %) | 389 -> 386 ms |
+  | member thread | 307 | 306 (-0.3 %) | 451 -> 432 ms |
+
+- Suites (test host): test-tuning 0 fail, dry-run matrix 281 pass 0 fail;
+  guest-cache cookie test 60/0 and security probe 36/0 (XenForo).  Fresh
+  install 12 min 34 s, a repeat `--optimize` changes nothing (21 s, same
+  MainPIDs).
 
 ## 1.22.39 (2026-11-30)
 

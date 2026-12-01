@@ -3093,7 +3093,7 @@ tune_php_fpm_version() {
     [[ -n $socket ]] || socket=/run/php/php-fpm.sock
   fi
 
-  local nproc ram_mb max_children max_requests php_budget backlog
+  local nproc ram_mb max_children max_requests backlog
   local opcache_mb memory_mb realpath_kb
   local current_children
   nproc=$(effective_cpus)
@@ -3101,51 +3101,31 @@ tune_php_fpm_version() {
   ram_mb=$(mem_total_mb)
   backlog=$(effective_backlog)
 
-  php_budget=${OPT_PHP_BUDGET_MB:-0}
-  # Capacity and reservation are different numbers.  A live pool keeps its
-  # worker count even when the measured per-worker allowance rises; a fresh
-  # pool is derived from the budget at the standard 96 MB divisor.  The 50%
-  # of RAM ceiling still prevents a small host from overcommitting.
+  # The live count is read only for the right-sizing report below.
   current_children=$(php_pool_max_children)
   # install_php() sets PHP_FRESH_INSTALL: the package may have auto-started
   # its stock 64-worker pool, and that placeholder must not override the
   # hardware-sized pool.
   [[ ${PHP_FRESH_INSTALL:-0} == 1 ]] && current_children=0
-  local live_children="" explicit_value
-  if (( current_children > 0 )) \
-     && systemctl is-active --quiet "php${ver}-fpm" 2>/dev/null; then
-    # A live pool keeps its worker count: the reservation is a memory
-    # estimate, not a worker quota.
-    live_children=$current_children
-  fi
-  # An explicit --php children=/max_requests= written at install time is an
-  # operator decision, not a hardware guess: keep it across --optimize runs.
-  explicit_value=$(explicit_option php_children 2>/dev/null || true)
-  # The plan reserved `children x allowance`, so the budget must be divided by
-  # the same allowance, not the 64 MB install floor.
-  local plan_allowance
-  plan_allowance=$(php_worker_allowance_mb 2>/dev/null || true)
-  [[ $plan_allowance =~ ^[0-9]+$ ]] && (( plan_allowance > 0 )) || plan_allowance=64
-  max_children=$(php_plan_max_children "$nproc" "$ram_mb" "$live_children" "$explicit_value" "$php_budget" "$plan_allowance")
+  # The hardware target (php_children_floor); no option overrides it since
+  # 1.22.41, and a live pool sized by hand is normalised to it.
+  max_children=$(php_children_floor "$ram_mb" "$nproc")
   # Two running versions (an inherited host with one site per version) each
-  # run a static pool.  The plan booked one pool's RAM, and live_children
-  # above is their sum, so split it: each version gets its share and the
-  # total stays what was planned (stable across runs, unlike writing the full
-  # pool into each).
+  # run a static pool.  The plan booked one pool's RAM, so split it: each
+  # version gets its share and the total stays what was planned (stable
+  # across runs, unlike writing the full pool into each).
   local active_versions=0
   active_versions=$(php_fpm_active_versions | grep -c . || true)
-  if [[ -z $explicit_value ]] && (( active_versions > 1 )) \
+  if (( active_versions > 1 )) \
      && systemctl is-active --quiet "php${ver}-fpm" 2>/dev/null; then
     max_children=$(php_split_children "$max_children" "$active_versions")
     tune_summary "PHP ${ver}: ${active_versions} PHP-FPM versions are running; the planned pool is split between them (${max_children} workers each)"
   fi
-  if [[ -z $explicit_value ]]; then
-    # Informational: the note must not mark the pool dirty, or every
-    # --optimize on a host already at the target reloads an unchanged PHP-FPM.
-    local per_cpu
-    per_cpu=$(awk -v t="$(php_workers_per_cpu_tenths)" 'BEGIN{printf "%.1f", t/10}')
-    tune_summary "PHP ${ver}: max_children=${max_children} (hardware target: ${per_cpu} workers per logical CPU; --php children= overrides)"
-  fi
+  # Informational: the note must not mark the pool dirty, or every
+  # --optimize on a host already at the target reloads an unchanged PHP-FPM.
+  local per_cpu
+  per_cpu=$(awk -v t="$(php_workers_per_cpu_tenths)" 'BEGIN{printf "%.1f", t/10}')
+  tune_summary "PHP ${ver}: max_children=${max_children} (hardware target: ${per_cpu} workers per logical CPU)"
   PHP_WRITTEN_CHILDREN=$max_children
   # A pool far larger than the plan is the most expensive misconfiguration
   # seen in the field: a 64-thread host ran 512 static workers (51.8 GB
@@ -3161,9 +3141,6 @@ tune_php_fpm_version() {
     tune_summary "PHP ${ver}: pool right-sized ${current_children} -> ${max_children} workers (~${was_gb} GB -> ~${now_gb} GB resident at ${per_worker} MB each; a pool deeper than the thread count only queues on the scheduler)"
   fi
   max_requests=$(( nproc * 1024 ))
-  if explicit_value=$(explicit_option php_max_requests); then
-    [[ $explicit_value =~ ^[0-9]+$ ]] && (( explicit_value > 0 )) && max_requests=$explicit_value
-  fi
 
   php_ini_profile "$ram_mb"
   opcache_mb=$PHP_PROFILE_OPCACHE_MB
