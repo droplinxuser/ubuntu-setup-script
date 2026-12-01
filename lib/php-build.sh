@@ -227,9 +227,22 @@ _pb_redis_needed() { # app root
 # node_modules, cache and .git skipped) and 20 seconds.  0 present, 1
 # absent, 2 unknown (timeout or unreadable: the caller keeps what the
 # current build has, R41).
+# 1.22.42: the upload trees of a XenForo root (data/, internal_data/: its
+# attachments, avatars and thumbnails) and of a WordPress root
+# (wp-content/uploads/) are skipped too.  They hold no code and no
+# application database, and on a large forum they are millions of files:
+# walking them took the scan past its 20 s on a live board, so every
+# --optimize reported "timed out" and spent the 20 s.  Matched by path from
+# the root and only when the root is that application, so another app's
+# data/ (e.g. data/app.db) is still scanned.
 _PB_SQLITE_SCAN=$(cat <<'EOF'
 re=$'new[[:space:]]+\\\\?SQLite3[[:space:]]*\\(|["\']sqlite:'
-prune=( \( -name vendor -o -name node_modules -o -name cache -o -name .git \) -prune -o )
+r=${1%/}; [[ -n $r ]] || r=/
+skip=()
+[[ -f $r/src/XF.php ]] && skip+=( -o -path "$r/data" -o -path "$r/internal_data" )
+[[ -f $r/wp-config.php ]] && skip+=( -o -path "$r/wp-content/uploads" )
+prune=( \( -name vendor -o -name node_modules -o -name cache -o -name .git "${skip[@]}" \) -prune -o )
+set -- "$r"
 if find "$1" -maxdepth 4 "${prune[@]}" -type f -name '*.php' -size -8M -print0 2>/dev/null \
      | xargs -0 -r grep -lE -- "$re" 2>/dev/null | head -n 1 | grep -q .; then
   echo hit; exit 0

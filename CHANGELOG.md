@@ -8,6 +8,29 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.42 (2026-12-01)
+
+- **The PHP build's SQLite scan skips XenForo and WordPress upload trees.**
+  Every `--optimize` (and the PHP build plan) checks each application root
+  for SQLite use: `new SQLite3`, a `sqlite:` DSN, or a database file within
+  4 levels, in at most 20 s.  On a large live XenForo board it ran out of
+  time on every run ("SQLite scan of ... timed out or was unreadable;
+  keeping the current build's SQLite modules"), spending the 20 s each
+  time.  The walk went through `data/` and `internal_data/`, which hold
+  every attachment, avatar and thumbnail.
+  - A XenForo root (`src/XF.php`) no longer walks `data/` and
+    `internal_data/`; a WordPress root (`wp-config.php`) no longer walks
+    `wp-content/uploads/`.  They hold no code and no application
+    database.  The match is by path from the root, so another application's
+    `data/app.db` is still found.
+  - Measured on the Xeon E-2236 test host, cold cache, a synthetic XenForo
+    root with 603,001 files: 1.98-2.78 s -> 0.29 s, and the time no longer
+    grows with the number of attachments.
+  - Nothing else changes: a timed-out scan already kept the current
+    build's SQLite modules, so no build differs.
+  - Unit tests: the upload trees are skipped in each application's root and
+    still scanned elsewhere (t-php-build 411 pass).
+
 ## 1.22.41 (2026-12-01)
 
 - **Five options removed; the values are derived from the hardware on every

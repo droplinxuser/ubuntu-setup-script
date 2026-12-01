@@ -739,6 +739,25 @@ check "sqlite: a database at depth 4 is found" test "$(sq "$S/depth4")" = 0
 check "sqlite: deeper than 4 levels is not scanned" test "$(sq "$S/deep")" = 1
 check "sqlite: a plain PHP root is no SQLite use" test "$(sq "$S/none")" = 1
 check "sqlite: a missing root is unknown" test "$(sq "$S/missing")" = 2
+# 1.22.42: a XenForo root's data/ and internal_data/ and a WordPress root's
+# wp-content/uploads/ are upload trees (millions of files on a big board:
+# the walk timed out on a live forum); they are skipped, by path from the
+# root, and only in that application's root.
+mkdir -p "$S/xf/src" "$S/xf/data/attachments/0" "$S/xf/internal_data/attachments/1" "$S/xf/library"
+printf '<?php\n' > "$S/xf/src/XF.php"
+printf 'SQLite format 3\000' > "$S/xf/data/attachments/0/upload.db"
+printf 'SQLite format 3\000' > "$S/xf/internal_data/attachments/1/upload.sqlite"
+printf '<?php $pdo = new PDO("sqlite:/x");\n' > "$S/xf/internal_data/attachments/1/upload.php"
+check "sqlite: a XenForo root's data/ and internal_data/ are not scanned" test "$(sq "$S/xf")" = 1
+printf 'SQLite format 3\000' > "$S/xf/library/addon.db"
+check "sqlite: a XenForo root still finds a database outside its upload trees" test "$(sq "$S/xf/")" = 0
+mkdir -p "$S/wpup/wp-content/uploads/2026/12"
+printf '<?php\n' > "$S/wpup/wp-config.php"
+printf 'SQLite format 3\000' > "$S/wpup/wp-content/uploads/2026/12/file.db"
+check "sqlite: a WordPress root's wp-content/uploads/ is not scanned" test "$(sq "$S/wpup")" = 1
+mkdir -p "$S/notxf/internal_data"
+printf 'SQLite format 3\000' > "$S/notxf/internal_data/app.db"
+check "sqlite: internal_data/ of a root that is not XenForo is still scanned" test "$(sq "$S/notxf")" = 0
 sqcache=$TMP/sq-cache-reuse
 mkdir -p "$S/cached"
 printf 'SQLite format 3\000' > "$S/cached/a.db"
