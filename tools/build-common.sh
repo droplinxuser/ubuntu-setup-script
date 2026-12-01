@@ -108,36 +108,27 @@ install_stripped() { # src dst
 # Hashing them meant a kernel or microcode update on a Zen 5 host kept every
 # compiled service down until the native rebuild finished.
 #
-# 1.22.5: the list 1.22.0-1.22.4 hashed is frozen as CPU_ISA_FLAGS_V1, and
-# CPU_ISA_FLAGS adds the extensions clang can emit without an intrinsic
+# CPU_ISA_FLAGS also lists the extensions clang can emit without an intrinsic
 # (cmpxchg16b for 16-byte atomics, prefetchw for __builtin_prefetch(p, 1),
 # AVX512-FP16 for _Float16, ...), in their /proc/cpuinfo spelling (Linux
 # calls PREFETCHW 3dnowprefetch; it is hashed as clang's prfchw).  One of
 # them hidden or masked on the same CPU model (cloud CPU-model masking,
-# clearcpuid=, live migration) is now a CPU change.  cpu_fingerprint_matches
-# still accepts the V1 hash (and its rdrnd/rdseed combinations): a host
-# built by 1.22.0-1.22.4 sees no CPU change after the update (a false one
-# would keep every compiled service down until the native rebuild), and its
-# next build records the new hash.  Flags only intrinsics use, or that
+# clearcpuid=, live migration) is a CPU change.  1.22.43 dropped the
+# acceptance of the 1.22.0-1.22.4 hashes (the old flag list, with or without
+# rdrnd/rdseed): a read-only check of every live host on 2026-12-01 found
+# every build.info matching its CPU exactly.  Flags only intrinsics use, or that
 # kernels and hypervisors hide by policy (fsgsbase, rdpid, pku, serialize,
 # wbnoinvd, movdir*, cmpccxadd, sha512/sm3/sm4, amx_fp16, ...), are not
 # listed: hashing them made a boot option or a VM CPU model a "CPU change".
 # A flag that only APPEARS (a newer kernel names it) is no change either:
 # cpu_fingerprint_matches compares the recorded cpu_info= text as a set.
-CPU_ISA_FLAGS_V1="sse3 ssse3 sse4_1 sse4_2 popcnt avx avx2 fma f16c bmi1 bmi2 lzcnt movbe adx aes pclmulqdq vaes vpclmulqdq sha_ni xsave xsavec xsaveopt xsaves avx512f avx512dq avx512cd avx512bw avx512vl avx512_vnni avx512_bf16 avx512vbmi avx512_vbmi2 avx512ifma avx512_bitalg avx512_vpopcntdq gfni avx_vnni amx_tile amx_bf16 amx_int8 clflushopt clwb"
-CPU_ISA_FLAGS="$CPU_ISA_FLAGS_V1 cx16 prfchw lahf_lm avx_ifma avx_vnni_int8 avx_ne_convert avx512_fp16 avx512_vp2intersect sse4a xop fma4 tbm"
-# The flags 1.22.0-1.22.3 hashed on top of CPU_ISA_FLAGS_V1 (see
-# cpu_fingerprint_matches).
-CPU_ISA_FLAGS_LEGACY="rdrnd rdseed"
+CPU_ISA_FLAGS="sse3 ssse3 sse4_1 sse4_2 popcnt avx avx2 fma f16c bmi1 bmi2 lzcnt movbe adx aes pclmulqdq vaes vpclmulqdq sha_ni xsave xsavec xsaveopt xsaves avx512f avx512dq avx512cd avx512bw avx512vl avx512_vnni avx512_bf16 avx512vbmi avx512_vbmi2 avx512ifma avx512_bitalg avx512_vpopcntdq gfni avx_vnni amx_tile amx_bf16 amx_int8 clflushopt clwb cx16 prfchw lahf_lm avx_ifma avx_vnni_int8 avx_ne_convert avx512_fp16 avx512_vp2intersect sse4a xop fma4 tbm"
 
 # The plain text the fingerprint hashes (diagnostics and build.info cpu_info=).
-# FORCE (x86 only): ISA names added to the list as if /proc/cpuinfo had them,
-# for the 1.22.0-1.22.3 fingerprints.  ALLOW: the x86 allow-list (default
-# CPU_ISA_FLAGS; CPU_ISA_FLAGS_V1 gives the 1.22.0-1.22.4 text).
-cpu_fingerprint_text() { # [force] [allow]
-  local info=${SETUP_CPUINFO:-/proc/cpuinfo} force=${1:-} allow=${2:-$CPU_ISA_FLAGS}
+cpu_fingerprint_text() {
+  local info=${SETUP_CPUINFO:-/proc/cpuinfo}
   [[ -r $info ]] || return 0
-  awk -F'[[:space:]]*:[[:space:]]*' -v allow="$allow" -v force="$force" '
+  awk -F'[[:space:]]*:[[:space:]]*' -v allow="$CPU_ISA_FLAGS" '
     BEGIN { n = split(allow, a, " "); for (i = 1; i <= n; i++) ok[a[i]] = 1
             alias["pni"] = "sse3"; alias["abm"] = "lzcnt"; alias["rdrand"] = "rdrnd"
             alias["3dnowprefetch"] = "prfchw" }
@@ -153,8 +144,7 @@ cpu_fingerprint_text() { # [force] [allow]
         x = (f[i] in alias) ? alias[f[i]] : f[i]
         # x86: only allow-listed ISA flags; aarch64 Features are all ISA.
         if ($1 == "Features" || (x in ok)) isa[x] = 1
-      }
-      if ($1 == "flags") { k = split(force, g, " "); for (i = 1; i <= k; i++) isa[g[i]] = 1 } }
+      } }
     END {
       s = ""; c = 0
       for (x in isa) list[++c] = x
@@ -190,9 +180,9 @@ cpu_has_flag() { # FLAG
 # Prints the hash stored as cpu= in every build.info.  Empty /proc/cpuinfo
 # gives an empty string, which every gate treats as a mismatch (rebuild),
 # never as "skip the check".
-cpu_fingerprint() { # [force] [allow]
+cpu_fingerprint() {
   local t
-  t=$(cpu_fingerprint_text "${1:-}" "${2:-}")
+  t=$(cpu_fingerprint_text)
   [[ -n $t ]] || return 0
   printf '%s' "$t" | sha256sum | cut -c1-16
 }
@@ -219,13 +209,8 @@ cpu_fingerprint_superset() { # BUILT BUILT_TEXT
 }
 
 # 0 when BUILT (a build.info cpu= value) was made for this CPU.  Every gate
-# and staleness check uses this, never a plain string compare: a build from
-# 1.22.0-1.22.4 recorded the hash of CPU_ISA_FLAGS_V1 (accepted as well), and
-# one from 1.22.0-1.22.3 a V1 hash that included rdrnd/rdseed when the kernel
-# showed them, so each of their four combinations is accepted too.  An
-# update to this version therefore rebuilds nothing, and a Zen 5 host whose
-# kernel hid RDSEED after such a build keeps serving.  Empty BUILT or an
-# unreadable /proc/cpuinfo is a mismatch.
+# and staleness check uses this, never a plain string compare.  Empty BUILT
+# or an unreadable /proc/cpuinfo is a mismatch.
 #
 # BUILT_TEXT (optional, 1.22.5): the build.info cpu_info= text.  When it is
 # the text BUILT hashes, the build also matches if the CPU identity fields
@@ -234,23 +219,11 @@ cpu_fingerprint_superset() { # BUILT BUILT_TEXT
 # -march=native build; one that disappears, or another CPU, still does.
 #   cpu_fingerprint_matches BUILT [BUILT_TEXT]
 cpu_fingerprint_matches() {
-  local built=${1:-} btext=${2:-} now extra
+  local built=${1:-} btext=${2:-} now
   now=$(cpu_fingerprint)
   [[ -n $built && -n $now ]] || return 1
   [[ $built == "$now" ]] && return 0
-  cpu_fingerprint_superset "$built" "$btext" && return 0
-  [[ -n $(awk '$1 == "flags" { print; exit }' "${SETUP_CPUINFO:-/proc/cpuinfo}" 2>/dev/null) ]] || return 1
-  # Each legacy flag alone, then all of them (rdrnd, rdseed, "rdrnd rdseed").
-  local -a combos
-  read -r -a combos <<<"$CPU_ISA_FLAGS_LEGACY"
-  combos+=("$CPU_ISA_FLAGS_LEGACY")
-  # The 1.22.4 hash (V1 alone), then V1 with each legacy flag alone and with
-  # all of them (rdrnd, rdseed, "rdrnd rdseed").
-  combos=("" "${combos[@]}")
-  for extra in "${combos[@]}"; do
-    [[ $built == "$(cpu_fingerprint "$extra" "$CPU_ISA_FLAGS_V1")" ]] && return 0
-  done
-  return 1
+  cpu_fingerprint_superset "$built" "$btext"
 }
 
 # The die message for a failed `perf record -j any,u`, with perf's own reason

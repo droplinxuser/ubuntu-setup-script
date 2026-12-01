@@ -1535,8 +1535,8 @@ configure_limits() {
   local limits_src="${SCRIPT_DIR}/configs/system/limits.conf"
   local dropin=/etc/security/limits.d/99-setup.conf
   mkdir -p /etc/security/limits.d
-  # Record the original files so --purge can put the machine back.
-  record_original /etc/security/limits.conf limits.conf
+  # Record the original drop-in so --purge can put the machine back.  The
+  # distribution /etc/security/limits.conf is never touched (1.22.43).
   record_original "$dropin" limits.d-99-setup.conf
   if [[ -f $limits_src ]]; then
     install -m 644 "$limits_src" "$dropin"
@@ -1559,15 +1559,6 @@ www-data      hard nofile 1048576
 EOF
   fi
   chmod 644 "$dropin"
-  # Older setup.sh releases replaced /etc/security/limits.conf wholesale.
-  # Put the distribution file back when we can prove it is our old copy.
-  if [[ -f "${BACKUP_DIR}/limits.conf.recorded" ]] \
-     && [[ $(<"${BACKUP_DIR}/limits.conf.recorded") == present ]] \
-     && [[ -f "${BACKUP_DIR}/limits.conf" ]] \
-     && cmp -s /etc/security/limits.conf "$limits_src"; then
-    cp -a "${BACKUP_DIR}/limits.conf" /etc/security/limits.conf
-    info "Restored original /etc/security/limits.conf; limits now use the drop-in"
-  fi
   cat "$dropin"
 }
 

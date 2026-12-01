@@ -338,15 +338,8 @@ check "cpu_fingerprint: the text maps pni/abm to sse3/lzcnt and keeps the model"
   bash -c '[[ $1 == *"model=106;"* && $1 == *isa=*sse3* && $1 == *lzcnt* && $1 != *pni* ]]' _ "$TNB_FPT"
 # rdrnd/rdseed are hidden by kernel policy (Linux clears RDSEED on Zen 5
 # parts with the RDSEED erratum; microcode gives it back), so they are not
-# hashed (1.22.4), and a 1.22.0-1.22.3 hash that included them still matches.
+# hashed (1.22.4).
 sed -E '/^flags/ s/ (rdrand|rdseed)//g' "$TNB_CPU/x86-a" > "$TMP/tnb-x86-a-nordseed"
-sed -E '/^flags/ s/ rdseed//' "$TNB_CPU/x86-a" > "$TMP/tnb-x86-a-nordseed1"
-tnb_fp_legacy() ( # cpuinfo-file -> the 1.22.3 hash (rdrnd/rdseed hashed when shown)
-  . "$TNB_REPO/tools/build-common.sh"
-  set +eE; trap - ERR
-  extra=$(awk '/^flags/ { for (i = 1; i <= NF; i++) if ($i == "rdrand") r = "rdrnd"; else if ($i == "rdseed") s = "rdseed"; print r, s; exit }' "$1")
-  SETUP_CPUINFO=$1 cpu_fingerprint "$extra" "$CPU_ISA_FLAGS_V1"
-)
 tnb_fp_matches() ( # cpuinfo-file built-hash [built cpu_info= text]
   . "$TNB_REPO/tools/build-common.sh"
   set +eE; trap - ERR
@@ -356,22 +349,13 @@ check "cpu_fingerprint: rdrnd/rdseed are not in the hashed text" \
   bash -c '[[ $1 != *rdrnd* && $1 != *rdseed* ]]' _ "$TNB_FPT"
 check "cpu_fingerprint: the kernel hiding RDSEED/RDRAND is not a CPU change" \
   test "$(tnb_fp "$TMP/tnb-x86-a-nordseed")" = "$TNB_FPA"
-TNB_LEG=$(tnb_fp_legacy "$TNB_CPU/x86-a")
-check "cpu_fingerprint_matches: the 1.22.3 hash (with rdrnd/rdseed) differs from the new one" \
-  test "$TNB_LEG" != "$TNB_FPA"
-check "cpu_fingerprint_matches: the 1.22.3 hash still matches (an update rebuilds nothing)" \
-  tnb_fp_matches "$TNB_CPU/x86-a" "$TNB_LEG"
-check "cpu_fingerprint_matches: a 1.22.3 build stays valid after the kernel hid RDSEED" \
-  tnb_fp_matches "$TMP/tnb-x86-a-nordseed1" "$TNB_LEG"
 check "cpu_fingerprint_matches: the new hash matches" \
   tnb_fp_matches "$TNB_CPU/x86-a" "$TNB_FPA"
 check "cpu_fingerprint_matches: another CPU's new hash does not match" \
   not tnb_fp_matches "$TNB_CPU/x86-a" "$(tnb_fp "$TNB_CPU/x86-d")"
-check "cpu_fingerprint_matches: another CPU's 1.22.3 hash does not match" \
-  not tnb_fp_matches "$TNB_CPU/x86-a" "$(tnb_fp_legacy "$TNB_CPU/x86-d")"
 # 1.22.5: CPU_ISA_FLAGS gained the extensions clang can emit without an
-# intrinsic; the 1.22.0-1.22.4 list is frozen as CPU_ISA_FLAGS_V1 and its
-# hashes keep matching (a false CPU change keeps every service down).
+# intrinsic.  1.22.43 dropped the acceptance of the 1.22.0-1.22.4 hashes (no
+# live host had one left): such a hash is now a CPU change.
 # tnb_fp_1224 is a frozen copy of 1.22.4's cpu_fingerprint (list and awk),
 # so the test does not depend on the code it checks.
 tnb_fp_1224() { # cpuinfo-file [force] -> the cpu= hash 1.22.4 recorded
@@ -399,11 +383,6 @@ tnb_fp_1224() { # cpuinfo-file [force] -> the cpu= hash 1.22.4 recorded
       printf "%sisa=%s\n", id, s }' "$1")
   printf '%s' "$t" | sha256sum | cut -c1-16
 }
-tnb_fp_v1() ( # cpuinfo-file -> cpu_fingerprint with CPU_ISA_FLAGS_V1
-  . "$TNB_REPO/tools/build-common.sh"
-  set +eE; trap - ERR
-  SETUP_CPUINFO=$1 cpu_fingerprint "" "$CPU_ISA_FLAGS_V1"
-)
 sed -E '/^flags/ s/$/ avx512_fp16 movdiri/' "$TNB_CPU/x86-a" > "$TMP/tnb-x86-a-new"
 sed -E '/^flags/ s/ avx512_fp16//' "$TMP/tnb-x86-a-new" > "$TMP/tnb-x86-a-masked"
 TNB_FPN=$(tnb_fp "$TMP/tnb-x86-a-new")
@@ -412,15 +391,13 @@ check "ISA list v2: the new hash differs from the 1.22.4 one on a CPU with the a
   bash -c '[[ -n $1 && -n $2 && $1 != "$2" ]]' _ "$TNB_FPN" "$TNB_1224"
 check "ISA list v2: the hashed text has cx16, prfchw (3dnowprefetch) and avx512_fp16, not the intrinsic-only movdiri" \
   bash -c '[[ $1 == *cx16* && $1 == *prfchw* && $1 == *avx512_fp16* && $1 != *movdiri* && $1 != *3dnowprefetch* ]]' _ "$(tnb_fp_text "$TMP/tnb-x86-a-new")"
-check "ISA list v2: cpu_fingerprint with CPU_ISA_FLAGS_V1 gives exactly the 1.22.4 hash" \
-  test "$(tnb_fp_v1 "$TMP/tnb-x86-a-new")" = "$TNB_1224"
 for tnb_x in "" rdrnd rdseed "rdrnd rdseed"; do
-  check "ISA list v2: a 1.22.0-1.22.4 build (legacy flags: ${tnb_x:-none}) sees no CPU change after the update" \
-    tnb_fp_matches "$TMP/tnb-x86-a-new" "$(tnb_fp_1224 "$TMP/tnb-x86-a-new" "$tnb_x")"
+  check "1.22.43: a 1.22.0-1.22.4 hash (legacy flags: ${tnb_x:-none}) is no longer accepted" \
+    not tnb_fp_matches "$TMP/tnb-x86-a-new" "$(tnb_fp_1224 "$TMP/tnb-x86-a-new" "$tnb_x")"
 done
 unset tnb_x
-check "ISA list v2: a 1.22.4 build of the original fixture still matches it" \
-  tnb_fp_matches "$TNB_CPU/x86-a" "$(tnb_fp_1224 "$TNB_CPU/x86-a")"
+check "1.22.43: a 1.22.4 build of the original fixture is a CPU change now" \
+  not tnb_fp_matches "$TNB_CPU/x86-a" "$(tnb_fp_1224 "$TNB_CPU/x86-a")"
 check "ISA list v2: a 1.22.4 build of another CPU model does not match" \
   not tnb_fp_matches "$TMP/tnb-x86-a-new" "$(tnb_fp_1224 "$TNB_CPU/x86-d")"
 check "ISA list v2: a 1.22.4 build of a CPU with AVX-512 does not match one without" \
@@ -459,15 +436,15 @@ check "cpu_fingerprint_matches: a text that is not the recorded hash's is ignore
   not tnb_fp_matches "$TMP/tnb-x86-a-newkernel" "$TNB_FPN" "${TNB_TXN/isa=/isa=aes,}x"
 check "cpu_fingerprint_matches: another CPU's text and hash do not match" \
   not tnb_fp_matches "$TNB_CPU/x86-a" "$(tnb_fp "$TNB_CPU/x86-d")" "$(tnb_fp_text "$TNB_CPU/x86-d")"
-check "cpu_fingerprint_matches: a 1.22.4 build (V1 hash and text) stays valid after a kernel upgrade names new flags" \
-  tnb_fp_matches "$TMP/tnb-x86-a-newkernel" "$(tnb_fp_1224 "$TMP/tnb-x86-a-new")"
+check "1.22.43: a 1.22.4 hash is not accepted after a kernel upgrade either" \
+  not tnb_fp_matches "$TMP/tnb-x86-a-newkernel" "$(tnb_fp_1224 "$TMP/tnb-x86-a-new")"
 sed -E '/^Features/ s/$/ sve2p9/' "$TNB_CPU/arm64" > "$TMP/tnb-arm64-new"
 check "cpu_fingerprint_matches: arm64 Features gaining a name keeps the build through its text" \
   tnb_fp_matches "$TMP/tnb-arm64-new" "$(tnb_fp "$TNB_CPU/arm64")" "$(tnb_fp_text "$TNB_CPU/arm64")"
 check "the nginx and PHP CPU gates pass the recorded cpu_info= text" \
   bash -c '(( $(grep -c "cpu_fingerprint_matches .*cpu_info" "$1/tools/nginx-build.sh") == 4 && $(grep -c "cpu_fingerprint_matches .*cpu_info" "$1/tools/php-build.sh") == 3 ))' _ "$TNB_REPO"
 unset TNB_FPN TNB_1224 TNB_TXN
-unset -f tnb_fp_1224 tnb_fp_v1
+unset -f tnb_fp_1224
 check "cpu_fingerprint_matches: an empty build value is a mismatch" \
   not tnb_fp_matches "$TNB_CPU/x86-a" ""
 check "cpu_fingerprint_matches: unreadable cpuinfo is a mismatch" \

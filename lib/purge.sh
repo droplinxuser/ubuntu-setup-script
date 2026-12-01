@@ -231,14 +231,6 @@ purge_basic() {
     [[ -n $orig_out ]] && ufw --force default "$orig_out" outgoing || true
   fi
 
-  # limits.conf is only restored when it provably still holds our old
-  # whole-file copy (pre-drop-in releases); configure_limits applies the same
-  # rule, so an operator-edited file is never overwritten with a stale snapshot.
-  if [[ -f "${BACKUP_DIR}/limits.conf.recorded" ]] \
-     && [[ $(<"${BACKUP_DIR}/limits.conf.recorded") == present ]] \
-     && cmp -s /etc/security/limits.conf "${SCRIPT_DIR}/configs/system/limits.conf" 2>/dev/null; then
-    restore_original /etc/security/limits.conf limits.conf
-  fi
   restore_original /etc/security/limits.d/99-setup.conf limits.d-99-setup.conf
   restore_original /etc/sysctl.conf sysctl.conf
   restore_original /etc/ufw/sysctl.conf ufw-sysctl.conf

@@ -262,8 +262,8 @@ empties the cache.
 `-march=native` can use; security and microcode flags never count, and
 neither do RDRAND/RDSEED, which the kernel hides by policy: Linux clears
 RDSEED on AMD Zen 5 parts with the RDSEED erratum, and a microcode update
-gives it back; a build from 1.22.0-1.22.3, whose fingerprint still included
-them, keeps matching).  When a
+gives it back).  A build recorded by 1.22.0-1.22.4 (an older fingerprint) is
+no longer accepted since 1.22.43; no live host had one left.  When a
 unit starts on a CPU that does not match, its `ExecStartPre` starts
 `setup-build-cpu.service` and fails: **the service stays down until the
 native rebuild finishes**, by design (there is no generic fallback binary).

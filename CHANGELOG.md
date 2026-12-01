@@ -8,6 +8,31 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.43 (2026-12-01)
+
+Removal only, after a read-only check of all 21 live hosts on 2026-12-01.
+
+- **The 1.22.0-1.22.4 CPU fingerprints are no longer accepted.**  The build
+  CPU gate accepted the hashes those releases recorded (the frozen
+  `CPU_ISA_FLAGS_V1` list, with or without rdrnd/rdseed), so updating from
+  them did not trigger a rebuild.  Every `build.info` on every live host
+  (nginx, PHP, Valkey; 50 files) now records `cpu_info=` and matches its CPU
+  exactly, so the acceptance went: `CPU_ISA_FLAGS_V1` and
+  `CPU_ISA_FLAGS_LEGACY` are merged into one `CPU_ISA_FLAGS`, and
+  `cpu_fingerprint` / `cpu_fingerprint_text` lose the `force` and `allow`
+  parameters that only computed those old hashes.  The hash of today's builds
+  is unchanged, so nothing rebuilds.  A build from 1.22.0-1.22.4 found
+  anywhere now counts as a CPU change and is rebuilt natively.
+- **The `/etc/security/limits.conf` restore is gone.**  `--basic` and
+  `--purge basic` put the distribution file back only when it was
+  byte-identical to the current `configs/system/limits.conf`.  No host's
+  file ever is: the hosts hold either the distribution file (5) or one of
+  three older whole-file copies written before the drop-in existed (16),
+  so the restore never ran.  The old copies are harmless: the managed
+  `limits.d/99-setup.conf` drop-in overrides them (every user gets
+  `nofile 1048576`).  The original `limits.conf` is no longer recorded
+  either; `--purge` still removes the drop-in.
+
 ## 1.22.42 (2026-12-01)
 
 - **The PHP build's SQLite scan skips XenForo and WordPress upload trees.**
