@@ -7481,8 +7481,8 @@ check "nginx-build: only the modules server-configs-nginx uses (no mail/stream/s
   bash -c 'for w in http_v3_module http_realip_module http_stub_status_module with-threads without-http_ssi_module without-http_grpc_module; do grep -q -- "$w" <<<"$1" || exit 1; done; ! grep -qE -- "--with-(mail|stream|http_dav|http_mp4|http_sub|http_acme|http_gzip_static)" <<<"$1"' _ "$nginx_modules"
 check "nginx-build: only the Brotli filter is compiled in statically (--add-module=ngx_brotli/filter, no brotli_static, never a dynamic module)" \
   bash -c 'grep -qF -- "--add-module=\"\$work/ngx_brotli/filter\"" "$1" && ! grep -qF -- "--add-module=\"\$work/ngx_brotli\"" "$1" && ! grep -qE -- "^[^#]*--add-dynamic-module" "$1"' _ "$ROOT/tools/nginx-build.sh"
-check "nginx-build: auth_basic and limit_req compiled in, limit_conn left out; recipe 6" \
-  bash -c '! grep -q -- "--without-http_auth_basic_module" <<<"$1" && ! grep -q -- "--without-http_limit_req_module" <<<"$1" && grep -q -- "--without-http_limit_conn_module" <<<"$1" && grep -q "^BUILD_RECIPE=6" "$2"' \
+check "nginx-build: auth_basic and limit_req compiled in, limit_conn left out; recipe 7" \
+  bash -c '! grep -q -- "--without-http_auth_basic_module" <<<"$1" && ! grep -q -- "--without-http_limit_req_module" <<<"$1" && grep -q -- "--without-http_limit_conn_module" <<<"$1" && grep -q "^BUILD_RECIPE=7" "$2"' \
   _ "$nginx_modules" "$ROOT/tools/nginx-build.sh"
 unset nginx_modules
 # install_stripped under set -euo pipefail with no GitHub toolchain directory

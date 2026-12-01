@@ -115,7 +115,8 @@ BUILD_COMMON=${NGINX_BUILD_COMMON:-$(dirname "$SELF")/build-common.sh}
 # a host on recipe 4 rebuilds on its next --optimize or refresh.
 # 6 = 1.22.45: the neutral error page compiled in (error_page_patch) for
 # 401/403/404/500/502/503/504; a recipe-5 host rebuilds the same way.
-BUILD_RECIPE=6
+# 7 = 1.22.46: application (PHP) HTML 404s get the same page (app404_patch).
+BUILD_RECIPE=7
 NGINX_FALLBACK_DEFAULT=1.31.10
 if [[ $CI == 1 ]]; then
   COMPONENTS=(nginx aws-lc pcre2 zlib-ng brotli ngx-brotli)
@@ -337,6 +338,8 @@ BRAND_PAGES_FILE=src/http/ngx_http_special_response.c
 #     NGINX_VER_BUILD, "nginx") are deleted: error pages end with </body></html>.
 #   error pages: error_page_patch replaces the 401/403/404/50x pages (its
 #     shape check runs with the counts above, before any file changes).
+#   application 404s: app404_patch (upstream module) answers a PHP 404 page
+#     with the same neutral page (checked with the counts above too).
 # Status 1 with the reason on stderr when a count differs.
 brand_patch() { # dir
   local d=$1 f n
@@ -354,6 +357,7 @@ brand_patch() { # dir
   n=$(grep -c '^"<hr><center>' "$d/$BRAND_PAGES_FILE" || true)
   (( n == 3 )) || { say "branding: $BRAND_PAGES_FILE has $n '\"<hr><center>' tail lines (expected 3)"; return 1; }
   error_page_check "$d" || return 1
+  app404_check "$d" || return 1
   for f in "${BRAND_HEADER_FILES[@]}"; do
     sed -i 's/r->headers_out\.server == NULL/0 \&\& r->headers_out.server == NULL/g' "$d/$f"
     n=$( { grep -oF '0 && r->headers_out.server == NULL' "$d/$f" || true; } | wc -l)
@@ -362,13 +366,14 @@ brand_patch() { # dir
   sed -i '/^"<hr><center>/d' "$d/$BRAND_PAGES_FILE"
   n=$(grep -c '<hr><center>' "$d/$BRAND_PAGES_FILE" || true)
   (( n == 0 )) || { say "branding: $BRAND_PAGES_FILE still has $n '<hr><center>' lines"; return 1; }
-  error_page_patch "$d"
+  error_page_patch "$d" && app404_patch "$d"
 }
 
 # ------------------------------------------------------------- error pages
 # The built-in pages of the codes below are replaced with one neutral page
 # (1.22.45): status code, one line per status, a generic hint, and two
-# actions (Home = "/", Try again = the same URL).  Compiled in, so every
+# actions (Home = "/", Try again = the same URL); 403 and 404 have Home only
+# and no hint (1.22.46: retrying cannot help there).  Compiled in, so every
 # vhost, catch-all and location gets it with no configuration, it costs no
 # file read or internal redirect, and it still renders when PHP-FPM, an
 # upstream or the config tree's own files are broken.  An `error_page` in a
@@ -401,6 +406,9 @@ error_page_html() { # code
     IFS='|' read -r code title line <<<"$row"
   done
   [[ -n $code ]] || return 1
+  # 403 and 404: retrying cannot help, so Home only and no retry hint.
+  local hint=" Please try again, or go back home." again='<a href="">Try again</a>'
+  case $code in 403|404) hint=""; again="" ;; esac
   cat <<EOF
 <!doctype html>
 <html lang="en">
@@ -425,8 +433,8 @@ a:first-child{background:var(--f);border-color:var(--f);color:var(--b)}
 <main>
 <b>$code</b>
 <h1>$title</h1>
-<p>$line Please try again, or go back home.</p>
-<nav aria-label="Error page actions"><a href="/">Home</a><a href="">Try again</a></nav>
+<p>$line$hint</p>
+<nav aria-label="Error page actions"><a href="/">Home</a>$again</nav>
 </main>
 EOF
 }
@@ -644,6 +652,175 @@ error_page_patch() { # dir
   if (( n != ${#ERROR_PAGE_CODES[@]} + 2 )) || (( $(grep -c '^static u_char ngx_setup_error_[0-9]*_gz\[\] = {$' "$tmp") != ${#ERROR_PAGE_CODES[@]} )); then
     rm -f "$tmp"; say "error pages: $n markers after patching (expected $(( ${#ERROR_PAGE_CODES[@]} + 2 )))"; return 1
   fi
+  cat "$tmp" > "$f"; rm -f "$tmp"
+  return 0
+}
+
+# ------------------------------------------------------- application 404s
+# 1.22.45: a 404 page an application renders through PHP (XenForo's "The
+# requested page could not be found", WordPress's theme 404, Chevereto's) is
+# answered with the neutral 404 page instead, the way nginx's own
+# intercept_404 (memcached) does it: the upstream request ends with 404 and
+# nginx sends its built-in page.  Only when every condition holds:
+#   * FastCGI (u->conf->module "fastcgi"), GET or HEAD, status 404;
+#   * the response is text/html: JSON, XML and anything else pass through
+#     (XenForo AJAX and API, the WordPress REST API, sitemaps, Chevereto's
+#     JSON API keep their own error bodies);
+#   * the location has no `error_page 404` of its own (an operator's routing
+#     404 keeps the application's page);
+#   * the vhost did not opt out with `set $setup_app_404 off;`.
+# Set-Cookie headers of that response are kept (unless the location hides
+# them, as the guest caches do), so a session or CSRF cookie is not lost.  A
+# guest cache stores the 404 as nginx's error marker for its 404 validity
+# (fastcgi_cache_valid), the same as fastcgi_intercept_errors would, so a
+# repeated missing URL is answered without PHP.  fastcgi_intercept_errors
+# itself stays off: it would also send PHP's 404s into a routing error_page
+# (`error_page 404 /index.php`) and loop.
+UPSTREAM_FILE=src/http/ngx_http_upstream.c
+APP404_ANCHOR='    if (status == NGX_HTTP_NOT_FOUND && u->conf->intercept_404) {'
+
+app404_c() {
+  cat <<'EOF'
+/* setup-nginx-build: neutral page for application 404s */
+static ngx_uint_t
+ngx_setup_app_404(ngx_http_request_t *r, ngx_http_upstream_t *u)
+{
+    ngx_str_t                   name = ngx_string("setup_app_404");
+    ngx_uint_t                  i;
+    ngx_table_elt_t            *h, *ho;
+    ngx_http_err_page_t        *err_page;
+    ngx_http_variable_value_t  *vv;
+    ngx_http_core_loc_conf_t   *clcf;
+
+    if (u->headers_in.status_n != NGX_HTTP_NOT_FOUND
+        || !(r->method & (NGX_HTTP_GET|NGX_HTTP_HEAD))
+        || u->conf->module.len != sizeof("fastcgi") - 1
+        || ngx_strncmp(u->conf->module.data, "fastcgi",
+                       sizeof("fastcgi") - 1) != 0
+        || u->headers_in.content_type == NULL
+        || u->headers_in.content_type->value.len < sizeof("text/html") - 1
+        || ngx_strncasecmp(u->headers_in.content_type->value.data,
+                           (u_char *) "text/html", sizeof("text/html") - 1)
+           != 0)
+    {
+        return 0;
+    }
+
+    clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+
+    if (clcf->error_pages) {
+        err_page = clcf->error_pages->elts;
+        for (i = 0; i < clcf->error_pages->nelts; i++) {
+            if (err_page[i].status == NGX_HTTP_NOT_FOUND) {
+                return 0;
+            }
+        }
+    }
+
+    vv = ngx_http_get_variable(r, &name, ngx_hash_key(name.data, name.len));
+
+    if (vv && !vv->not_found && vv->len == sizeof("off") - 1
+        && ngx_strncasecmp(vv->data, (u_char *) "off", sizeof("off") - 1)
+           == 0)
+    {
+        return 0;
+    }
+
+    for (h = u->headers_in.set_cookie; h; h = h->next) {
+
+        if (ngx_hash_find(&u->conf->hide_headers_hash, h->hash,
+                          h->lowcase_key, h->key.len))
+        {
+            continue;
+        }
+
+        ho = ngx_list_push(&r->headers_out.headers);
+        if (ho == NULL) {
+            break;
+        }
+
+        *ho = *h;
+        ho->next = NULL;
+    }
+
+    return 1;
+}
+
+
+EOF
+}
+
+app404_hook_c() {
+  cat <<'EOF'
+    /* setup-nginx-build: neutral page for application 404s */
+    if (ngx_setup_app_404(r, u)) {
+
+#if (NGX_HTTP_CACHE)
+
+        if (r->cache) {
+
+            if (u->headers_in.no_cache || u->headers_in.expired) {
+                u->cacheable = 0;
+            }
+
+            if (u->cacheable) {
+                time_t  valid;
+
+                valid = r->cache->valid_sec;
+
+                if (valid == 0) {
+                    valid = ngx_http_file_cache_valid(u->conf->cache_valid,
+                                                      NGX_HTTP_NOT_FOUND);
+                    if (valid) {
+                        r->cache->valid_sec = ngx_time() + valid;
+                    }
+                }
+
+                if (valid) {
+                    r->cache->error = NGX_HTTP_NOT_FOUND;
+                }
+            }
+
+            ngx_http_file_cache_free(r->cache, u->pipe->temp_file);
+        }
+#endif
+        ngx_http_upstream_finalize_request(r, u, NGX_HTTP_NOT_FOUND);
+        return NGX_OK;
+    }
+
+EOF
+}
+
+# The two anchors in DIR's upstream module: memcached's intercept_404 test
+# (the hook goes in front of it, inside ngx_http_upstream_intercept_errors)
+# and that function's definition (the helper goes in front of it).
+app404_check() { # dir
+  local f=$1/$UPSTREAM_FILE n
+  [[ -f $f ]] || { say "application 404s: $UPSTREAM_FILE is missing"; return 1; }
+  n=$(grep -cxF "$APP404_ANCHOR" "$f" || true)
+  (( n == 1 )) || { say "application 404s: $UPSTREAM_FILE has $n intercept_404 tests (expected 1)"; return 1; }
+  n=$(grep -B1 -x 'ngx_http_upstream_intercept_errors(ngx_http_request_t \*r,' "$f" | grep -cx 'static ngx_int_t' || true)
+  (( n == 1 )) || { say "application 404s: ngx_http_upstream_intercept_errors is not defined as expected"; return 1; }
+  if grep -q 'setup-nginx-build: neutral page for application 404s' "$f"; then say "application 404s: $UPSTREAM_FILE is already patched"; return 1; fi
+  return 0
+}
+
+app404_patch() { # dir
+  local f=$1/$UPSTREAM_FILE tmp n
+  tmp=$(mktemp) || return 1
+  EP_FN=$(app404_c) EP_HOOK=$(app404_hook_c) EP_ANCHOR=$APP404_ANCHOR awk '
+    NR > 1 {
+      if (!fn && prev == "static ngx_int_t" && $0 == "ngx_http_upstream_intercept_errors(ngx_http_request_t *r,") {
+        print ENVIRON["EP_FN"]; print ""; fn = 1
+      }
+      print prev
+    }
+    !hook && $0 == ENVIRON["EP_ANCHOR"] && fn { print ENVIRON["EP_HOOK"]; print ""; hook = 1 }
+    { prev = $0 }
+    END { if (NR) print prev }
+  ' "$f" > "$tmp" || { rm -f "$tmp"; return 1; }
+  n=$(grep -c 'setup-nginx-build: neutral page for application 404s' "$tmp" || true)
+  if (( n != 2 )); then rm -f "$tmp"; say "application 404s: $n markers after patching (expected 2)"; return 1; fi
   cat "$tmp" > "$f"; rm -f "$tmp"
   return 0
 }

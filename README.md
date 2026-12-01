@@ -371,7 +371,8 @@ of a 404/502 contain "nginx".  Measured on a fresh 1.22.0 install: no
 **Neutral error page** (1.22.45).  The same patch replaces nginx's built-in
 pages for 401, 403, 404, 500, 502, 503 and 504 with one neutral page: the
 status code, one line for that status, a generic hint and two actions, Home
-(`/`) and Try again (the same URL).  It carries no site name, domain or
+(`/`) and Try again (the same URL); 403 and 404 (1.22.46) show Home only and
+no hint, since retrying cannot help there.  It carries no site name, domain or
 branding, has `noindex`, needs no JavaScript, fonts, images or other requests,
 follows the system light/dark setting and fits a phone screen; each page is
 about 1.3 KB.  Each page is also gzipped once at build time (about 730
@@ -394,7 +395,19 @@ codes keep nginx's unbranded page.  `/usr/local/lib/setup-nginx/nginx-build.sh
 error-page 404` prints the page byte for byte (as served); the build's own
 check compares a live 404 and 502 with it.  Pages an application renders
 through PHP (XenForo and WordPress 404s, maintenance pages) are unchanged:
-`fastcgi_intercept_errors` stays off.  An `error_page` that routes (a named
+`fastcgi_intercept_errors` stays off.  Since 1.22.46 a 404 page an
+application renders through PHP is answered with the same neutral page
+(XenForo's "page could not be found", WordPress's theme 404, Chevereto's)
+when every condition holds: FastCGI, GET or HEAD, status 404, response
+`Content-Type: text/html`, no `error_page 404` in that location, and no
+opt-out.  JSON, XML and other bodies pass through, so XenForo AJAX and API,
+the WordPress REST API, sitemaps and Chevereto's API keep their own errors;
+POST requests keep the application's page.  `Set-Cookie` headers of that
+response are kept unless the location hides them (the guest caches do).  A
+guest cache stores the 404 as nginx's error marker for its usual 404 time,
+so a repeated missing URL is answered without PHP.  To keep an application's
+own 404 page for a vhost, add `set $setup_app_404 off;` to its server block.
+An `error_page` that routes (a named
 location such as `= @backend`, `/index.php`, a redirect URL, `=` or `=200`, a
 variable, other codes such as the guest caches' 418 hop or 429) keeps
 working.  Install and `--optimize` comment out a vhost's cosmetic lines once

@@ -7,6 +7,22 @@ every one is still in git history, for example
 `git show b066be9:tests/stress-site/RESULTS.md` (sections back to 1.19.1)
 or `git show b066be9:tests/stress-site/AUDIT-20261130-1.22.36.md`.
 
+## 1.22.46 — Xeon E-2236 (2026-12-02)
+
+Application 404s through the compiled-in page (`app404_patch`).  XenForo
+2.3.14 (PLAIN deploy, guest cache on), 1.22.45 vs 1.22.46 nginx LTO builds
+(`build-arm`), same tree, clock pinned at 3.6 GHz, 5 rounds rotated, wrk 4
+threads / 32 connections / 15 s, `Accept-Encoding: gzip, deflate, br`.
+
+| Tier | 1.22.45 | 1.22.46 | p99 |
+|---|---:|---:|---|
+| guest home (cached) | 116,878 | 119,250 (+2.0 %, ranges overlap) | 0.56 -> 0.50 ms |
+| random-URL thread 404 (PHP each) | 2,311 | 2,360 (+2.1 %) | 494.5 -> 494.9 ms |
+
+Functional: XenForo, Chevereto 4.5.9 Pro and WordPress-style vhosts; HTML
+404s replaced (plain and gzip), JSON/XML/AJAX/API/POST and valid pages
+unchanged, guest cache stores the 404 marker after two misses, opt-out works.
+
 ## 1.22.45 — Xeon E-2236 (2026-12-02)
 
 Compiled-in neutral error page vs nginx's stock page.  nginx 1.31.10 LTO

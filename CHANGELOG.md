@@ -8,6 +8,40 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.46 (2026-12-02)
+
+- **Application 404 pages get the neutral page too.**  A 404 page that
+  XenForo, WordPress, Chevereto or another PHP application renders is now
+  answered with the compiled-in 404 page, through a second build patch
+  (`app404_patch`, in nginx's upstream module next to memcached's
+  `intercept_404`).  Only when every condition holds: FastCGI, GET or HEAD,
+  status 404, response `Content-Type: text/html`, no `error_page 404` in that
+  location, and the vhost did not opt out with `set $setup_app_404 off;`.
+  - **Unchanged:** JSON, XML and other bodies (XenForo AJAX and API, the
+    WordPress REST API, sitemaps, Chevereto's API), POST requests, an
+    operator's routing `error_page 404`, and every non-404 response.
+  - `Set-Cookie` headers of the 404 are kept unless the location hides them
+    (the guest caches do), so a session or CSRF cookie is not lost.
+  - A guest cache stores the 404 as nginx's error marker for its usual 404
+    time (XenForo 1 min, Chevereto 5 min, after the same two misses as
+    before), so a repeated missing URL is answered without PHP.
+  - `fastcgi_intercept_errors` stays off: it would also send PHP's 404s into
+    a routing `error_page` (such as `/index.php`) and loop.
+  - Shape-checked with the other patches before any file changes; build
+    recipe 7, so every host rebuilds nginx on its next `--optimize`.
+- **403 and 404 pages show Home only** (no Try again, no "please try
+  again" line): reloading a missing or forbidden page cannot help.  401 and
+  the 50x pages keep both buttons.
+- **Tested** on the test host with XenForo 2.3.14 and Chevereto 4.5.9 Pro
+  installed, and WordPress-style vhosts: missing threads, unknown routes,
+  missing images and albums get the page (plain and gzip); JSON, XML, AJAX,
+  API and POST responses, valid pages and redirects are unchanged; the
+  opt-out brings XenForo's own page back.
+- **Measured** (5 rounds, rotated, 3.6 GHz, XenForo, 1.22.45 vs 1.22.46):
+  cached guest home 116,878 -> 119,250 req/s (+2.0 %, ranges overlap, p99
+  0.56 -> 0.50 ms); random-URL thread 404s (PHP each) 2,311 -> 2,360 req/s
+  (+2.1 %, p99 494.5 -> 494.9 ms), the smaller response.
+
 ## 1.22.45 (2026-12-02)
 
 - **One neutral error page, compiled into nginx.**  The build patch that

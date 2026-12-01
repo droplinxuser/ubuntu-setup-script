@@ -170,6 +170,41 @@ check "error_page_patch: a page of another shape is refused before any file chan
 check "error_page_patch: a missing page block is refused before any file changes" \
   test "$(tnb_ep_case gone)" = "rc=1 pages=0 n400=2 unchanged=1 msg=1 same=0"
 
+# app404_patch (1.22.45): a FastCGI text/html 404 answered with the page
+tnb_app404_case() ( # variant -> "rc=N markers=N order=0|1 unchanged=0|1 msg=0|1"
+  local NB=$TMP/tnb-a4 d rc=0 msg=0 order=0 f body
+  tnb_env "$NB"
+  . "$TNB_REPO/tools/nginx-build.sh"
+  tnb_quiet
+  d=$NB/src
+  cp -R "$TNB_SRC" "$d"
+  f=$d/src/http/ngx_http_upstream.c
+  case $1 in
+    ok) ;;
+    anchor) sed -i 's/u->conf->intercept_404) {/u->conf->intercept_404 \&\& 1) {/' "$f" ;;
+  esac
+  cp -R "$d" "$NB/before"
+  brand_patch "$d" 2>"$NB/err" || rc=$?
+  body=$(cat "$f")
+  case $1 in
+    ok) [[ ! -s $NB/err ]] && msg=1
+        # helper before the definition, hook first in it, before intercept_404,
+        # and every condition of the rule present
+        if [[ $body == *'ngx_setup_app_404(ngx_http_request_t *r, ngx_http_upstream_t *u)'*'static ngx_int_t'$'\n''ngx_http_upstream_intercept_errors(ngx_http_request_t *r,'*'if (ngx_setup_app_404(r, u)) {'*'r->cache->error = NGX_HTTP_NOT_FOUND;'*'u->conf->intercept_404) {'* \
+              && $body == *'"fastcgi"'* && $body == *'"text/html"'* && $body == *'NGX_HTTP_GET|NGX_HTTP_HEAD'* \
+              && $body == *'ngx_string("setup_app_404")'* && $body == *'err_page[i].status == NGX_HTTP_NOT_FOUND'* \
+              && $body == *'hide_headers_hash'* ]]; then order=1; fi ;;
+    anchor) grep -q 'has 0 intercept_404 tests' "$NB/err" && msg=1 ;;
+  esac
+  printf 'rc=%s markers=%s order=%s unchanged=%s msg=%s' "$rc" \
+    "$(grep -c 'setup-nginx-build: neutral page for application 404s' "$f" || true)" "$order" \
+    "$(diff -r "$NB/before" "$d" >/dev/null 2>&1 && echo 1 || echo 0)" "$msg"
+)
+check "app404_patch: helper before ngx_http_upstream_intercept_errors, hook ahead of intercept_404 with the cache marker, FastCGI/GET-HEAD/text-html/error_page/opt-out/cookie rules" \
+  test "$(tnb_app404_case ok)" = "rc=0 markers=2 order=1 unchanged=0 msg=1"
+check "app404_patch: a moved intercept_404 test is refused before any file changes" \
+  test "$(tnb_app404_case anchor)" = "rc=1 markers=0 order=0 unchanged=1 msg=1"
+
 tnb_ep_pages() ( # every page as served: "code bytes" per line, then the checks' failures
   local NB=$TMP/tnb-ep2 c doc
   tnb_env "$NB"
@@ -183,15 +218,18 @@ tnb_ep_pages() ( # every page as served: "code bytes" per line, then the checks'
     [[ $doc == *"<title>$c "* && $doc == *"<b>$c</b>"* ]] || echo "BAD $c: status missing"
     [[ $doc == *'<meta name="robots" content="noindex">'* ]] || echo "BAD $c: no noindex"
     [[ $doc == *'prefers-color-scheme:dark'* && $doc == *'name="viewport"'* ]] || echo "BAD $c: no dark mode / viewport"
-    [[ $doc == *'<a href="/">Home</a>'* && $doc == *'<a href="">Try again</a>'* ]] || echo "BAD $c: actions"
-    [[ $(grep -o '<a ' <<<"$doc" | wc -l) == 2 ]] || echo "BAD $c: more than two actions"
+    [[ $doc == *'<a href="/">Home</a>'* ]] || echo "BAD $c: no Home action"
+    case $c in
+      403|404) [[ $doc != *'Try again'* && $(grep -o '<a ' <<<"$doc" | wc -l) == 1 ]] || echo "BAD $c: Home only expected" ;;
+      *) [[ $doc == *'<a href="">Try again</a>'* && $(grep -o '<a ' <<<"$doc" | wc -l) == 2 ]] || echo "BAD $c: Home and Try again expected" ;;
+    esac
     grep -qiE 'https?:|//[a-z]|<script|<img|<link|@import|url\(|src=|nginx' <<<"$doc" && echo "BAD $c: external reference, script or server name"
   done
   error_page_document 418 >/dev/null 2>&1 && echo "BAD 418 has a page"
   return 0
 )
 TNB_EP=$(tnb_ep_pages)
-check "error pages: 401/403/404/500/502/503/504 are complete, small (<= 4 KB), noindex, light/dark, two actions, no external request or server name" \
+check "error pages: 401/403/404/500/502/503/504 are complete, small (<= 4 KB), noindex, light/dark, Home only on 403/404 and Home + Try again elsewhere, no external request or server name" \
   bash -c '[[ $(grep -c "^[0-9]" <<<"$1") == 7 ]] && ! grep -q "^BAD" <<<"$1"' _ "$TNB_EP"
 check "error pages: the build's own check compares the served 404 and 502 with the page" \
   bash -c 'grep -q "cmp -s \"\$t/b\" <(error_page_document 404)" "$1" && grep -q "cmp -s \"\$t/b\" <(error_page_document 502)" "$1"' _ "$TNB_REPO/tools/nginx-build.sh"
@@ -345,8 +383,8 @@ tnb_res_ok() {
 check "directive classes: limit_conn/ssi/gzip_static/brotli_static droppable, auth_request blocks, auth_basic/limit_req/brotli/gzip are built in" tnb_res_ok
 check "the tool's droppable list includes gzip_static and brotli_static" \
   bash -c 'v=$(sed -n "s/^DROPPABLE_RE='"'"'\(.*\)'"'"'\$/\1/p" "$1" | sed -n 1p); [[ gzip_static =~ $v && brotli_static =~ $v ]]' _ "$TNB_REPO/tools/nginx-build.sh"
-check "build recipe 6 (1.22.45): a host built with recipe 5 is stale and rebuilds with the neutral error page" \
-  grep -qx 'BUILD_RECIPE=6' "$TNB_REPO/tools/nginx-build.sh"
+check "build recipe 7 (1.22.46): a host built with recipe 6 is stale and rebuilds with the application 404 patch" \
+  grep -qx 'BUILD_RECIPE=7' "$TNB_REPO/tools/nginx-build.sh"
 
 # ---------------------------------------------------------------------------
 # nginx.service and tmpfiles.d (lib/nginx-build.sh)
