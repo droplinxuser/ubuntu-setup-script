@@ -98,6 +98,7 @@ diag_builds() {
   else
     printf 'PHP build: none (no %s)\n' "$tool"
   fi
+  diag_php_pgo 2>&1 || true
   valkey_build_status 2>&1 || true
   printf -- '--- shared build units\n'
   systemctl list-timers --all --no-pager 'setup-*' 2>/dev/null || true
@@ -106,6 +107,21 @@ diag_builds() {
   ls -l /usr/sbin/nginx /usr/bin/php /usr/local/bin/php /usr/bin/valkey-server /usr/bin/valkey-cli 2>/dev/null || true
   ls -l /usr/local/bin/php[0-9]* /usr/local/sbin/php-fpm[0-9]* 2>/dev/null || true
   return 0
+}
+
+# PHP PGO (1.22.48): the kept profile of each version and the end of the
+# newest PGO pass log (the status line above has pgo=).
+diag_php_pgo() {
+  local root=${PHP_BUILD_ROOT:-/usr/local/lib/setup-php} f log
+  for f in "$root"/[0-9]*.[0-9]*/pgo.profdata; do
+    [[ -f $f ]] || continue
+    printf 'PHP PGO profile: %s (%s bytes, %s)\n' "$f" "$(stat -c %s "$f" 2>/dev/null || echo '?')" \
+      "$(date -u -r "$f" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo '?')"
+  done
+  log=$(ls -t "$root"/logs/pgo-*.log 2>/dev/null | head -n 1 || true)
+  [[ -n $log && -f $log ]] || return 0
+  printf -- '--- newest PHP PGO log: %s (last 20 lines)\n' "$log"
+  tail -n 20 "$log" 2>/dev/null || true
 }
 
 diag_tail_files() {
@@ -684,6 +700,83 @@ diag_nofile_limits() {
   return 0
 }
 
+# Centrifugo (1.22.48), read-only: the build, the unit, its binds (loopback
+# only), checkconfig, origins and namespaces (never the keys), the sockets
+# it serves (the API's info method, key on curl's stdin), the systemd
+# sandbox score, the process's nofile, a handshake through nginx (real
+# Origin 101, foreign 403) and the limits nginx sets for its sockets.
+diag_centrifugo() {
+  local pid host good evil f n state
+  if ! centrifugo_unit_is_ours; then
+    if [[ -f $CENTRIFUGO_UNIT_FILE ]]; then
+      printf '%s exists but is not setup.sh'"'"'s (no marker line); not inspected\n' "$CENTRIFUGO_UNIT_FILE"
+    else
+      printf 'Centrifugo is not installed by setup.sh (no %s).\n' "$CENTRIFUGO_UNIT_FILE"
+    fi
+    return 0
+  fi
+  centrifugo_build_status
+  state=$(systemctl is-active centrifugo 2>/dev/null || true)
+  printf 'unit: %s, %s; recorded choices: domain=%s prefix=%s conns=%s xf=%s nginx=%s version=%s\n' \
+    "$(systemctl is-enabled centrifugo 2>/dev/null || true)" "${state:-unknown}" \
+    "${CENTRIFUGO_DOMAINS:-auto}" "${CENTRIFUGO_PREFIXES:-xf}" "${CENTRIFUGO_CONNS:-auto}" \
+    "${CENTRIFUGO_XF:-auto}" "${CENTRIFUGO_NGINX:-auto}" "${CENTRIFUGO_VERSION:-pin}"
+  pid=$(systemctl show -p MainPID --value centrifugo 2>/dev/null || true)
+  if [[ $pid =~ ^[1-9][0-9]*$ ]]; then
+    printf 'binds (expected 127.0.0.1:%s and 127.0.0.1:%s only): %s\n' "$CENTRIFUGO_WS_PORT" "$CENTRIFUGO_API_PORT" \
+      "$(ss -Hltnp 2>/dev/null | awk -v p="pid=${pid}," 'index($0, p) { print $4 }' | sort -u | paste -sd' ' - || true)"
+    printf 'process nofile: %s\n' "$(awk '/^Max open files/ { print $4 " soft / " $5 " hard" }' "/proc/${pid}/limits" 2>/dev/null || printf '?')"
+    printf 'process RSS: %s kB\n' "$(awk '/^VmRSS:/ { print $2 }' "/proc/${pid}/status" 2>/dev/null || printf '?')"
+  fi
+  if [[ -x $CENTRIFUGO_BIN && -f $CENTRIFUGO_CONFIG ]]; then
+    printf 'checkconfig --strict: %s\n' "$(timeout 10 "$CENTRIFUGO_BIN" checkconfig --strict -c "$CENTRIFUGO_CONFIG" 2>&1 | tail -n 3 | tr '\n' ' ' || true)"
+    # Names only: the keys never reach the report.
+    perl -MJSON::PP -e 'local $/; open my $f, "<", $ARGV[0] or exit 1; my $d = eval { JSON::PP->new->decode(<$f>) } or exit 1;
+      my $c = $d->{client} // {};
+      print "origins: ", join(" ", @{ $c->{allowed_origins} // [] }) || "(none)", "\n";
+      print "namespaces: ", join(" ", map { $_->{name} } @{ ($d->{channel} // {})->{namespaces} // [] }) || "(none)", "\n";
+      print "connection_limit: ", ($c->{connection_limit} // "unset"), "\n";
+      print "previous token secret: ", (exists $c->{token}{hmac_previous_secret_key} ? "set, valid until " . scalar(gmtime($c->{token}{hmac_previous_secret_key_valid_until} // 0)) . " UTC" : "none"), "\n";' \
+      "$CENTRIFUGO_CONFIG" 2>/dev/null || printf '%s: not parseable\n' "$CENTRIFUGO_CONFIG"
+    printf 'config.json: %s; secrets.env: %s\n' "$(stat -c '%U:%G %a' "$CENTRIFUGO_CONFIG" 2>/dev/null || printf '?')" \
+      "$(stat -c '%U:%G %a' "$CENTRIFUGO_SECRETS" 2>/dev/null || printf 'missing')"
+  fi
+  if [[ $state == active ]]; then
+    printf 'health: %s\n' "$(centrifugo_healthy && printf 'answering %s' "$CENTRIFUGO_HEALTH_URL" || printf 'NO ANSWER from %s' "$CENTRIFUGO_HEALTH_URL")"
+    n=""
+    centrifugo_secrets_read >/dev/null 2>&1 && n=$(centrifugo_connections)
+    # shellcheck disable=SC2034 # the keys leave this shell's memory
+    CF_HMAC_SECRET="" CF_API_KEY="" CF_HMAC_PREVIOUS="" CF_HMAC_PREVIOUS_UNTIL=""
+    printf 'connected sockets (api info): %s\n' "${n:-unknown}"
+  fi
+  printf 'systemd sandbox: %s\n' "$(systemd-analyze security --no-pager centrifugo.service 2>/dev/null | tail -n 1 || printf 'unavailable')"
+  CENTRIFUGO_WIRED=0
+  for f in "${CENTRIFUGO_NGINX_ETC}"/conf.d/*.conf; do
+    [[ -f $f ]] || continue
+    n=$(grep -cE '^[[:space:]]*# BEGIN setup\.sh centrifugo[[:space:]]*$' "$f" || true)
+    (( n > 0 )) && printf 'wired: %s (%s server block(s))\n' "$f" "$n"
+    CENTRIFUGO_WIRED=$(( CENTRIFUGO_WIRED + n ))
+  done
+  host=$(perl -MJSON::PP -e 'local $/; open my $f, "<", $ARGV[0] or exit 1; my $d = eval { JSON::PP->new->decode(<$f>) } or exit 1;
+    my $o = (($d->{client} // {})->{allowed_origins} // [])->[0] // ""; $o =~ s{^https://}{}; print $o' "$CENTRIFUGO_CONFIG" 2>/dev/null || true)
+  if [[ $state == active && $CENTRIFUGO_WIRED -gt 0 && $host =~ ^[a-z0-9.-]+$ ]]; then
+    good=$(centrifugo_ws_status "$host" "https://${host}")
+    evil=$(centrifugo_ws_status "$host" "https://evil.example")
+    printf 'handshake through nginx on %s: real Origin %s (expect 101), foreign Origin %s (expect 403)%s\n' \
+      "$host" "${good:-no answer}" "${evil:-no answer}" "$( [[ $evil == 101 ]] && printf '; WARN the origin check is not in effect')"
+  fi
+  printf 'nginx: %s\n' "$(awk '{ sub(/#.*/, "") } $1 ~ /^worker_(processes|connections|rlimit_nofile)$/ { sub(/;.*/, "", $2); printf "%s=%s ", $1, $2 }' "${CENTRIFUGO_NGINX_ETC}/nginx.conf" 2>/dev/null || true)"
+  n=0
+  while IFS= read -r f; do
+    [[ -f $f && $f == *error* ]] || continue
+    n=$(( n + $(tail -n 20000 -- "$f" 2>/dev/null | grep -c 'Cannot assign requested address' || true) ))
+  done < <(diag_nginx_log_files)
+  printf 'nginx "(99: Cannot assign requested address)" in the recent error log: %s%s\n' "$n" \
+    "$( (( n > 0 )) && printf ' (ephemeral ports to 127.0.0.1:8000 exhausted: about 64k sockets per node is the ceiling of net.ipv4.ip_local_port_range)')"
+  printf 'hint: a proxy host in front of this origin needs the same /connection/websocket pass-through, and a Cloudflare zone needs WebSockets on\n'
+  return 0
+}
+
 # nginx version and the TLS library line from `nginx -V`.
 verify_nginx_line() {
   local bin out ver tls
@@ -859,6 +952,10 @@ redact_diagnostics() {
     -e 's/([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|passwd|pwd)([[:space:]]*=[[:space:]]*)[^[:space:];]+/\1\2***/g' \
     -e 's/(MYSQL_PWD=)[^[:space:];]+/\1***/g' \
     -e 's/(REDISCLI_AUTH=)[^[:space:];]+/\1***/g' \
+    -e 's/((HMAC_SECRET|HMAC_PREVIOUS|API_KEY)=)[^[:space:];]+/\1***/g' \
+    -e 's/("(hmac_secret_key|hmac_previous_secret_key|key|api_key|token_hmac_secret_key)"[[:space:]]*:[[:space:]]*")[^"]*(")/\1***\3/g' \
+    -e "s/('(apiKey|secret)'[[:space:]]*=>[[:space:]]*')[^']*(')/\1***\3/g" \
+    -e 's/([Xx]-[Aa][Pp][Ii]-[Kk]ey:[[:space:]]*)[^[:space:]]+/\1***/g' \
     -e "s/(IDENTIFIED BY ')[^']*(')/\1***\2/g" \
     -e 's/(IDENTIFIED BY ")[^"]*(")/\1***\2/g' \
     "$file" || true
@@ -868,6 +965,8 @@ run_diagnostics() {
   local out="${SCRIPT_DIR}/diagnostics.log"
   local u ver fpm_bin f es_url redis_unit redis_bin redis_cli web_bin web_etc php_cli
   local -a units=(nginx mariadb valkey-server elasticsearch setup-build-cpu.service setup-build-refresh.service)
+  # setup.sh's Centrifugo only (status, show, cat, the 24 h journal).
+  centrifugo_unit_is_ours && units+=(centrifugo.service)
   web_bin=$(diag_web_bin || true)
   web_etc=$(diag_web_etc)
   php_cli=$(php_cli_path 2>/dev/null || true)
@@ -1093,6 +1192,7 @@ run_diagnostics() {
   fi
   diag "Valkey resolved log files" diag_redis_log_files
   diag "Valkey instances (INFO per local socket)" diag_valkey_instances
+  diag "Centrifugo" diag_centrifugo
 
   if ! diag_elasticsearch_installed; then
     diag_sh "Elasticsearch" 'printf "%s\n" "Elasticsearch is not installed."'

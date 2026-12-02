@@ -36,6 +36,7 @@ restart_all_plan() {
   cache_unit=$(active_cache_unit)
   [[ -n $cache_unit ]] && active+=("$cache_unit")
   systemctl is-active --quiet elasticsearch 2>/dev/null && active+=(elasticsearch)
+  centrifugo_unit_is_ours && systemctl is-active --quiet centrifugo 2>/dev/null && active+=(centrifugo)
   active+=("${php_units[@]}")
   printf '\n%sDRY RUN%s - restart-all scan only, no changes will be made.\n' "$C_BOLD" "$C_RESET"
   printf 'Detected installed: %s\n' "${OPT_DETECTED[*]:-none}"
@@ -45,6 +46,7 @@ restart_all_plan() {
   printf '  stop nginx (if active)\n'
   printf '  stop active php*-fpm.service\n'
   printf '  restart active Valkey service\n'
+  printf '  restart setup.sh'"'"'s centrifugo.service if active (wait for its /health, up to 10s)\n'
   printf '  restart active Elasticsearch\n'
   printf '  wait for the Elasticsearch HTTP endpoint (up to 300s)\n'
   printf '  restart active MariaDB\n'
@@ -59,7 +61,7 @@ restart_all_plan() {
 run_restart_all() {
   local unit rc=0
   local nginx_active=0 mariadb_active=0
-  local elastic_active=0 es_url="" es_ok=0
+  local elastic_active=0 es_url="" es_ok=0 cf_active=0
   local -a php_units=() cache_units=() failures=()
 
   step "Restarting all detected services"
@@ -84,9 +86,10 @@ run_restart_all() {
   [[ -n $unit ]] && cache_units+=("$unit")
   systemctl is-active --quiet elasticsearch 2>/dev/null && elastic_active=1
   systemctl is-active --quiet mariadb 2>/dev/null && mariadb_active=1
+  centrifugo_unit_is_ours && systemctl is-active --quiet centrifugo 2>/dev/null && cf_active=1
 
   # Report installed-but-inactive units without starting them.
-  for unit in nginx mariadb valkey-server elasticsearch; do
+  for unit in nginx mariadb valkey-server centrifugo elasticsearch; do
     if ! systemctl is-active --quiet "$unit" 2>/dev/null \
        && systemctl cat "$unit" >/dev/null 2>&1; then
       info "Skipping ${unit}: installed but inactive"
@@ -115,6 +118,17 @@ run_restart_all() {
       rc=1
     fi
   done
+  # Centrifugo after the other services, while nginx is stopped
+  # (no member reconnects into the restart); its /health within 10 s.
+  if (( cf_active )); then
+    if systemctl restart centrifugo 2>/dev/null && wait_for_cmd 10 centrifugo_healthy; then
+      info "Restarted centrifugo"
+    else
+      warn "centrifugo did not answer ${CENTRIFUGO_HEALTH_URL} after the restart (journalctl -u centrifugo)"
+      failures+=("restart centrifugo")
+      rc=1
+    fi
+  fi
   if (( elastic_active )); then
     if systemctl restart elasticsearch 2>/dev/null; then
       info "Restarted elasticsearch"
@@ -192,7 +206,8 @@ run_os_tuning() {
   # Swap is deliberately not touched by --optimize.  Resizing a live swap
   # file can swapoff/rewrite under memory pressure, and creating a 50%-of-RAM
   # file on a large host is a destructive disk change rather than tuning.
-  # Use --basic swap=SIZE (or manage swap separately) when a host needs it.
+  # --basic adds swap by the automatic rule (no size option since 1.22.41);
+  # manage swap by hand when a host needs another size.
   # Raise fs.nr_open/file-max before writing the 1M-nofile PAM limits: a
   # limits value above the kernel's fs.nr_open makes PAM fail to raise the
   # hard limit for the next login.
@@ -417,6 +432,7 @@ run_optimize() {
       nginx)   optimize_nginx   || rc=1 ;;
       mariadb) optimize_mariadb || rc=1 ;;
       valkey)  optimize_valkey  || rc=1 ;;
+      centrifugo) optimize_centrifugo || rc=1 ;;
       elastic) optimize_elastic || rc=1 ;;
     esac
   done
@@ -524,6 +540,24 @@ on_exit() {
 # run on an existing host resets the profile as --optimize does.
 run_post_domain_optimize() {
   [[ ${SETUP_DOMAIN_OPTIMIZE:-1} != 0 ]] || return 0
+  local svc keep=0 cf_stale=0
+  for svc in basic nginx php mariadb valkey elastic; do
+    [[ ${ENABLED[$svc]:-0} -eq 1 ]] && keep=1
+  done
+  # A --centrifugo step stopped only by an /etc/nginx older than
+  # server-configs-nginx 1.7.8 is finished here (centrifugo_tree_stale_only).
+  [[ ${SVC_STATUS[centrifugo]:-} == FAILED ]] && centrifugo_tree_stale_only && cf_stale=1
+  # --centrifugo (1.22.48) ends with the same pass: nginx's connection table
+  # and nofile are sized for the member WebSockets there, so one command
+  # leaves the host ready (the live test found worker_connections short).
+  if [[ ${ENABLED[domain]:-0} -ne 1 ]] && { [[ ${SVC_STATUS[centrifugo]:-} == OK ]] || (( cf_stale )); }; then
+    info "Re-tuning installed services for Centrifugo's WebSockets (the --optimize pass)"
+    OPTIMIZE=1; OPT_KEEP_EXPLICIT=$keep
+    run_optimize
+    OPT_KEEP_EXPLICIT=0; OPTIMIZE=0
+    post_optimize_centrifugo_done "$cf_stale"
+    return 0
+  fi
   if [[ ${SVC_STATUS[domain]:-} != OK ]]; then
     # 1.22.41: say so, or a partial install silently differs from
     # "install, then --optimize".
@@ -531,16 +565,20 @@ run_post_domain_optimize() {
       && warn "Closing --optimize pass skipped because --domain failed; run setup.sh --optimize after fixing it"
     return 0
   fi
-  local svc keep=0
-  for svc in basic nginx php mariadb valkey elastic; do
-    [[ ${ENABLED[$svc]:-0} -eq 1 ]] && keep=1
-  done
   info "Re-tuning installed services for the new vhost(s) (the --optimize pass)"
   OPTIMIZE=1
   OPT_KEEP_EXPLICIT=$keep
   run_optimize
   OPT_KEEP_EXPLICIT=0
   OPTIMIZE=0
+  post_optimize_centrifugo_done "$cf_stale"
+}
+# The pass returned 0 (a failure exits through on_exit), so
+# optimize_centrifugo converged: the stale-tree failure is resolved.
+post_optimize_centrifugo_done() { # stale(0|1)
+  (( $1 )) || return 0
+  SVC_STATUS[centrifugo]=OK
+  ok "Centrifugo: the closing pass synced /etc/nginx and wired ${CENTRIFUGO_WIRED:-0} server block(s)"
 }
 
 main() {
@@ -623,6 +661,11 @@ main() {
     if ! optimize_os_supported "${VERSION_ID:-}"; then
       die "--optimize/--restart-all/--upgrade-php/--purge supports Ubuntu 22.04, 24.04 or 26.04 (found ${VERSION_ID:-unknown})"
     fi
+  elif (( ${ENABLED[centrifugo]:-0} && ${#ENABLED[@]} == 1 && ${#DOMAINS[@]} == 0 )); then
+    # --centrifugo alone attaches to an installed host, wherever --optimize
+    # runs; a fresh install with it still needs 26.04 (below).
+    optimize_os_supported "${VERSION_ID:-}" \
+      || die "--centrifugo supports Ubuntu 22.04, 24.04 or 26.04 (found ${VERSION_ID:-unknown})"
   elif (( ${VERSION_ID%%.*} < 26 )); then
     die "This script requires Ubuntu 26.04 or newer (found ${VERSION_ID})"
   fi
@@ -668,6 +711,8 @@ main() {
     printf 'Host: %s  Server type: %s  Timezone: %s  Swap: auto (half of RAM, 1-8 GB)\n' \
       "${OPT[basic.host]:-auto}" "$(host_server_type)" \
       "${OPT[basic.time]:-Asia/Manila}"
+  elif [[ ${#DOMAINS[@]} -eq 0 && ${ENABLED[centrifugo]:-0} -eq 1 ]]; then
+    printf '%s%sUbuntu %s Centrifugo setup%s\n' "$C_BOLD" "$C_BLUE" "${VERSION_ID}" "$C_RESET"
   else
     printf '%s%sUbuntu %s domain setup%s\n' "$C_BOLD" "$C_BLUE" "${VERSION_ID}" "$C_RESET"
   fi
@@ -711,6 +756,9 @@ main() {
   done
   if [[ ${ENABLED[others]:-0} -eq 1 ]];  then run_service others  install_others; fi
   if [[ ${ENABLED[domain]:-0} -eq 1 ]];  then run_service domain  create_domains; fi
+  # After --domain: the origins and the nginx wiring come from the XenForo
+  # vhosts, which that step may have just created.
+  if [[ ${ENABLED[centrifugo]:-0} -eq 1 ]]; then run_service centrifugo install_centrifugo; fi
 
   # Run the security pass last: PHP/MariaDB must exist before wp-config.php
   # and the database grants can be inspected.  --basic installs the OS
@@ -732,7 +780,7 @@ main() {
   # gets its entries (cloudflare sync, backups, checks) at once instead of at
   # the next --optimize.
   local svc_any=0 svc
-  for svc in basic nginx php mariadb valkey elastic others domain; do
+  for svc in basic nginx php mariadb valkey centrifugo elastic others domain; do
     [[ ${ENABLED[$svc]:-0} -eq 1 ]] && svc_any=1
   done
   if (( svc_any )); then
@@ -746,6 +794,8 @@ main() {
   # After the summary: a failed tuner exits through on_exit (report written,
   # paused web tier resumed) exactly as a standalone --optimize would.
   run_post_domain_optimize
+  # It can finish a --centrifugo step a stale nginx tree stopped.
+  services_failed || summary_ok=1
   if (( summary_ok )); then
     printf '\n%sAll installations completed successfully.%s\n' "$C_GREEN" "$C_RESET"
     exit 0

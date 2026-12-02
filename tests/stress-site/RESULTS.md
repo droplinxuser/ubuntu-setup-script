@@ -7,6 +7,240 @@ every one is still in git history, for example
 `git show b066be9:tests/stress-site/RESULTS.md` (sections back to 1.19.1)
 or `git show b066be9:tests/stress-site/AUDIT-20261130-1.22.36.md`.
 
+## PHP 8.5 LLVM IR PGO experiment — Xeon E-2236 (2026-12-02)
+
+Not shipped; recorded so the next attempt starts from the numbers.  Same
+PHP 8.5.13 sources and flags as the installed build (ThinLTO,
+`-march=native`, mimalloc), plus `-fprofile-use` from an instrumented
+build trained with the mixed XenForo load (`pm.max_children=1`: twelve
+workers writing one profile corrupted it).  A = the production build,
+I = the PGO build; `-lto` = before BOLT, `-bolt` = BOLT from 60 s of the
+same load.  Clock 3.6 GHz, `ab-rounds.sh`, 100 connections, 10 s.
+
+PGO alone (2 clean rounds; rounds 3-5 overlapped unrelated test runs and
+were discarded):
+
+| Tier | A-lto | I-lto | A-bolt |
+|---|---:|---:|---:|
+| guest home (uncached) | 370 | 391 (+5.7 %) | 394 (+6.5 %) |
+| guest thread (uncached) | 284 | 303 (+6.7 %) | 305 (+7.4 %) |
+| member home | 306 | 321 (+4.9 %) | 329 (+7.5 %) |
+| member thread | 210 | 221 (+5.2 %) | 226 (+7.6 %) |
+
+PGO + BOLT against the production BOLT build (5 rotated rounds):
+
+| Tier | A-bolt req/s [min-max] | I-bolt |
+|---|---:|---:|
+| guest home (uncached) | 394 [393-397] | 400 (+1.5 %) [400-403] |
+| guest thread (uncached) | 304 [302-305] | 310 (+2.0 %) [308-311] |
+| member home | 328 [326-330] | 333 (+1.5 %) [330-334] |
+| member thread | 224 [224-225] | 226 (+0.9 %) [225-229] |
+
+The full 4-arm matrix, all four binaries in one run (5 rotated rounds,
+change against the plain build; cached tiers omitted, they never reach PHP):
+
+| Tier | plain (A-lto) | +BOLT (A-bolt, shipped) | +PGO (I-lto) | +PGO+BOLT (I-bolt) |
+|---|---:|---:|---:|---:|
+| guest home (uncached) | 380 [368-383] | 409 (+7.6 %) [407-412] | 407 (+7.1 %) [405-407] | 419 (+10.3 %) [403-421] |
+| guest thread (uncached) | 286 [285-286] | 305 (+6.6 %) [305-308] | 306 (+7.0 %) [304-306] | 312 (+9.1 %) [310-313] |
+| member home | 324 [310-331] | 352 (+8.6 %) [340-355] | 346 (+6.8 %) [335-351] | 348 (+7.4 %) [344-358] |
+| member thread | 215 [209-217] | 232 (+7.9 %) [227-234] | 229 (+6.5 %) [221-230] | 236 (+9.8 %) [231-236] |
+
+PGO+BOLT against the shipped BOLT build: +2.4, +2.3, -1.1 and +1.7 %
+(member home slower, ranges overlapping): no default on Intel.
+
+AMD EPYC 7401P (Zen 1, no LBR: setup.sh records `bolt=nolbr`, so its
+production PHP has no layout optimisation at all), PHP 8.6.0, same flags
+and extensions as that host's build, trained there on the same XenForo
+data.  Run on a shared host inside one temporary directory (private
+MariaDB, Valkey, php-fpm and nginx on loopback, plain HTTP, 12 static
+workers, wrk -c48, CPUs pinned, clock not pinned), 5 rotated rounds:
+
+| Tier (uncached) | A req/s [min-max] | I (PGO) | p99 A -> I |
+|---|---:|---:|---:|
+| guest home | 334 [315-341] | 355 (+6.2 %) [342-363] | 171 -> 159 ms |
+| guest thread | 437 [411-439] | 475 (+8.7 %) [459-477] | 127 -> 118 ms |
+| member home | 307 [301-309] | 335 (+9.1 %) [325-343] | 175 -> 164 ms |
+| member thread | 347 [341-349] | 377 (+8.7 %) [369-384] | 161 -> 146 ms |
+
+I won every tier in every round.  Caveats: half the training requests
+were the measured pages (the Intel run kept them apart), so the gain may
+be somewhat optimistic; and the JIT-on training left the interpreter's
+VM handlers cold, so PHP without JIT got slower (`Zend/bench.php` +10 %
+time, `micro_bench.php` +3.7 %): the CLI (cron `xf:run-jobs`, opcache
+off) would regress with this profile unless the CLI is trained too or
+built without it.  On hosts where BOLT cannot run, PGO is the only
+layout optimisation and worth +6-9 % to XenForo.
+
+(The cached tiers never reach PHP: -0.5 % and -2.2 % there with
+overlapping ranges are nginx noise.)  BOLT already takes most of what
+PGO gives (layout); on top of it PGO adds +0.9 to +2.0 %, one tier at
+the 2 % line, measured on Intel only.  Productising it needs an
+instrumented build per refresh, single-worker training under load and a
+fixed build directory (static-function profile names embed it), for a
+gain inside the 2 % rule's margin: not pursued where BOLT runs.  PGO for nginx and Valkey
+was not tried: their CPU share of a XenForo request is a few percent.
+
+## PHP 8.6 plain / +BOLT / +PGO / +PGO+BOLT — AMD EPYC 7401P (2026-12-02)
+
+Second run on the Zen 1 machine (no LBR), same isolated method as the first,
+fixing its two caveats: no measured page in the training set (251 other
+URLs), and the CLI trained into the same profile (Zend benches and
+XenForo `cmd.php` jobs, weighted 1:10 FPM:CLI, about 25 % of the counts).
+BOLT here is the only kind this CPU allows, from plain `cycles:u` samples
+(`perf2bolt -nl`), with setup.sh's llvm-bolt flags.  5 rotated rounds over
+the 4 arms, 12 static workers, wrk -c48 per tier.
+
+| Tier (uncached) | A req/s [min-max] | A+BOLT | PGO | PGO+BOLT |
+|---|---:|---:|---:|---:|
+| guest home | 327 [309-331] | 344 (+5.0 %) | 355 (+8.4 %) [342-366] | 339 (+3.6 %) |
+| guest thread | 433 [402-440] | 451 (+4.3 %) | 466 (+7.8 %) [442-479] | 451 (+4.2 %) |
+| member home | 305 [293-314] | 320 (+5.0 %) | 326 (+7.1 %) [322-336] | 320 (+5.0 %) |
+| member thread | 346 [338-349] | 364 (+5.0 %) | 367 (+6.1 %) [364-370] | 357 (+3.2 %) |
+
+PGO won all 20 tier/round pairs; p99 fell 5-8 % for all three variants.
+Sample-based BOLT on top of PGO lost 1.9-4.4 % against PGO alone (it
+re-lays out what the profile already laid out, from coarser data).  CLI
+(`php -n`, median of 3): without JIT `bench.php` +4.8 % time with PGO
+(+10.3 % in the first run), `micro_bench.php` +1.6 %; with JIT within 2 %.
+So: PGO for php-fpm on CPUs without LBR, no sampled BOLT, and a CLI built
+without the profile.
+
+## Centrifugo 6.10.4 at forum scale — Xeon E-2236 (2026-12-02)
+
+`setup.sh --centrifugo` (memory engine) behind nginx with the 8k lean
+tunnel buffers, `tests/bench-centrifugo/ws-load.sh` on the same host:
+N member sockets, each on one of 20 thread channels plus its personal
+channel, 100 thread publishes/s + 20 personal/s for 60 s through the
+internal API.  Every message delivered (ratio 1.0), no socket dropped.
+
+| Sockets | Delivery p50 / p99 | Centrifugo RSS | nginx RSS | CPU Centrifugo / nginx |
+|---:|---:|---:|---:|---:|
+| 1,000 | 1.1 / 1.6 ms | +68 MB | +28 MB | 0.12 / 0.10 cores |
+| 4,000 | 2.6 / 4.8 ms | +194 MB | +125 MB | 0.33 / 0.31 cores |
+| 10,000 | 36 / 59 ms | +432 MB | +290 MB | 0.74 / 0.73 cores |
+
+About 43 KB per socket in Centrifugo (84 MB idle) and 29 KB in nginx; the
+memory plan books 96 MB + 72 KB per planned socket (800 MB for the default
+10,000).  A first ladder to 50,000 (the old `conns=auto` on big hosts)
+delivered 99.995 % but at 1.3 s p50 with the load generator, nginx and
+Centrifugo sharing 12 threads; the operator's boards peak near 10k online,
+so `conns=auto` now plans 10,000 at most.
+
+## Centrifugo memory engine vs Valkey engine — Xeon E-2236 (2026-12-02)
+
+Same ladder as above (through nginx, 100 thread + 20 personal publishes/s,
+60 s), 3 rotated rounds per engine.  `engine=valkey` as first built (the
+host's Valkey over its unix socket) never started: Centrifugo 6.10.4
+accepts a `unix://` address but dials every Redis address over TCP
+("dial tcp ... missing port"), so setup.sh rolled the config back.  The
+Redis engine was therefore measured against a throwaway Valkey 9.2.1 on
+127.0.0.1:16379 (no persistence, test host only, removed afterwards).
+
+| Engine | 4,000 sockets p50 / p99 | 10,000 p50 / p99 (3 rounds) | 10,000 delivered | Centrifugo CPU at 10k |
+|---|---|---|---|---|
+| memory | 2.5-2.6 / 4.7 ms | 35-37 / 138, 171, 1,356 ms | 100 % every round | 0.73-0.77 cores |
+| Valkey (TCP) | 2.6-2.7 / 4.8-4.9 ms | 7 / 282, 493, 8,799 ms | 100, 100, 96.2 % | 1.01-1.54 cores (+ Valkey 0.05-0.07) |
+
+Equal at 4,000.  At 10,000 the Redis engine had a lower median but worse
+p99, up to twice the CPU, and lost 3.8 % of the messages in one round; the
+memory engine delivered everything every time.  Not faster, and the only
+working path would open a password-less TCP port on Valkey: `engine=valkey`
+is removed, Centrifugo keeps its in-process memory engine.
+
+## 1.22.48 default-on PGO, the shipped feature — Xeon E-2236 (2026-12-02)
+
+`setup.sh --optimize` with the 1.22.48 tree on the test host: instrumented
+build, 184 s guest crawl of both test forums on a temporary php-fpm + nginx
+(11,853 of 13,550 requests 2xx), 4,233 of 16,462 functions profiled,
+profile-use build of php-fpm only (`bin/php` byte-identical, `pgo_cli=plain`),
+then BOLT from 60 s of LBR samples under the mixed load (2,153 functions).
+Against the previous production build (BOLT only), 5 rotated rounds, clock
+pinned at 3.6 GHz:
+
+| Tier | before (BOLT) req/s [min-max] | PGO + BOLT |
+|---|---:|---:|
+| guest home (uncached) | 407 [391-408] | 413 (+1.5 %) [411-418] |
+| guest thread (uncached) | 307 [305-308] | 310 (+1.0 %) [308-311] |
+| member home | 338 [336-340] | 343 (+1.5 %) [340-346] |
+| member thread | 225 [223-229] | 228 (+1.3 %) [226-229] |
+
+(Cached tiers never reach PHP: -1.5 % / +0.6 % with overlapping ranges.)
+No PHP tier slower, member pages gained although training was guest-only.
+The first live pass found the coverage-check bug (LLVM 23 prints no
+`Function count:`); the fallback kept the BOLT build serving until it was
+fixed.
+
+## XenForo pages with Centrifugo sockets open (the gate) — Xeon E-2236 (2026-12-02)
+
+`loopback-tiers.sh` (100 connections, 10 s) with no sockets vs with member
+sockets held open through nginx by `ws-load.sh` on the same host (its CPU
+counts against the pages, so the drop is an upper bound); 3 rotated rounds,
+clock pinned at 3.6 GHz, medians.
+
+Realistic: 4,000 sockets (the operator's typical peak), 5 thread + 5
+personal publishes/s; every message delivered, p50 3 ms, p99 12 ms.
+
+| Tier | no sockets | 4,000 sockets | change |
+|---|---:|---:|---:|
+| guest home (cached) | 144,261 | 142,090 | -1.5 % |
+| guest thread (cached) | 106,975 | 104,359 | -2.4 % |
+| member home | 351 | 338 | -3.7 % |
+| member thread | 232 | 228 | -1.7 % |
+
+Stress: 10,000 sockets, 100 thread + 20 personal publishes/s (about 50,000
+WebSocket frames/s through nginx): guest home 145,400-147,738 -> 95,791-
+107,821 (about -27 %), member home 338-339 -> 222-233 (about -32 %).
+That is the box's capacity with the load generator on it, not a code
+regression: Centrifugo is opt-in, and hosts without `--centrifugo` are
+unchanged.
+
+## Centrifugo release binary vs source builds — Xeon E-2236 (2026-12-02)
+
+`tests/bench-centrifugo/build-centrifugo-arm.sh`: v6.10.4 from GitHub's tag
+archive (tree checked against `git archive` of the tag), Go 1.27.4 (the
+tag's release workflow version, go.dev SHA-256), the upstream ldflags,
+CGO off, `-trimpath`.  src-v1 = GOAMD64=v1 like the release; src-v3 =
+GOAMD64=v3 (AVX2 class).  Arms switched by a runtime unit drop-in
+(`arm-centrifugo.sh`), same config and hardening, same ladder as above.
+Round 3 was disturbed for every arm (CPU and latency up across the board)
+and is left out.
+
+| Arm | 4,000 p50 / p99 | 10,000 p50 / p99 | Centrifugo CPU at 10,000 |
+|---|---|---|---|
+| release | 2.5 / 4.7 ms (r2; r1 p99 14.9) | 37 / 46-50 ms | 0.73-0.74 cores |
+| src-v1 | 2.5 / 4.7 ms | 35-36 / 45-46 ms | 0.73 cores |
+| src-v3 | 2.5 / 4.7 ms | 37 / 46 ms | 0.73 cores |
+
+No difference beyond run-to-run noise: the release binary stays (no Go
+toolchain on servers), and a Go PGO build was not pursued since v3 alone
+moved nothing.
+
+## 1.22.46 -> 1.22.47 nginx A/B — Xeon E-2236 (2026-12-02)
+
+Measured during the 1.22.48 cycle.  v46 and v47 are LTO builds from
+`nginx-build.sh build-arm` with each release's tool (recipe 7 with HTTP/3,
+recipe 8 without), same nginx 1.31.10 and libraries, no BOLT, each served
+with its own release's `/etc/nginx`.  live is the installed BOLT build of
+1.22.47.  Arms switched by a runtime unit drop-in and an nginx restart;
+clock pinned at 3.6 GHz, 5 rotated rounds, `xf-audit.tiers`, 100
+connections, 10 s.
+
+| Tier | v46 req/s [min-max] | v47 | live (BOLT) |
+|---|---:|---:|---:|
+| guest home (cached) | 140,910 [140,788-143,990] | 141,460 (+0.4 %) [139,681-142,810] | 145,953 (+3.6 %) [142,685-149,277] |
+| guest thread (cached) | 101,896 [99,129-104,757] | 101,442 (-0.4 %) [99,404-104,545] | 104,570 (+2.6 %) [103,908-106,040] |
+| guest home (uncached) | 380 [380-382] | 382 (+0.5 %) [381-382] | 383 (+0.8 %) [381-385] |
+| guest thread (uncached) | 291 [290-293] | 294 (+1.0 %) [292-294] | 292 (+0.3 %) [292-295] |
+| member home | 314 [313-317] | 315 (+0.3 %) [313-318] | 316 (+0.6 %) [314-318] |
+| member thread | 214 [214-215] | 214 (+0.0 %) [213-216] | 214 (+0.0 %) [214-216] |
+
+No regression from removing HTTP/3.  The PHP tiers sit below the morning
+baseline above because XenForo's `xf_content_activity_log` had collected
+166k benchmark thread views for the day, which the home page's trending
+query sums on every member request (MariaDB CPU per member-home request
++60 %): all arms ran on the same data, interleaved.
+
 ## 1.22.47 — Xeon E-2236 (2026-12-02)
 
 HTTP/3 removed, guest-cache fixes; functional tests only (the cycle was

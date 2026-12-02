@@ -42,7 +42,7 @@ umask 022
 export LC_ALL=C.UTF-8
 
 readonly SCRIPT_NAME="${0##*/}"
-readonly SCRIPT_VERSION="1.22.47"
+readonly SCRIPT_VERSION="1.22.48"
 # Congestion control and qdisc for the OS profile.  BBR is a good default on
 # lossy long-haul links, but it can regress a busy reverse proxy badly (a
 # 40% throughput drop was measured on one host).  Operators can pin a host
@@ -168,6 +168,19 @@ NODE_MAJOR="${SETUP_NODE_MAJOR:-${NODE_MAJOR:-26}}"
 NODE_ALLOW_MAJOR_UPGRADE="${SETUP_NODE_ALLOW_MAJOR_UPGRADE:-${NODE_ALLOW_MAJOR_UPGRADE:-0}}"
 [[ $NODE_ALLOW_MAJOR_UPGRADE == 1 ]] || NODE_ALLOW_MAJOR_UPGRADE=0
 NODE_MAJOR_SWITCH_BLOCKED=0
+# Centrifugo for the USS Accelerator add-on (--centrifugo, 1.22.48): the
+# choices of the last run, recorded in /etc/default/setup-tuning so
+# --optimize keeps them (never a secret: those live in
+# /etc/centrifugo/secrets.env).  SETUP_CENTRIFUGO_* wins for one run; an
+# option on the command line wins over both (lib/centrifugo.sh).
+CENTRIFUGO="${SETUP_CENTRIFUGO:-${CENTRIFUGO:-0}}"
+CENTRIFUGO_VERSION="${SETUP_CENTRIFUGO_VERSION:-${CENTRIFUGO_VERSION:-pin}}"
+CENTRIFUGO_DOMAINS="${SETUP_CENTRIFUGO_DOMAINS:-${CENTRIFUGO_DOMAINS:-auto}}"
+CENTRIFUGO_PREFIXES="${SETUP_CENTRIFUGO_PREFIXES:-${CENTRIFUGO_PREFIXES:-xf}}"
+CENTRIFUGO_CONNS="${SETUP_CENTRIFUGO_CONNS:-${CENTRIFUGO_CONNS:-auto}}"
+CENTRIFUGO_XF="${SETUP_CENTRIFUGO_XF:-${CENTRIFUGO_XF:-auto}}"
+CENTRIFUGO_NGINX="${SETUP_CENTRIFUGO_NGINX:-${CENTRIFUGO_NGINX:-auto}}"
+[[ $CENTRIFUGO == 1 ]] || CENTRIFUGO=0
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_DIR
 # The path shown in the run log.  Captured here because BASH_SOURCE[0] inside
@@ -307,6 +320,10 @@ source "${SCRIPT_DIR}/lib/php-build.sh"
 source "${SCRIPT_DIR}/lib/nginx-build.sh"
 # shellcheck source=lib/valkey-build.sh
 source "${SCRIPT_DIR}/lib/valkey-build.sh"
+# shellcheck source=lib/centrifugo-build.sh
+source "${SCRIPT_DIR}/lib/centrifugo-build.sh"
+# shellcheck source=lib/centrifugo.sh
+source "${SCRIPT_DIR}/lib/centrifugo.sh"
 # shellcheck source=lib/watchdog.sh
 source "${SCRIPT_DIR}/lib/watchdog.sh"
 

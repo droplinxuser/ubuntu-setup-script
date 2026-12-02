@@ -465,6 +465,17 @@ purge_valkey() {
   ok "Valkey purged (files preserved)"
 }
 
+# Centrifugo (1.22.48): the unit, the binaries, the vhost includes and the
+# config.php blocks go; /etc/centrifugo (secrets.env included), the
+# credentials file, the user and the download cache stay, so a reinstall
+# serves with the same secrets.  Before nginx: the unwire tests and reloads
+# the nginx tree, which must still be ours and running.
+purge_centrifugo() {
+  step "Purge Centrifugo"
+  centrifugo_purge
+  ok "Centrifugo purged (configuration and secrets preserved)"
+}
+
 purge_elastic() {
   step "Purge Elasticsearch"
   purge_service_stop elasticsearch
@@ -511,7 +522,7 @@ build_purge_order() {
       wanted[$t]=1
     fi
   done
-  for t in nginx php mariadb valkey elastic others basic; do
+  for t in nginx php mariadb valkey centrifugo elastic others basic; do
     if [[ ${ENABLED[$t]:-0} -eq 1 ]]; then
       wanted[$t]=1
     fi
@@ -523,9 +534,10 @@ build_purge_order() {
   PURGE_ORDER=()
   if [[ -n ${wanted[all]:-} ]]; then
     # Stop dependents before the services they use.  No package is removed.
-    PURGE_ORDER=(nginx others php mariadb valkey elastic basic)
+    # Centrifugo first: its unwire needs nginx.
+    PURGE_ORDER=(centrifugo nginx others php mariadb valkey elastic basic)
   else
-    for t in nginx others php mariadb valkey elastic basic; do
+    for t in centrifugo nginx others php mariadb valkey elastic basic; do
       if [[ -n ${wanted[$t]:-} ]]; then
         PURGE_ORDER+=("$t")
       fi
@@ -544,6 +556,7 @@ run_purge() {
       php)     purge_php ;;
       mariadb) purge_mariadb ;;
       valkey)  purge_valkey ;;
+      centrifugo) purge_centrifugo ;;
       elastic) purge_elastic ;;
       others)  purge_others ;;
     esac
@@ -552,7 +565,7 @@ run_purge() {
   # all of it with basic or the last enabled managed service.
   watchdog_purge_targets "${PURGE_ORDER[@]}"
 
-  info "Purge stopped services and removed only the compiled nginx/PHP/Valkey builds; configuration, data, log and backup files were preserved"
+  info "Purge stopped services and removed only the compiled nginx/PHP/Valkey builds and the Centrifugo binary; configuration, data, log and backup files were preserved"
   printf '\n%sPurge complete (configuration, data and logs were kept).%s\n' "$C_GREEN" "$C_RESET"
 }
 

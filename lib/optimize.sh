@@ -259,8 +259,9 @@ redis_live_maxmemory_mb() {
 
 # detect_installed_services
 # Fills OPT_DETECTED with what --optimize tunes: nginx, php:X.Y, mariadb,
-# valkey, elastic (the tags the planner, the cache budget and the
-# restart code match).  nginx, PHP and Valkey count only as our builds.
+# valkey, centrifugo, elastic (the tags the planner, the cache budget and
+# the restart code match).  nginx, PHP and Valkey count only as our builds,
+# Centrifugo only as setup.sh's unit and binary (--centrifugo).
 # "redis" (a redis-server package still serving) is never tuned: it only
 # reserves the cache budget.
 detect_installed_services() {
@@ -311,6 +312,9 @@ detect_installed_services() {
   if [[ " ${OPT_DETECTED[*]} " != *" valkey "* ]] && redis_package_serving; then
     OPT_DETECTED+=(redis)
     OPT_DETECT_NOTES+=("Redis: the redis-server package still serves; not tuned, its memory is reserved")
+  fi
+  if declare -F centrifugo_unit_is_ours >/dev/null && centrifugo_unit_is_ours && [[ -x $CENTRIFUGO_BIN ]]; then
+    OPT_DETECTED+=(centrifugo)
   fi
   [[ -f /etc/elasticsearch/elasticsearch.yml ]] && OPT_DETECTED+=(elastic)
   return 0
@@ -397,6 +401,9 @@ es_preload_fits() {
   fi
 }
 OPT_HUGEPAGES_MB=0
+# Centrifugo (1.22.48): booked like the huge pages, off the services'
+# share, from its expected sockets (centrifugo_mem_mb); 0 without it.
+OPT_CENTRIFUGO_MB=0
 # Set while plan_install_budget() runs.  A fresh install has no live database
 # or index to measure, so the planner must use the same empty-data floors that
 # --optimize applies instead of the larger "unmeasured" fallbacks.
@@ -722,7 +729,14 @@ plan_memory_budget() {
   hp_mb=$(hugepages_reserved_mb "$total")
   [[ $hp_mb =~ ^[0-9]+$ ]] || hp_mb=0
   OPT_HUGEPAGES_MB=$hp_mb
-  svc_usable=$(( usable - hp_mb ))
+  # Centrifugo's sockets (a Go heap that grows with members online) come
+  # off the same share; PHP, MariaDB and the cache split what is left.
+  OPT_CENTRIFUGO_MB=0
+  if [[ " ${OPT_DETECTED[*]} " == *" centrifugo "* ]]; then
+    OPT_CENTRIFUGO_MB=$(centrifugo_mem_mb 2>/dev/null || true)
+    [[ $OPT_CENTRIFUGO_MB =~ ^[0-9]+$ ]] || OPT_CENTRIFUGO_MB=0
+  fi
+  svc_usable=$(( usable - hp_mb - OPT_CENTRIFUGO_MB ))
   (( svc_usable < 0 )) && svc_usable=0
   # Below 4 GB (no huge pages) the Elasticsearch direct ceiling first uses
   # the headroom above a 10% OS floor.  It is a ceiling that a small forum
@@ -1286,7 +1300,7 @@ plan_memory_budget() {
   # hardware php_floor is capped at half the budget for the data-tier split) and
   # includes the booked Elasticsearch direct memory and OPcache huge pages.
   OPT_MEM_OVERCOMMIT_MB=0
-  booked=$(( maria_alloc + valkey_alloc + es_alloc + es_book + php_budget + hp_mb ))
+  booked=$(( maria_alloc + valkey_alloc + es_alloc + es_book + php_budget + hp_mb + OPT_CENTRIFUGO_MB ))
   # The snapshot fork of the cache may copy up to its maxmemory (1.22.5):
   # report the room left for it; the plan does not shrink the cache for it.
   OPT_VALKEY_COW_ROOM_MB=$(( total - booked - total / 10 ))
@@ -1313,7 +1327,7 @@ plan_memory_budget() {
   fi
   if (( booked > usable )); then
     OPT_MEM_OVERCOMMIT_MB=$(( booked - usable ))
-    warn "Memory plan: service floors and reserved memory (Elasticsearch direct ${es_book} MB, huge pages ${hp_mb} MB) exceed the ${usable} MB budget by ${OPT_MEM_OVERCOMMIT_MB} MB; this host is too small for the selected services"
+    warn "Memory plan: service floors and reserved memory (Elasticsearch direct ${es_book} MB, huge pages ${hp_mb} MB, Centrifugo ${OPT_CENTRIFUGO_MB} MB) exceed the ${usable} MB budget by ${OPT_MEM_OVERCOMMIT_MB} MB; this host is too small for the selected services"
   fi
 
   OPT_MARIADB_BUDGET_MB=$maria_alloc
@@ -1428,6 +1442,23 @@ nginx_worker_limits() {
   NGINX_WORKER_CONNECTIONS=$(tune_clamp $(( nproc * per_core_conn )) 8192 65535)
   (( NGINX_WORKER_CONNECTIONS > NGINX_WORKER_RLIMIT - 1024 )) && NGINX_WORKER_CONNECTIONS=$(( NGINX_WORKER_RLIMIT - 1024 ))
   (( NGINX_WORKER_CONNECTIONS < 1024 )) && NGINX_WORKER_CONNECTIONS=1024
+  # Centrifugo (1.22.48): every member WebSocket holds two nginx connections
+  # (the browser's and the upstream to 127.0.0.1:8000) for as long as the
+  # page is open, on top of the request load above.  They are spread over
+  # the workers with a quarter of headroom for an uneven spread; the
+  # rlimit follows (a power of two, at most 524288, the unit floor).  Only
+  # a host running it pays the larger connection table (~0.5 KB a slot).
+  local ws per
+  ws=$(nginx_centrifugo_sockets)
+  if [[ $ws =~ ^[1-9][0-9]*$ ]]; then
+    per=$(( (ws * 2 * 5 / 4 + NGINX_WORKER_PROCESSES - 1) / NGINX_WORKER_PROCESSES ))
+    NGINX_WORKER_CONNECTIONS=$(( NGINX_WORKER_CONNECTIONS + per ))
+    while (( NGINX_WORKER_RLIMIT < NGINX_WORKER_CONNECTIONS + 1024 && NGINX_WORKER_RLIMIT < 524288 )); do
+      NGINX_WORKER_RLIMIT=$(( NGINX_WORKER_RLIMIT * 2 ))
+    done
+    (( NGINX_WORKER_RLIMIT > 524288 )) && NGINX_WORKER_RLIMIT=524288
+    (( NGINX_WORKER_CONNECTIONS > NGINX_WORKER_RLIMIT - 1024 )) && NGINX_WORKER_CONNECTIONS=$(( NGINX_WORKER_RLIMIT - 1024 ))
+  fi
   # nginx must NOT keep idle FastCGI connections to PHP-FPM.  Every idle
   # keepalive slot pins one FPM worker (FPM waits on the same socket for the
   # next request) and the cache is per nginx worker.  On the dev host that produced
@@ -1440,6 +1471,19 @@ nginx_worker_limits() {
   # latency (14 ms).  A Unix-socket connect is cheaper than any keepalive
   # benefit here.
   return 0
+}
+
+# Expected Centrifugo member sockets nginx proxies (0 without Centrifugo):
+# setup.sh's unit, or --centrifugo in this run (an install sizes nginx for
+# it from the start).  NGINX_CENTRIFUGO_CONNS is the test hook.
+nginx_centrifugo_sockets() {
+  if [[ -n ${NGINX_CENTRIFUGO_CONNS+x} ]]; then printf '%s' "${NGINX_CENTRIFUGO_CONNS:-0}"; return 0; fi
+  declare -F centrifugo_conns >/dev/null || { printf 0; return 0; }
+  if (( ${ENABLED[centrifugo]:-0} )) || centrifugo_unit_is_ours; then
+    centrifugo_conns
+  else
+    printf 0
+  fi
 }
 
 # gzip level 4, 3 on 1-2 CPUs (Brotli is 1 since 1.22.5).  There is
@@ -1500,6 +1544,9 @@ NOFILE_FLOOR_PHP=524288
 NOFILE_FLOOR_VALKEY=524288
 NOFILE_FLOOR_MARIADB=1048576
 NOFILE_FLOOR_ELASTIC=1048576
+# Centrifugo (1.22.48): a fresh unit with no 1.22.4 value to keep; 65536
+# covers the RAM-class default sockets of a mid-size host.
+NOFILE_FLOOR_CENTRIFUGO=65536
 # Internal limits that are constants today (php-fpm.conf, the [www] pool,
 # 50-server.cnf); the writers read these so the plan and the files agree.
 NOFILE_PHP_RLIMIT_FILES=524288
@@ -1519,6 +1566,8 @@ NOFILE_PLAN_MARIADB_INTERNAL=""
 NOFILE_PLAN_MARIADB_NEED=""
 NOFILE_PLAN_ELASTIC_UNIT=""
 NOFILE_PLAN_ELASTIC_INTERNAL=""
+NOFILE_PLAN_CENTRIFUGO_UNIT=""
+NOFILE_PLAN_CENTRIFUGO_INTERNAL=""
 
 # Smallest power of two >= N (at least 1024).
 nofile_pow2() {
@@ -1607,11 +1656,19 @@ nofile_plan() {
   # Elasticsearch's bootstrap check wants at least 65535.
   NOFILE_PLAN_ELASTIC_INTERNAL=$NOFILE_ELASTIC_MIN
   NOFILE_PLAN_ELASTIC_UNIT=$(nofile_unit_value "$NOFILE_FLOOR_ELASTIC" "$NOFILE_ELASTIC_MIN" "$cap")
+
+  # Centrifugo: one descriptor per socket plus a quarter and 4096
+  # (centrifugo_nofile_need); client.connection_limit is the unit's value
+  # minus those 4096, an EMFILE guard only.
+  need=$(centrifugo_nofile_need 2>/dev/null || true)
+  [[ $need =~ ^[0-9]+$ ]] || need=$NOFILE_FLOOR_CENTRIFUGO
+  NOFILE_PLAN_CENTRIFUGO_UNIT=$(nofile_unit_value "$NOFILE_FLOOR_CENTRIFUGO" "$need" "$cap")
+  NOFILE_PLAN_CENTRIFUGO_INTERNAL=$(( NOFILE_PLAN_CENTRIFUGO_UNIT - 4096 ))
   return 0
 }
 
 # One value of the plan: nofile_unit SERVICE / nofile_internal SERVICE
-# (nginx|php|valkey|mariadb|elastic).  Falls back to the 1.22.4 value, so a
+# (nginx|php|valkey|mariadb|elastic|centrifugo).  Falls back to the 1.22.4 value, so a
 # unit writer never gets an empty LimitNOFILE.
 nofile_unit() {
   local v="" floor
@@ -1622,6 +1679,7 @@ nofile_unit() {
     valkey)  v=$NOFILE_PLAN_VALKEY_UNIT;  floor=$NOFILE_FLOOR_VALKEY ;;
     mariadb) v=$NOFILE_PLAN_MARIADB_UNIT; floor=$NOFILE_FLOOR_MARIADB ;;
     elastic) v=$NOFILE_PLAN_ELASTIC_UNIT; floor=$NOFILE_FLOOR_ELASTIC ;;
+    centrifugo) v=$NOFILE_PLAN_CENTRIFUGO_UNIT; floor=$NOFILE_FLOOR_CENTRIFUGO ;;
     *) return 1 ;;
   esac
   [[ $v =~ ^[0-9]+$ ]] || v=$floor
@@ -1637,6 +1695,7 @@ nofile_internal() {
     valkey)  v=$NOFILE_PLAN_VALKEY_INTERNAL;  floor=10000 ;;
     mariadb) v=$NOFILE_PLAN_MARIADB_INTERNAL; floor=$NOFILE_MARIADB_OPEN_FILES_FLOOR ;;
     elastic) v=$NOFILE_PLAN_ELASTIC_INTERNAL; floor=$NOFILE_ELASTIC_MIN ;;
+    centrifugo) v=$NOFILE_PLAN_CENTRIFUGO_INTERNAL; floor=$(( NOFILE_FLOOR_CENTRIFUGO - 4096 )) ;;
     *) return 1 ;;
   esac
   [[ $v =~ ^[0-9]+$ ]] || v=$floor
@@ -1644,7 +1703,8 @@ nofile_internal() {
 }
 
 # Managed services present on this host, one word per unit (php once per
-# installed phpX.Y-fpm unit).  NOFILE_PRESENT (space-separated) and
+# installed phpX.Y-fpm unit; centrifugo only for setup.sh's unit, which
+# carries its marker line).  NOFILE_PRESENT (space-separated) and
 # NOFILE_UNIT_DIRS are test hooks.
 nofile_present_services() {
   local d f
@@ -1660,6 +1720,10 @@ nofile_present_services() {
              "$d"/mariadb.service "$d"/elasticsearch.service; do
       [[ -f $f && ! -L $f ]] && printf '%s\n' "${f##*/}"
     done
+    # An if, not &&: the loop's status is the pipeline's (pipefail), and a
+    # host without the unit must not fail the caller.
+    f="$d/centrifugo.service"
+    if [[ -f $f && ! -L $f ]] && grep -qxF '# setup-centrifugo-unit 1.22' "$f" 2>/dev/null; then printf '%s\n' "${f##*/}"; fi
   done | sort -u | while IFS= read -r f; do
     case $f in
       nginx.service) printf 'nginx\n' ;;
@@ -1667,6 +1731,7 @@ nofile_present_services() {
       valkey-server.service) printf 'valkey\n' ;;
       mariadb.service) printf 'mariadb\n' ;;
       elasticsearch.service) printf 'elastic\n' ;;
+      centrifugo.service) printf 'centrifugo\n' ;;
     esac
   done | awk '$0 != "valkey" || !v++'
 }
@@ -1703,6 +1768,8 @@ nofile_plan_report_lines() {
     "$NOFILE_PLAN_MARIADB_UNIT" "$NOFILE_PLAN_MARIADB_INTERNAL" "$NOFILE_PLAN_MARIADB_NEED"
   [[ $seen == *" elastic "* ]] && printf 'LimitNOFILE elasticsearch: unit %s / bootstrap minimum %s\n' \
     "$NOFILE_PLAN_ELASTIC_UNIT" "$NOFILE_PLAN_ELASTIC_INTERNAL"
+  [[ $seen == *" centrifugo "* ]] && printf 'LimitNOFILE centrifugo: unit %s / connection_limit %s (%s expected sockets)\n' \
+    "$NOFILE_PLAN_CENTRIFUGO_UNIT" "$NOFILE_PLAN_CENTRIFUGO_INTERNAL" "$(centrifugo_conns 2>/dev/null || printf '?')"
   sum=$(nofile_plan_sum)
   if [[ -z $fmax && -r /proc/sys/fs/file-max ]]; then fmax=$(< /proc/sys/fs/file-max); fi
   if [[ $fmax =~ ^[0-9]+$ ]] && (( fmax < sum )); then
@@ -1810,6 +1877,7 @@ plan_install_budget() {
   [[ ${ENABLED[mariadb]:-0} -eq 1 && " ${OPT_DETECTED[*]} " != *" mariadb "* ]] && OPT_DETECTED+=(mariadb)
   [[ ${ENABLED[valkey]:-0} -eq 1  && " ${OPT_DETECTED[*]} " != *" valkey "*  ]] && OPT_DETECTED+=(valkey)
   [[ ${ENABLED[elastic]:-0} -eq 1 && " ${OPT_DETECTED[*]} " != *" elastic "* ]] && OPT_DETECTED+=(elastic)
+  [[ ${ENABLED[centrifugo]:-0} -eq 1 && " ${OPT_DETECTED[*]} " != *" centrifugo "* ]] && OPT_DETECTED+=(centrifugo)
   # The services do not exist yet, so their size probes cannot return data.
   # Let the planner use the empty-data floors instead of the unmeasured
   # fallbacks; a re-run on an installed host still uses the measured values.
@@ -1878,8 +1946,8 @@ memory_plan_summary() {
     "${OPT_MEM_BUDGET_MB:-0}" "${OPT_MEM_TOTAL_MB:-0}" \
     "${OPT_PHP_BUDGET_MB:-0}" "${OPT_MARIADB_BUDGET_MB:-0}" \
     "${OPT_VALKEY_BUDGET_MB:-0}" "${OPT_ES_BUDGET_MB:-0}"
-  # Booked memory no service setting names; a host without either prints
-  # the old string byte for byte.
+  # Booked memory no service setting names; a host without any of them
+  # prints the old string byte for byte.
   if (( ${OPT_ES_DIRECT_MB:-0} > 0 )); then
     printf ' ES-direct=%sMB' "$OPT_ES_DIRECT_MB"
     if (( ${OPT_ES_DIRECT_BOOKED_MB:-0} != OPT_ES_DIRECT_MB )); then
@@ -1888,6 +1956,9 @@ memory_plan_summary() {
   fi
   if (( ${OPT_HUGEPAGES_MB:-0} > 0 )); then
     printf ' HugePages=%sMB' "$OPT_HUGEPAGES_MB"
+  fi
+  if (( ${OPT_CENTRIFUGO_MB:-0} > 0 )); then
+    printf ' Centrifugo=%sMB' "$OPT_CENTRIFUGO_MB"
   fi
   printf ')'
   return 0

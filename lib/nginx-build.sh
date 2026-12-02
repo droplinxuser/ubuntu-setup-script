@@ -53,10 +53,12 @@ SETUP_BUILD_REFRESH_UNIT=${SETUP_BUILD_REFRESH_UNIT:-${NGINX_SYSTEMD_DIR}/setup-
 SETUP_BUILD_REFRESH_TIMER=${SETUP_BUILD_REFRESH_TIMER:-${NGINX_SYSTEMD_DIR}/setup-build-refresh.timer}
 SETUP_BUILD_LOCK_FILE=${SETUP_BUILD_LOCK:-/run/setup-build.lock}
 # Where each component's copy of build-common.sh lives; the shared units run
-# whichever exists (a host can lose nginx's build and keep PHP's).
-SETUP_BUILD_COMMON_COPIES="${NGINX_ROOT}/build-common.sh /usr/local/lib/setup-php/build-common.sh /usr/local/lib/setup-valkey/build-common.sh"
+# whichever exists (a host can lose nginx's build and keep PHP's, or keep
+# only Centrifugo's release binary, which the refresh timer updates too).
+SETUP_BUILD_COMMON_COPIES="${NGINX_ROOT}/build-common.sh /usr/local/lib/setup-php/build-common.sh /usr/local/lib/setup-valkey/build-common.sh /usr/local/lib/setup-centrifugo/build-common.sh"
 SETUP_BUILD_PHP_ROOT=${PHP_BUILD_ROOT:-/usr/local/lib/setup-php}
 SETUP_BUILD_VALKEY_ROOT=${VALKEY_BUILD_ROOT:-/usr/local/lib/setup-valkey}
+SETUP_BUILD_CENTRIFUGO_ROOT=${CENTRIFUGO_BUILD_ROOT:-/usr/local/lib/setup-centrifugo}
 
 # ------------------------------------------------------------------ texts
 # PIDFile, --pid-path and server-configs-nginx's `pid` are all /run/nginx.pid.
@@ -214,14 +216,15 @@ setup_build_install_shared_units() {
   return 0
 }
 
-# Is any compiled build left, other than component EXCEPT (nginx|php|valkey,
-# the one being purged)?  Each root is tested on its own: one find over
+# Is any compiled build left, other than component EXCEPT
+# (nginx|php|valkey|centrifugo, the one being purged)?  Centrifugo's release
+# binary counts: the refresh timer updates it.  Each root is tested on its own: one find over
 # several roots exits 1 when any root is missing, even after it printed a
 # match, and under setup.sh's pipefail that read as "nothing left" (R81).
 _setup_build_left() { # [except]
   local except=${1:-} d hit
   if [[ $except != nginx && -f ${NGINX_ROOT}/build/build.info ]]; then return 0; fi
-  for d in php:"$SETUP_BUILD_PHP_ROOT" valkey:"$SETUP_BUILD_VALKEY_ROOT"; do
+  for d in php:"$SETUP_BUILD_PHP_ROOT" valkey:"$SETUP_BUILD_VALKEY_ROOT" centrifugo:"$SETUP_BUILD_CENTRIFUGO_ROOT"; do
     [[ ${d%%:*} == "$except" ]] && continue
     d=${d#*:}
     [[ -d $d ]] || continue

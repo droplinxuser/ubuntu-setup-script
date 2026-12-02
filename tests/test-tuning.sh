@@ -42,10 +42,25 @@ export SETUP_STATE_DIR="$TMP/state"
 unset SETUP_STORAGE_CLASS STORAGE_CLASS
 # The query cache opt-out changes the booked MariaDB non-pool memory.
 unset SETUP_MARIADB_QUERY_CACHE MARIADB_QUERY_CACHE
+# PHP PGO (1.22.48): an operator opt-out in the calling shell must not
+# change the PHP plan lines checked below.
+unset SETUP_PHP_PGO PHP_PGO SETUP_PHP_BUILD_PGO PHP_BUILD_PGO
 # Pin the PHP-FPM pool factor for the sizing arithmetic.  The default is
 # hardware-derived (1.0 worker per core on a local-DB flash host); the tests
 # that exercise the derivation clear this variable themselves.
 export SETUP_PHP_WORKERS_PER_CPU=2
+# Hermetic against the host's own Centrifugo (1.22.48): a test host that
+# runs setup.sh's centrifugo.service would otherwise add its sockets to the
+# nginx sizing and count /usr/local/lib/setup-centrifugo as a build.  Tests
+# that exercise either set these themselves.
+export NGINX_CENTRIFUGO_CONNS=0
+export CENTRIFUGO_BUILD_ROOT="$TMP/no-setup-centrifugo"
+# The daily refresh chain (tools/build-common.sh) runs every installed build
+# tool: without this a host running setup.sh's Centrifugo had its real tool
+# run, which fetched a release and rewrote /etc/systemd/system/centrifugo.service
+# and /usr/local/bin/centrifugo (1.22.48 live test).  Missing tool = skipped.
+export SETUP_BUILD_TOOL_CENTRIFUGO="$TMP/no-centrifugo-build.sh"
+export CENTRIFUGO_BUILD_SYSTEMD_DIR="$TMP/no-systemd" CENTRIFUGO_BUILD_UNIT_DIR="$TMP/no-systemd" CENTRIFUGO_BUILD_LINK_DIR="$TMP/no-bin"
 # shellcheck disable=SC1090
 source "$ROOT/setup.sh"
 # setup.sh installs an ERR trap for production diagnostics.  These tests
@@ -4921,8 +4936,10 @@ check "run_optimize resets recorded overrides unless it is a same-run closing pa
   bash -c 'grep -q "^    reset_operator_overrides$" <<<"$1" && grep -q "OPT_KEEP_EXPLICIT:-0" <<<"$1"' _ "$optimize_body"
 check "run_optimize ignores tuning environment overrides unless it is a same-run closing pass" \
   grep -q '^    optimize_ignore_tuning_env$' <<<"$optimize_body"
+# 1.22.48: the --centrifugo branch of the same pass sets it too.
+post_domain_body=$(sed -n '/^run_post_domain_optimize()/,/^}/p' "$ALL_SRC")
 check "only the post-domain pass sets OPT_KEEP_EXPLICIT" \
-  bash -c 'test "$(grep -c "OPT_KEEP_EXPLICIT=\$keep" "$1")" = 1' _ "$ALL_SRC"
+  bash -c 'n=$(grep -c "OPT_KEEP_EXPLICIT=\$keep" "$1"); (( n >= 1 )) && test "$(grep -c "OPT_KEEP_EXPLICIT=\$keep" <<<"$2")" = "$n"' _ "$ALL_SRC" "$post_domain_body"
 check "the dry run previews the profile reset" \
   grep -q 'reset_operator_overrides 2' "$ALL_SRC"
 
@@ -6966,6 +6983,16 @@ check_tree "proxy guest cache: XenForo proxy never answers an unknown-cookie req
   grep -qE '^proxy_cache_bypass .*\$guest_cookie_unlisted' "$NGINX_TREE/h5bp/xf_proxy_pass.conf"
 check_tree "proxy guest cache: every proxy_no_cache/proxy_cache_bypass carries the cookie allowlist" \
   bash -c 'bad=$(grep -rhE "^[[:space:]]*proxy_(no_cache|cache_bypass)[[:space:]]" "$1/h5bp" "$1/conf.d" | grep -v guest_cookie_unlisted || true); [[ -z $bad ]] || { printf "%s\n" "$bad"; exit 1; }' _ "$NGINX_TREE"
+# 1.7.8: an AJAX request (X-Requested-With) is neither stored nor answered by
+# the front-proxy cache, as on the FastCGI path (the key has no header in it).
+check_tree "proxy guest cache: XenForo proxy never stores an XHR request" \
+  grep -qE '^proxy_no_cache .*\$xf_xhr' "$NGINX_TREE/h5bp/xf_proxy_pass.conf"
+check_tree "proxy guest cache: XenForo proxy never answers an XHR request from cache" \
+  grep -qE '^proxy_cache_bypass .*\$xf_xhr' "$NGINX_TREE/h5bp/xf_proxy_pass.conf"
+# 1.7.8: only the systemd-resolved stub (nginx rotates through listed
+# resolvers instead of failing over, so public ones bypassed the stub).
+check_tree "nginx.conf: the resolver is the systemd-resolved stub only" \
+  grep -qxE 'resolver 127\.0\.0\.53;' "$NGINX_TREE/nginx.conf"
 
 # ---------------------------------------------------------------------------
 # nginx tree: no per-request PCRE hidden in an `if`
@@ -7829,6 +7856,81 @@ check "bolt_stack_check: an RW GNU_STACK passes, RWE or a missing header is refu
 check "removing a build deletes its cache only through an overridable path (a root test run once deleted a live cache)" \
   bash -c '! grep -nE "rm -rf[^#]*[[:space:]](\/var\/cache|\/run)\/setup-" "$1"' _ "$ALL_SRC"
 unset -f lr_tuned mirror_case bsc_case
+
+# ---------------------------------------------------------------------------
+# Centrifugo (--centrifugo, 1.22.48); the module's own cases are in
+# tests/unit/t-centrifugo.sh
+# ---------------------------------------------------------------------------
+check "centrifugo: service order puts it after Valkey, --optimize after Valkey and before Elasticsearch" \
+  test "${SERVICE_ORDER[*]}|${OPTIMIZE_ORDER[*]}" = "basic nginx php mariadb valkey centrifugo elastic others domain|php nginx mariadb valkey centrifugo elastic"
+check "centrifugo: not in INSTALL_ORDER (main() installs it after --domain)" \
+  bash -c '[[ " $1 " != *" centrifugo "* ]] && b=$(sed -n "/^main()/,/^}/p" "$2") && [[ $b == *"run_service domain  create_domains; fi"*"run_service centrifugo install_centrifugo"* ]]' _ "${INSTALL_ORDER[*]}" "$ALL_SRC"
+check "centrifugo: the run log masks secret=, key=, apikey= and *_key= (refused options, never logged)" \
+  test "$(log_safe_args --centrifugo secret=s1 key=k1 apikey=a1 api_key=a2 token_secret=t1 hmac_key=h1 domain=site-a.example takeover=1)" \
+    = "--centrifugo secret=*** key=*** apikey=*** api_key=*** token_secret=*** hmac_key=*** domain=site-a.example takeover=1"
+check "centrifugo: no wildcard or empty listen address anywhere in its sources" \
+  bash -c '! grep -nE "0\.0\.0\.0|\"address\": \"\"" "$1/lib/centrifugo.sh" "$1/lib/centrifugo-build.sh" "$1/tools/centrifugo-build.sh"' _ "$ROOT"
+check "centrifugo: NOFILE floor 65536, connection_limit = unit - 4096" \
+  test "$NOFILE_FLOOR_CENTRIFUGO,$( CENTRIFUGO_CONNS=10000; printf '%s,%s' "$(nofile_unit centrifugo)" "$(nofile_internal centrifugo)" )" = "65536,65536,61440"
+cf_nginx_delta() { # sockets -> extra connection slots over all workers
+  local base
+  host_is_vps() { return 1; }
+  base=$(NGINX_CENTRIFUGO_CONNS=0 nginx_worker_limits 12; printf '%s' "$NGINX_WORKER_CONNECTIONS")
+  NGINX_CENTRIFUGO_CONNS=$1 nginx_worker_limits 12
+  printf '%s' $(( (NGINX_WORKER_CONNECTIONS - base) * NGINX_WORKER_PROCESSES ))
+}
+check "centrifugo: nginx's connection table covers two connections per member socket" \
+  bash -c '(( $1 >= 2 * 20000 ))' _ "$( (cf_nginx_delta 20000) )"
+cf_booking() { local cf_ram=$1; ( mem_total_mb() { printf "%s" "$cf_ram"; }; CENTRIFUGO_CONNS=auto; centrifugo_mem_mb ); }
+check "centrifugo: memory booking by RAM class at 2, 8 and 64 GB (128 MB floor, 10000 sockets at most)" \
+  test "$(cf_booking 2048),$(cf_booking 8192),$(cf_booking 65536)" = "237,800,800"
+unset -f cf_nginx_delta cf_booking
+# server-configs-nginx 1.7.8: the upstream, one exact location and the lean
+# WebSocket include.
+check_tree "centrifugo nginx: upstream xf_centrifugo is 127.0.0.1:8000, no keepalive" \
+  bash -c 'b=$(awk "/^upstream xf_centrifugo/,/^}/" "$1/http.d/xf_centrifugo.conf"); grep -qE "^ +server 127\.0\.0\.1:8000;" <<<"$b" && ! grep -q keepalive <<<"$b"' _ "$NGINX_TREE"
+check_tree "centrifugo nginx: one exact GET-only location with the lean include and no header of its own" \
+  bash -c 'f=$1/h5bp/location/xf_centrifugo.conf; grep -qx "location = /connection/websocket {" "$f" && grep -qx "    limit_except GET { deny all; }" "$f" && grep -qx "    include h5bp/proxy_ws_lean.conf;" "$f" && grep -qx "    proxy_pass http://xf_centrifugo;" "$f" && ! grep -qE "^[^#]*proxy_set_header" "$f"' _ "$NGINX_TREE"
+check_tree "centrifugo nginx: proxy_ws_lean.conf sends exactly proxy_ws.conf's headers" \
+  bash -c 'diff <(grep -E "^proxy_set_header" "$1/h5bp/proxy_ws.conf") <(grep -E "^proxy_set_header" "$1/h5bp/proxy_ws_lean.conf") >/dev/null' _ "$NGINX_TREE"
+check_tree "centrifugo nginx: the lean tunnel buffer is 8k, no proxy_buffers / busy size" \
+  bash -c 'grep -qx "proxy_buffer_size 8k;" "$1/h5bp/proxy_ws_lean.conf" && ! grep -qE "^proxy_(buffers|busy_buffers_size)" "$1/h5bp/proxy_ws_lean.conf"' _ "$NGINX_TREE"
+check_tree "centrifugo nginx: no /connection/ prefix location and nothing proxies the API port 8001" \
+  bash -c '! grep -rhE "^[^#]*location[[:space:]]+(\^~[[:space:]]+)?/connection/?[[:space:]]*\{" "$1/h5bp" "$1/conf.d" "$1/http.d" && ! grep -rhE "^[^#]*127\.0\.0\.1:8001" "$1/h5bp" "$1/conf.d" "$1/http.d"' _ "$NGINX_TREE"
+check_tree "centrifugo nginx: the XenForo template carries the include commented out" \
+  grep -qx '    #include h5bp/location/xf_centrifugo.conf;' "$NGINX_TREE/conf.d/templates/sample_xf.conf"
+
+# ---------------------------------------------------------------------------
+# PHP PGO training harness (1.22.48): static safety of tools/php-pgo.sh
+# ---------------------------------------------------------------------------
+PGO_CODE=$(grep -vE '^[[:space:]]*#' "$ROOT/tools/php-pgo.sh")
+check "php-pgo.sh: never calls systemctl" bash -c '! grep -qw systemctl <<<"$1"' _ "$PGO_CODE"
+check "php-pgo.sh: never sets fastcgi_keep_conn or an upstream keepalive (a single worker stalls)" \
+  bash -c '! grep -qE "fastcgi_keep_conn|keepalive [0-9]|upstream " <<<"$1"' _ "$PGO_CODE"
+# Every code line that names the live PHP tree, the live nginx tree or
+# /run/php is one of the known reads (an allowlist: a new write fails here).
+# The run directory's own etc/ ($PGO_RUN/etc/...) is not the live tree.
+pgo_live_refs() { # code
+  sed 's#\$PGO_RUN/etc/##g' <<<"$1" | grep -E '/etc/php|/etc/nginx|/run/php|\$PHP_ETC|\$PGO_NGINX_DIR|include *=' \
+    | grep -vxE 'PGO_NGINX_DIR=\$\{PHP_BUILD_NGINX:-/etc/nginx\}' \
+    | grep -vF 'install -m 644 "$PHP_ETC/$ver/fpm/php.ini" "php.ini"' \
+    | grep -vF 'pgo_why "no $PHP_ETC/$ver/fpm/php.ini to train with"' \
+    | grep -vF 'pgo_confd_copy "$PHP_ETC/$ver/fpm/conf.d" "conf.d"' \
+    | grep -vF '"$PGO_NGINX_DIR/nginx.conf" 2>/dev/null) || true' || true
+}
+check "php-pgo.sh: the live /etc/php, /etc/nginx and /run/php are only read" test -z "$(pgo_live_refs "$PGO_CODE")"
+check "php-pgo.sh: the read-only check sees the reads it allows (not vacuous)" \
+  test "$(sed 's#\$PGO_RUN/etc/##g' <<<"$PGO_CODE" | grep -cE '\$PHP_ETC|\$PGO_NGINX_DIR')" -ge 4
+check "php-pgo.sh: one worker (pm.max_children = 1) and process_control_timeout = 60s" \
+  bash -c 'grep -qx "pm.max_children = 1" "$1" && grep -qx "process_control_timeout = 60s" "$1"' _ "$ROOT/tools/php-pgo.sh"
+check "php-pgo.sh: the profile file is %m (never %p) and the master's early file is deleted" \
+  bash -c 'grep -qF "fpm-%m.profraw" "$1" && ! grep -vE "^[[:space:]]*#" "$1" | grep -qF "%p" && grep -qF "rm -f \"\$PGO_RUN/prof/\$n/\"*.profraw" "$1"' _ "$ROOT/tools/php-pgo.sh"
+check "php-pgo.sh: GET only (no -d/--data/-X/-F in the crawl), no cookies, no redirects followed" \
+  bash -c '! grep -E "curl|pgo_curl" <<<"$1" | grep -qE -- " (-d|--data[a-z-]*|-X|-F|--form|-b|--cookie|-c|--cookie-jar|-L|--location) "' _ "$PGO_CODE"
+check "ci.yml: php-pgo.sh is syntax-checked and shellchecked with the tools" \
+  bash -c '[[ $(grep -c "tools/php-pgo.sh" "$1") -ge 2 ]]' _ "$ROOT/.github/workflows/ci.yml"
+check "README and CHANGELOG document SETUP_PHP_PGO and SETUP_PHP_BUILD_PGO" \
+  bash -c 'grep -q "SETUP_PHP_PGO" "$1" && grep -q "SETUP_PHP_BUILD_PGO" "$1" && grep -q "SETUP_PHP_PGO" "$2"' _ "$ROOT/README.md" "$ROOT/CHANGELOG.md"
 
 # ---------------------------------------------------------------------------
 # Per-module unit tests (tests/unit/*.sh, 1.22.0)

@@ -455,7 +455,7 @@ mem_class_mb() {
 mem_gate_allows() {
   local mb
   case ${1:-} in
-    nginx|basic|others|domain|domain-proxy) return 0 ;;
+    nginx|basic|others|domain|domain-proxy|centrifugo) return 0 ;;
   esac
   mb=$(mem_class_mb)
   [[ $mb =~ ^[0-9]+$ ]] && (( mb > 0 )) || return 0
@@ -726,6 +726,10 @@ validate_all() {
   if [[ -n ${MARIADB_QUERY_CACHE_INVALID:-} ]]; then
     die "SETUP_MARIADB_QUERY_CACHE='${MARIADB_QUERY_CACHE_INVALID}' is invalid (use 0/off/no/false or 1/on/yes/true)"
   fi
+  # The same for SETUP_PHP_PGO (php_build_pgo_opts_load, 1.22.48).
+  if [[ -n ${PHP_PGO_INVALID:-} ]]; then
+    die "SETUP_PHP_PGO='${PHP_PGO_INVALID}' is invalid (use 0/off/no/false or 1/on/yes/true)"
+  fi
 
   # Automatic updates (1.22.38): SETUP_AUTO_UPDATES was read while setup.sh
   # was sourced (auto_updates_opts_load); auto_updates= belongs to --basic
@@ -829,7 +833,7 @@ validate_all() {
 
   for svc in "${!ENABLED[@]}"; do
     case "$svc" in
-      basic|nginx|php|mariadb|valkey|elastic|others|domain) ;;
+      basic|nginx|php|mariadb|valkey|centrifugo|elastic|others|domain) ;;
       *) die "Internal error: bad service '${svc}'" ;;
     esac
   done
@@ -841,7 +845,7 @@ validate_all() {
     local t
     for t in "${PURGE_TARGETS[@]}"; do
       case "$t" in
-        all|basic|nginx|php|mariadb|valkey|elastic|others) ;;
+        all|basic|nginx|php|mariadb|valkey|centrifugo|elastic|others) ;;
         *) die "--purge: unknown target '${t}'" ;;
       esac
     done
@@ -857,15 +861,17 @@ validate_all() {
     return 0
   fi
 
+  # --centrifugo attaches to a host that already runs setup.sh's nginx
+  # (centrifugo_validate_opts checks it), like --domain needs no --basic.
   if [[ ${ENABLED[basic]:-0} -ne 1 ]]; then
-    if [[ ${#DOMAINS[@]} -eq 0 ]]; then
+    if [[ ${#DOMAINS[@]} -eq 0 && ${ENABLED[centrifugo]:-0} -ne 1 ]]; then
       die "--basic is required (see --help)"
     fi
     local s other=0
     for s in nginx php mariadb valkey elastic others; do
       [[ ${ENABLED[$s]:-0} -eq 1 ]] && other=1
     done
-    (( other == 0 )) || die "--basic is required when installing services other than --domain"
+    (( other == 0 )) || die "--basic is required when installing services other than --domain and --centrifugo"
   fi
 
   if [[ -n ${OPT[basic.host]:-} ]]; then
@@ -1051,6 +1057,8 @@ validate_all() {
     fi
     OPT[elastic.host]=$ehost
   fi
+
+  if (( ${ENABLED[centrifugo]:-0} )); then centrifugo_validate_opts; fi
 
   if [[ ${ENABLED[others]:-0} -eq 1 ]]; then
     [[ ${#OTHERS[@]} -gt 0 ]] || die "--others requires at least one of: smartmon nvme gif nodejs sysstat"

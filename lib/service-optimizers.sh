@@ -3190,6 +3190,15 @@ verify_optimized_services() {
     fi
     opt_log_errors elasticsearch Elasticsearch
   fi
+  if [[ " ${OPT_DETECTED[*]} " == *" centrifugo "* ]] && systemctl is-active --quiet centrifugo; then
+    if centrifugo_healthy; then
+      opt_report "- Centrifugo: active and answering \`${CENTRIFUGO_HEALTH_URL}\`"
+    else
+      opt_report "- Centrifugo: **FAILED** active but \`${CENTRIFUGO_HEALTH_URL}\` did not answer"
+      rc=1
+    fi
+    opt_log_errors centrifugo Centrifugo
+  fi
   (( rc == 0 )) || opt_report "- Result: **one or more health checks failed**"
   return "$rc"
 }
@@ -3399,6 +3408,11 @@ optimize_plan() {
     valkey_plan=$(valkey_build_plan)
     [[ -n $valkey_plan ]] && printf '  Valkey: %s\n' "$valkey_plan"
     valkey_socket_plan
+  fi
+  if [[ " ${OPT_DETECTED[*]} " == *" centrifugo "* ]]; then
+    # The same lines as --centrifugo --dry-run, from the recorded choices.
+    printf '  Centrifugo: re-plan, re-render and apply the cheapest way (nothing, SIGHUP or one restart)\n'
+    centrifugo_plan
   fi
   if [[ " ${OPT_DETECTED[*]} " == *" elastic "* ]]; then
     heap_mb=$(service_mem_mb elastic)

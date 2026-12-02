@@ -130,6 +130,18 @@ rm -rf /usr/local/lib/setup-php /usr/local/lib/setup-valkey /var/backups/setup-1
 # sources.
 rm -f /run/systemd/system/valkey-server.service.d/zz-bench-valkey.conf \
       /run/systemd/system/elasticsearch.service.d/zz-lean.conf
+# Centrifugo (1.22.48): --purge centrifugo keeps /etc/centrifugo (the
+# secrets), the credentials file, the user and the download cache on
+# purpose so a reinstall serves with the same secrets; an audit host goes
+# back to the baseline, so all of it goes here, with the bench arms
+# (tests/bench-centrifugo: the Go toolchain, the source builds, the
+# runtime arm drop-in) and the PGO training leftovers.
+systemctl disable --now centrifugo.service >/dev/null 2>&1 || true
+rm -rf /run/systemd/system/centrifugo.service.d
+rm -f /etc/systemd/system/centrifugo.service /etc/systemd/system/multi-user.target.wants/centrifugo.service \
+      /usr/local/bin/centrifugo /etc/default/centrifugo /root/centrifugo-credentials.txt
+rm -rf /usr/local/lib/setup-centrifugo /var/cache/setup-centrifugo /etc/centrifugo \
+       /opt/centrifugo-arms /opt/go-bench /run/setup-php-pgo-*
 rm -rf /usr/local/lib/setup-valkey /var/cache/setup-valkey-build /opt/valkey-* /opt/nginx-* /opt/es-lean \
        /etc/elasticsearch-lean /var/lib/es-lean /var/tmp/es-exp \
        /etc/nginx-ng \
@@ -215,10 +227,10 @@ elif command -v ufw >/dev/null 2>&1; then
 fi
 
 echo "== accounts created by the removed packages"
-for u in nginx elasticsearch valkey redis mysql; do
+for u in nginx elasticsearch valkey redis mysql centrifugo; do
   id "$u" >/dev/null 2>&1 && userdel "$u" >/dev/null 2>&1 || true
 done
-for g in nginx elasticsearch valkey redis mysql; do
+for g in nginx elasticsearch valkey redis mysql centrifugo; do
   getent group "$g" >/dev/null 2>&1 && groupdel "$g" >/dev/null 2>&1 || true
 done
 

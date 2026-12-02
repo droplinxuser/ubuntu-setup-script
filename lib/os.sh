@@ -828,7 +828,7 @@ configure_swap_auto() {
   avail=$(df -B1 --output=avail / 2>/dev/null | awk 'NR==2{print $1}')
   new_size=$(swap_auto_new_size "$avail" "$old" "$active" "$needed") || rc=$?
   if (( rc == 1 )); then
-    warn "Automatic swap skipped: the 50%-of-RAM target does not fit on / with 256 MiB kept free (swap is unchanged; pass swap=SIZE to choose one)"
+    warn "Automatic swap skipped: the 50%-of-RAM target does not fit on / with 256 MiB kept free (swap is unchanged; free space on / or add swap by hand)"
     return 0
   fi
   (( rc == 2 )) && info "Automatic swap reduced to $(numfmt --to=iec "$new_size"): the 50%-of-RAM target does not fit on / with 256 MiB kept free"

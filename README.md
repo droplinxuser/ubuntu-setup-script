@@ -30,11 +30,12 @@ Elasticsearch, Node.js and helper tools, plus per-domain vhosts.
 | Path | Contents |
 |---|---|
 | `setup.sh` | Driver: argument parsing, validation and dispatch; sources `lib/*.sh` |
-| `lib/` | Implementation modules sourced in dependency order: `common` (logging, run log, temp/apt helpers), `cli`, `validate` (including the 4 GB rule), `util` (state, logs, cron), `os`, `overrides` (tuning reset and drift audit), `web` (nginx/PHP-FPM tuning), `services` (installs, MariaDB, Valkey, Elasticsearch, domains), `nginx-build`, `php-build`, `valkey-build` (the setup.sh side of the source builds: units, layout, extension sets), `php-upgrade`, `purge`, `runner`, `optimize`, `security` (hardening), `service-optimizers` (per-service tune/verify, shared by `--optimize`/`--upgrade-php`), `diagnostics`, `restart`, `payloads` |
-| `tools/nginx-build.sh`, `tools/php-build.sh`, `tools/valkey-build.sh`, `tools/build-common.sh` | The build tools (installed under `/usr/local/lib/setup-*`); `build-common.sh` holds downloads, verification, the CPU fingerprint, the build lock and the CPU-change chain |
+| `lib/` | Implementation modules sourced in dependency order: `common` (logging, run log, temp/apt helpers), `cli`, `validate` (including the 4 GB rule), `util` (state, logs, cron), `os`, `overrides` (tuning reset and drift audit), `web` (nginx/PHP-FPM tuning), `services` (installs, MariaDB, Valkey, Elasticsearch, domains), `nginx-build`, `php-build`, `valkey-build` (the setup.sh side of the source builds: units, layout, extension sets), `centrifugo-build` and `centrifugo` (`--centrifugo`: the release binary, then secrets, config, nginx and XenForo wiring), `php-upgrade`, `purge`, `runner`, `optimize`, `security` (hardening), `service-optimizers` (per-service tune/verify, shared by `--optimize`/`--upgrade-php`), `diagnostics`, `restart`, `payloads` |
+| `tools/nginx-build.sh`, `tools/php-build.sh`, `tools/valkey-build.sh`, `tools/centrifugo-build.sh`, `tools/build-common.sh` | The build tools (installed under `/usr/local/lib/setup-*`; `centrifugo-build.sh` fetches and verifies a release binary, it compiles nothing); `build-common.sh` holds downloads, verification, the CPU fingerprint, the build lock and the CPU-change chain |
 | `nginx-build.conf`, `php-build.conf`, `valkey-build.conf` | Component versions for each build (`latest` or a pin) |
+| `centrifugo-build.conf` | The Centrifugo release `--centrifugo` installs (an exact v6 version or `latest`) and the one major setup.sh renders a configuration for |
 | `configs/system/`, `configs/mariadb/`, `configs/php/` | DNS/sysctl/limits, MariaDB and PHP-FPM templates |
-| `tests/test-tuning.sh`, `tests/test-dry-run-matrix.sh` | Unit tests; CLI/dry-run matrix (both run in CI) |
+| `tests/test-tuning.sh`, `tests/test-dry-run-matrix.sh`, `tests/unit/t-*.sh` | Unit tests; CLI/dry-run matrix; per-module unit tests (all run in CI) |
 | `tests/stress-site/` | Synthetic full-stack test site, local and remote load harness, results |
 | `tools/diff_configs.sh` | Compare the canonical configs of both repos with the live `/etc` |
 | `tools/fleet-update.sh` | Safe, logged host update: non-interactive APT, snapd guard, free-space check, fresh setup.sh checkout, `--optimize` dry run then apply (as a transient unit), reboot notice |
@@ -52,6 +53,10 @@ Elasticsearch, Node.js and helper tools, plus per-domain vhosts.
   without them (most VMs, Zen 3 and older) the builds keep their ThinLTO
   binaries and the report quotes perf's reason.  Since 1.22.5 such a host records
   `bolt=nolbr` in `build.info` and BOLT is not retried until the next build.
+  PHP's profile-guided optimisation (PGO, 1.22.48) needs no CPU feature:
+  it installs `libclang-rt-N-dev` (the clang profile runtime) from
+  apt.llvm.org next to the recorded LLVM, and needs 1.5 GB of available
+  memory when it runs.
 - **RAM: the 4 GB class for anything but nginx.**  A host whose `MemTotal`
   is below 3500 MB runs nginx only (see [Small hosts](#small-hosts-the-4-gb-rule)).
 - **Disk for the builds:** a build refuses to start with less than 6 GB free
@@ -95,6 +100,10 @@ bash setup.sh --optimize --dry-run
 # Switch PHP to another series, keeping extensions/config
 sudo bash setup.sh --upgrade-php=8.6
 bash setup.sh --upgrade-php=8.6 --dry-run
+
+# Centrifugo for the USS Accelerator add-on on an existing XenForo host
+sudo bash setup.sh --centrifugo
+sudo bash setup.sh --centrifugo domain=site-a.example,www.site-a.example prefix=xf conns=20000
 ```
 
 Measured on the Xeon E-2236 test host (1.22.0): a fresh install with
@@ -112,6 +121,7 @@ took 10 min 15 s, including building nginx 1.31.10, PHP 8.5.13 and Valkey
 | `--mariadb user= pass= [size=] [bind=]` | MariaDB | [MariaDB](#mariadb---mariadb) |
 | `--valkey [ram=] [policy=]` | Valkey cache, built from source | [Valkey](#valkey---valkey) |
 | `--elastic [host=] [ram=]` | Elasticsearch | [Elasticsearch](#elasticsearch---elastic) |
+| `--centrifugo [opts]` | Realtime server for the USS Accelerator add-on | [Centrifugo](#centrifugo) |
 | `--others ITEM... \| all` | helper packages | [Other packages](#other-packages---others) |
 | `--domain DOMAIN [app=] [db=] [user=] [pass=] [sql=]` | vhost, certificate and optional database | [Domains](#domains---domain) |
 | `--optimize [ext=] [auto_updates=]` | tune the OS and every installed service in place, rebuild stale source builds. Recorded tuning overrides are always ignored; a host still in a 1.21 state is refused | [`--optimize`](#--optimize), [Upgrading from 1.21.x](#upgrading-from-121x) |
@@ -192,7 +202,8 @@ Every build:
 * compiles from the project's own releases, never Ubuntu's archive, with
   clang from apt.llvm.org at `-O3 -march=native` and Ubuntu's hardening flags
   (stack protector, stack-clash probes, `_FORTIFY_SOURCE=3`, CET, full
-  RELRO), link-time optimisation and LLVM BOLT;
+  RELRO), link-time optimisation and LLVM BOLT (PHP's php-fpm also
+  profile-guided optimisation from a crawl of the host's own sites, 1.22.48);
 * links only glibc (libc, libm) from Ubuntu, and nginx also libstdc++
   (AWS-LC's libssl is C++): every library it needs is compiled in
   statically, and the units' `sd_notify()` is a small static
@@ -218,7 +229,14 @@ Every build:
 
 Not built: **MariaDB** and **Elasticsearch** stay apt packages
 (Elasticsearch 9 cannot be trimmed to the modules XenForo Enhanced Search
-uses without a separate data directory and a reindex).
+uses without a separate data directory and a reindex).  **Centrifugo**
+(`--centrifugo`, 1.22.48) is the one non-package component setup.sh does
+not compile: the upstream release binary is static Go (no library to
+trim, no `-march` to gain from, no BOLT for Go), so a build would bring a
+Go toolchain onto the host for no measured gain.  It is revisited only if
+an A/B of a PGO build shows a gain of 2 % or more.  It lives in
+`/usr/local/lib/setup-centrifugo` with its own `centrifugo.service`, and
+the daily refresh timer treats it like a build (`AUTO_UPDATES=1` only).
 
 ### Supply chain
 
@@ -227,6 +245,7 @@ uses without a separate data directory and a reindex).
 | nginx | PGP signature (`.asc`) checked against the nginx.org signing keys whose fingerprints are pinned in `tools/build-common.sh`, in a throwaway GnuPG home.  Fail closed: there is no first-use trust for nginx, and a mirrored copy must carry the `.asc` and is checked the same way |
 | PHP | php.net's published SHA-256; the GitHub `php-X.Y.Z` tag snapshot is the second source.  Never an RC, alpha or beta |
 | Valkey | the SHA-256 in the valkey-io/valkey-hashes repository.  A mismatch stops the build; only when that repository is unreachable is the archive pinned on first use (reported).  While it does not list a new release yet, `latest` builds the newest release it lists |
+| Centrifugo | the release tarball must match its line in the release's `checksums.txt` AND the SHA-256 GitHub's API records for the uploaded asset, and `checksums.txt` itself must match GitHub's digest of it.  Both come from GitHub: they catch a swapped file on the CDN or the project mirror, not a compromised release.  With cosign v3 or newer already installed (setup.sh never installs it) the Sigstore bundle of `checksums.txt` must verify against the tag's release workflow.  When GitHub's API is unreachable only a tarball this host verified before is accepted; anything else is refused.  Only the `centrifugo` member is extracted, as a regular file that must report the expected version |
 | LLVM | apt.llvm.org with its signing key checked by fingerprint, pinned at priority 100 so it never replaces an Ubuntu package; LLVM's GitHub release tarball in `/opt/setup-llvm` as the second source |
 | Libraries | published SHA-256s where the project has them (GitHub release digests, GNOME `.sha256sum`, OpenSSL `.sha256`, SQLite's SHA3-256); everything else is pinned on first download, so the same file must always hash the same |
 
@@ -244,8 +263,8 @@ file.
 | Event | What happens |
 |---|---|
 | Install (`--nginx`, `--php`, `--valkey`) | builds, verifies, then activates.  Order: nginx, PHP, Valkey.  A build failure stops the install with the build log's path; nothing is half-installed, and nothing serves on that host until a re-run succeeds |
-| `--optimize` | rebuilds a component whose release, recipe, CPU or extension set is stale, then BOLTs it from live traffic.  The running binary serves until the new one passed its checks.  On an idle server BOLT reports "too little traffic, BOLT skipped" (or "build lock held" when another build ran) and the next `--optimize` (or the daily `setup-build-refresh.timer` with `AUTO_UPDATES=1`) retries it (PHP since 1.22.4, nginx before) |
-| Daily `setup-build-refresh.timer` | one timer for all builds (daily, randomised by up to 4 h).  With `AUTO_UPDATES=1` it rebuilds in the background when a component publishes a newer release or PHP's detected extension set grew.  The running binary serves until the new one passed every check, so library security fixes arrive within a day.  It never takes a service down.  With the default `AUTO_UPDATES=0` (1.22.38) it installs no newer release (the next `--optimize` builds it) and only retries a CPU-change rebuild the boot chain gave up on (see CPU change) |
+| `--optimize` | rebuilds a component whose release, recipe, CPU or extension set is stale, then (PHP, 1.22.48) runs the PGO pass when it is due (about 10-15 minutes more: an instrumented build, the 3-minute guest crawl, the profile-use build of php-fpm), then BOLTs it from live traffic.  The running binary serves until the new one passed its checks.  On an idle server BOLT reports "too little traffic, BOLT skipped" (or "build lock held" when another build ran) and the next `--optimize` (or the daily `setup-build-refresh.timer` with `AUTO_UPDATES=1`) retries it (PHP since 1.22.4, nginx before) |
+| Daily `setup-build-refresh.timer` | one timer for all builds (daily, randomised by up to 4 h).  With `AUTO_UPDATES=1` it rebuilds in the background when a component publishes a newer release or PHP's detected extension set grew.  The running binary serves until the new one passed every check, so library security fixes arrive within a day; PHP's rebuild unit runs the PGO pass before BOLT, and a current PHP build whose PGO pass is due is retried before its BOLT retry (a PGO build the refresh has just activated gets its BOLT pass at the next refresh, once its workers served real traffic).  It never takes a service down.  With the default `AUTO_UPDATES=0` (1.22.38) it installs no newer release (the next `--optimize` builds it) and only retries a CPU-change rebuild the boot chain gave up on (see CPU change) |
 | CPU change | see below |
 | Version file edited | `sudo ./setup.sh --optimize` rebuilds what changed; `<tool> check` shows what a rebuild would change |
 
@@ -268,7 +287,8 @@ unit starts on a CPU that does not match, its `ExecStartPre` starts
 native rebuild finishes**, by design (there is no generic fallback binary).
 The chain rebuilds nginx, then the active PHP version, then Valkey, each
 from the exact versions recorded in `build.info` and the cached sources in
-`/var/cache/setup-*-build` (no network lookups, no BOLT), and starts each
+`/var/cache/setup-*-build` (no network lookups, no BOLT, no PHP PGO: the
+next `--optimize` trains it again), and starts each
 service as soon as its own rebuild passes.  A failing stage is reported and
 the chain goes on, so a PHP failure never keeps nginx down.  The PHP CLI is
 rebuilt with the FPM; until the chain finishes, a cron job that runs `php`
@@ -291,7 +311,7 @@ component, kept on failure).
 | Tool | Commands |
 |---|---|
 | `/usr/local/lib/setup-nginx/nginx-build.sh` | `status`, `versions`, `check`, `build`, `activate`, `rebuild`, `bolt [seconds]`, `fit` / `restore` (directives of left-out modules), `remove` |
-| `/usr/local/lib/setup-php/php-build.sh` | `status [X.Y]`, `versions X.Y`, `check X.Y`, `build X.Y`, `activate X.Y`, `rebuild X.Y`, `bolt X.Y [seconds]`, `series` (newest released X.Y), `release X.Y` |
+| `/usr/local/lib/setup-php/php-build.sh` | `status [X.Y]`, `versions X.Y`, `check X.Y`, `build X.Y`, `activate X.Y`, `rebuild X.Y`, `pgo X.Y` (`PHP_BUILD_PGO_FORCE=1` past the retry cap), `pgo-targets X.Y` (the sites it would train on), `bolt X.Y [seconds]`, `series` (newest released X.Y), `release X.Y` |
 | `/usr/local/lib/setup-valkey/valkey-build.sh` | `status`, `versions`, `check`, `build`, `activate`, `rebuild`, `bolt`, `restart` (one restart; a build that does not answer falls back to its LTO build, then to the previous build) |
 
 `check` exits 0 when the build is current and 10 when a rebuild is due.
@@ -504,6 +524,8 @@ Environment options:
 | `SETUP_PHP_OPCACHE_FILE_OVERRIDE=0` | on | `opcache.enable_file_override = 1` is written by default since 1.22.5 (`file_exists`/`is_file`/`is_readable` on cached scripts answered from OPcache; XenForo member pages measured 2-4 % faster, no tier slower).  A deleted PHP file can still read as present until OPcache revalidates it (60 s).  `=0` leaves the line out; persisted as `PHP_OPCACHE_FILE_OVERRIDE` |
 | `SETUP_PHP_ALLOW_MISSING_EXT=1` | off | accept that a detected application loses an extension the source build cannot provide (install, `--upgrade-php`); the affected sites may fail |
 | `SETUP_PHP_BUILD_BOLT=0` | 1 | skip the BOLT pass of `--optimize` |
+| `SETUP_PHP_PGO=0` | on (1.22.48) | php-fpm is built without profile-guided optimisation.  Persisted as `PHP_PGO` and kept by the profile reset; switching it off rebuilds the plain php-fpm at the next `--optimize`.  Accepts `0/off/no/false` and `1/on/yes/true`; anything else is refused before anything changes |
+| `SETUP_PHP_BUILD_PGO=0` | 1 | skip the PGO pass of one `--optimize` run (not persisted) |
 
 **What it is.**  PHP from php.net, redis and igbinary from PECL, and every
 library PHP links (OpenSSL, PCRE2, zlib-ng, libxml2, libsodium, GMP, GNU
@@ -512,9 +534,40 @@ for `intl`, and mimalloc as the allocator), each from its own project at the ver
 [`php-build.conf`](php-build.conf), compiled with clang at `-O3
 -march=native -fPIE` with the hardening flags and linked statically with
 ThinLTO.  php-fpm and the `php` CLI are built from one configured tree, so
-both have the same extensions.  php-fpm is then rewritten by LLVM BOLT from
-a 60 s perf sample of live traffic (at least 300 profiled php-fpm
-functions); the CLI is LTO only (it runs cron jobs, not page views).
+both have the same extensions.  php-fpm is then compiled with LLVM IR
+profile-guided optimisation (PGO, 1.22.48) from a profile recorded on this
+host: a temporary instrumented php-fpm (one worker, the live `php.ini` and
+`conf.d`, the pool's own user) behind a temporary nginx on 127.0.0.1 serves
+a bounded guest crawl of the host's own sites (XenForo first, then
+WordPress and Chevereto; other PHP vhosts only with
+`PHP_BUILD_PGO_GENERIC=1`, since a small PHP tool's GET links may act; never
+a site the live nginx keeps from anonymous guests with `auth_basic`,
+`auth_request`, `deny all` or `satisfy` on its home page or its PHP; GET
+only, no cookies, no forms, no login, admin, account, cart, checkout,
+install, search, token or action URLs; about 3 minutes; each site on its own
+127.0.0.1 port, so a home page that redirects to the public name of a
+proxied origin is still crawled),
+then php-fpm (and, before 8.5, `opcache.so`) is rebuilt with the profile.
+Where the CPU has branch records (LBR), BOLT then rewrites php-fpm from a
+60 s perf sample of live traffic (at least 300 profiled php-fpm functions);
+without LBR (AMD Zen 1-3, most VMs) PGO is the only layout optimisation
+(sampled BOLT on top of PGO measured slower).  The `php` CLI is never built
+with the profile and never BOLTed: it runs cron jobs, and a profile made it
+4.8 % slower without the JIT.  Measured (`tests/stress-site/RESULTS.md`): on
+an AMD EPYC 7401P PGO gave +6.1 to +8.4 % req/s on all four XenForo tiers;
+on the Xeon E-2236 PGO+BOLT gave +7 to +10 % over the plain build and about
++1.5 % over BOLT alone; p99 was lower everywhere.  A host with no PHP site
+yet (before `--domain`) skips PGO and records `pgo=skipped:noapp`; the next
+`--optimize` trains.  A training in which no site answered one page with
+2xx (every home page redirected away or failed, e.g. a WordPress before its
+installer ran) records `pgo=skipped:noanswer`, counts no try and is retried
+by the next `--optimize` (not by the daily refresh: each try costs an
+instrumented build); an interrupted pass (Ctrl-C) records
+`skipped:interrupted` and stops its builds and training stack with it.  A
+failed pass keeps the running build and records `pgo=failed:<stage>` with
+the reason; it is retried twice per build.  The
+crawl touches the live database like any guest (view counters, the online
+list).
 OPcache is compiled in from PHP 8.5; before 8.5 PHP can only build it as a
 shared module, which lives in the build root and is loaded with its full
 path from `conf.d/00-setup-opcache.ini`.  No other shared module exists, so
@@ -966,6 +1019,203 @@ the installation summary, in the main process: an interrupted run resumes a
 web tier it paused for a MariaDB restart, and a failed tuner ends the run with
 a non-zero exit and the optimize report, exactly like `--optimize`.
 
+## Centrifugo
+
+| Command | Purpose |
+|---|---|
+| `--centrifugo [OPTIONS]` | Centrifugo v6, the realtime server of the USS Accelerator XenForo add-on (Feature C: live posts, typing, presence, DM push).  Standalone on a host that runs setup.sh's nginx (Ubuntu 22.04, 24.04 or 26.04), or with `--basic --nginx ...` on a fresh 26.04 install, where it runs after `--domain` |
+
+| Option | Default | Effect |
+|---|---|---|
+| `domain=auto\|NAME[,NAME]` | `auto` | browser origins (`client.allowed_origins`): `auto` takes every `server_name` of the 443 server blocks of each XenForo vhost whose board has the add-on installed (`src/addons/USS/Accelerator/addon.json`), the `www` redirect block included; port-80 blocks, `_`, regex and wildcard names never.  A list is used as given; a wildcard is refused |
+| `prefix=xf[,xf2]` | `xf` | one channel namespace per board: the add-on's `ussAccRealtimeChannelPrefix` (2-32 of `a-z A-Z 0-9 _ -`) |
+| `conns=auto\|N` | 2000 below the 4 GB class, else 10000 (the largest boards peak near 10k members online) | expected peak member sockets (one per open member tab; guests never connect).  It sizes `LimitNOFILE`, the memory booking and nginx's connection table; it never caps members |
+| `version=pin\|6.X.Y\|latest` | `pin` ([`centrifugo-build.conf`](centrifugo-build.conf), 6.10.4, the version the add-on was tested with) | `latest` follows the newest stable 6.x; a v5 or v7 is refused |
+| `xf=auto\|off` | `auto` | write the add-on's settings into each add-on board's `src/config.php` (managed block); `off` leaves config.php alone |
+| `nginx=auto\|off` | `auto` | add the WebSocket include to each add-on vhost; `off` prints the line to add |
+| `rotate=secret\|apikey` | | one-shot rotation (see *Rotation*) |
+| `takeover=1` | | adopt a Centrifugo setup.sh did not install (its secrets are imported); without it such a host is refused |
+
+The choices (never a secret) are recorded in `/etc/default/setup-tuning`
+(`CENTRIFUGO`, `CENTRIFUGO_VERSION`, `_DOMAINS`, `_PREFIXES`, `_CONNS`, `_XF`,
+`_NGINX`; `SETUP_CENTRIFUGO_*` wins for one run) and kept by the
+profile reset, so `--optimize` re-applies them.  `secret=`, `key=` and
+`port=` are unknown options: secrets are never taken on the command line,
+and a mistyped one is masked in the run log.
+
+**What it sets up.**
+
+- **The binary.**  The upstream release (static Go), verified fail-closed
+  (see [Supply chain](#supply-chain)), in
+  `/usr/local/lib/setup-centrifugo/bin/centrifugo-<V>`; `centrifugo` and
+  `prev` in that directory point at the active and the previous one, and
+  `/usr/local/bin/centrifugo` links to
+  `/usr/local/lib/setup-centrifugo/centrifugo`.  A new version is activated
+  only after it accepts the live `config.json` (`checkconfig`)
+  and answers `/health` after its restart; otherwise the previous binary
+  comes back.
+- **Loopback only.**  The client WebSocket listens on `127.0.0.1:8000`, the
+  HTTP API and `/health` on the internal port `127.0.0.1:8001`.  No
+  firewall rule is added.  After every start setup.sh checks the process's
+  listeners and stops the unit if it is bound anywhere else (an
+  `/etc/default/centrifugo` override included).
+- **A hardened unit**, `centrifugo.service` (marker
+  `# setup-centrifugo-unit 1.22`).  It runs as the `centrifugo` system user
+  with no capabilities and `ProtectSystem=strict`, with no writable path
+  (logs go to the journal).  `IPAddressDeny=any` with only localhost
+  allowed gives it no egress (usage stats are off too).  `NoExecPaths=/`
+  with only the binaries' directory executable, a `@system-service`
+  syscall filter, `MemoryDenyWriteExecute`, `PrivateUsers` and
+  `ProtectProc=invisible` complete it.  It has no `ExecReload`:
+  setup.sh reloads with `systemctl kill --signal=HUP`, which systemd
+  delivers itself.  `Restart=on-failure` also covers a Go panic, and a
+  configuration error stops in `ExecStartPre` (`checkconfig`).
+  `/etc/default/centrifugo` takes operator overrides in upstream's
+  `CENTRIFUGO_*` environment names (setup.sh writes it once and never
+  again).  `systemd-analyze security` score: 1.1 ("OK") on the test host.
+- **`/etc/centrifugo/config.json`** (root:centrifugo 0640) is fully owned by
+  setup.sh and rendered from `secrets.env` and the options.  The
+  namespaces carry exactly the add-on's keys (presence, presence and
+  publish for subscribers, `json_object` data, no join/leave); nothing
+  lets a client publish or subscribe without a token.  It is checked with
+  `checkconfig --strict` before it replaces the live file.
+- **nginx.**  `include h5bp/location/xf_centrifugo.conf;` goes between
+  `# BEGIN/END setup.sh centrifugo` markers into the serving 443 block of
+  each add-on vhost (server-configs-nginx 1.7.8).  It is one exact
+  location, `/connection/websocket`, GET only, with no access log, through
+  `h5bp/proxy_ws_lean.conf` (8k tunnel buffers instead of 128k: an upgraded
+  connection keeps one buffer per direction for its whole life).  A block
+  that already has its own `/connection/websocket` location is left alone
+  and named.  Every changed file is tested with `nginx -t` and put back on
+  failure; there is one reload for all of them.
+- **XenForo.**  In each add-on board's `src/config.php`, between
+  `// BEGIN/END setup.sh centrifugo`, it writes
+  `$config['ussAccelerator']['realtime'] = ['apiUrl' => 'http://127.0.0.1:8001/api', 'apiKey' => ..., 'secret' => ..., 'wsUrl' => '', 'audience' => ''];`.
+  Every write passes `php -l` first and keeps the file's owner, mode and
+  inode.  A realtime setting the operator wrote outside the markers is
+  left alone, and the keys that differ are named (never their values).  A
+  world-readable config.php is warned about, not changed.  OPcache picks
+  the change up within 60 s; PHP is not reloaded.
+- **`/root/centrifugo-credentials.txt`** (0600) holds the version, the
+  origins and namespaces, the config.php line and the ACP field map.  Only
+  its path is ever printed.
+- **The check.**  A handshake through nginx on loopback, with the SNI of a
+  name of the block that serves the forum (with `domain=LIST`, the first
+  listed name; redirect aliases such as `www` are skipped): the real
+  `Origin` must upgrade (101) and a foreign one must be refused (403).  A
+  foreign Origin that upgrades fails the step.
+
+A re-run with the same options changes nothing: the same secrets, the
+same bytes in every file, no restart, no nginx reload.  A change costs the
+cheapest action.  New token secrets or namespaces are a SIGHUP (open
+sockets survive).  Anything else is one restart, and the sockets it drops
+are counted first; a new binary, unit and configuration together still
+cost only one restart.
+
+**Secrets and the add-on's settings.**  `/etc/centrifugo/secrets.env`
+(root:root 0600) is the source of truth: `HMAC_SECRET` (the token secret)
+and `API_KEY`, each generated once with `openssl rand -hex 48`.  The file
+is never sourced: any other line refuses the run.  The add-on reads the
+config.php block; to use the ACP instead (`xf=off`), copy the values from
+the credentials file:
+
+| Add-on option | Value |
+|---|---|
+| `ussAccRealtimeApiUrl` | `http://127.0.0.1:8001/api` (the internal port, not the add-on's `:8000/api` example) |
+| `ussAccRealtimeApiKey` | `API_KEY` |
+| `ussAccRealtimeSecret` | `HMAC_SECRET` |
+| `ussAccRealtimeWsUrl` | empty (same origin: `wss://<forum host>/connection/websocket`) |
+| `ussAccRealtimeChannelPrefix` | one of the `prefix=` namespaces |
+
+Then enable it: ACP > Options > USS Accelerator > Realtime
+(`ussAccRealtime`).  setup.sh does not flip that switch.
+
+**Not enabled, and why.**
+
+- SSE, the uni-directional transports, `/emulation`, `/api` and `/health`
+  are never proxied: they fall through to XenForo's 404.
+- The admin UI, Prometheus, Swagger, debug and history/recovery are off:
+  the add-on uses none of them.
+- `allow_*_for_client` is off: every channel needs the add-on's token.
+- The token-route limiter `h5bp/location/xf_uss_token.conf` ships but is
+  not included: its key is the `xf_session` cookie, which depends on each
+  board's cookie prefix.
+- `GOMEMLIMIT` is unset (a commented example is in
+  `/etc/default/centrifugo`) until the load test measures it.
+
+**Cloudflare and proxy hosts.**  The Cloudflare zone needs WebSockets on.
+A proxy host in front of the origin needs the same `/connection/websocket`
+pass-through (setup.sh does not edit proxy hosts; `--diagnostics` reminds
+of it).  Test through every hop.
+
+**Several boards on one host** share one Centrifugo, a namespace per board
+and one token secret, so an admin of any board can sign tokens for the
+others' channels.  setup.sh warns when it writes more than one config.php;
+run one Centrifugo per board (not provided by setup.sh) when the boards do
+not trust each other.
+
+**Rotation.**  `rotate=secret` makes a new token secret; the old one stays
+valid for 24 h 5 min (the add-on's longest token lifetime plus a margin) as
+`hmac_previous_secret_key`.  It is a SIGHUP, so open sockets survive and
+config.php is rewritten.  The expired previous key is dropped by a later
+run.  `rotate=apikey` makes a new API key: one restart, and publishes fail
+until PHP reads the new config.php (up to 60 s of OPcache revalidation).
+Neither is repeated by the `--optimize` of the same run.
+
+**Engine.**  Channels and presence live in the process (Centrifugo's
+memory engine); there is no engine option.  An `engine=valkey` (the Redis
+engine on setup.sh's Valkey) was built and measured in 1.22.48 and removed:
+Centrifugo 6.10.4 dials every Redis address over TCP, so the Valkey socket
+never worked, and over loopback TCP it was no faster
+([RESULTS](tests/stress-site/RESULTS.md#centrifugo-memory-engine-vs-valkey-engine--xeon-e-2236-2026-12-02)).
+
+**Sizing.**
+
+- `LimitNOFILE` is the planner's value: one descriptor per expected
+  socket plus a quarter, plus 4096, rounded up to a power of two, never
+  below 65536.  `client.connection_limit` is that value minus 4096, an
+  EMFILE guard only.
+- The shared memory plan books 96 MB plus 72 KB per expected socket
+  (128-2048 MB; 800 MB for the default 10,000) off the services' share.
+  Measured on the Xeon E-2236 test host: Centrifugo idles at 84 MB and
+  grows about 43 KB per member socket, and nginx about 29 KB per tunnelled
+  socket with the 8k buffers.
+- nginx holds two connections per member WebSocket (the browser's and the
+  upstream one).  On a host with Centrifugo, `worker_connections` grows by
+  2 x 1.25 x conns spread over the workers, and `worker_rlimit_nofile`
+  follows (at most 524288).  That costs about 0.5 KB per slot per worker,
+  only on such hosts.  A standalone `--centrifugo` does not retune nginx:
+  it warns when `worker_connections` is too small, and the next
+  `--optimize` resizes it.
+- One node tops out at about 64k sockets: every socket is one nginx
+  connection to `127.0.0.1:8000` from the ephemeral port range.
+  `--diagnostics` counts `(99: Cannot assign requested address)` in the
+  nginx error logs.
+
+**Maintenance.**
+
+- `--optimize` re-plans conns and nofile, re-derives the origins, applies
+  the pinned binary, configuration and unit the cheapest way, re-wires
+  nginx and config.php, and verifies `/health`.  It only acts on a host
+  where setup.sh installed Centrifugo.
+- The watchdog probes `http://127.0.0.1:8001/health` (no crash drop-in:
+  the unit restarts itself).
+- `--restart-all` restarts it after Valkey, while nginx is stopped.
+- `--diagnostics` reports the build, the binds, nofile, RSS,
+  `checkconfig`, the origins and namespaces (never the keys), the socket
+  count, the sandbox score, the handshake and nginx's limits.
+- With `version=latest`, the daily refresh timer installs a newer 6.x only
+  with `AUTO_UPDATES=1`; otherwise the next `--optimize` does.
+
+**`--purge centrifugo`** stops it and removes the unit, the binaries, the
+`/usr/local/bin/centrifugo` link, the vhost includes and the config.php
+blocks (without a secret the add-on turns realtime off by itself).  It
+runs before nginx in `--purge all`, because the unwire needs nginx.
+`/etc/centrifugo` (secrets included), `/etc/default/centrifugo`, the
+credentials file, the `centrifugo` user and the download cache
+`/var/cache/setup-centrifugo` stay, so a reinstall serves with the same
+secrets.
+
 ## `--optimize`
 
 | Option | Effect |
@@ -1393,6 +1643,7 @@ Builds (one-run inputs):
 | `SETUP_BUILD_JOBS` | number | parallel compile/link jobs (default min(CPUs, (MemAvailable - 1 GB) / 1.2 GB)) |
 | `SETUP_BUILD_MAX_FILE_GB` | GB | largest single file a build may write (default 20; enforced with `ulimit -f`), so a runaway log or object file cannot fill the disk |
 | `SETUP_NGINX_BUILD_BOLT`, `SETUP_PHP_BUILD_BOLT`, `SETUP_VALKEY_BUILD_BOLT` | `0` | skip that component's BOLT pass |
+| `SETUP_PHP_BUILD_PGO` | `0` | skip PHP's PGO pass for this run (`SETUP_PHP_PGO=0` turns PGO off for good) |
 | `SETUP_MEM_TOTAL_MB` | MB | stands in for the host's RAM in `--dry-run` and the unit tests only |
 
 Tuning overrides (ignored by `--optimize`, which uses the hardware profile):
@@ -1413,8 +1664,8 @@ Tuning overrides (ignored by `--optimize`, which uses the hardware profile):
 | Command | What it does | Notes |
 |---|---|---|
 | `--diagnostics` | writes one mode-600 `diagnostics.log` beside `setup.sh`: hardware, network, sysctls, units, nginx/PHP/MariaDB/Valkey/Elasticsearch configuration and runtime statistics, a `builds` section (each `build.info`, versions, CPU match, build timers, the last build logs), slow and error logs, ownership, UFW, SSH, cron, package state.  Verification sections: the effective FPM OPcache/JIT per PHP series (that series' CLI run with the FPM `php.ini` and `conf.d`), Valkey `INFO` over each local unix socket, the CPU frequency driver/EPP/boost, NIC queues with their IRQ lines and irqbalance, each service's `LimitNOFILE` next to its own limit (nginx `worker_rlimit_nofile`, PHP `rlimit_files`, Valkey `maxclients`, MariaDB `open_files_limit`, Elasticsearch `max_file_descriptors` from loopback only), and every vhost certificate's `notAfter` | read-only; credentials are redacted.  The `--optimize` report ends with a short **Verify** block (nginx and its TLS library, PHP version and JIT, Valkey version/io-threads/maxmemory policy/RDB save/TCP port, the file-descriptor plan: each service's unit `LimitNOFILE` next to its internal limit and `fs.file-max` against their sum, an irqbalance note on dedicated hosts with 4+ CPUs) and a **Certificates** block that warns about a certificate ending within 21 days, or a self-signed one, on a vhost not proven behind Cloudflare |
-| `--restart-all [--dry-run]` | repairs `/var/www` log ownership, stops nginx and every active PHP-FPM, restarts Valkey, Elasticsearch (waits for HTTP) and MariaDB (waits for `SELECT 1`), then starts PHP-FPM and nginx | only units that were active are touched; uses the same pause/resume and readiness helpers as the `--optimize` tuners; `--dry-run` prints the plan |
-| `--purge [TARGET...]` | stops and disables the selected services and removes their managed cron entries; for nginx, PHP and Valkey it also removes the source build | no package, database, certificate, configuration or log is deleted; it keeps going past a file it cannot restore and reports it; there is no domain purge |
+| `--restart-all [--dry-run]` | repairs `/var/www` log ownership, stops nginx and every active PHP-FPM, restarts Valkey, setup.sh's Centrifugo (waits for `/health`), Elasticsearch (waits for HTTP) and MariaDB (waits for `SELECT 1`), then starts PHP-FPM and nginx | only units that were active are touched; uses the same pause/resume and readiness helpers as the `--optimize` tuners; `--dry-run` prints the plan |
+| `--purge [TARGET...]` | stops and disables the selected services and removes their managed cron entries; for nginx, PHP and Valkey it also removes the source build, for Centrifugo the release binary, its vhost includes and config.php blocks | no package, database, certificate, configuration or log is deleted; it keeps going past a file it cannot restore and reports it; there is no domain purge |
 
 Run logs (`setup_<timestamp>-<pid>.log`) and `diagnostics.log` created under
 `sudo` are handed to the invoking user (`SUDO_UID`), mode 600.
@@ -1430,6 +1681,7 @@ everything):
 | `php [ver=X]` | stops and disables PHP-FPM and removes its unit, build and links (with `--php ver=X`, one version only); the cached sources in `/var/cache/setup-php-build` go with the last PHP version; `/etc/php`, the logs and session data stay |
 | `mariadb` | stops and disables MariaDB |
 | `valkey` | stops and disables Valkey and removes its unit, build, links, build units and the cached sources in `/var/cache/setup-valkey-build`; `/etc/valkey` and `/var/lib/valkey` stay |
+| `centrifugo` | stops and disables Centrifugo and removes its unit, binaries, `/usr/local/bin/centrifugo` link, the vhost includes and the config.php blocks (first in `--purge all`: the unwire needs nginx); `/etc/centrifugo` (secrets included), `/etc/default/centrifugo`, the credentials file, the user and `/var/cache/setup-centrifugo` stay |
 | `elastic` | stops and disables Elasticsearch |
 | `others` | disables the `smartmontools` and `sysstat` units |
 
@@ -1463,7 +1715,10 @@ The nginx configuration, the MariaDB backup utility (`mysqlbackup`, since
   memory plan, config repairs and rollback, the build tools (branding patch
   counts, extension-set detection, unit texts) and the 4 GB rule.
   `bash tests/test-dry-run-matrix.sh`: every flag, app type, purge mode and
-  representative invalid input through `--dry-run`. CI runs both plus
+  representative invalid input through `--dry-run`.  `tests/unit/t-*.sh`
+  are the per-module tests (`t-centrifugo.sh`: verification, activation,
+  secrets, config, wiring and purge of `--centrifugo` against fakes); the
+  tuning suite runs them too. CI runs both plus
   `shellcheck` and `tools/check-public-ips.sh`.  1.22.0 on Ubuntu, final
   tree: 2,797 unit checks pass (0 fail, 1 skipped), 290 dry runs,
   ShellCheck clean.
@@ -1576,7 +1831,9 @@ The nginx configuration, the MariaDB backup utility (`mysqlbackup`, since
 | `/var/backups/setup-1.22/` | build, distro-nginx and (on a migrated host) migration backups (0700 root, never deleted by setup.sh) |
 | `/etc/default/setup-tuning` | host facts/feature choices kept by `--optimize` (`NODE_MAJOR`, `PHP_EXT_EXTRA`, ...); tuning pins are cleared on each run |
 | `/usr/local/lib/setup-nginx/` | nginx build: `sbin/nginx` (+ `nginx.lto`, `nginx.prev`), `build/build.info`, `staging/`, `html/` (unbranded default pages), `logs/`, `nginx-build.sh`, `nginx-build.conf` |
-| `/usr/local/lib/setup-php/` | PHP builds: `X.Y/sbin/php-fpm`, `X.Y/bin/php`, `X.Y/build.info`, `X.Y/exts.want`, `logs/`, `php-build.sh`, `php-build.conf` |
+| `/usr/local/lib/setup-php/` | PHP builds: `X.Y/sbin/php-fpm`, `X.Y/bin/php`, `X.Y/build.info` (`pgo=` 0 due, 1 applied, off, `skipped:<noapp\|nonginx\|memory\|disk\|noanswer\|interrupted\|thin>`, `failed:<stage>`; `pgo_why`, `pgo_tries`, `pgo_funcs`, `pgo_apps`, `pgo_requests`, `pgo_profile`, `pgo_built`, `pgo_cli=plain`), `X.Y/pgo.profdata` (the merged PGO profile of the active PGO build, 0600, evidence only; removed when a plain build is activated), `X.Y/exts.want`, `logs/` (`pgo-X.Y-*.log`: the newest 5 PGO passes), `php-build.sh`, `php-pgo.sh` (the PGO training harness), `php-build.conf` |
+| `/usr/local/lib/setup-centrifugo/` | Centrifugo: `bin/centrifugo-<V>`, `centrifugo` (the active-binary link), `prev`, `build.info`, `prev.info`, `restart-pending`, `logs/`, `centrifugo-build.sh`, `centrifugo-build.conf`; `/var/cache/setup-centrifugo` holds the downloads and their recorded hashes |
+| `/etc/centrifugo/secrets.env`, `config.json`, `/etc/default/centrifugo`, `/root/centrifugo-credentials.txt`, `/etc/systemd/system/centrifugo.service` | Centrifugo's secrets (0600), configuration (0640 root:centrifugo), operator overrides, the ACP values (0600) and its unit |
 | `/usr/local/lib/setup-valkey/` | Valkey build: `bin/`, `lto/`, `build.info`, `prev/`, `logs/`, `valkey-build.sh`, `valkey-build.conf` |
 | `/var/cache/setup-nginx-build`, `setup-php-build`, `setup-valkey-build` | downloaded sources (the CPU-change rebuild uses them offline; keep them) |
 | `/etc/systemd/system/nginx.service`, `phpX.Y-fpm.service`, `valkey-server.service` | the services' own units |

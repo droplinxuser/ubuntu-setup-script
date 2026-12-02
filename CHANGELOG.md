@@ -8,6 +8,428 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.48 (2026-12-02)
+
+- **New `--centrifugo` (operator decision): Centrifugo v6 for the USS
+  Accelerator XenForo add-on's realtime feature.**  It is the verified
+  upstream release binary, the one component setup.sh does not compile.
+  The binary is static Go; a Go/PGO build is revisited only if an A/B
+  shows a gain of 2 % or more.  It runs standalone on a host with
+  setup.sh's nginx (Ubuntu 22.04, 24.04, 26.04), or after `--domain` in a
+  fresh install.  Options: `domain=`, `prefix=`, `conns=`,
+  `version=pin|6.X.Y|latest`, `xf=`, `nginx=`, `rotate=secret|apikey`,
+  `takeover=1`.  The choices are recorded in
+  `/etc/default/setup-tuning` (`CENTRIFUGO*`, kept by the profile reset);
+  secrets never are.  README: [Centrifugo](README.md#centrifugo).
+  - **Verified fail-closed** (`tools/centrifugo-build.sh`,
+    `centrifugo-build.conf`, pinned to 6.10.4).  The tarball must match
+    both `checksums.txt` and GitHub's recorded asset digest, and
+    `checksums.txt` must match GitHub's digest of it.  cosign v3+ verifies
+    the Sigstore bundle when it is already installed.  Without GitHub's
+    API, only a hash this host recorded earlier is accepted.  The project
+    mirror is the last source, under the same checks.  Only the
+    `centrifugo` member is extracted, as a regular file reporting the
+    version.  v5 and v7 are refused, and `latest` stays on 6.x.
+    Activation checks the live config with the new binary (`checkconfig`),
+    keeps the previous binary, and rolls back when `/health` does not
+    answer after the restart.
+  - **Loopback only, no new public port.**  The WebSocket listens on
+    `127.0.0.1:8000`, the API and `/health` on the internal
+    `127.0.0.1:8001`.  Any other listener stops the unit and fails the
+    step.  UFW is not touched.
+  - **Hardened unit** with no egress (`IPAddressDeny=any` with localhost
+    allowed), no writable path, `NoExecPaths=/`, no capabilities, a
+    syscall filter, `PrivateUsers` and `ProtectProc=invisible`.  It has
+    `Restart=on-failure` with a start limit and no `ExecReload`: setup.sh
+    sends SIGHUP through `systemctl kill --kill-who=main` (systemd 249 on
+    22.04 has no `--kill-whom`), and a signal not delivered becomes one
+    restart, never a reported reload.  No `ProcSubset=pid`: Go sizes its
+    listen backlog from `/proc/sys/net/core/somaxconn` and falls back to
+    128 without it.  `systemd-analyze security`
+    score 1.1 ("OK") on the test host.
+  - **Secrets generated once** (`openssl rand -hex 48`) into
+    `/etc/centrifugo/secrets.env` (0600).  The file is parsed, never
+    sourced.  No secret is taken on the command line: `secret=`, `key=`
+    and `port=` are unknown options, and the run log masks them.  No
+    secret is printed, nor put on any argv (the API key reaches curl on
+    stdin).  `/root/centrifugo-credentials.txt` (0600) holds the ACP
+    values.  `rotate=secret` keeps the old token secret valid for 24 h
+    5 min (SIGHUP, sockets survive); `rotate=apikey` is one restart.  A
+    `rotate=secret` re-run after a failed deploy deploys the pending
+    secret instead of rotating again (the live one stays previous).
+    `takeover=1` imports the secrets of a hand-made Centrifugo, which is
+    refused without it.
+  - **XenForo.**  `$config['ussAccelerator']['realtime']` (apiUrl
+    `http://127.0.0.1:8001/api`) goes into each add-on board's
+    `src/config.php` between `// BEGIN/END setup.sh centrifugo`.  Every
+    write passes `php -l` first and keeps owner, mode and inode; removal
+    is byte-exact.  An operator's own setting is respected.  A
+    world-readable config.php and several boards sharing one token secret
+    are warned about.  With `xf=off` a block an earlier run wrote is
+    named (it is no longer updated).  Enabling Realtime in the ACP stays
+    manual.
+  - **nginx (server-configs-nginx 1.7.8).**  The `xf_centrifugo` upstream,
+    one exact GET-only `/connection/websocket` location, and
+    `h5bp/proxy_ws_lean.conf` with 8k tunnel buffers instead of 128k
+    (about 256 KB less nginx memory per member socket).  setup.sh inserts
+    the include between markers into the serving 443 block of each add-on
+    vhost.  `nginx -t` runs before the one reload, and every file is put
+    back on failure.  SSE, `/api` and `/health` are never proxied.  After
+    wiring, a handshake through nginx must give 101 for the real Origin
+    and 403 for a foreign one.
+  - **Idempotent.**  A re-run keeps the same secrets and the same bytes,
+    with no restart and no reload.  A change costs the cheapest action
+    (nothing, SIGHUP, or one restart for binary, unit and config together).
+  - **Sizing.**
+    - `LimitNOFILE` comes from the planner (floor 65536), and
+      `client.connection_limit` is that value minus 4096.
+    - The shared memory plan books 96 MB plus 72 KB per expected socket
+      (128-2048 MB; 800 MB for 10,000), measured: Centrifugo ~43 KB and
+      nginx ~29 KB per member socket.
+    - On a Centrifugo host, nginx's `worker_connections` grows by two
+      connections per expected socket (plus a quarter of headroom), at
+      about 0.5 KB per slot per worker, with `worker_rlimit_nofile`
+      following.  A standalone `--centrifugo` warns when nginx needs the
+      next `--optimize` to resize.
+  - **`engine=valkey` built, measured and removed: the in-process memory
+    engine is the only engine.**  Centrifugo 6.10.4 dials every Redis
+    address over TCP, `unix://` included, so the engine on the Valkey
+    socket never started (setup.sh rolled the config back).  Over loopback
+    TCP to a throwaway Valkey it was equal at 4,000 sockets and worse at
+    10,000: p99 up to 8.8 s (memory: up to 1.4 s), up to twice the CPU,
+    and 3.8 % of the messages lost in one round (memory: none).  The only
+    working path would need a password-less TCP port on Valkey.
+    `engine=` is now an unknown `--centrifugo` option; a stale
+    `CENTRIFUGO_ENGINE` line in `/etc/default/setup-tuning` is ignored and
+    cleared by the profile reset.
+    ([RESULTS](tests/stress-site/RESULTS.md#centrifugo-memory-engine-vs-valkey-engine--xeon-e-2236-2026-12-02))
+  - **`--optimize`, watchdog, `--restart-all`, `--diagnostics`, purge.**
+    - `--optimize` re-plans and re-applies on hosts where setup.sh
+      installed it.
+    - The watchdog probes `/health` on `127.0.0.1:8001`.
+    - `--restart-all` restarts it after Valkey, while nginx is stopped.
+    - `--diagnostics` reports the binds, nofile, RSS, `checkconfig`,
+      origins, namespaces, the socket count, the sandbox score, the
+      handshake and the ephemeral-port errors, with every key redacted.
+    - `--purge centrifugo` runs first in `--purge all`.  It removes the
+      unit, the binaries, the vhost includes and the config.php blocks,
+      and keeps `/etc/centrifugo`, so a reinstall uses the same secrets.
+    - The shared refresh timer stays while Centrifugo is the last
+      "build", and refreshes it only with `AUTO_UPDATES=1`.
+  - **Side effects on every host.**
+    - `setup-service-watchdog.service` and the shared build units are
+      rewritten once, because their texts name Centrifugo and its
+      build-common copy.
+    - A host without Centrifugo keeps every planned value as before.
+  - **Fix found by the new tests:** `nofile_present_services` returned
+    status 1 under `pipefail` on hosts without `centrifugo.service`.
+    `tests/unit/t-nofile.sh` caught it.
+  - **Live numbers** (Xeon E-2236, `tests/bench-centrifugo/ws-load.sh`
+    through nginx with the 8k lean buffers;
+    [RESULTS](tests/stress-site/RESULTS.md#centrifugo-6104-at-forum-scale--xeon-e-2236-2026-12-02)):
+    `systemd-analyze security` 1.1 ("OK").  Delivery p50 / p99 1.1 / 1.6 ms
+    at 1,000 sockets, 2.6 / 4.8 ms at 4,000, 36 / 59 ms at 10,000; every
+    message delivered, no socket dropped.  About 43 KB per socket in
+    Centrifugo (84 MB idle) and 29 KB in nginx, inside the 72 KB booking.
+    A first ladder to 50,000 delivered 99.995 % at 1.3 s p50 with the load
+    generator sharing the host.  The gate: XenForo pages with 4,000 sockets
+    open (the typical peak, the load generator on the same host, so an
+    upper bound) -1.5 to -3.7 %; 10,000 sockets at about 50,000 frames/s
+    take -27 to -32 %, the box's capacity, not a regression (hosts
+    without `--centrifugo` are unchanged).  Still *to be measured*: nginx
+    RSS with 128k vs 8k buffers and the connect rate.
+  - **Unit tests.**
+    - `tests/unit/t-centrifugo.sh` checks verification (checksums, digest,
+      host record, mirror, cosign), extraction, the version policy,
+      activation and rollback, the unit text, secrets, rendered config,
+      reload class, loopback, ports, foreign units, origins, nginx wiring
+      and its rollback, the config.php block, credentials, the handshake
+      probe, the removed `engine=`, the plan, purge, the nginx table,
+      nofile, the booking, the watchdog, the refresh chain and redaction.
+    - `tests/test-tuning.sh` covers the order arrays, the log masks and
+      the server-configs-nginx 1.7.8 tree.
+    - `tests/test-dry-run-matrix.sh` adds the `--centrifugo` rows.
+  - **Found by the live test on the Xeon E-2236 test host** (add-on 1.1.0
+    on a fresh XenForo 2.3.14 board) and fixed:
+    - The configuration was staged as `config.json.new`, which Centrifugo
+      refuses (it takes the format from the extension: "Unsupported Config
+      Type"), so the first install failed.  It is staged as
+      `config.new.json`, the warning now carries checkconfig's message
+      (secrets masked), and the unit-test stub refuses an unknown extension
+      as the binary does.
+    - The unit was enabled before a configuration existed, so a failed
+      first run left an enabled unit that fails at every boot.  It is
+      enabled at its first successful start.
+    - The handshake self-check probed the first origin name (a `www`
+      redirect block, 301) instead of a name of the block that serves the
+      forum.
+    - nginx's `worker_connections` stayed sized for page traffic until a
+      later `--optimize`.  `--centrifugo` now ends with the closing
+      `--optimize` pass, as `--domain` does (27,701 on the test host for
+      10,000 member sockets).
+    - `conns=auto` planned 50,000 sockets on hosts above 16 GB (1.2 GB of
+      memory booked, nginx at 40,201 connections).  It now plans 10,000 at
+      most (2,000 below the 4 GB class): the operator's largest boards
+      peak near 10k members online.  `conns=N` plans more.
+    - The process showed as `current` in ps, top and the journal (the unit
+      ran it through `ROOT/current`).  The link is `ROOT/centrifugo` now;
+      an existing `current` link is moved over on the next run.
+    - The daily build-refresh chain tests (`t-auto-updates.sh` and the
+      chain cases in `test-tuning.sh`) ran every installed build tool, so on
+      a host with setup.sh's Centrifugo they ran the real one: it fetched a
+      release and rewrote `/etc/systemd/system/centrifugo.service` and
+      `/usr/local/bin/centrifugo` with test paths.  The suites now point
+      the Centrifugo tool, root, unit and link directories into their own
+      temporary directory, and a run on such a host leaves both files
+      untouched (checked).
+    - `tests/test-tuning.sh`, `t-nofile.sh` and `t-nginx-build.sh` read the
+      host's own Centrifugo (its unit and build root), so they failed on a
+      host that runs it; they are hermetic now.
+    - Live checks: the forum's Origin gets 101 through nginx and a foreign
+      one 403; `/connection/sse`, `/health` and `/api` never reach
+      Centrifugo; a POST to the WebSocket is 403; `systemd-analyze
+      security` 1.1 ("OK"); two re-runs change no byte and restart nothing.
+  - **Review fixes before the tag** (a final review; each finding checked
+    against the code):
+    - *A 1.22.47 host finishes in one run.*  A standalone `--centrifugo` on
+      an `/etc/nginx` older than server-configs-nginx 1.7.8 wired nothing
+      and failed, and the closing `--optimize` pass that syncs the tree was
+      skipped because the step had failed.  When that is the only thing
+      missing (nginx=auto, our unit answering), the closing pass runs: it
+      syncs the tree, wires the vhosts and the step counts as done.
+    - *The closing pass keeps this run's sizes.*  After `--basic --php
+      children=N ... --centrifugo` without `--domain` it reset the explicit
+      sizes and the `SETUP_*` tuning just installed; it keeps them now, as
+      the `--domain` pass does.  `--centrifugo` alone still resets the
+      profile like `--optimize`.
+    - *The configuration rollback starts.*  A new config.json that passes
+      `checkconfig` but exits at once could use up the unit's start limit
+      (5 in 60 s) before the rollback's restart, which systemd then refused:
+      the previous config was back on disk but never started.  The rollback
+      clears the counter (`systemctl reset-failed`) first.
+    - *`--optimize` checks the recorded values.*  `SETUP_CENTRIFUGO_*` and
+      the `CENTRIFUGO_*` lines in `/etc/default/setup-tuning` went into
+      config.json unchecked on `--optimize` (a wildcard origin, which
+      `--centrifugo` refuses, or a quote that breaks the JSON).  They get
+      the `--centrifugo` checks; a refused value leaves Centrifugo as it is
+      with a warning naming it.
+    - `--help` gave `conns=auto` as 2000 / 10000 / 50000 and said it sized
+      nofile and memory only (it is 2000 below the 4 GB class, else 10000,
+      and sizes nginx's connection table too); README described the old
+      `current` link and the first-origin probe.  CI now syntax-checks and
+      ShellChecks `tests/bench-centrifugo/*.sh`.
+- **PHP php-fpm is built with PGO by default (operator decision
+  2026-12-02).**  `php-build.sh pgo X.Y` compiles php-fpm with LLVM IR
+  profile-guided optimisation from a profile recorded on the host itself.
+  README: [PHP (`--php`)](README.md#php---php).
+  - **Evidence** (`tests/stress-site/RESULTS.md`, "PHP 8.5 LLVM IR PGO
+    experiment" and "PHP 8.6 plain / +BOLT / +PGO / +PGO+BOLT - AMD EPYC
+    7401P").  Xeon E-2236 (LBR): BOLT and PGO each about +7 %, PGO+BOLT +7
+    to +10 % over the plain build and about +1.5 % over BOLT alone.  EPYC
+    7401P (Zen 1, no LBR): PGO alone was the best arm, +6.1 to +8.4 % req/s
+    on all four XenForo tiers (it won all 20 tier/round pairs), p99 5-8 %
+    lower; sampled (non-LBR) BOLT on top of PGO was 1.9 to 4.4 % slower than
+    PGO alone, so it is never used: BOLT stays branch-record only.  The
+    no-JIT CLI was 4.8 % slower with a profile, even with CLI training, so
+    the `php` CLI is never built with it.
+  - **How.**  An instrumented build (`-fprofile-generate`), a training run,
+    `llvm-profdata merge`, a profile-use build (`-fprofile-use`,
+    `-Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date`), the
+    same verify as every build plus a pair check (the PGO php-fpm and
+    `opcache.so` with the LIVE CLI: one X.Y.Z, no profile counters left,
+    `php-fpm -t` of the live `/etc/php/X.Y/fpm`), then `activate-pgo` swaps
+    `opcache.so` (before 8.5), `php-fpm.lto` and `php-fpm`, never `bin/php`.
+    Both PGO builds compile in one fixed directory
+    (`/var/cache/setup-php-build/pgo-X.Y/build`: static functions are named
+    after their source path) with the exact versions and set of the
+    serving build; the library cache is reused.
+  - **The training** (new `tools/php-pgo.sh`, installed as
+    `ROOT/php-pgo.sh`): a temporary php-fpm master per live pool, as that
+    pool's user, with ONE static worker, the live `php.ini` and `conf.d`
+    (copies; before 8.5 loading the instrumented `opcache.so`), an allowlist
+    of the pool's `php_*value`/`env`/`chdir` lines and
+    `process_control_timeout = 60s` (with 0 a graceful stop kills the worker
+    before it writes its profile); `LLVM_PROFILE_FILE=<run>/prof/N/fpm-%m.profraw`
+    (`%p` expands once in the master and the workers corrupt one file), the
+    master's early file deleted once the worker runs.  A temporary nginx
+    (setup.sh's binary) on a random 127.0.0.1 port, plain HTTP, no cache, no
+    keepalive towards PHP (a single worker stalls on it).  The sites are the
+    vhosts of `/etc/nginx/conf.d` (XenForo, WordPress, Chevereto, then other
+    PHP roots; at most 6), each under its first real `server_name` and
+    through the pool its `fastcgi_pass` names.  A guest crawl of the pages
+    each home page links (two levels, at most 300 URLs per site), GET only,
+    no cookies, no redirects followed (only the home page's redirect to the
+    same site or a `server_name` alias, twice at most), never a login, admin, account,
+    install, search, upload, API, token or action URL, concurrency 1, 180 s
+    in all weighted 3/2/2/1, 20 s at least per site; a site that fails in
+    this context (half of 40 requests 5xx, or 20 failures in a row) is given
+    up with its last PHP errors in the log.  Everything lives in
+    `/run/setup-php-pgo-X.Y.*` and is stopped (SIGQUIT, then the process
+    group) and deleted afterwards; a run killed by its timeout is cleaned at
+    the next one.  Nothing under `/etc/php`, `/etc/nginx` or `/run/php` is
+    written (checked statically).
+  - **Order.**  `--optimize` (active version, `full`): build if stale,
+    activate, PGO when due, then BOLT when the CPU has branch records (the
+    PGO activation sets `bolt=0`; `nolbr`/`noperf` are kept).  The
+    `setup-php-build@` rebuild runs build, activate, PGO, the BOLT delay,
+    BOLT.  The daily refresh (`AUTO_UPDATES=1`) retries a due PGO pass
+    before the BOLT retry.  Never during an install, an `--upgrade-php`
+    switch (the next `--optimize` trains the new version) or the CPU-change
+    chain (its plain rebuild records `pgo=0`, so the next `--optimize`
+    trains again while it serves).  No `BUILD_RECIPE` bump: a build without
+    `pgo=` is simply due, so the fleet gets PGO at its next `--optimize`
+    without a plain rebuild.
+  - **Fallback and retries.**  Nothing under `ROOT/X.Y` changes before
+    `activate-pgo`, which keeps `.prev` links and rolls back when php-fpm
+    does not come up.  Every failure records `pgo=failed:<stage>` (runtime,
+    instr-build, train, merge, use-build, activate, timeout) with
+    `pgo_why`; the running build keeps serving and `--optimize` (or the
+    refresh) retries twice per build (`PHP_BUILD_PGO_MAX_TRIES`;
+    `PHP_BUILD_PGO_FORCE=1 php-build.sh pgo X.Y` forces a run).  Cheap
+    pre-build skips are always retried and count no try: no PHP site yet
+    (`skipped:noapp`: a host before `--domain` is not trained on a synthetic
+    workload, which the EPYC run showed slows the interpreter), no
+    setup.sh nginx, under 1.5 GB available memory, a full build cache.  A
+    profile with fewer than 1,000 functions or 200 2xx pages is
+    `skipped:thin` (one try).  The whole pass is capped at 2 h.
+  - **Settings.**  `SETUP_PHP_PGO=0|1` (default 1), persisted as `PHP_PGO` in
+    `/etc/default/setup-tuning`, kept by the profile reset; an invalid value
+    is refused before anything changes; the tool reads the host file itself
+    (read, never sourced; the shared `build_tuning_word` reader of
+    `AUTO_UPDATES`).  Switching it off makes a PGO build stale (`check`:
+    "pgo 1 -> off"), so the next `--optimize` rebuilds the plain php-fpm.
+    `SETUP_PHP_BUILD_PGO=0` skips one run.
+  - **Reported.**  `build.info` `pgo=`, `pgo_why`, `pgo_tries`,
+    `pgo_profile`, `pgo_funcs`, `pgo_apps`, `pgo_requests`, `pgo_seconds`,
+    `pgo_built`, `pgo_compiler`, `pgo_cflags`, `pgo_cli=plain`;
+    `php-build.sh status` shows `pgo=` before `bolt=`; `--diagnostics` adds
+    `ROOT/X.Y/pgo.profdata` and the end of the newest
+    `ROOT/logs/pgo-X.Y-*.log`; the `--optimize` report and the dry-run plan
+    name the sites a pass trains on.  `libclang-rt-N-dev` joins the
+    apt.llvm.org packages the last purge removes.
+  - **Budgets.**  About two PHP-only compiles plus the crawl: 10-15 minutes
+    on the Xeon class, maybe 25-30 on 4 vCPU; the builds keep the
+    memory-aware job count and the nice 10 / idle I/O / OOM 900 rules.
+  - **Tests.**  New `tests/unit/t-php-pgo.sh` (the setting, the retry rules,
+    the URL filter, the temporary configurations, `pgo_train` on a fake
+    world with perl php-fpm/nginx and a fake curl, every failure stage
+    leaving the live files byte-identical, the swap, the chains, `status`);
+    `t-php-build.sh` (the sites, the setting, the `--optimize` gate, the
+    plan, install and purge); `t-build-bolt.sh` (PGO before BOLT, BOLT
+    still branch-record only); `test-tuning.sh` (the harness never writes
+    the live trees); the dry-run matrix.
+  - **Found by the live test on the Xeon E-2236 test host.**  The first
+    real pass crawled both test forums (11,805 of 13,500 requests 2xx) and
+    wrote a 3.7 MB profile, then skipped PGO as "0 of 16462 functions
+    profiled": the coverage check counted `Function count:` lines, which
+    LLVM 23's `llvm-profdata show` does not print for an IR profile.  It
+    now counts functions with any non-zero entry in `Block counts:`
+    (`--counts`, in every release), and the test stub prints LLVM 23's
+    real format.  The fallback did its job meanwhile: php-fpm kept the
+    BOLT build, `bin/php` stayed byte-identical, `pgo=skipped:thin` was
+    recorded and the retry cap held.
+  - **Review fixes before the tag** (two independent reviews of the PGO
+    code; each finding checked against the code, fixed or rejected):
+    - *Only sites guests can reach are trained.*  The temporary nginx
+      carries none of the live access rules, so a vhost whose server block
+      keeps anonymous guests from its home page or its PHP (`auth_basic` or
+      `auth_request` not `off`, `deny all` or `satisfy` at server level, in
+      `location /` or in a `.php` regex location; includes read) is never a
+      target.  A PHP root that is none of the three applications (an admin
+      or job tool whose GET links may act, such as `?op=merge`) is trained
+      only with `PHP_BUILD_PGO_GENERIC=1`.
+    - *More side-effect URLs refused.*  The crawl never requests a shop's
+      `cart`, `basket`, `checkout`, `my-account` or `wishlist` paths, nor
+      `add-to-cart`, `add_to_wishlist`, `wc-ajax`, `remove_item`,
+      `undo_item`, `download_file`, `delete`, `remove`, `do`, `op` or `cmd`
+      query keys (a cookie-less add-to-cart GET creates a session and a
+      cart row in the live database).
+    - *A redirecting home page is still crawled.*  Each site of the
+      temporary nginx listens on its own 127.0.0.1 port (a random base plus
+      its index), so a home page that redirects to a host the vhost does not
+      name (the public name of a proxied origin) is crawled under that Host
+      on its own docroot.  A training in which no site answered one page
+      with 2xx (e.g. a WordPress before its installer ran) is
+      `pgo=skipped:noanswer`: no try counted, retried by the next
+      `--optimize` but not by the daily refresh (each try costs an
+      instrumented build).  Before, it was `skipped:thin` and two such
+      passes stopped PGO until the next build.
+    - *Ctrl-C stops the pass.*  GNU `timeout` moves itself and `pgo-run`
+      into a process group of their own, which a terminal's Ctrl-C never
+      reached: the builds and the training ran on for up to 2 h holding the
+      build lock.  The pass now runs in the background with INT/TERM
+      forwarded to `timeout` (which signals its whole group); it is
+      recorded as `skipped:interrupted` (no try) and cleaned up.
+    - *Every exit is recorded.*  A `pgo-run` that died before recording an
+      outcome (no build, the recorded LLVM unusable, an unexpected error) is
+      recorded as `failed:internal` with its status, so the retry cap
+      applies and the report's reason is current.
+    - *The rebuild unit's time limit.*  `setup-php-build@` gets
+      `TimeoutStartSec=6h` (was 4h, before the PGO pass joined it); its PGO
+      pass runs only while the 2 h cap, its lock wait and the BOLT steps
+      after it still fit (else it stays due for `--optimize`), and
+      `activate-pgo` defers a TERM/INT until its four files are swapped, so
+      a stop never leaves a PGO `opcache.so` beside the plain php-fpm.
+    - *No BOLT on cold workers.*  When the daily refresh has just activated
+      a PGO build, its BOLT pass waits for the next refresh (the rebuild
+      unit waits `PHP_BUILD_BOLT_DELAY` for the same reason).
+    - *No stale profile.*  Activating a plain build (a new release, the
+      opt-out rebuild, the CPU chain) removes `ROOT/X.Y/pgo.profdata`, which
+      `--diagnostics` shows as the profile of the active build.
+    - *OPcache's profile is checked, not assumed (8.1-8.4).*  A reviewer
+      held that PHP's bundled libtool drops `-fprofile-generate` from the
+      `opcache.so` link, leaving its counters without the profile runtime.
+      Rejected as stated: PHP's `build/ltmain.sh` (libtool 1.5.26) passes
+      `-fprofile-*` (with `-pg` and `--coverage`) into the compiler flags of
+      every link, shared modules included; only `-fuse-ld` is not on that
+      list, which is why the lld driver exists.  The instrumented build now
+      proves it anyway: its `opcache.so` must carry `__llvm_prf_cnts` and
+      leave no `__llvm_profile_*` symbol undefined, and before 8.5 the
+      training must yield a profile of a second module (opcache.so's own
+      `%m` file) or the pass fails at `train`.
+    - *XenForo's default URLs are filtered too.*  The deny list matched a
+      route only after `/`, so a board without full friendly URLs had
+      `index.php?login/`, `?register/`, `?account/`, `?misc/contact` and
+      `?search/member&user_id=N` crawled (a search writes `xf_search`
+      rows).  A route after `?` is refused as well.
+    - *A Ctrl-C held across the swap is not a failure.*  `activate-pgo`
+      finishes the swap and the php-fpm restart, then exits 130; that was
+      recorded as `pgo=failed:activate` in the build.info of the PGO build
+      now serving, which made the next `--optimize` build PGO again.  It is
+      reported as applied and the signal's status is passed on.
+  - **Live A/B through the shipped tool path** (Xeon E-2236, RESULTS
+    "1.22.48 default-on PGO, the shipped feature"): PGO+BOLT vs BOLT +1.0
+    to +1.5 % on the four PHP tiers, none slower; `bin/php` byte-identical
+    (`pgo_cli=plain`).  EPYC PGO vs plain through this path: *to be
+    measured*.
+- **server-configs-nginx 1.7.8, besides Centrifugo** (held back from
+  1.22.47 until tested):
+  - The front-proxy XenForo cache (`h5bp/xf_proxy_pass.conf`) neither
+    stores nor answers an AJAX request (`$xf_xhr` in `proxy_no_cache` and
+    `proxy_cache_bypass`), as the FastCGI cache already did.
+  - `resolver 127.0.0.53;` only.  nginx sends each lookup to the next
+    listed resolver instead of failing over, so the public 1.1.1.1 and
+    8.8.8.8 after the systemd-resolved stub took two of every three
+    lookups past it; `valid=1d` is gone too (the records' own TTLs apply).
+- **Audit restore knows Centrifugo** (`tests/deploy-audit/restore-baseline.sh`).
+  `--purge centrifugo` keeps `/etc/centrifugo`, the credentials file, the
+  user and the download cache on purpose (a reinstall keeps its secrets);
+  the audit restore removes them, the unit and its runtime drop-ins, the
+  bench arms (`/opt/centrifugo-arms`, `/opt/go-bench`) and any leftover
+  PGO training directory.  The Xeon E-2236 test host came back to its
+  baseline (701 packages; only upstream security updates and the usual
+  account-file backups differ).
+- **Swap hints name what exists.**  The automatic-swap warning and the
+  `--optimize` comment still pointed at `swap=SIZE`, removed in 1.22.41;
+  they now say to free space on `/` or add swap by hand.
+- **1.22.46 -> 1.22.47 A/B (no regression).**  Xeon E-2236 test host,
+  3.6 GHz pinned, 5 rotated rounds, both arms built by
+  `nginx-build.sh build-arm` from the same versions (LTO, no BOLT), each
+  with its own release's tree: every XenForo tier within -0.4 to +1.0 %
+  with overlapping ranges (cached home 140,910 vs 141,460 req/s, member
+  thread 214 vs 214).  The installed BOLT build ran +2.6 to +3.6 % above
+  both on the cached tiers.  `tests/stress-site/RESULTS.md` has the table.
+
 ## 1.22.47 (2026-12-02)
 
 - **nginx is built without HTTP/3 (behaviour change, operator decision).**

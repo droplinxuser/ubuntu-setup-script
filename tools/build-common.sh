@@ -1,6 +1,8 @@
 # shellcheck shell=bash
 # Shared by tools/nginx-build.sh, tools/php-build.sh and tools/valkey-build.sh
-# (1.22.0: every one of the three is built from source): messages, the
+# (1.22.0: every one of the three is built from source), and by
+# tools/centrifugo-build.sh (1.22.48: a verified upstream release binary,
+# fetch, verify, lock and refresh only, no compile, no CPU chain): messages, the
 # apt.llvm.org/GitHub LLVM toolchain, upstream version lookups, downloads
 # with a second source for every file plus the project's own mirror
 # (setup-build-sources), checksums and signatures, unpacking, the static
@@ -1234,6 +1236,9 @@ bolt_stack_check() { # binary
 BUILD_TOOL_NGINX=${SETUP_BUILD_TOOL_NGINX:-/usr/local/lib/setup-nginx/nginx-build.sh}
 BUILD_TOOL_PHP=${SETUP_BUILD_TOOL_PHP:-/usr/local/lib/setup-php/php-build.sh}
 BUILD_TOOL_VALKEY=${SETUP_BUILD_TOOL_VALKEY:-/usr/local/lib/setup-valkey/valkey-build.sh}
+# Refresh only: a release binary is not -march specific, so a CPU change
+# never touches it (not in build_chain_cpu or build_chain_recover).
+BUILD_TOOL_CENTRIFUGO=${SETUP_BUILD_TOOL_CENTRIFUGO:-/usr/local/lib/setup-centrifugo/centrifugo-build.sh}
 BUILD_PHP_ACTIVE=${SETUP_PHP_ACTIVE_FILE:-/etc/php/setup-active}
 BUILD_UNIT_DIR=${SETUP_BUILD_UNIT_DIR:-/etc/systemd/system}
 BUILD_CPU_ATTEMPTS=${SETUP_BUILD_CPU_ATTEMPTS:-/run/setup-build-cpu.attempts}
@@ -1343,18 +1348,33 @@ BUILD_TUNING_FILE=${SETUP_BUILD_TUNING_FILE:-/etc/default/setup-tuning}
 # Status 1 when the line assigns no AUTO_UPDATES.  lib/security.sh auto_updates_line_word is the same parser,
 # and setup.sh rewrites the line whenever this reading differs from the
 # value it sourced and applied, so the two always agree after a run.
-build_auto_updates_line_word() { # line
-  local l=$1
-  local re_l='^[[:blank:]]*(export[[:blank:]]+)?AUTO_UPDATES=(.*)$'
+# build_tuning_word is the same reader for any KEY (1.22.48: PHP_PGO).
+build_tuning_word() { # KEY line
+  local k=$1 l=$2
+  local re_l='^[[:blank:]]*(export[[:blank:]]+)?'"$k"'=(.*)$'
   local re_dq='^"([^"$`\\]*)"([[:blank:]]+(#.*)?)?$'
   local re_sq="^'([^']*)'([[:blank:]]+(#.*)?)?\$"
   local re_w=$'^([^[:space:]"\'`$\\\\;&|<>()]*)([[:blank:]]+(#.*)?)?$'
+  [[ $k =~ ^[A-Z_][A-Z0-9_]*$ ]] || return 1
   [[ $l =~ $re_l ]] || return 1
   l=${BASH_REMATCH[2]}
   if [[ $l =~ $re_dq || $l =~ $re_sq || $l =~ $re_w ]]; then
     printf '%s' "${BASH_REMATCH[1]}"
   fi
   return 0
+}
+build_auto_updates_line_word() { build_tuning_word AUTO_UPDATES "$1"; } # line
+
+# The last word the host file assigns to KEY (build_tuning_word), empty
+# when no line does.  Read, never sourced.
+build_tuning_value() { # KEY
+  local line w v=""
+  if [[ -r $BUILD_TUNING_FILE ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      if w=$(build_tuning_word "$1" "$line"); then v=$w; fi
+    done < "$BUILD_TUNING_FILE"
+  fi
+  printf '%s' "$v"
 }
 
 # 1 when the host file's last AUTO_UPDATES line says 1 (or on/yes/true, the
@@ -1435,6 +1455,7 @@ build_chain_refresh() {
   [[ -f $BUILD_TOOL_NGINX ]] && tools+=("$BUILD_TOOL_NGINX")
   [[ -f $BUILD_TOOL_PHP ]] && tools+=("$BUILD_TOOL_PHP")
   [[ -f $BUILD_TOOL_VALKEY ]] && tools+=("$BUILD_TOOL_VALKEY")
+  [[ -f $BUILD_TOOL_CENTRIFUGO ]] && tools+=("$BUILD_TOOL_CENTRIFUGO")
   (( ${#tools[@]} )) || return 0
   load=$(awk '{ printf "%d", $1 }' /proc/loadavg 2>/dev/null || echo 0)
   cpus=$(build_cpus)

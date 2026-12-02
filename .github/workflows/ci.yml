@@ -29,7 +29,8 @@ jobs:
           bash tools/check-public-ips.sh server-configs-nginx
 
       # lib/*.sh includes lib/nginx-build.sh, lib/php-build.sh,
-      # lib/php-upgrade.sh and lib/valkey-build.sh.
+      # lib/php-upgrade.sh, lib/valkey-build.sh, lib/centrifugo-build.sh and
+      # lib/centrifugo.sh.
       - name: Bash syntax
         run: |
           bash -n setup.sh
@@ -44,9 +45,10 @@ jobs:
           for f in tests/bench-php-matrix/switch-php-arm.sh tests/bench-php-matrix/bench-php-sources.sh; do bash -n "$f"; done
           bash -n tools/diff_configs.sh
           bash -n tools/fleet-update.sh
-          bash -n tools/php-build.sh tools/build-common.sh tools/nginx-build.sh tools/valkey-build.sh
+          bash -n tools/php-build.sh tools/php-pgo.sh tools/build-common.sh tools/nginx-build.sh tools/valkey-build.sh tools/centrifugo-build.sh
           bash -n tests/bench-php-matrix/switch-nginx-arm.sh
           for f in tests/bench-php-matrix/switch-valkey-arm.sh tests/bench-php-matrix/bench-valkey.sh; do bash -n "$f"; done
+          for f in tests/bench-centrifugo/*.sh; do bash -n "$f"; done
 
       - name: ShellCheck
         run: |
@@ -58,20 +60,20 @@ jobs:
           export PATH="/tmp/shellcheck-v0.11.0:$PATH"
           shellcheck --version
           # Files that share variables are checked together (setup.sh with
-          # lib/, the four build tools); every other file alone, in parallel.
+          # lib/, the build tools); every other file alone, in parallel.
           # One call with every file grows superlinearly: it ran for over
           # 20 minutes on the runner with the 1.22 tree.  This takes under a
           # minute and reports the same findings.
           {
             echo "setup.sh lib/*.sh"
-            echo "tools/build-common.sh tools/php-build.sh tools/nginx-build.sh tools/valkey-build.sh"
+            echo "tools/build-common.sh tools/php-build.sh tools/php-pgo.sh tools/nginx-build.sh tools/valkey-build.sh tools/centrifugo-build.sh"
             for f in tests/test-dry-run-matrix.sh tests/test-tuning.sh tests/unit/*.sh \
               tests/stress-site/setup-stress-site.sh tests/stress-site/run-stress.sh \
               tests/stress-site/run-stress-remote.sh tests/stress-site/collect-metrics.sh tools/diff_configs.sh \
               tests/bench-php-matrix/switch-php-arm.sh tests/bench-php-matrix/bench-php-sources.sh \
               tools/fleet-update.sh \
               tests/bench-php-matrix/switch-nginx-arm.sh tests/bench-php-matrix/switch-valkey-arm.sh \
-              tests/bench-php-matrix/bench-valkey.sh; do echo "$f"; done
+              tests/bench-php-matrix/bench-valkey.sh tests/bench-centrifugo/*.sh; do echo "$f"; done
           } | xargs -P "$(nproc)" -I{} sh -c 'shellcheck -S warning {}'
 
       - name: Dry-run matrix

@@ -1,8 +1,9 @@
 #!/bin/bash
 # shellcheck shell=bash
 # =============================================================================
-# Service watchdog (1.22.5): bring nginx, PHP-FPM, Valkey, MariaDB and
-# Elasticsearch back when one goes down, or hangs, on its own.
+# Service watchdog (1.22.5): bring nginx, PHP-FPM, Valkey, MariaDB,
+# Elasticsearch and setup.sh's Centrifugo (1.22.48) back when one goes
+# down, or hangs, on its own.
 # =============================================================================
 # Sourced by setup.sh (the installer side: watchdog_ensure, watchdog_remove,
 # watchdog_purge_targets, watchdog_status).  Installed as
@@ -25,7 +26,8 @@
 #     change keeps the service down until setup-build-cpu.service rebuilt
 #     it) and a refused `nginx -t` do not loop, and `systemctl stop` still
 #     stops.  valkey-server.service (ours: Restart=on-abnormal, RestartSec=2)
-#     already restarts on a crash and gets no drop-in.
+#     already restarts on a crash and gets no drop-in, nor does setup.sh's
+#     centrifugo.service (Restart=on-failure of its own).
 #  2. The timer script below, for what layer 1 leaves down: a unit that
 #     exited with an error status, one that hit its start limit, an enabled
 #     unit that never started this boot.  Rule, per enabled managed unit
@@ -73,6 +75,8 @@
 #       - nginx: curl -k to https://127.0.0.1/ (http on port 80 when
 #         nothing listens on 443): the catch-all's 444 (empty reply, curl
 #         exit 52) or a refused TLS handshake (exit 35) is alive;
+#       - Centrifugo (setup.sh's unit only): curl to its /health on the
+#         internal port, http://127.0.0.1:8001/health (loopback, no key);
 #       - PHP-FPM: one FastCGI request for the pool's ping.path (the tuner
 #         adds ping.path = /setup-fpm-ping, which no nginx location can pass:
 #         every fastcgi_pass location matches *.php only) sent over the
@@ -87,7 +91,7 @@
 #     or PHP pool is busy, not hung, and a restart would only throw its work
 #     away.  The unit is restarted (reset-failed + restart --no-block, the
 #     same 3-per-hour limit and skip rules as layer 2) after 3 failed probes
-#     in a row (~90 s) for nginx, PHP-FPM and Valkey, 5 (~150 s) for MariaDB
+#     in a row (~90 s) for nginx, PHP-FPM, Valkey and Centrifugo, 5 (~150 s) for MariaDB
 #     and Elasticsearch, and never within 60 s (600 s for MariaDB and
 #     Elasticsearch) of the unit's last start.  A failure, a busy period and
 #     the recovery are each logged once per state change.
@@ -127,6 +131,10 @@ WD_PHP_ROOT=${SETUP_WATCHDOG_PHP_ROOT:-/usr/local/lib/setup-php}
 WD_VALKEY_CONF=${SETUP_WATCHDOG_VALKEY_CONF:-/etc/valkey/valkey.conf}
 WD_VALKEY_ROOT=${SETUP_WATCHDOG_VALKEY_ROOT:-/usr/local/lib/setup-valkey}
 WD_ES_YML=${SETUP_WATCHDOG_ES_YML:-/etc/elasticsearch/elasticsearch.yml}
+# setup.sh's centrifugo.service carries this line (tools/centrifugo-build.sh);
+# a packaged or hand-made Centrifugo is not ours to restart.
+WD_CENTRIFUGO_MARK='# setup-centrifugo-unit 1.22'
+WD_CENTRIFUGO_HEALTH=${SETUP_WATCHDOG_CENTRIFUGO_HEALTH:-http://127.0.0.1:8001/health}
 WD_FPM_PING_PATH=/setup-fpm-ping
 
 # ------------------------------------------------------- the timer script
@@ -140,8 +148,8 @@ wd_log() { # priority message
 }
 
 # The managed units whose unit file exists: nginx, every phpX.Y-fpm, Valkey,
-# MariaDB, Elasticsearch.  Enabled or not (the
-# classifier decides).
+# MariaDB, Elasticsearch, and centrifugo.service when setup.sh wrote it.
+# Enabled or not (the classifier decides).
 wd_units() {
   local d f
   local -a dirs
@@ -152,6 +160,8 @@ wd_units() {
              "$d"/mariadb.service "$d"/elasticsearch.service; do
       if [[ -f $f ]]; then printf '%s\n' "${f##*/}"; fi
     done
+    f="$d/centrifugo.service"
+    if [[ -f $f ]] && grep -qxF -- "$WD_CENTRIFUGO_MARK" "$f" 2>/dev/null; then printf '%s\n' "${f##*/}"; fi
   done | sort -u
   return 0
 }
@@ -343,6 +353,10 @@ wd_probe_nginx() {
   if [[ -n $h ]]; then wd_curl_probe "http://${h}/"; return 0; fi
   printf 'skip nothing listens on port 443 or 80\n'
 }
+
+# Centrifugo's /health on the loopback internal port (never proxied, no
+# key).  Any HTTP status is alive, like the other curl probes.
+wd_probe_centrifugo() { wd_curl_probe "$WD_CENTRIFUGO_HEALTH"; }
 
 # The node's HTTP port and scheme from elasticsearch.yml; / is answered
 # by the node itself (no master needed), so a cluster without an elected
@@ -561,6 +575,7 @@ wd_probe() { # unit
     valkey-server.service) wd_probe_valkey ;;
     mariadb.service) wd_probe_mariadb ;;
     elasticsearch.service) wd_probe_es ;;
+    centrifugo.service) wd_probe_centrifugo ;;
     *) printf 'skip no probe for %s\n' "$1" ;;
   esac
 }
@@ -786,7 +801,8 @@ EOF
 watchdog_service_text() {
   cat <<EOF
 ${WATCHDOG_MARK}: restart nginx, PHP-FPM, Valkey,
-# MariaDB and Elasticsearch after 60 s down or a hang (rules in ${WATCHDOG_BIN}).
+# MariaDB, Elasticsearch and Centrifugo after 60 s down or a hang (rules in
+# ${WATCHDOG_BIN}).
 [Unit]
 Description=Restart managed services that went down or hung (setup.sh)
 After=multi-user.target
@@ -987,6 +1003,9 @@ watchdog_purge_targets() { # PURGE_ORDER...
       nginx) _watchdog_rm_dropin nginx.service || true ;;
       mariadb) _watchdog_rm_dropin mariadb.service || true ;;
       elastic) _watchdog_rm_dropin elasticsearch.service || true ;;
+      # centrifugo.service has no drop-in (its own Restart=); its probe
+      # state goes with the unit file (wd_units no longer lists it).
+      centrifugo) rm -f -- "$WD_STATE_DIR"/centrifugo.service.* 2>/dev/null || true ;;
       php)
         for f in "$WATCHDOG_SYSTEMD_DIR"/php*-fpm.service.d/"$WATCHDOG_DROPIN"; do
           [[ -f $f ]] || continue

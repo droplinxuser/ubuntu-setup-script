@@ -142,6 +142,20 @@ for t in nginx php; do
   check "$t refresh: retries only when bolt_retry_due (one argument)" \
     bash -c 'sed -n "/^cmd_refresh() {/,/^}/p" "$1" | grep -qE "bolt_retry_due \"\\\$\(info_get .*bolt\)\" &&"' _ "$f"
 done
+# PHP PGO (1.22.48) and BOLT: the PGO pass comes first, BOLT then works on
+# the PGO binary; a host without branch records stays PGO-only (sampled,
+# non-LBR BOLT on top of PGO measured slower on the EPYC 7401P).
+rb=$(sed -n '/^cmd_refresh() {/,/^}/p' "$ROOT/tools/php-build.sh")
+check "php refresh: the PGO retry precedes the BOLT retry" \
+  bash -c '(( $(grep -n "bash \"\$SELF\" pgo " <<<"$1" | cut -d: -f1) < $(grep -n "bash \"\$SELF\" bolt " <<<"$1" | cut -d: -f1) ))' _ "$rb"
+ab=$(sed -n '/^cmd_activate_pgo() {/,/^}/p' "$ROOT/tools/php-build.sh")
+check "php activate-pgo: nolbr / noperf carry over, anything else is BOLT-due (bolt=0)" \
+  bash -c '[[ $1 == *"nolbr|noperf) info_put \"\$st/build.info\" bolt \"\$b\" ;;"* && $1 == *"*) info_put \"\$st/build.info\" bolt 0 ;;"* ]]' _ "$ab"
+check "php activate-pgo: never swaps the CLI" bash -c '! grep -qE "(^|[^s])bin/php" <<<"$1"' _ "$ab"
+check "php: the PGO pass never samples with perf (no non-LBR BOLT path)" \
+  bash -c '! sed -n "/^cmd_pgo_run() {/,/^}/p" "$1" | grep -qE "perf|bolt_record|-nl"' _ "$ROOT/tools/php-build.sh"
+check "php cmd_bolt: still only branch records (-j any,u through bolt_record)" \
+  bash -c 'grep -q "\"\$perf\" record -q -e cycles:u -j any,u" "$1"' _ "$ROOT/tools/build-common.sh"
 check "no BOLT_NOLBR variable, P2B_MODE or BOLT_MODE is left in the tools or the lib gates" \
   bash -c '! grep -nE "\\\$\{?BOLT_NOLBR|P2B_MODE|BOLT_MODE" "$1"/tools/build-common.sh "$1"/tools/nginx-build.sh "$1"/tools/php-build.sh "$1"/lib/nginx-build.sh "$1"/lib/php-build.sh' _ "$ROOT"
 check "conf files no longer ship BOLT_NOLBR" \

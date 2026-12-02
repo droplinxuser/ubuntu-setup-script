@@ -26,13 +26,15 @@ UPGRADE_PHP=""
 UPGRADE_PHP_SEEN=0
 PURGE_TARGETS=()
 PURGE_ORDER=()
-SERVICE_ORDER=(basic nginx php mariadb valkey elastic others domain)
+SERVICE_ORDER=(basic nginx php mariadb valkey centrifugo elastic others domain)
 # Apply order per mode.  main() and run_optimize() used to repeat these lists
 # inline; one definition keeps them from drifting.  PHP goes first in
 # --optimize because it owns the FastCGI socket nginx points at; --purge has
-# its own dependency order in build_purge_order().
+# its own dependency order in build_purge_order().  Centrifugo is not in
+# INSTALL_ORDER: main() installs it after --domain, because its origins and
+# nginx wiring come from the XenForo vhosts that step may create.
 INSTALL_ORDER=(nginx php mariadb valkey elastic)
-OPTIMIZE_ORDER=(php nginx mariadb valkey elastic)
+OPTIMIZE_ORDER=(php nginx mariadb valkey centrifugo elastic)
 declare -A SVC_STATUS=()
 declare -A SVC_SECONDS=()
 
@@ -41,6 +43,7 @@ usage() {
 Usage:
   setup.sh --basic [host=FQDN] [time=REGION/CITY] [auto_updates=on|off] [SERVICES]
   setup.sh --domain DOMAIN [DOMAIN...]
+  setup.sh --centrifugo [OPTIONS]
 
 Basic (always required for an install; all values are optional):
   --basic [host=custom.host] [time=Asia/Manila] [auto_updates=on|off]
@@ -119,6 +122,44 @@ Services (optional; only the ones listed are installed):
               (or: --others all)
       nvme-cli is installed only on a dedicated server with NVMe storage.
       sysstat    sar/iostat performance history
+
+Centrifugo (realtime server for the USS Accelerator XenForo add-on;
+standalone on a host with setup.sh's nginx, Ubuntu 22.04, 24.04 or 26.04,
+or with --basic on a fresh 26.04 install):
+  --centrifugo [domain=auto|NAME[,NAME]] [prefix=xf[,xf2]] [conns=auto|N]
+               [version=pin|6.X.Y|latest] [xf=auto|off] [nginx=auto|off]
+               [rotate=secret|apikey] [takeover=1]
+      Centrifugo v6, the verified upstream release binary (checksums.txt
+      and GitHub's asset digest must both match; cosign when installed),
+      on loopback only: WebSocket 127.0.0.1:8000, API and health
+      127.0.0.1:8001, no firewall change.  The token secret and API key are
+      generated once into /etc/centrifugo/secrets.env (0600), never taken
+      on the command line and never printed; /root/centrifugo-credentials.txt
+      (0600) holds the ACP values.  A re-run with the same options changes
+      nothing.
+      domain    browser origins: auto = every server_name of the 443 blocks
+                of each XenForo vhost that runs the add-on; or a list
+                (no wildcards)
+      prefix    channel namespaces, one per board (the add-on's
+                ussAccRealtimeChannelPrefix; default xf)
+      conns     expected peak member sockets (auto: 2000 below the 4 GB class,
+                else 10000; N plans more); sizes LimitNOFILE, the memory
+                booking and nginx's connection table
+      version   pin (centrifugo-build.conf, 6.10.4) | 6.X.Y | latest (newest
+                6.x; never v7)
+      xf        auto writes $config['ussAccelerator']['realtime'] into each
+                add-on board's src/config.php (managed block); off prints
+                nothing there (the line is in the credentials file)
+      nginx     auto adds include h5bp/location/xf_centrifugo.conf to each
+                add-on vhost's 443 server block (nginx -t, rollback); off
+                leaves the vhosts alone
+      rotate    secret: new token secret, the old one stays valid 24 h
+                (SIGHUP, sockets survive); apikey: new API key (one restart)
+      takeover  1 adopts a Centrifugo setup.sh did not install (its secrets
+                are imported); without it such a host is refused
+      --optimize, --restart-all, --diagnostics and the watchdog pick it up;
+      --purge centrifugo removes the unit, binaries, vhost includes and
+      config.php blocks and keeps /etc/centrifugo (secrets included).
 
 Source builds (always; there are no package modes):
       nginx, PHP (FPM and CLI) and Valkey are compiled from their upstream
@@ -248,6 +289,12 @@ Optimize-only mode (Ubuntu 22.04, 24.04 or 26.04):
           warning, so two servers with the same hardware get the same
           profile.  Feature choices (Node major, application cache
           and security toggles) and the CONFIG_* source knobs still apply.
+      PHP PGO: php-fpm is built with profile-guided optimisation from a
+      ~3 minute guest crawl of this host's own PHP sites on a temporary
+      php-fpm + nginx (127.0.0.1); the CLI stays the plain build.
+      SETUP_PHP_PGO=0 opts out (persisted as PHP_PGO, kept by the reset;
+      a PGO build is rebuilt plain at the next --optimize);
+      SETUP_PHP_BUILD_PGO=0 skips the pass for one run.
       Third-party sysctl files and units are never deleted; the managed
       profile is re-applied after systemd-sysctl at boot by
       setup-sysctl-final.timer (90 s after boot), and the run report plus
@@ -301,7 +348,7 @@ Security hardening (runs automatically):
       - report SSH, firewall and Elasticsearch exposure
 
 Purge (stop/restore) mode:
-  --purge [all|basic|nginx|php|mariadb|valkey|elastic|others]
+  --purge [all|basic|nginx|php|mariadb|valkey|centrifugo|elastic|others]
   --purge --nginx --php                 stop only the selected services
   --purge                               stop everything this script manages
   --purge --php ver=8.5                 stop one PHP version (note --php)
@@ -386,6 +433,10 @@ Examples:
   bash setup.sh --upgrade-php=8.6
   bash setup.sh --upgrade-php=8.6 --dry-run
 
+  bash setup.sh --centrifugo
+  bash setup.sh --centrifugo domain=site-a.example,www.site-a.example prefix=xf conns=20000
+  bash setup.sh --centrifugo rotate=secret
+
   bash setup.sh --purge all
 EOF
 }
@@ -401,6 +452,8 @@ kv_set() {
     mariadb:user|mariadb:pass|mariadb:size|mariadb:bind) ;;
     valkey:ram|valkey:policy) ;;
     elastic:host|elastic:ram) ;;
+    centrifugo:domain|centrifugo:prefix|centrifugo:conns|centrifugo:version) ;;
+    centrifugo:xf|centrifugo:nginx|centrifugo:rotate|centrifugo:takeover) ;;
     *) die "--${ctx}: unknown option '${key}'" ;;
   esac
   # An empty ver= (a shell variable that was not set) used to mean "auto" on
@@ -413,6 +466,10 @@ kv_set() {
   # unset shell variable cannot silently drop every extension added earlier.
   if [[ $ctx:$key == php:ext && -z $val ]]; then
     die "--php ext= requires a list (e.g. ext=intl,gmp) or none (the value is empty)"
+  fi
+  # An empty --centrifugo value would fall back to the recorded choice.
+  if [[ $ctx == centrifugo && -z $val ]]; then
+    die "--centrifugo ${key}= requires a value (see --help)"
   fi
   OPT["${ctx}.${key}"]=$val
 }
@@ -496,6 +553,11 @@ parse_args() {
       --valkey)
         ENABLED[valkey]=1; shift
         kv_consume valkey 0 "$@"
+        shift "$KV_CONSUMED"
+        ;;
+      --centrifugo)
+        ENABLED[centrifugo]=1; shift
+        kv_consume centrifugo 0 "$@"
         shift "$KV_CONSUMED"
         ;;
       --others)

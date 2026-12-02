@@ -13,10 +13,16 @@
 # libzip; mimalloc, which replaces glibc's malloc in php-fpm and php) from
 # the project's own releases, at the versions in php-build.conf
 # ("latest" by default).  Everything is compiled -O3 -march=native -fPIE with
-# Ubuntu's hardening flags, linked statically with ThinLTO, and php-fpm is
-# rewritten by LLVM BOLT from a perf sample of live traffic (the CLI is LTO
-# only: it runs cron jobs, not page views).  Only glibc (libc, libm) comes
-# from Ubuntu; sd_notify() for the unit is a small static implementation.
+# Ubuntu's hardening flags and linked statically with ThinLTO.  php-fpm is
+# then compiled again with LLVM IR profile-guided optimisation (1.22.48,
+# `pgo`): an instrumented php-fpm serves a bounded guest crawl of this
+# host's own PHP sites on a temporary php-fpm + nginx (tools/php-pgo.sh), and
+# the profile-use build replaces php-fpm (and, before 8.5, opcache.so).
+# Where the CPU has branch records (LBR), LLVM BOLT then rewrites php-fpm
+# from a perf sample of live traffic.  The CLI is LTO only, never PGO or
+# BOLT (it runs cron jobs, not page views; a profile measured it slower
+# without the JIT).  Only glibc (libc, libm) comes from Ubuntu; sd_notify()
+# for the unit is a small static implementation.
 #
 # Extensions are static and exactly the host's effective set (setup.sh's
 # php_build_effective_exts: base + the applications found on the host +
@@ -33,7 +39,13 @@
 #   ROOT/X.Y/sbin/php-fpm(.lto)  ROOT/X.Y/bin/php  ROOT/X.Y/lib/opcache.so
 #   ROOT/X.Y/share/php.ini-{production,development}  ROOT/X.Y/build.info
 #   ROOT/X.Y/staging/            a verified build waiting for `activate`
+#   ROOT/X.Y/staging-pgo/        a verified PGO php-fpm waiting for
+#                                `activate-pgo` (php-fpm, .lto, opcache.so)
+#   ROOT/X.Y/pgo.profdata        the merged profile of the active PGO build
+#                                (evidence only, 0600)
 #   ROOT/logs/php-X.Y-*.log      the last 5 build logs (kept on failure)
+#   ROOT/logs/pgo-X.Y-*.log      the last 5 PGO passes (both builds, the
+#                                training summary, the merge)
 # Compiled-in paths: php.ini /etc/php/X.Y/cli (the CLI default), scan dir
 # /etc/php/X.Y/cli/conf.d, FPM config /etc/php/X.Y/fpm/php-fpm.conf
 # (--sysconfdir); the unit passes -c and PHP_INI_SCAN_DIR for the FPM tree.
@@ -45,7 +57,17 @@
 #                                  runs (our unit only), roll back on failure
 #   php-build.sh bolt     X.Y [S]  sample S seconds (default 60), BOLT,
 #                                  verify, swap, restart
-#   php-build.sh rebuild  X.Y      build, activate, wait, bolt (refresh unit)
+#   php-build.sh pgo      X.Y      PGO pass of the active version when due:
+#                                  instrumented build, training on a
+#                                  temporary stack, profile-use build,
+#                                  verify, activate-pgo.  0 applied, 3
+#                                  skipped or not due, 1 failed (recorded
+#                                  as build.info pgo=failed:<stage>; the
+#                                  running build keeps serving).
+#                                  PHP_BUILD_PGO_FORCE=1 runs it anyway
+#   php-build.sh pgo-targets X.Y   the sites a PGO pass would train on
+#   php-build.sh rebuild  X.Y      build, activate, pgo, wait, bolt
+#                                  (refresh unit)
 #   php-build.sh rebuild-cpu X.Y   CPU changed: rebuild the exact recorded
 #                                  versions offline, activate (no BOLT; the
 #                                  chain starts the unit)
@@ -61,6 +83,9 @@
 #   php-build.sh release  X.Y      the newest released X.Y.Z (empty: none)
 #   php-build.sh status  [X.Y]     one line per installed version
 #   php-build.sh remove   X.Y      delete ROOT/X.Y (setup.sh removes units)
+# Internal (under the build lock, started by `pgo`): pgo-run X.Y (gates,
+# both builds, training, merge; stages ROOT/X.Y/staging-pgo), pgo-build X.Y
+# (one build with PHP_BUILD_PGO_MODE=gen|use), activate-pgo X.Y.
 #
 # Installed by setup.sh as /usr/local/lib/setup-php/php-build.sh.
 set -Eeuo pipefail
@@ -91,6 +116,25 @@ BUILD_COMMON=${PHP_BUILD_COMMON:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 # idle site gives a profile of the master loop only.  Full XenForo/WordPress
 # load on the test host profiled ~2,300.
 BOLT_MIN_FUNCS=${PHP_BUILD_BOLT_MIN_FUNCS:-300}
+# PGO (1.22.48).  Functions with counts in the merged profile below which
+# the profile is too thin to build with (XenForo training gave 4,009 of
+# 17,027); failed or thin passes retried per build; MemAvailable needed
+# before the instrumented build; hard cap of the whole pass (both builds
+# and the training).
+PGO_MIN_FUNCS=${PHP_BUILD_PGO_MIN_FUNCS:-1000}
+PGO_MAX_TRIES=${PHP_BUILD_PGO_MAX_TRIES:-2}
+PGO_MIN_MEM_MB=${PHP_BUILD_PGO_MIN_MEM_MB:-1536}
+PGO_TIMEOUT=${PHP_BUILD_PGO_TIMEOUT:-7200}
+# setup.sh's own nginx serves the training (never the live instance).
+NGINX_BIN=${PHP_BUILD_NGINX_BIN:-/usr/local/lib/setup-nginx/sbin/nginx}
+# The training harness (installed next to the tool).  Missing (an update
+# interrupted between the two files) only disables `pgo`: pre, status and
+# the builds must keep working.
+PGO_LIB=${PHP_BUILD_PGO_LIB:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/php-pgo.sh}
+if [[ -f $PGO_LIB ]]; then
+  # shellcheck source=tools/php-pgo.sh
+  . "$PGO_LIB"
+fi
 # zlib-ng with zlib's API: +7 % on uncached Chevereto pages, where PHP gzips
 # the page itself (1.21.70).  PHP_BUILD_ZLIB=zlib builds zlib instead.
 ZLIB_IMPL=${PHP_BUILD_ZLIB:-zlib-ng}
@@ -125,6 +169,11 @@ vdir() { printf '%s/%s' "$ROOT" "$1"; }
 # GNU ld, which rejects --thinlto-jobs and cannot link the ThinLTO archives
 # (1.22.0 downgrade tests to 8.4 and 8.2).  These drivers add -fuse-ld=lld to
 # every clang call that links; compile-only calls pass through unchanged.
+# The PGO link flag (-fprofile-generate / -fprofile-use) needs no driver:
+# PHP's bundled libtool (1.5.26) passes -fprofile-* to every link, shared
+# modules included (its "profiling flag" case puts them in compiler_flags,
+# which archive_cmds uses; -fuse-ld is not in that list).  The gen build
+# checks the result anyway (cmd_build: elf_prf_undefined on opcache.so).
 lld_driver() { # DIR CC CXX
   local d=$1 n real
   mkdir -p "$d"
@@ -191,6 +240,207 @@ unit_is_ours() { # X.Y
   local f
   f=$(unit_file "$1")
   [[ -f $f ]] && grep -q '^# Managed by setup.sh' "$f" && grep -q "^ExecStart=$(vdir "$1")/sbin/php-fpm " "$f"
+}
+
+# ---------------------------------------------------------------- PGO state
+# The PGO work area of X.Y: build/ (the FIXED work directory of both PGO
+# builds: static functions are named after their source path, so the
+# instrumented and the profile-use build must compile the same paths),
+# instr/ (the instrumented candidates), train/ (raw profiles, summary) and
+# php.profdata.  Under SRC_CACHE (root 0700), used only under the lock.
+pgo_dir() { printf '%s/pgo-%s' "$SRC_CACHE" "$1"; } # X.Y
+pgo_work_dir() { printf '%s/build' "$(pgo_dir "$1")"; } # X.Y
+
+# PGO on (0) or off (1).  PHP_BUILD_PGO (setup.sh passes PHP_BUILD_PGO=
+# $PHP_PGO) wins; else the last PHP_PGO= line of setup.sh's host file, read
+# the way bash reads it, never sourced (the refresh and rebuild units run
+# without setup.sh).  Off only for 0/off/no/false (any case): PGO is a
+# measured default, so anything else, or nothing, is on.
+pgo_enabled() {
+  local v
+  if [[ -n ${PHP_BUILD_PGO+x} ]]; then v=$PHP_BUILD_PGO; else v=$(build_tuning_value PHP_PGO); fi
+  case ${v,,} in
+    0|off|no|false) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+# 0 when a PGO pass is due for a build whose build.info says pgo=STATE after
+# TRIES failed or thin passes.  pgo=0 (or no field: a build from before
+# 1.22.48) is due; 1 is done; off is due once PGO is on again; the cheap
+# pre-build skips (no PHP site yet, no nginx, too little memory or disk)
+# are always due, and so is a training no site answered with a single 2xx
+# (noanswer: the sites are not ready, e.g. a WordPress before its installer;
+# not a fault of the build, so no try; the daily refresh leaves it to the
+# next --optimize) and an interrupted pass; thin and failed passes are due
+# PGO_MAX_TRIES times per build (a new build starts again at 0).
+pgo_retry_due() { # state tries
+  local t=${2:-0}
+  [[ $t =~ ^[0-9]+$ ]] || t=0
+  case ${1:-0} in
+    0) return 0 ;;
+    1) return 1 ;;
+    off) pgo_enabled ;;
+    skipped:noapp|skipped:nonginx|skipped:memory|skipped:disk|skipped:noanswer) return 0 ;;
+    skipped:thin|failed:*) (( t < PGO_MAX_TRIES )) ;;
+    *) return 0 ;;
+  esac
+}
+
+# One line for build.info pgo_why: no control characters, no shell
+# metacharacters, at most 160 characters.
+pgo_sanitize() { # text
+  local w
+  w=$(printf '%s' "$1" | tr -c 'A-Za-z0-9 ._:/=,-' ' ' | tr -s ' ')
+  w=${w# }; w=${w% }
+  printf '%s' "${w:0:160}"
+}
+
+# Record a PGO outcome in the LIVE build.info of PGO_VER (never anything
+# else under ROOT/X.Y): pgo=STATE, pgo_why=WHY and, with COUNT=1, one more
+# pgo_tries.
+pgo_note() { # state why count
+  local f t
+  f=$(vdir "$PGO_VER")/build.info
+  [[ -f $f ]] || return 0
+  info_put "$f" pgo "$1" || true
+  info_put "$f" pgo_why "$(pgo_sanitize "$2")" || true
+  if [[ ${3:-0} == 1 ]]; then
+    t=$(info_get "$PGO_VER" pgo_tries); [[ $t =~ ^[0-9]+$ ]] || t=0
+    info_put "$f" pgo_tries "$(( t + 1 ))" || true
+  fi
+  return 0
+}
+
+# A failed PGO stage: recorded, the staged PGO build removed, status 1.
+# php-fpm keeps the build it runs; nothing under ROOT/X.Y but build.info's
+# pgo fields has changed.
+pgo_fail() { # stage why
+  local t
+  pgo_note "failed:$1" "$2" 1
+  rm -rf "$(vdir "$PGO_VER")/staging-pgo"
+  t=$(info_get "$PGO_VER" pgo_tries)
+  if (( ${t:-0} < PGO_MAX_TRIES )); then
+    say "PHP $PGO_VER: PGO failed at $1 ($2); php-fpm keeps the current build; the next --optimize retries (try ${t:-1} of $PGO_MAX_TRIES)"
+  else
+    say "PHP $PGO_VER: PGO failed at $1 ($2); php-fpm keeps the current build; not retried until the next build (try ${t:-1} of $PGO_MAX_TRIES; PHP_BUILD_PGO_FORCE=1 $SELF pgo $PGO_VER forces a run)"
+  fi
+  exit 1
+}
+
+# A skipped PGO pass: recorded as pgo=skipped:REASON, status 3.  Only a thin
+# profile (the training ran) counts as a try.
+pgo_skip() { # reason why
+  pgo_note "skipped:$1" "$2" "$([[ $1 == thin ]] && echo 1 || echo 0)"
+  rm -rf "$(vdir "$PGO_VER")/staging-pgo"
+  say "PHP $PGO_VER: PGO skipped: $2"
+  exit 3
+}
+
+# The last ERROR: line of a build log (the reason a child build died).
+pgo_log_reason() { # log
+  local l
+  l=$(grep -E '^ERROR: ' "$1" 2>/dev/null | tail -n 1 | sed 's/^ERROR: //') || l=""
+  printf '%s' "${l:-see $1}"
+}
+
+# 0 when FILE carries LLVM profile counters (an instrumented binary; the
+# section is SHF_ALLOC, so it survives llvm-strip).  Read in full: grep -q
+# on a pipe would SIGPIPE readelf and fail under pipefail.
+elf_has_prf() { # file
+  local s
+  s=$(readelf -S "$1" 2>/dev/null) || return 1
+  [[ $s == *__llvm_prf_cnts* ]]
+}
+# 0 when FILE (a shared module) leaves a __llvm_profile_* symbol undefined:
+# instrumented objects linked WITHOUT the profile runtime, which nothing
+# exports (the runtime's symbols are hidden in php-fpm), so the module
+# cannot load or never writes its counters.
+elf_prf_undefined() { # file
+  local s
+  s=$(readelf --dyn-syms -W "$1" 2>/dev/null) || return 1
+  grep -qE '[[:space:]]UND[[:space:]]+__llvm_profile_' <<<"$s"
+}
+
+# clang can link and run -fprofile-generate (the profile runtime,
+# libclang-rt-N-dev on apt.llvm.org), and llvm-profdata exists.
+pgo_runtime_probe() {
+  local d rc=1
+  [[ -x $LLVM_BIN/llvm-profdata ]] || return 1
+  d=$(mktemp -d "$SRC_CACHE/pgo-probe.XXXXXX") || return 1
+  printf 'int main(void) { return 0; }\n' > "$d/p.c"
+  if "$LLVM_BIN/clang" -fprofile-generate -fuse-ld=lld -o "$d/p" "$d/p.c" > "$d/log" 2>&1 \
+     && LLVM_PROFILE_FILE=$d/p.profraw "$d/p" && [[ -s $d/p.profraw ]]; then
+    rc=0
+  fi
+  rm -rf "$d"
+  return "$rc"
+}
+
+# "covered total": functions with a non-zero entry count, and all functions,
+# in a merged profile (llvm-profdata show --all-functions; the summary has
+# no covered count).
+# Functions with any non-zero block count.  LLVM 23 prints no "Function
+# count:" line for an IR profile (1.22.48 live test: every real profile read
+# as 0 functions); "Block counts: [...]" (--counts) is there in every
+# release, and a function counts once whatever its number of blocks.
+pgo_covered() { # profdata
+  "$LLVM_BIN/llvm-profdata" show --all-functions --counts "$1" 2>/dev/null | awk '
+    /^[[:space:]]*Block counts:/ {
+      s = $0; sub(/^[^[]*\[/, "", s); sub(/\].*$/, "", s)
+      n = split(s, a, /,[[:space:]]*/)
+      for (i = 1; i <= n; i++) if (a[i] + 0 > 0) { c++; break }
+    }
+    /^Total functions:/ { t = $3 }
+    END { printf "%d %d\n", c, t }'
+}
+
+# The sites a PGO pass trains on (lib/php-build.sh php_build_pgo_targets,
+# through the installed copy as `refresh` does for the extension set).
+pgo_targets() { # X.Y
+  [[ -f $LIB ]] || return 0
+  PHP_BUILD_ROOT=$ROOT PHP_BUILD_ETC=$PHP_ETC bash -c '. "$1"; php_build_pgo_targets "$2"' _ "$LIB" "$1" 2>/dev/null || true
+}
+
+# Drop KEYs from a build.info.
+info_drop() { # file key...
+  local f=$1 t k; shift
+  [[ -f $f ]] || return 1
+  for k in "$@"; do
+    t=$(mktemp "$f.XXXXXX") || return 1
+    awk -F= -v k="$k" '$1 != k' "$f" > "$t" || { rm -f "$t"; return 1; }
+    chmod --reference="$f" "$t" 2>/dev/null || chmod 644 "$t"
+    mv -f "$t" "$f"
+  done
+}
+
+# The PGO php-fpm in STAGE and the LIVE CLI form one build: the same X.Y.Z
+# as build.info (verify_candidates checks the series only), no profile
+# counters in php-fpm, php-fpm.lto or opcache.so, and the staged php-fpm
+# accepts the live /etc/php/X.Y/fpm tree (which loads the LIVE opcache.so
+# before 8.5: the mixed pair of the swap window).  Status 1 with the reason
+# on stderr.
+pgo_pair_check() { # X.Y STAGE
+  local ver=$1 st=$2 dir e fv cv iv f out
+  dir=$(vdir "$ver"); e=$PHP_ETC/$ver/fpm
+  fv=$(bin_version "$st/sbin/php-fpm") || fv=""
+  cv=$(bin_version "$dir/bin/php") || cv=""
+  iv=$(info_get "$ver" version)
+  if [[ -z $fv || $fv != "$cv" || $fv != "$iv" ]]; then
+    say "PHP $ver: the PGO php-fpm is ${fv:-?}, the live CLI ${cv:-?}, build.info ${iv:-?}: not one release"
+    return 1
+  fi
+  for f in "$st/sbin/php-fpm" "$st/sbin/php-fpm.lto" "$st/lib/opcache.so"; do
+    [[ -f $f ]] || continue
+    if elf_has_prf "$f"; then say "PHP $ver: ${f##*/} of the PGO build carries profile counters (an instrumented binary)"; return 1; fi
+  done
+  if [[ -f $e/php-fpm.conf && -f $e/php.ini ]]; then
+    out=$(PHP_INI_SCAN_DIR=$e/conf.d "$st/sbin/php-fpm" -t -y "$e/php-fpm.conf" -c "$e/php.ini" 2>&1) || {
+      say "PHP $ver: the PGO php-fpm rejects the live $e: $(printf '%s' "$out" | grep -iE 'error|warning|unable' | sed -n 1p)"
+      return 1
+    }
+  fi
+  return 0
 }
 
 # ---------------------------------------------------------------- versions
@@ -764,11 +1014,25 @@ lib_cache_key() { # FP [LIB...]
     for line in "${libs[@]}"; do printf '%s=%s\n' "$line" "${VERS[$line]}"; done; } | sha256sum | cut -c1-16
 }
 
+# PHP_BUILD_PGO_MODE (set by `pgo-build` only): gen builds the instrumented
+# candidates into $(pgo_dir)/instr (never ROOT/X.Y/staging: a stray
+# `activate` cannot see them), use builds php-fpm (+ .lto, opcache.so)
+# with PHP_BUILD_PGO_PROFILE into ROOT/X.Y/staging-pgo; both in the fixed
+# pgo_work_dir.  Unset: the plain build, unchanged.
 cmd_build() { # X.Y [exact]
   local ver=$1 exact=${2:-0} set work src stage dir key deps n j line log libs_csv
+  local pgo_mode=${PHP_BUILD_PGO_MODE:-} pgo_cf="" pgo_ld=""
   local -A VERS=()
   local -a LIBS=() cfg=()
   need_root
+  case $pgo_mode in
+    "") ;;
+    gen) pgo_cf=-fprofile-generate; pgo_ld=-fprofile-generate ;;
+    use) [[ -s ${PHP_BUILD_PGO_PROFILE:-} ]] || die "PHP $ver: PGO profile-use build without a profile (PHP_BUILD_PGO_PROFILE)"
+         pgo_cf="-fprofile-use=$PHP_BUILD_PGO_PROFILE -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date"
+         pgo_ld="-fprofile-use=$PHP_BUILD_PGO_PROFILE" ;;
+    *) die "internal: PHP_BUILD_PGO_MODE=$pgo_mode (gen or use)" ;;
+  esac
   ver_supported "$ver" || die "PHP $ver is not supported (8.1 or newer)"
   [[ $(uname -m) == x86_64 || $(uname -m) == aarch64 ]] || die "unsupported architecture $(uname -m)"
   set=$(want_exts "$ver")
@@ -812,8 +1076,18 @@ cmd_build() { # X.Y [exact]
   # Memory-aware job count; lld's ThinLTO backend capped to the same.
   j=$(build_jobs)
   THINLTO=$(build_thinlto_flag "$j")
-  work=$(mktemp -d "$SRC_CACHE/build-$ver.XXXXXX")
+  if [[ -n $pgo_mode ]]; then
+    # The same path for both PGO builds (see pgo_dir).
+    work=$(pgo_work_dir "$ver")
+    rm -rf "$work"; mkdir -p "$work"
+  else
+    work=$(mktemp -d "$SRC_CACHE/build-$ver.XXXXXX")
+  fi
   WORK_DIR=$work
+  # Instrumented programs of the gen build (configure tests, the CLI that
+  # builds phar.phar, verify) write their profiles inside the work tree,
+  # never default.profraw in the current directory.
+  [[ $pgo_mode == gen ]] && export LLVM_PROFILE_FILE=$work/junk/%p.profraw
   # The trap reads globals only: with SETUP_BUILD_LOCK_HELD=1 (the CPU chain,
   # the migration) cmd_build runs in the script's own shell, so the EXIT
   # trap fires after main returned, when cmd_build's locals are gone; under
@@ -859,7 +1133,7 @@ cmd_build() { # X.Y [exact]
   php86_pecl_compat "$ver" "$src"
   php_no_deepbind "$src"
   cd "$src"
-  say "building PHP ${VERS[php]} (FPM + CLI) with clang $n: ${set// /,}"
+  say "building PHP ${VERS[php]} (FPM + CLI${pgo_mode:+, PGO $pgo_mode}) with clang $n: ${set// /,}"
   ./buildconf --force >> "$log" 2>&1 || { log_excerpt "$log" 20; die "buildconf failed (log: $log)"; }
   # Through a file, not a process substitution: an unknown name must stop
   # the build here, not just its subshell.
@@ -882,8 +1156,8 @@ cmd_build() { # X.Y [exact]
     say "PHP: this CPU has no AVX2; SIMD paths dispatch through function pointers, not ifunc"
   fi
   CC="$work/lld-cc/clang" CXX="$work/lld-cc/clang++" \
-  CFLAGS="$BASE_FLAGS -flto=thin ${PHP_BUILD_EXTRA_CFLAGS:-}" CXXFLAGS="$BASE_FLAGS -flto=thin ${PHP_BUILD_EXTRA_CFLAGS:-}" \
-  LDFLAGS="-flto=thin -fuse-ld=lld $THINLTO -Wl,--emit-relocs $HARD_LD $GC_LD ${PHP_BUILD_EXTRA_LDFLAGS:-} -L$deps/lib" \
+  CFLAGS="$BASE_FLAGS -flto=thin $pgo_cf ${PHP_BUILD_EXTRA_CFLAGS:-}" CXXFLAGS="$BASE_FLAGS -flto=thin $pgo_cf ${PHP_BUILD_EXTRA_CFLAGS:-}" \
+  LDFLAGS="-flto=thin -fuse-ld=lld $THINLTO -Wl,--emit-relocs $HARD_LD $GC_LD $pgo_ld ${PHP_BUILD_EXTRA_LDFLAGS:-} -L$deps/lib" \
   CPPFLAGS="-I$deps/include" \
   PKG_CONFIG="pkg-config --static" PKG_CONFIG_LIBDIR="$deps/lib/pkgconfig" \
   PKG_CONFIG_PATH="" PROG_SENDMAIL=/usr/sbin/sendmail \
@@ -924,18 +1198,63 @@ cmd_build() { # X.Y [exact]
 
   # Stage the final (stripped) files, then verify exactly those: what is
   # verified is what activate swaps in.
-  dir=$(vdir "$ver"); stage=$(stage_dir "$ver")
+  dir=$(vdir "$ver")
+  case $pgo_mode in
+    gen) stage=$(pgo_dir "$ver")/instr ;;
+    use) stage=$dir/staging-pgo ;;
+    *)   stage=$(stage_dir "$ver") ;;
+  esac
   install -d -m 755 "$dir"
-  rm -rf "$stage.new"; install -d -m 755 "$stage.new/sbin" "$stage.new/bin" "$stage.new/lib" "$stage.new/share"
-  install -m 755 sapi/fpm/php-fpm "$stage.new/sbin/php-fpm.lto"
+  rm -rf "$stage.new"; install -d -m 755 "$stage.new/sbin" "$stage.new/lib"
+  [[ $pgo_mode == use ]] || install -d -m 755 "$stage.new/bin"
+  [[ -n $pgo_mode ]] || install -d -m 755 "$stage.new/share"
+  # php-fpm.lto (relocations kept) is BOLT's input: not needed for training.
+  [[ $pgo_mode == gen ]] || install -m 755 sapi/fpm/php-fpm "$stage.new/sbin/php-fpm.lto"
   install_stripped sapi/fpm/php-fpm "$stage.new/sbin/php-fpm"
-  install_stripped sapi/cli/php "$stage.new/bin/php"
+  # The PGO php-fpm runs with the LIVE (plain) CLI: no bin/php in its stage.
+  [[ $pgo_mode == use ]] || install_stripped sapi/cli/php "$stage.new/bin/php"
   opcache_shared "$ver" && install_stripped modules/opcache.so "$stage.new/lib/opcache.so" && chmod 644 "$stage.new/lib/opcache.so"
-  install -m 644 php.ini-production php.ini-development "$stage.new/share/"
-  local oc="" jit
+  [[ -n $pgo_mode ]] || install -m 644 php.ini-production php.ini-development "$stage.new/share/"
+  local oc="" jit cli=$stage.new/bin/php
   opcache_shared "$ver" && oc=$stage.new/lib/opcache.so
-  jit=$(verify_candidates "$ver" "$stage.new/sbin/php-fpm" "$stage.new/bin/php" "$oc" "$set" "$work") \
+  # use: the pair that will serve, the PGO php-fpm and opcache.so with the
+  # live CLI (the PGO opcache.so is loaded into both SAPIs).
+  [[ $pgo_mode == use ]] && cli=$dir/bin/php
+  # gen before 8.5: the instrumented opcache.so must carry its counters AND
+  # its own profile runtime (a module linked without -fprofile-generate
+  # needs __llvm_profile_* symbols php-fpm never exports: it would not load,
+  # or never write a profile, and OPcache would go untrained).
+  if [[ $pgo_mode == gen && -n $oc ]]; then
+    elf_has_prf "$oc" \
+      || { rm -rf "$stage.new"; die "PHP $ver: the instrumented opcache.so carries no profile counters (__llvm_prf_cnts)"; }
+    ! elf_prf_undefined "$oc" \
+      || { rm -rf "$stage.new"; die "PHP $ver: the instrumented opcache.so was linked without the profile runtime (undefined __llvm_profile_* symbols)"; }
+  fi
+  jit=$(verify_candidates "$ver" "$stage.new/sbin/php-fpm" "$cli" "$oc" "$set" "$work") \
     || { rm -rf "$stage.new"; die "PHP $ver: the candidate failed verification (log: $log); nothing was staged"; }
+  case $pgo_mode in
+    gen)
+      elf_has_prf "$stage.new/sbin/php-fpm" \
+        || { rm -rf "$stage.new"; die "PHP $ver: the instrumented php-fpm carries no profile counters (__llvm_prf_cnts)"; } ;;
+    use)
+      pgo_pair_check "$ver" "$stage.new" \
+        || { rm -rf "$stage.new"; die "PHP $ver: the PGO php-fpm failed the pair check with the live CLI; nothing was staged"; }
+      # The live record with the PGO fields; cpu, versions and the rest are
+      # the plain build's (the same tree and versions).
+      cp -p "$dir/build.info" "$stage.new/build.info"
+      info_drop "$stage.new/build.info" pgo_why pgo_tries
+      info_put "$stage.new/build.info" pgo 1
+      info_put "$stage.new/build.info" pgo_built "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      info_put "$stage.new/build.info" pgo_compiler "$("$CC" --version | sed -n 1p)"
+      info_put "$stage.new/build.info" pgo_cflags -fprofile-use
+      info_put "$stage.new/build.info" pgo_cli plain
+      ;;
+  esac
+  if [[ -n $pgo_mode ]]; then
+    rm -rf "$stage"; mv "$stage.new" "$stage"
+    say "PHP $ver: ${VERS[php]} PGO $pgo_mode build verified; staged in $stage"
+    return 0
+  fi
   libs_csv=$(IFS=,; printf '%s' "${LIBS[*]}")
   {
     printf 'recipe=%s\n' "$BUILD_RECIPE"
@@ -953,6 +1272,8 @@ cmd_build() { # X.Y [exact]
     printf 'cflags=%s -flto=thin\n' "$BASE_FLAGS"
     printf 'built=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     printf 'bolt=0\n'
+    # A new build starts its PGO state again (no pgo_tries): due, or off.
+    printf 'pgo=%s\n' "$(pgo_enabled && echo 0 || echo off)"
   } > "$stage.new/build.info"
   rm -rf "$stage"; mv "$stage.new" "$stage"
   # Keep only the library cache this build used.
@@ -1117,6 +1438,9 @@ cmd_activate() {
   need_root
   dir=$(vdir "$ver"); stage=$(stage_dir "$ver")
   [[ -f $stage/build.info && -x $stage/sbin/php-fpm && -x $stage/bin/php ]] || die "no staged build for PHP $ver: run build"
+  # An instrumented php-fpm never serves (1.22.48: its stage is elsewhere;
+  # this guards a hand-copied one).
+  ! elf_has_prf "$stage/sbin/php-fpm" || die "the staged php-fpm of PHP $ver is an instrumented (PGO training) binary; not activated"
   install -d -m 755 "$dir/sbin" "$dir/bin" "$dir/lib" "$dir/share"
   if [[ -f $stage/lib/opcache.so ]]; then swap_in "$stage/lib/opcache.so" "$dir/lib/opcache.so"; fi
   swap_in "$stage/bin/php" "$dir/bin/php"
@@ -1124,7 +1448,9 @@ cmd_activate() {
   swap_in "$stage/sbin/php-fpm" "$dir/sbin/php-fpm"
   for f in "$stage"/share/*; do [[ -f $f ]] && mv -f "$f" "$dir/share/"; done
   swap_in "$stage/build.info" "$dir/build.info"
-  rm -f "$dir/sbin/php-fpm.fdata"
+  # A plain build: the old BOLT profile and the PGO profile of the build it
+  # replaces describe nothing that runs now.
+  rm -f "$dir/sbin/php-fpm.fdata" "$dir/pgo.profdata"
   rm -rf "$stage"
   if unit_is_ours "$ver" && systemctl is-active --quiet "php$ver-fpm" 2>/dev/null; then
     if ! restart_checked "$ver"; then
@@ -1138,6 +1464,215 @@ cmd_activate() {
   fi
   rm -f "$dir"/lib/opcache.so.prev "$dir"/bin/php.prev "$dir"/sbin/php-fpm.prev "$dir"/sbin/php-fpm.lto.prev "$dir"/build.info.prev
   say "PHP $ver: $(info_get "$ver" version) active in $dir"
+}
+
+# Swap the staged PGO php-fpm in: opcache.so (before 8.5), php-fpm.lto,
+# php-fpm, build.info, in cmd_activate's order; never bin/php or share/.
+# BOLT starts again on the new binary (bolt=0), except where this host
+# cannot BOLT at all (nolbr / noperf are host facts, kept).  A running unit
+# of ours is reloaded/restarted and rolled back when it does not come up.
+cmd_activate_pgo() { # X.Y
+  local ver=$1 dir st b f
+  need_root
+  dir=$(vdir "$ver"); st=$dir/staging-pgo
+  [[ -f $st/build.info && -x $st/sbin/php-fpm && -x $st/sbin/php-fpm.lto ]] || die "no staged PGO build for PHP $ver"
+  if opcache_shared "$ver"; then [[ -f $st/lib/opcache.so ]] || die "the staged PGO build of PHP $ver has no opcache.so"; fi
+  [[ $(info_get "$ver" pgo "$st/build.info") == 1 ]] || die "the staged build of PHP $ver is not a PGO build"
+  pgo_pair_check "$ver" "$st" || die "PHP $ver: the staged PGO build failed the pair check; not activated"
+  b=$(info_get "$ver" bolt)
+  case $b in
+    nolbr|noperf) info_put "$st/build.info" bolt "$b" ;;
+    *) info_put "$st/build.info" bolt 0 ;;
+  esac
+  # A stop (the rebuild unit's TimeoutStartSec, Ctrl-C) waits until the four
+  # files are swapped: never a PGO opcache.so beside the plain php-fpm and a
+  # build.info that describes neither.  It is honoured once php-fpm runs.
+  PGO_STOP=""
+  trap 'PGO_STOP=143' TERM
+  trap 'PGO_STOP=130' INT
+  if [[ -f $st/lib/opcache.so ]]; then swap_in "$st/lib/opcache.so" "$dir/lib/opcache.so"; fi
+  swap_in "$st/sbin/php-fpm.lto" "$dir/sbin/php-fpm.lto"
+  swap_in "$st/sbin/php-fpm" "$dir/sbin/php-fpm"
+  swap_in "$st/build.info" "$dir/build.info"
+  trap - TERM INT
+  if unit_is_ours "$ver" && systemctl is-active --quiet "php$ver-fpm" 2>/dev/null; then
+    if ! restart_checked "$ver"; then
+      for f in lib/opcache.so sbin/php-fpm.lto sbin/php-fpm build.info; do swap_back "$dir/$f"; done
+      rm -rf "$st"
+      restart_checked "$ver" || say "PHP $ver: the previous build did not start again either (systemctl status php$ver-fpm)"
+      die "PHP $ver did not start on the PGO build; the previous build is back"
+    fi
+  fi
+  # The old binary's BOLT profile no longer matches anything.  The merged
+  # PGO profile stays as evidence of what the build was trained on.
+  rm -f "$dir/sbin/php-fpm.fdata"
+  if [[ -f $st/pgo.profdata ]]; then mv -f "$st/pgo.profdata" "$dir/pgo.profdata"; chmod 600 "$dir/pgo.profdata"; fi
+  rm -rf "$st"
+  rm -f "$dir"/lib/opcache.so.prev "$dir"/sbin/php-fpm.prev "$dir"/sbin/php-fpm.lto.prev "$dir"/build.info.prev
+  say "PHP $ver: PGO build of php-fpm $(info_get "$ver" version) active in $dir (the CLI is unchanged)"
+  [[ -z $PGO_STOP ]] || { say "PHP $ver: stopped (signal) after the PGO swap completed"; exit "$PGO_STOP"; }
+  return 0
+}
+
+# `pgo X.Y`: the whole pass under the build lock (it waits, like a build).
+# The gates, both builds and the training run as `pgo-run` under a hard
+# timeout; the activation runs outside it, so a timeout can never land in
+# the middle of the swap.
+cmd_pgo() { # X.Y
+  local ver=$1
+  need_root
+  declare -F pgo_train >/dev/null || die "PHP $ver: the PGO harness $PGO_LIB is missing (setup.sh --optimize installs it)"
+  build_lock_run pgo_locked "$ver"
+}
+# GNU timeout puts itself and pgo-run (the builds, the training stack) in a
+# process group of their own, which a terminal's Ctrl-C never reaches: they
+# would run on for up to PGO_TIMEOUT holding the build lock (fd 9).  So the
+# pass runs in the background and INT/TERM are forwarded to timeout, which
+# signals its whole group (pgo-run's trap stops the training stack).
+pgo_locked() { # X.Y
+  local ver=$1 rc=0 dir out tries0 tpid
+  PGO_VER=$ver; dir=$(vdir "$ver")
+  tries0=$(info_get "$ver" pgo_tries)
+  timeout --kill-after=60 "$PGO_TIMEOUT" bash "$SELF" pgo-run "$ver" &
+  tpid=$!
+  # shellcheck disable=SC2064 # the PID is fixed now
+  trap "pgo_interrupted $tpid 130" INT
+  # shellcheck disable=SC2064
+  trap "pgo_interrupted $tpid 143" TERM
+  wait "$tpid" || rc=$?
+  trap - INT TERM
+  case $rc in
+    0) ;;
+    3) return 3 ;;
+    124|137)
+      # Killed: its trap may not have run.
+      pgo_cleanup_stale
+      [[ ${PHP_BUILD_KEEP_WORK:-0} == 1 ]] || rm -rf "$(pgo_dir "$ver")"
+      pgo_fail timeout "the pass took longer than ${PGO_TIMEOUT} s (PHP_BUILD_PGO_TIMEOUT)" ;;
+    *)
+      # pgo_fail / pgo_skip record every outcome they know (and count the
+      # try); a pgo-run that died before (no build, the toolchain, an
+      # unexpected error) is recorded here, or the retry cap never applies.
+      if [[ $(info_get "$ver" pgo_tries) == "$tries0" ]]; then
+        pgo_fail internal "pgo-run exited with status $rc (log: $LOG_DIR/pgo-$ver-*.log)"
+      fi
+      return "$rc" ;;
+  esac
+  rc=0; out=$(bash "$SELF" activate-pgo "$ver" 2>&1) || rc=$?
+  [[ -n $out ]] && printf '%s\n' "$out" >&2
+  # A stop held across the swap ends activate-pgo with 130/143 once the PGO
+  # build serves (pgo=1 in the live build.info): passed on, never a failure.
+  if (( rc == 130 || rc == 143 )) && [[ $(info_get "$ver" pgo) == 1 ]]; then
+    say "PHP $ver: PGO applied to php-fpm; stopped (signal) after the swap"
+    exit "$rc"
+  fi
+  (( rc == 0 )) || pgo_fail activate "$(printf '%s' "$out" | grep -E '^ERROR: ' | tail -n 1 | sed 's/^ERROR: //')"
+  say "PHP $ver: PGO applied to php-fpm ($(info_get "$ver" pgo_funcs) functions profiled; $(info_get "$ver" pgo_apps); $(info_get "$ver" pgo_requests) requests answered 2xx); the CLI stays the plain build"
+  return 0
+}
+
+# INT/TERM during pgo-run: stop it (and wait), clean what a killed run may
+# leave, record pgo=skipped:interrupted (no try: always due again) and exit.
+pgo_interrupted() { # timeout-pid status
+  trap '' INT TERM
+  kill -TERM "$1" 2>/dev/null || true
+  wait "$1" 2>/dev/null || true
+  pgo_cleanup_stale
+  [[ ${PHP_BUILD_KEEP_WORK:-0} == 1 ]] || rm -rf "$(pgo_dir "$PGO_VER")"
+  rm -rf "$(vdir "$PGO_VER")/staging-pgo"
+  pgo_note skipped:interrupted "the pass was interrupted (signal $(( $2 - 128 ))); php-fpm keeps the current build" 0
+  say "PHP $PGO_VER: PGO interrupted; php-fpm keeps the current build; the next --optimize runs it again"
+  exit "$2"
+}
+
+# pgo-run: everything up to ROOT/X.Y/staging-pgo.  Nothing under ROOT/X.Y
+# changes here but build.info's pgo fields (pgo_note) and the stage.
+cmd_pgo_run() { # X.Y
+  local ver=$1 dir P log n targets mem out rc funcs total st
+  need_root
+  PGO_VER=$ver; dir=$(vdir "$ver")
+  [[ -f $dir/build.info && -x $dir/sbin/php-fpm && -x $dir/bin/php ]] || die "no build for PHP $ver"
+  if [[ $(active_version) != "$ver" ]]; then say "PHP $ver: not the active version; PGO skipped"; return 3; fi
+  if ! pgo_enabled; then
+    # pgo=1 stays until `check` (stale: pgo 1 -> off) rebuilds the plain php-fpm.
+    [[ $(info_get "$ver" pgo) == 1 ]] || info_put "$dir/build.info" pgo off
+    say "PHP $ver: PGO off (PHP_PGO=0)"
+    return 3
+  fi
+  if [[ ${PHP_BUILD_PGO_FORCE:-0} != 1 ]] && ! pgo_retry_due "$(info_get "$ver" pgo)" "$(info_get "$ver" pgo_tries)"; then
+    say "PHP $ver: PGO not due (pgo=$(info_get "$ver" pgo), tries $(info_get "$ver" pgo_tries))"
+    return 3
+  fi
+  pgo_cleanup_stale
+  # The cheap gates first: nothing is built for a host that cannot train.
+  targets=$(pgo_targets "$ver")
+  [[ -n $targets ]] || pgo_skip noapp "no XenForo, WordPress or Chevereto vhost open to guests yet (the next --optimize after --domain trains; other PHP sites: PHP_BUILD_PGO_GENERIC=1)"
+  [[ -x $NGINX_BIN ]] || pgo_skip nonginx "setup.sh's nginx ($NGINX_BIN) is not installed"
+  mem=$(awk '/^MemAvailable:/ { print int($2 / 1024); exit }' "${SETUP_MEMINFO:-/proc/meminfo}" 2>/dev/null) || mem=""
+  [[ $mem =~ ^[0-9]+$ ]] || mem=0
+  (( mem >= PGO_MIN_MEM_MB )) || pgo_skip memory "${mem} MB available, PGO needs ${PGO_MIN_MEM_MB} MB"
+  mkdir -p "$SRC_CACHE" "$LOG_DIR"; chmod 700 "$SRC_CACHE"; chmod 750 "$LOG_DIR"
+  out=$( (build_space_check "$SRC_CACHE") 2>&1 ) || pgo_skip disk "$(printf '%s' "$out" | sed 's/^ERROR: //' | tail -n 1)"
+  log=$LOG_DIR/pgo-$ver-$(date -u +%Y%m%d-%H%M%S).log
+  : > "$log"; chmod 640 "$log"
+  build_log_keep "$LOG_DIR" "pgo-$ver-"
+  build_deprioritize
+  n=$(info_get "$ver" llvm)
+  [[ $n =~ ^[0-9]+$ ]] || pgo_fail runtime "build.info names no LLVM version"
+  # The profile runtime (libclang-rt-N-dev) joins the recorded toolchain.
+  ( llvm_install "$n" "clang-$n" "lld-$n" "llvm-$n" "libclang-rt-$n-dev" ) >>"$log" 2>&1 \
+    || pgo_fail runtime "LLVM $n with libclang-rt-$n-dev could not be installed (log: $log)"
+  llvm_use_recorded "$n" "clang-$n" "lld-$n" "llvm-$n" >>"$log" 2>&1
+  pgo_runtime_probe || pgo_fail runtime "clang $n cannot link and run -fprofile-generate (libclang-rt-$n-dev)"
+  P=$(pgo_dir "$ver")
+  rm -rf "$P"; install -d -m 700 "$P"
+  PGO_P=$P
+  trap 'pgo_run_cleanup' EXIT
+  trap 'pgo_run_cleanup; exit 143' TERM
+  trap 'pgo_run_cleanup; exit 130' INT
+  say "PHP $ver: PGO 1/4: instrumented build (log: $log)"
+  PHP_BUILD_PGO_MODE=gen PHP_BUILD_LOG_FILE=$log bash "$SELF" pgo-build "$ver" >>"$log" 2>&1 \
+    || pgo_fail instr-build "$(pgo_log_reason "$log")"
+  say "PHP $ver: PGO 2/4: training (guest crawl of this host's sites, about ${PGO_TRAIN_SECONDS} s)"
+  rc=0; pgo_train "$ver" "$P/instr" "$targets" "$P/train" >>"$log" 2>&1 || rc=$?
+  (( rc != 4 )) || pgo_skip noanswer "$(pgo_train_why "$P/train")"
+  (( rc != 2 )) || pgo_skip thin "$(pgo_train_why "$P/train")"
+  (( rc == 0 )) || pgo_fail train "$(pgo_train_why "$P/train")"
+  say "PHP $ver: PGO 3/4: merging the profile"
+  local -a raws=()
+  mapfile -t raws < <(find "$P/train/prof" -name '*.profraw' -size +0 2>/dev/null | sort)
+  (( ${#raws[@]} )) || pgo_fail train "no profile written"
+  # Before 8.5 the instrumented opcache.so writes its own %m file next to
+  # php-fpm's (another module signature): without it OPcache went untrained.
+  if [[ -f $P/instr/lib/opcache.so ]] && (( $(printf '%s\n' "${raws[@]##*/}" | sort -u | wc -l) < 2 )); then
+    pgo_fail train "the instrumented opcache.so wrote no profile (one module profiled; log: $log)"
+  fi
+  "$LLVM_BIN/llvm-profdata" merge -o "$P/php.profdata" "${raws[@]}" >>"$log" 2>&1 \
+    || pgo_fail merge "llvm-profdata merge failed (log: $log)"
+  read -r funcs total < <(pgo_covered "$P/php.profdata") || true
+  [[ $funcs =~ ^[0-9]+$ ]] || funcs=0
+  printf 'PGO profile: %s of %s functions with counts\n' "$funcs" "${total:-?}" >> "$log"
+  (( funcs >= PGO_MIN_FUNCS )) || pgo_skip thin "$funcs of ${total:-?} php-fpm functions profiled (need $PGO_MIN_FUNCS)"
+  say "PHP $ver: PGO 4/4: profile-use build ($funcs of ${total:-?} functions profiled)"
+  PHP_BUILD_PGO_MODE=use PHP_BUILD_PGO_PROFILE=$P/php.profdata PHP_BUILD_LOG_FILE=$log bash "$SELF" pgo-build "$ver" >>"$log" 2>&1 \
+    || pgo_fail use-build "$(pgo_log_reason "$log")"
+  st=$dir/staging-pgo
+  [[ -f $st/build.info && -x $st/sbin/php-fpm ]] || pgo_fail use-build "the profile-use build staged nothing"
+  info_put "$st/build.info" pgo_profile "$(sha256sum "$P/php.profdata" | cut -c1-16)"
+  info_put "$st/build.info" pgo_funcs "$funcs/${total:-0}"
+  info_put "$st/build.info" pgo_apps "$(pgo_summary_get "$P/train" apps)"
+  info_put "$st/build.info" pgo_requests "$(pgo_summary_get "$P/train" requests)"
+  info_put "$st/build.info" pgo_seconds "$(pgo_summary_get "$P/train" seconds)"
+  install -m 600 "$P/php.profdata" "$st/pgo.profdata"
+  say "PHP $ver: PGO build staged in $st"
+  return 0
+}
+# The pass's own leftovers: the temporary stack (pgo_cleanup) and the PGO
+# work area; the log stays.
+pgo_run_cleanup() {
+  pgo_cleanup
+  [[ ${PHP_BUILD_KEEP_WORK:-0} == 1 || -z ${PGO_P:-} ]] || rm -rf "${PGO_P:?}"
+  return 0
 }
 
 cmd_bolt() {
@@ -1250,9 +1785,11 @@ start_if_due() { # X.Y
   systemctl start "php$ver-fpm" || die "PHP $ver: php$ver-fpm did not start on the rebuilt build (systemctl status php$ver-fpm)"
 }
 
-# setup-php-build@X.Y.service: build and activate under the lock, release
-# it while the new workers serve real traffic, then BOLT (which only tries
-# the lock: another build in progress skips it until the next refresh).
+# setup-php-build@X.Y.service: build and activate under the lock, the PGO
+# pass (1.22.48; it waits for the lock; a failure or skip never fails the
+# unit and leaves the plain build serving), release the lock while the new
+# workers serve real traffic, then BOLT (which only tries the lock: another
+# build in progress skips it until the next refresh).
 cmd_rebuild() {
   local ver=$1 active
   # The refresh queues only the active version.  A rebuild queued before an
@@ -1266,13 +1803,27 @@ cmd_rebuild() {
     return 0
   fi
   build_lock_run cmd_build_activate "$ver"
+  local rc=0 left
+  # The unit's TimeoutStartSec (lib/php-build.sh, 6h) is a hard stop: the
+  # PGO pass runs only when its cap, its lock wait and what follows it (the
+  # activation, the BOLT delay, BOLT) still fit; else it stays due for the
+  # next --optimize (or the refresh).
+  left=$(( ${PHP_BUILD_UNIT_SECONDS:-21600} - SECONDS - PGO_TIMEOUT - 60 - 1800 ))
+  if (( left > 0 )); then
+    SETUP_BUILD_LOCK_TIMEOUT=$left bash "$SELF" pgo "$ver" || rc=$?
+    (( rc == 0 || rc == 3 )) || say "PHP $ver: PGO not applied (status $rc); php-fpm keeps the plain build"
+  else
+    say "PHP $ver: PGO deferred (the build took $(( SECONDS / 60 )) min of the unit's time); the next --optimize runs it"
+  fi
   sleep "${PHP_BUILD_BOLT_DELAY:-600}"
   bash "$SELF" bolt "$ver" "${PHP_BUILD_BOLT_SECONDS:-60}" || true
 }
 
 # setup-build-cpu.service's PHP stage: the exact versions build.info names,
-# cached sources, the recorded LLVM, no network lookup, no BOLT.  The unit
-# stays down until this succeeds; the chain starts it.
+# cached sources, the recorded LLVM, no network lookup, no BOLT and no PGO
+# (the unit is down until this succeeds; the plain build records pgo=0, so
+# the next --optimize, or the refresh with AUTO_UPDATES=1, trains again
+# while it serves).  The chain starts the unit.
 cmd_rebuild_cpu() {
   local ver=$1
   [[ -f $(vdir "$ver")/build.info ]] || die "no PHP $ver build to rebuild"
@@ -1348,6 +1899,9 @@ cmd_check() {
   # or none, never matches: it is rebuilt on mimalloc.
   have=$(info_get "$ver" malloc)
   [[ $have == "$MALLOC_IMPL" ]] || stale+="malloc ${have:-none} -> $MALLOC_IMPL, "
+  # PGO switched off (PHP_PGO=0) under a PGO build: the plain php-fpm is
+  # rebuilt.  Switching it on is no rebuild: the PGO pass is simply due.
+  pgo_enabled || [[ $(info_get "$ver" pgo) != 1 ]] || stale+="pgo 1 -> off, "
   while IFS='=' read -r name want; do
     have=$(info_get "$ver" "$name")
     if [[ $want == "?" ]]; then rc=2; continue; fi
@@ -1370,7 +1924,7 @@ active_version() {
 # ACTIVE version in the background when anything is stale.  Inactive
 # versions (kept for one --upgrade-php rollback) are never rebuilt here.
 cmd_refresh() {
-  local ver out rc new old
+  local ver out rc new old prc=1
   # A setup.sh run holds its run lock: --upgrade-php may be switching the
   # active version (it also holds the build lock from the build to the
   # commit), or --optimize is laying /etc/php out.  The chain refresh checks
@@ -1393,7 +1947,16 @@ cmd_refresh() {
   if (( rc == 10 )); then
     say "PHP $ver: $out; rebuilding in the background (setup-php-build@$ver.service); the running build keeps serving"
     systemctl start --no-block "setup-php-build@$ver.service" 2>/dev/null || true
-  elif (( rc == 0 )) && bolt_retry_due "$(info_get "$ver" bolt)" && unit_runs_build "$ver"; then
+  elif (( rc == 0 )); then
+    # A current build whose PGO pass is due (never run, a cheap skip such as
+    # no site yet, or a failure under the retry cap) is retried first: the
+    # BOLT pass then works on the PGO binary (1.22.48).
+    # A training no site answered (skipped:noanswer) waits for --optimize:
+    # each try costs an instrumented build.
+    if pgo_enabled && [[ $(info_get "$ver" pgo) != skipped:noanswer ]] \
+       && pgo_retry_due "$(info_get "$ver" pgo)" "$(info_get "$ver" pgo_tries)" && unit_runs_build "$ver"; then
+      prc=0; bash "$SELF" pgo "$ver" || prc=$?
+    fi
     # (bolt=nolbr / noperf: this host cannot record the profile; not
     # retried until the next build.)
     # A current build that never got its BOLT pass (the pass found the build
@@ -1401,8 +1964,15 @@ cmd_refresh() {
     # does.  Before 1.22.4 only a manual --optimize retried it: on the EPYC
     # replica the post-migration pass and an --optimize started inside its
     # five-minute delay each found the other holding the lock, and PHP
-    # stayed on the ThinLTO build.
-    bash "$SELF" bolt "$ver" 60 || true
+    # stayed on the ThinLTO build.  A PGO build this refresh has just
+    # activated restarted php-fpm: its workers have served no real traffic
+    # yet (cmd_rebuild waits PHP_BUILD_BOLT_DELAY for that), so its BOLT
+    # pass waits for the next refresh or --optimize.
+    if (( prc == 0 )); then
+      say "PHP $ver: BOLT waits for the next refresh (the PGO build has just started serving)"
+    elif bolt_retry_due "$(info_get "$ver" bolt)" && unit_runs_build "$ver"; then
+      bash "$SELF" bolt "$ver" 60 || true
+    fi
   fi
   return 0
 }
@@ -1415,8 +1985,9 @@ cmd_status() {
     valid_ver "$ver" || continue
     [[ -n ${1:-} && $1 != "$ver" ]] && continue
     cpu=match; cpu_fingerprint_matches "$(info_get "$ver" cpu)" "$(info_get "$ver" cpu_info)" || cpu=CHANGED
-    printf 'PHP %s: build %s (clang %s, recipe %s), bolt=%s, jit=%s, cpu=%s, running=%s, active=%s, exts=%s\n' "$ver" \
-      "$(info_get "$ver" version)" "$(info_get "$ver" llvm)" "$(info_get "$ver" recipe)" "$(info_get "$ver" bolt)" \
+    printf 'PHP %s: build %s (clang %s, recipe %s), pgo=%s, bolt=%s, jit=%s, cpu=%s, running=%s, active=%s, exts=%s\n' "$ver" \
+      "$(info_get "$ver" version)" "$(info_get "$ver" llvm)" "$(info_get "$ver" recipe)" \
+      "$(p=$(info_get "$ver" pgo); printf '%s' "${p:-0}")" "$(info_get "$ver" bolt)" \
       "$(info_get "$ver" jit)" "$cpu" "$(unit_runs_build "$ver" && echo yes || echo no)" \
       "$([[ $(active_version) == "$ver" ]] && echo yes || echo no)" "$(info_get "$ver" exts)"
   done
@@ -1427,7 +1998,7 @@ SELF=$(readlink -f "${BASH_SOURCE[0]}")
 main() {
   local cmd=${1:-} ver=${2:-} rc v
   case $cmd in
-    build|bolt|rebuild|rebuild-cpu|check|versions|activate|remove|pre|release)
+    build|bolt|rebuild|rebuild-cpu|check|versions|activate|remove|pre|release|pgo|pgo-run|pgo-build|activate-pgo|pgo-targets)
       valid_ver "$ver" || die "usage: $0 $cmd X.Y" ;;
   esac
   case $cmd in
@@ -1441,6 +2012,19 @@ main() {
                  if (( rc == 75 )); then say "PHP $ver: BOLT skipped: build lock held"; return 3; fi
                  return "$rc" ;;
     rebuild)     cmd_rebuild "$ver" ;;
+    pgo)         cmd_pgo "$ver" ;;
+    pgo-targets) pgo_targets "$ver" ;;
+    # Internal steps of `pgo` (each its own process, so errexit holds).
+    pgo-run)     [[ ${SETUP_BUILD_LOCK_HELD:-0} == 1 ]] || die "internal: run pgo"
+                 cmd_pgo_run "$ver" ;;
+    pgo-build)   [[ ${SETUP_BUILD_LOCK_HELD:-0} == 1 ]] || die "internal: run pgo"
+                 [[ ${PHP_BUILD_PGO_MODE:-} == gen || ${PHP_BUILD_PGO_MODE:-} == use ]] || die "internal: pgo-build needs PHP_BUILD_PGO_MODE=gen|use"
+                 # The exact recorded versions and set of the serving build.
+                 PHP_BUILD_EXTS=$(info_get "$ver" exts)
+                 [[ -n $PHP_BUILD_EXTS ]] || die "build.info of PHP $ver records no extension set"
+                 cmd_build "$ver" 1 ;;
+    activate-pgo) [[ ${SETUP_BUILD_LOCK_HELD:-0} == 1 ]] || die "internal: run pgo"
+                 cmd_activate_pgo "$ver" ;;
     rebuild-cpu) build_lock_run cmd_rebuild_cpu "$ver" ;;
     check)       cmd_check "$ver" ;;
     versions)    resolve_set "$ver" "$(want_exts "$ver")" 0 ;;

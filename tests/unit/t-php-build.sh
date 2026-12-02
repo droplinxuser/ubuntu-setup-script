@@ -51,7 +51,8 @@ export PHP_BUILD_ROOT="$TMP/root" PHP_BUILD_CACHE="$TMP/cache" PHP_BUILD_UNIT_DI
   PHP_BUILD_NGINX="$TMP/nginx-empty" PHP_BUILD_WWW="$TMP/www-empty"
 # A stale operator export must not change what the sourced helpers see.
 unset PHP_EXT_EXTRA PHP_BUILD_EXT_RESET PHP_BUILD_APPS PHP_BUILD_DETECT_ROOTS \
-  SETUP_PHP_ALLOW_MISSING_EXT SETUP_MEM_TOTAL_MB PHP_INI_SCAN_DIR FAKE_LOG
+  SETUP_PHP_ALLOW_MISSING_EXT SETUP_MEM_TOTAL_MB PHP_INI_SCAN_DIR FAKE_LOG \
+  SETUP_PHP_PGO PHP_PGO SETUP_PHP_BUILD_PGO PHP_BUILD_PGO PHP_UPGRADE_IN_FLIGHT PHP_BUILD_PGO_GENERIC
 mkdir -p "$TMP/state" "$TMP/nginx-empty/conf.d" "$TMP/www-empty"
 # shellcheck disable=SC1090,SC1091
 source "$ROOT/setup.sh"
@@ -175,6 +176,7 @@ sandbox() { # DIR
   PHP_BUILD_CONF_FILE=$d/root/php-build.conf
   PHP_BUILD_COMMON_FILE=$d/root/build-common.sh
   PHP_BUILD_LIB_FILE=$d/root/php-build-lib.sh
+  PHP_BUILD_PGO_FILE=$d/root/php-pgo.sh
   PHP_BUILD_TEMPLATES=$d/root/templates
   PHP_BUILD_LOG_DIR=$d/root/logs
   PHP_BUILD_TMPFILES=$d/tmpfiles/setup-php.conf
@@ -1498,7 +1500,7 @@ check "ext option: names with a dash are refused" not php_build_ext_buildable gd
 # The daily refresh's BOLT retry (1.22.4) skips hosts without branch records
 # (1.22.5: bolt=nolbr / noperf until the next build).
 check "refresh: a current build that is due a BOLT pass gets one (bolt_retry_due)" \
-  bash -c 'sed -n "/^cmd_refresh()/,/^}/p" "$1" | grep -qF "elif (( rc == 0 )) && bolt_retry_due \"\$(info_get \"\$ver\" bolt)\" && unit_runs_build \"\$ver\"; then" && sed -n "/^cmd_refresh()/,/^}/p" "$1" | grep -qF "bash \"\$SELF\" bolt \"\$ver\" 60"' _ "$ROOT/tools/php-build.sh"
+  bash -c 'sed -n "/^cmd_refresh()/,/^}/p" "$1" | grep -qF "elif (( rc == 0 )); then" && sed -n "/^cmd_refresh()/,/^}/p" "$1" | grep -qF "elif bolt_retry_due \"\$(info_get \"\$ver\" bolt)\" && unit_runs_build \"\$ver\"; then" && sed -n "/^cmd_refresh()/,/^}/p" "$1" | grep -qF "bash \"\$SELF\" bolt \"\$ver\" 60"' _ "$ROOT/tools/php-build.sh"
 
 # ---------------------------------------------------------------------------
 # 1.22.6 live host (QEMU generic CPU, PHP 8.3): RTLD_DEEPBIND made
@@ -1582,6 +1584,186 @@ check "imagick: buildable (--php ext=imagick) but in no default or per-applicati
   bash -c 'source "$1"; php_build_ext_buildable imagick && [[ " ${PHP_BASE_EXTS[*]} ${PHP_GENERIC_EXTS[*]} " != *" imagick "* ]] && ! grep -nE "imagick" <(sed -n "/^php_build_app_exts()/,/^}/p" "$1")' _ "$ROOT/lib/php-build.sh"
 check "imagick: both versions default to latest in php-build.conf" \
   bash -c 'grep -qx "IMAGICK_VERSION=latest" "$1" && grep -qx "IMAGEMAGICK_VERSION=latest" "$1"' _ "$ROOT/php-build.conf"
+
+# ---------------------------------------------------------------------------
+# PHP PGO (1.22.48): the setting, the sites a pass trains on, the --optimize
+# gate, the plan line, install and purge
+# ---------------------------------------------------------------------------
+pgo_load() { ( unset PHP_PGO_PERSIST; PHP_PGO_INVALID=""; php_build_pgo_opts_load; printf '%s %s %s' "$PHP_PGO" "${PHP_PGO_PERSIST:-0}" "$PHP_PGO_INVALID" ); }
+check "pgo opts: default on, nothing to persist" test "$(unset SETUP_PHP_PGO PHP_PGO; pgo_load)" = "1 0 "
+check "pgo opts: SETUP_PHP_PGO=0 opts out and persists" test "$(unset PHP_PGO; SETUP_PHP_PGO=0 pgo_load)" = "0 1 "
+check "pgo opts: the persisted host value is honoured" test "$(unset SETUP_PHP_PGO; PHP_PGO=0 pgo_load)" = "0 0 "
+check "pgo opts: the environment wins over the host file" test "$(PHP_PGO=0 SETUP_PHP_PGO=1 pgo_load)" = "1 1 "
+for v in off OFF no false 0; do
+  check "pgo opts: SETUP_PHP_PGO=$v means off" test "$(unset PHP_PGO; SETUP_PHP_PGO=$v pgo_load)" = "0 1 "
+done
+for v in on Yes true 1 ''; do
+  check "pgo opts: SETUP_PHP_PGO='$v' means on" test "$(unset PHP_PGO; SETUP_PHP_PGO=$v pgo_load)" = "1 1 "
+done
+check "pgo opts: an unknown host-file value means the default (on)" test "$(unset SETUP_PHP_PGO; PHP_PGO=maybe pgo_load)" = "1 0 "
+check "pgo opts: an unknown SETUP_PHP_PGO is recorded for validate_all and not persisted" \
+  test "$(unset PHP_PGO; SETUP_PHP_PGO=maybe pgo_load)" = "1 0 maybe"
+rc=0; out=$( PHP_PGO_INVALID=maybe; MARIADB_QUERY_CACHE_INVALID=""; validate_all 2>&1 ) || rc=$?
+check "pgo opts: validate_all refuses an unknown SETUP_PHP_PGO" test "$rc" = 1
+check "pgo opts: the refusal names the value and the accepted ones" \
+  has "$out" "SETUP_PHP_PGO='maybe' is invalid (use 0/off/no/false or 1/on/yes/true)"
+PF=$TMP/pgo-tuning
+: > "$PF"
+( SETUP_TUNING_FILE=$PF; _pb_note() { :; }; PHP_PGO=0; PHP_PGO_PERSIST=1; php_build_pgo_persist )
+check "pgo persist: the explicit opt-out is written" grep -qx "PHP_PGO=0" "$PF"
+check "pgo persist: the host file sources to PHP_PGO=0" test "$(bash -c '. "$1"; printf %s "$PHP_PGO"' _ "$PF")" = 0
+( SETUP_TUNING_FILE=$PF; _pb_note() { :; }; PHP_PGO=1; PHP_PGO_PERSIST=1; php_build_pgo_persist )
+check "pgo persist: =1 overwrites the opt-out" bash -c 'grep -qx "PHP_PGO=1" "$1" && ! grep -qx "PHP_PGO=0" "$1"' _ "$PF"
+: > "$PF"
+( SETUP_TUNING_FILE=$PF; PHP_PGO=0; PHP_PGO_PERSIST=0; php_build_pgo_persist )
+check "pgo persist: a host opt-out lost to the profile reset is written back" grep -qx "PHP_PGO=0" "$PF"
+: > "$PF"
+( SETUP_TUNING_FILE=$PF; PHP_PGO=1; PHP_PGO_PERSIST=0; php_build_pgo_persist )
+check "pgo persist: the default writes nothing" test ! -s "$PF"
+check "pgo: the profile reset keeps PHP_PGO (RESET_KEEP_PINS)" bash -c '[[ " $* " == *" PHP_PGO "* ]]' _ "${RESET_KEEP_PINS[@]}"
+
+TG=$TMP/pgo-targets
+tg_pre() {
+  local w=$PHP_BUILD_WWW c=$PHP_BUILD_NGINX/conf.d p=$PHP_BUILD_ETC/8.4/fpm/pool.d
+  mk_xf "$w/xf"; mk_wp "$w/wp"; mk_chev "$w/chev"; mk_generic "$w/gen"; mk_generic "$w/walk-only"
+  mkdir -p "$p" "$c" "$PHP_BUILD_NGINX/http.d" "$w/static"
+  printf '<p>hi</p>\n' > "$w/static/index.html"
+  printf '[www]\nuser = www-data\nlisten = /run/php/php-fpm.sock\n' > "$p/www.conf"
+  printf '[wpool]\nuser = wpuser\nlisten = /run/php/wp.sock\n' > "$p/wp.conf"
+  printf '[cpool]\nuser = chev\nlisten = "/run/php/chev.sock"\n' > "$p/chev.conf"
+  printf 'upstream php_upstream {\n    server unix:/run/php/php-fpm.sock;\n}\n' > "$PHP_BUILD_NGINX/http.d/php.conf"
+  printf 'server {\n    listen 443 ssl;\n    server_name site-d.example;\n    root %s;\n    location ~ \\.php$ { fastcgi_pass 127.0.0.1:9000; }\n}\n' "$w/gen" > "$c/a-gen.conf"
+  printf 'server {\n    listen 80;\n    server_name site-b.example www.site-b.example;\n    return 301 https://$host$request_uri;\n}\nserver {\n    listen 443 ssl;\n    server_name site-b.example www.site-b.example;\n    root %s/;\n    location ~ \\.php$ {\n        fastcgi_pass unix:/run/php/wp.sock;\n    }\n}\n' "$w/wp" > "$c/b-wp.conf"
+  printf 'server {\n    server_name site-c.example;\n    root "%s";\n    location ~ \\.php$ { fastcgi_pass unix:/run/php/chev.sock; }\n}\n' "$w/chev" > "$c/c-chev.conf"
+  printf 'server {\n    server_name _ *.site-a.example ~^www\\.(.+)$ 192.0.2.10 xf.test.local site-a.example;\n    root %s;\n    location ~ \\.php$ { fastcgi_pass php_upstream; }\n}\n' "$w/xf" > "$c/d-xf.conf"
+  printf 'server {\n    server_name site-e.example;\n    root %s;\n}\n' "$w/static" > "$c/e-static.conf"
+}
+tg() ( sandbox "$TG"; tg_pre; PHP_BUILD_PGO_GENERIC=1 php_build_pgo_targets 8.4 )
+out=$(tg) || true
+P84=$TG/etc/8.4/fpm/pool.d
+check "pgo targets: XenForo first, then WordPress, Chevereto and the other PHP sites" \
+  test "$(cut -f1 <<<"$out" | paste -sd, -)" = "xenforo,wordpress,chevereto,php"
+check "pgo targets: the host is the first real server_name (not _, a wildcard, a regex or an address); the rest are aliases" \
+  test "$(grep '^xenforo' <<<"$out")" = "xenforo	$TG/www/xf	xf.test.local	$P84/www.conf	www	site-a.example"
+check "pgo targets: the server block that holds the root names the host (not the redirect block), its pool through fastcgi_pass unix:" \
+  test "$(grep '^wordpress' <<<"$out")" = "wordpress	$TG/www/wp	site-b.example	$P84/wp.conf	wpool	www.site-b.example"
+check "pgo targets: a quoted listen and a quoted root resolve" \
+  test "$(grep '^chevereto' <<<"$out")" = "chevereto	$TG/www/chev	site-c.example	$P84/chev.conf	cpool	"
+check "pgo targets: a TCP fastcgi_pass falls back to the [www] pool" \
+  test "$(grep '^php' <<<"$out")" = "php	$TG/www/gen	site-d.example	$P84/www.conf	www	"
+check "pgo targets: an upstream name resolves to its unix socket's pool" has "$(grep '^xenforo' <<<"$out")" "$P84/www.conf"
+check "pgo targets: a root only the /var/www walk finds, and a root without PHP, are not trained" \
+  bash -c '[[ $1 != *walk-only* && $1 != *static* ]]' _ "$out"
+out=$( sandbox "$TG"; PHP_BUILD_PGO_MAX_TARGETS=2 php_build_pgo_targets 8.4 ) || true
+check "pgo targets: at most PHP_BUILD_PGO_MAX_TARGETS sites" test "$(cut -f1 <<<"$out" | paste -sd, -)" = "xenforo,wordpress"
+out=$( sandbox "$TG"; php_build_pgo_targets 8.4 ) || true
+check "pgo targets: a PHP root that is none of the three applications is trained only with PHP_BUILD_PGO_GENERIC=1" \
+  test "$(cut -f1 <<<"$out" | paste -sd, -)" = "xenforo,wordpress,chevereto"
+# Access rules: the training nginx carries none, so a site the live nginx
+# keeps from anonymous guests is never trained.
+TR=$TMP/pgo-restricted
+out=$( sandbox "$TR"; w=$PHP_BUILD_WWW c=$PHP_BUILD_NGINX/conf.d
+  mk_xf "$w/xf-auth"; mk_wp "$w/wp-deny"; mk_chev "$w/chev-inc"; mk_xf "$w/xf-phploc"; mk_wp "$w/wp-open"; mk_generic "$w/gen-open"
+  mkdir -p "$c" "$PHP_BUILD_NGINX/snippets"
+  printf 'auth_basic "Staff";\nauth_basic_user_file /etc/nginx/.htpasswd;\n' > "$PHP_BUILD_NGINX/snippets/staff.conf"
+  printf 'server {\n    server_name a.site-r.example;\n    root %s;\n    auth_basic "Staff only";\n    location ~ \\.php$ { fastcgi_pass unix:/run/php/php-fpm.sock; }\n}\n' "$w/xf-auth" > "$c/r1.conf"
+  printf 'server {\n    server_name b.site-r.example;\n    root %s;\n    location / { allow 192.0.2.10; deny all; try_files $uri /index.php; }\n}\n' "$w/wp-deny" > "$c/r2.conf"
+  printf 'server {\n    server_name c.site-r.example;\n    root %s;\n    include snippets/staff.conf;\n}\n' "$w/chev-inc" > "$c/r3.conf"
+  printf 'server {\n    server_name d.site-r.example;\n    root %s;\n    location ~ [^/]\\.php(/|$) {\n        auth_request /sso;\n        fastcgi_pass unix:/run/php/php-fpm.sock;\n    }\n}\n' "$w/xf-phploc" > "$c/r4.conf"
+  printf 'server {\n    server_name e.site-r.example;\n    root %s;\n    auth_basic off;\n    location ~ /\\.(?!well-known) { deny all; }\n    location ~ ^/xmlrpc\\.php { deny all; }\n    location /wp-admin/ { auth_basic "Admin"; }\n    location ~ \\.php$ { fastcgi_pass unix:/run/php/php-fpm.sock; }\n}\n' "$w/wp-open" > "$c/r5.conf"
+  printf 'server {\n    server_name f.site-r.example;\n    root %s;\n}\n' "$w/gen-open" > "$c/r6.conf"
+  php_build_pgo_targets 8.4; echo "=="; PHP_BUILD_PGO_GENERIC=1 php_build_pgo_targets 8.4 ) || true
+check "pgo targets: auth_basic, a deny-all location /, an included auth_basic and an auth_request on PHP keep a site out" \
+  test "$(sed -n '/^==$/q;p' <<<"$out" | cut -f3 | paste -sd, -)" = "e.site-r.example"
+check "pgo targets: per-path denies (dotfiles, xmlrpc.php) and an auth_basic on /wp-admin/ only do not" \
+  has "$(sed -n '/^==$/q;p' <<<"$out")" "wordpress	$TR/www/wp-open	e.site-r.example"
+check "pgo targets: PHP_BUILD_PGO_GENERIC=1 adds the open generic PHP site, still none of the restricted ones" \
+  test "$(sed -n '/^==$/,$p' <<<"$out" | sed 1d | cut -f3 | paste -sd, -)" = "e.site-r.example,f.site-r.example"
+out=$( sandbox "$TMP/pgo-none"; php_build_pgo_targets 8.4 ) || true
+check "pgo targets: a host without vhosts has none" test -z "$out"
+out=$( sandbox "$TMP/pgo-nopool"; mk_xf "$PHP_BUILD_WWW/xf"; mkdir -p "$PHP_BUILD_NGINX/conf.d"
+  printf 'server {\n    server_name site-a.example;\n    root %s;\n}\n' "$PHP_BUILD_WWW/xf" > "$PHP_BUILD_NGINX/conf.d/x.conf"; php_build_pgo_targets 8.4 ) || true
+check "pgo targets: no pool file gives - as the file (never an empty tab field)" \
+  test "$out" = "xenforo	$TMP/pgo-nopool/www/xf	site-a.example	-	www	"
+
+PS=$TMP/pgo-step
+pgo_step() ( # state [tries] -> the report lines and the tool's calls
+  sandbox "$PS"
+  rm -rf "$PHP_BUILD_ROOT"; mkdir -p "$PHP_BUILD_ROOT/8.4" "$PHP_BUILD_LOG_DIR"
+  printf 'version=8.4.3\npgo=%s\n' "$1" > "$PHP_BUILD_ROOT/8.4/build.info"
+  [[ -n ${2:-} ]] && printf 'pgo_tries=%s\npgo_why=the temporary nginx did not start\n' "$2" >> "$PHP_BUILD_ROOT/8.4/build.info"
+  export TOOL_LOG=$PS/tool.log BI=$PHP_BUILD_ROOT/8.4/build.info FAKE_RC
+  : > "$TOOL_LOG"
+  cat > "$PHP_BUILD_TOOL" <<'EOF'
+#!/bin/bash
+echo "tool $* PHP_BUILD_PGO=${PHP_BUILD_PGO-unset}" >> "$TOOL_LOG"
+case ${FAKE_RC:-0} in
+  0) sed -i 's/^pgo=.*/pgo=1/' "$BI"; printf 'pgo_funcs=4009/17027\npgo_apps=xenforo:xf.test.local\npgo_built=2026-12-02T00:00:00Z\n' >> "$BI" ;;
+  3) sed -i 's/^pgo=.*/pgo=skipped:noapp/' "$BI"; printf 'pgo_why=no PHP application vhost on this host yet\n' >> "$BI" ;;
+  *) sed -i 's/^pgo=.*/pgo=failed:train/' "$BI"; printf 'pgo_why=the temporary nginx did not start\n' >> "$BI" ;;
+esac
+exit "${FAKE_RC:-0}"
+EOF
+  chmod 755 "$PHP_BUILD_TOOL"
+  heartbeat_start() { :; }; heartbeat_stop() { :; }
+  rep() { printf 'report %s\n' "$*"; }
+  _pb_pgo_step 8.4 rep; echo "rc=$?"
+  cat "$TOOL_LOG"
+)
+out=$(pgo_step 0) || true
+check "pgo step: a due pass runs the tool's pgo with PHP_BUILD_PGO=\$PHP_PGO" has "$out" "tool pgo 8.4 PHP_BUILD_PGO=1"
+check "pgo step: the plan line before it (about 10-15 minutes, the CLI stays plain)" \
+  bash -c '[[ $1 == *"PGO: instrumented build, ~3 min guest crawl"*"the CLI stays the plain build"* ]]' _ "$out"
+check "pgo step: status 0 reports the functions and the sites" has "$out" "PGO applied to php-fpm (4009/17027 functions profiled from xenforo:xf.test.local)"
+out=$(FAKE_RC=3 pgo_step 0) || true
+check "pgo step: status 3 reports the skip with its reason" has "$out" "PGO skipped (no PHP application vhost on this host yet)"
+out=$(FAKE_RC=1 pgo_step 0) || true
+check "pgo step: a failure is reported, keeps the build and never fails the run" \
+  bash -c '[[ $1 == *"PGO not applied (the temporary nginx did not start); php-fpm keeps the current build; the next --optimize retries"* && $1 == *rc=0* ]]' _ "$out"
+out=$(PHP_PGO=0 pgo_step 0) || true
+check "pgo step: PHP_PGO=0 reports PGO off and runs nothing" bash -c '[[ $1 == *"PGO off (PHP_PGO=0); php-fpm is the plain build"* && $1 != *"tool pgo"* ]]' _ "$out"
+out=$(SETUP_PHP_BUILD_PGO=0 pgo_step 0) || true
+check "pgo step: SETUP_PHP_BUILD_PGO=0 skips one run" bash -c '[[ $1 == *"PGO skipped for this run (SETUP_PHP_BUILD_PGO=0)"* && $1 != *"tool pgo"* ]]' _ "$out"
+out=$(PHP_UPGRADE_IN_FLIGHT=1 pgo_step 0) || true
+check "pgo step: never inside an --upgrade-php switch" bash -c '[[ $1 == *"PGO deferred to the next --optimize"* && $1 != *"tool pgo"* ]]' _ "$out"
+out=$(pgo_step 1) || true
+check "pgo step: a PGO build is reported, not rebuilt" bash -c '[[ $1 == *"php-fpm built with PGO (2026"* || $1 == *"php-fpm built with PGO ("* ]] && [[ $1 != *"tool pgo"* ]]' _ "$out"
+out=$(pgo_step failed:train 2) || true
+check "pgo step: at the retry cap nothing runs and the reason is shown" \
+  bash -c '[[ $1 == *"PGO not retried (pgo=failed:train: the temporary nginx did not start)"* && $1 != *"tool pgo"* ]]' _ "$out"
+out=$(pgo_step skipped:noapp 7) || true
+check "pgo step: a cheap skip (no site yet) is always retried" has "$out" "tool pgo 8.4"
+eb=$(sed -n '/^php_build_ensure() {/,/^}/p' "$ROOT/lib/php-build.sh")
+check "ensure: the PGO step is gated on optimize, full and the active version" \
+  has "$eb" 'if [[ $context == optimize && $mode == full && $(php_active_version) == "$ver" ]]; then
+    _pb_pgo_step "$ver" "$out"'
+check "ensure: the PGO step runs before the BOLT pass" \
+  bash -c '(( $(grep -n "_pb_pgo_step" <<<"$1" | cut -d: -f1) < $(grep -n "BOLT: sampling live traffic" <<<"$1" | cut -d: -f1) ))' _ "$eb"
+check "ensure: the PGO choice is persisted before check and the build read it" \
+  bash -c '(( $(grep -n "php_build_pgo_persist" <<<"$1" | cut -d: -f1) < $(grep -n "php_build_current \"\$ver\"" <<<"$1" | cut -d: -f1) ))' _ "$eb"
+check "ensure: check and the build get PHP_BUILD_PGO=\$PHP_PGO" \
+  bash -c 'grep -qF "PHP_BUILD_PGO=\${PHP_PGO:-1} \"\$PHP_BUILD_TOOL\" check" "$1" && grep -qF "PHP_BUILD_PGO=\${PHP_PGO:-1} PHP_BUILD_LOG_FILE=\$log \"\$PHP_BUILD_TOOL\" build" "$1"' _ "$ROOT/lib/php-build.sh"
+check "pgo due (lib) mirrors the tool: thin and failed passes twice per build" \
+  bash -c 'diff <(sed -n "/^pgo_retry_due() {/,/^}/p" "$1" | grep -oE "skipped:[a-z|:]+|failed:\*") <(sed -n "/^php_build_pgo_due() {/,/^}/p" "$2" | grep -oE "skipped:[a-z|:]+|failed:\*") >/dev/null' _ "$ROOT/tools/php-build.sh" "$ROOT/lib/php-build.sh"
+
+out=$( sandbox "$TMP/pgo-plan"; PHP_PGO=1 php_build_plan 8.4 ) || true
+check "plan: PGO from a guest crawl, none yet before --domain, the CLI left plain" \
+  has "$out" "php-fpm PGO from a guest crawl of this host's PHP sites (none yet: after --domain) with the CLI left plain; BOLT under traffic on --optimize"
+out=$( sandbox "$TG"; PHP_PGO=1 php_build_plan 8.4 ) || true
+check "plan: the sites a pass would train on" has "$out" "(xenforo:xf.test.local, wordpress:site-b.example, chevereto:site-c.example)"
+out=$( sandbox "$TMP/pgo-plan"; PHP_PGO=0 php_build_plan 8.4 ) || true
+check "plan: PGO off (PHP_PGO=0)" has "$out" "; PGO off (PHP_PGO=0); BOLT"
+
+isb=$(sed -n '/^php_build_install_support() {/,/^}/p' "$ROOT/lib/php-build.sh")
+check "install: tools/php-pgo.sh is installed as ROOT/php-pgo.sh before the tool that sources it" \
+  bash -c '(( $(grep -n "tools/php-pgo.sh" <<<"$1" | cut -d: -f1) < $(grep -n "tools/php-build.sh\" \"\$PHP_BUILD_TOOL\"" <<<"$1" | cut -d: -f1) ))' _ "$isb"
+check "install: PHP_BUILD_PGO_FILE is ROOT/php-pgo.sh (where the tool looks)" \
+  bash -c 'grep -qx "PHP_BUILD_PGO_FILE=\"\${PHP_BUILD_ROOT}/php-pgo.sh\"" "$1" && grep -q "/php-pgo.sh}" "$2"' _ "$ROOT/lib/php-build.sh" "$ROOT/tools/php-build.sh"
+PG2=$TMP/purge-pgo
+( sandbox "$PG2"; stub_host; mk_build 8.4; php_active_set 8.4; printf 'x\n' > "$PHP_BUILD_PGO_FILE"; php_build_purge 2>/dev/null ) || true
+check "purge of the last version: php-pgo.sh goes with the tool" test ! -e "$PG2/root/php-pgo.sh"
+check "LLVM purge: libclang-rt-N-dev (the PGO runtime) goes with clang/lld/llvm/bolt" \
+  bash -c 'sed -n "/^_pb_llvm_packages_purge() {/,/^}/p" "$1" | grep -qF "\"libclang-rt-\$n-dev\""' _ "$ROOT/lib/php-build.sh"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

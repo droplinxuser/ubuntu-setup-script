@@ -33,13 +33,21 @@ RESET_ACTIONS=()
 # drop an extension a site needs.  The markers of the one-time 1.21
 # leftover-module removal (1.22.15-1.22.36) are no longer kept: a stale line
 # is never read and the next reset clears it like any other pin.
+# PHP_PGO (1.22.48) is the operator's opt-out of a measured default (PGO
+# php-fpm): a reset must not switch PGO back on behind the operator's back.
+# CENTRIFUGO* (1.22.48) are the --centrifugo choices (origins, namespaces,
+# version pin...): --optimize re-applies them, and the build tool (refresh
+# timer) reads the version from this file.  A stale CENTRIFUGO_ENGINE line
+# (the removed engine= option) is never read and the reset clears it.
 RESET_KEEP_PINS=(
   XF_JOB_CRON NODE_MAJOR NODE_ALLOW_MAJOR_UPGRADE
   XF_MEMBER_GZIP CF_SELF_SIGNED SSL_REJECT_UNKNOWN_SNI
   PHP_EXT_EXTRA
-  PHP_OPCACHE_FILE_OVERRIDE MARIADB_QUERY_CACHE
+  PHP_OPCACHE_FILE_OVERRIDE MARIADB_QUERY_CACHE PHP_PGO
   SERVICE_WATCHDOG SERVICE_WATCHDOG_HANG
   AUTO_UPDATES
+  CENTRIFUGO CENTRIFUGO_VERSION CENTRIFUGO_DOMAINS CENTRIFUGO_PREFIXES
+  CENTRIFUGO_CONNS CENTRIFUGO_XF CENTRIFUGO_NGINX
 )
 
 # Every sysctl key this host's managed profile actually defines.  A key this

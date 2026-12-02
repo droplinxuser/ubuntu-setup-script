@@ -25,6 +25,18 @@ trap 'rm -rf "$TMP"' EXIT
 
 export SETUP_TEST_SOURCE_ONLY=1
 export SETUP_STATE_DIR="$TMP/state"
+# Hermetic against the host's own Centrifugo (1.22.48): a test host that
+# runs setup.sh's centrifugo.service would otherwise add its sockets to the
+# nginx sizing and count /usr/local/lib/setup-centrifugo as a build.  Tests
+# that exercise either set these themselves.
+export NGINX_CENTRIFUGO_CONNS=0
+export CENTRIFUGO_BUILD_ROOT="$TMP/no-setup-centrifugo"
+# The daily refresh chain (tools/build-common.sh) runs every installed build
+# tool: without this a host running setup.sh's Centrifugo had its real tool
+# run, which fetched a release and rewrote /etc/systemd/system/centrifugo.service
+# and /usr/local/bin/centrifugo (1.22.48 live test).  Missing tool = skipped.
+export SETUP_BUILD_TOOL_CENTRIFUGO="$TMP/no-centrifugo-build.sh"
+export CENTRIFUGO_BUILD_SYSTEMD_DIR="$TMP/no-systemd" CENTRIFUGO_BUILD_UNIT_DIR="$TMP/no-systemd" CENTRIFUGO_BUILD_LINK_DIR="$TMP/no-bin"
 # shellcheck disable=SC1090,SC1091
 source "$ROOT/setup.sh"
 trap - ERR

@@ -911,6 +911,9 @@ php_upgrade_optimize() {
   # binary swap, restart) would land before php_upgrade_verify, with the
   # build lock held.  php_build_ensure also skips it while
   # PHP_UPGRADE_IN_FLIGHT=1; the next --optimize BOLTs the new version.
+  # The PGO pass (1.22.48) is skipped by the same PHP_UPGRADE_IN_FLIGHT gate
+  # in php_build_ensure; the new version's build.info says pgo=0, so the
+  # next --optimize trains it.
   local -x SETUP_PHP_BUILD_BOLT=0
   # The same profile reset as run_optimize (1.22.2): tuning environment
   # (SETUP_PHP_WORKERS_PER_CPU, SETUP_PHP_JIT_WORDPRESS...) and recorded pins are

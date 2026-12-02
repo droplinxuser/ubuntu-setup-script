@@ -460,6 +460,13 @@ run fail --dry-run --php auto_updates=on
 run_env ok   SETUP_AUTO_UPDATES=1 --dry-run --optimize
 run_env_msg ok   SETUP_AUTO_UPDATES=on "automatic updates on" --dry-run --basic
 run_env_msg fail SETUP_AUTO_UPDATES=sometimes "SETUP_AUTO_UPDATES='sometimes' is invalid" --dry-run --optimize
+# 1.22.48: php-fpm PGO on by default; SETUP_PHP_PGO=0 opts out (persisted),
+# SETUP_PHP_BUILD_PGO=0 skips one run.
+run_warn "php-fpm PGO from a guest crawl" --dry-run --basic --php
+run_env_msg ok   SETUP_PHP_PGO=0 "PGO off (PHP_PGO=0)" --dry-run --basic --php
+run_env_msg fail SETUP_PHP_PGO=maybe "SETUP_PHP_PGO='maybe' is invalid" --dry-run --optimize
+run_env ok   SETUP_PHP_PGO=on --dry-run --optimize
+run_env ok   SETUP_PHP_BUILD_PGO=0 --dry-run --optimize
 # 1.22.41: SETUP_CPU_MITIGATIONS is no longer read (mitigations are always off).
 run_env ok   SETUP_CPU_MITIGATIONS=on --dry-run --optimize
 run_env ok   SETUP_CPU_MITIGATIONS=1 --dry-run --basic
@@ -550,6 +557,106 @@ if (( ${EUID:-$(id -u)} != 0 )); then
     fi
   fi
 fi
+
+# ---------------------------------------------------------------------------
+# 1.22.48: --centrifugo.  Validation reads the host (setup.sh's nginx binary,
+# centrifugo.service, ss for ports 8000/8001), so
+# every row runs against a private fixture: a fake nginx binary, empty unit
+# and /etc/centrifugo directories, an ss that prints $CF_DIR/ss.out.
+# run_cf ok|fail TEXT [VAR=value...] -- ARGS: TEXT (may be empty) must be
+# printed; a VAR=value overrides the fixture.
+# ---------------------------------------------------------------------------
+CF_DIR=$TMP/centrifugo
+mkdir -p "$CF_DIR/stub" "$CF_DIR/units" "$CF_DIR/etc" "$CF_DIR/root" "$CF_DIR/www"
+printf '#!/bin/sh\ncat "%s/ss.out" 2>/dev/null\nexit 0\n' "$CF_DIR" > "$CF_DIR/stub/ss"
+printf '#!/bin/sh\nexit 0\n' > "$CF_DIR/nginx"
+chmod 755 "$CF_DIR/stub/ss" "$CF_DIR/nginx"
+run_cf() {
+  local expect=$1 text=$2 out rc
+  shift 2
+  local -a envs=(PATH="$CF_DIR/stub:$PATH" NGINX_BIN="$CF_DIR/nginx" CENTRIFUGO_BUILD_SYSTEMD_DIR="$CF_DIR/units"
+    VALKEY_BUILD_SYSTEMD_DIR="$CF_DIR/units" CENTRIFUGO_ETC="$CF_DIR/etc" CENTRIFUGO_BUILD_ROOT="$CF_DIR/root"
+    SETUP_WWW_ROOT="$CF_DIR/www")
+  while (( $# )) && [[ $1 != -- ]]; do envs+=("$1"); shift; done
+  shift
+  out=$(env "${envs[@]}" bash "$SCRIPT_DIR/setup.sh" "$@" 2>&1)
+  rc=$?
+  if { [[ $expect == ok && $rc -eq 0 ]] || [[ $expect == fail && $rc -ne 0 ]]; } \
+     && { [[ -z $text ]] || grep -qF -- "$text" <<<"$out"; }; then
+    PASS=$((PASS + 1))
+    printf 'PASS  rc=%d  %s%s\n' "$rc" "$*" "${text:+  [$text]}"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL  rc=%d expected=%s%s  %s\n' "$rc" "$expect" "${text:+ with \"$text\"}" "$*"
+    printf '%s\n' "$out" | sed 's/^/      /' | head -6
+  fi
+  CF_OUT=$out
+}
+run_cf ok   'verified fail-closed (checksums.txt + GitHub asset digest' -- --dry-run --centrifugo
+run_cf ok   'origins site-a.example; namespaces xf xf2' -- --dry-run --centrifugo domain=site-a.example prefix=xf,xf2 conns=5000
+run_cf ok   'conns 5000 -> LimitNOFILE 65536, connection_limit 61440' -- --dry-run --centrifugo conns=5000
+run_cf ok   '' -- --dry-run --centrifugo domain=site-a.example,www.site-a.example version=latest
+run_cf ok   '' -- --dry-run --centrifugo version=6.11.0 xf=off nginx=off
+run_cf ok   '' -- --dry-run --basic --nginx --php --centrifugo
+run_cf ok   '' NGINX_BIN=/nonexistent -- --dry-run --centrifugo nginx=off
+run_cf fail "needs setup.sh's nginx" NGINX_BIN=/nonexistent -- --dry-run --centrifugo
+run_cf ok   'api/health 127.0.0.1:8001; memory engine' -- --dry-run --centrifugo
+# engine= (Centrifugo's Redis engine on Valkey) was removed in 1.22.48.
+run_cf fail "--centrifugo: unknown option 'engine'" -- --dry-run --centrifugo engine=valkey
+run_cf fail 'wildcard origins are refused' -- --dry-run --centrifugo 'domain=*.site-a.example'
+run_cf fail 'is not a valid domain name' -- --dry-run --centrifugo domain=-bad.example
+run_cf fail 'prefix=x is invalid' -- --dry-run --centrifugo prefix=x
+run_cf fail 'listed twice' -- --dry-run --centrifugo prefix=xf,xf
+run_cf fail 'conns=abc is invalid' -- --dry-run --centrifugo conns=abc
+run_cf fail 'conns=99 is invalid' -- --dry-run --centrifugo conns=99
+run_cf fail 'only Centrifugo v6' -- --dry-run --centrifugo version=7.0.0
+run_cf fail 'only Centrifugo v6' -- --dry-run --centrifugo version=5.4.0
+run_cf fail 'is invalid (pin, latest' -- --dry-run --centrifugo version=6.x
+run_cf fail 'xf=on is invalid' -- --dry-run --centrifugo xf=on
+run_cf fail 'secret or apikey' -- --dry-run --centrifugo rotate=all
+run_cf fail 'takeover=2 is invalid' -- --dry-run --centrifugo takeover=2
+run_cf fail "unknown option 'port'" -- --dry-run --centrifugo port=8000
+run_cf fail "unknown option 'secret'" -- --dry-run --centrifugo secret=abc
+run_cf fail "unknown option 'key'" -- --dry-run --centrifugo key=abc
+run_cf fail 'requires a value' -- --dry-run --centrifugo domain=
+run_cf fail '' -- --dry-run --optimize --centrifugo
+run_cf fail '' -- --dry-run --upgrade-php=8.6 --centrifugo
+run_cf fail '' -- --dry-run --diagnostics --centrifugo
+run_cf fail '' -- --dry-run --restart-all --centrifugo
+run_cf ok   '' -- --dry-run --purge centrifugo
+run_cf ok   'Purge order: centrifugo' -- --dry-run --purge --centrifugo
+run_cf ok   'Purge order: centrifugo nginx' -- --dry-run --purge all
+# A Centrifugo setup.sh did not install is refused unless takeover=1.
+printf '[Service]\nExecStart=/usr/local/bin/centrifugo\n' > "$CF_DIR/units/centrifugo.service"
+run_cf fail 'takeover=1 adopts it' -- --dry-run --centrifugo
+printf '{}\n' > "$CF_DIR/etc/config.json"
+run_cf ok   'imported from the existing config.json' -- --dry-run --centrifugo takeover=1
+rm -f "$CF_DIR/units/centrifugo.service" "$CF_DIR/etc/config.json"
+printf '{}\n' > "$CF_DIR/etc/config.json"
+run_cf fail 'was not written by setup.sh' -- --dry-run --centrifugo
+rm -f "$CF_DIR/etc/config.json"
+# Ports 8000/8001 held by another process.
+printf '%s\n' 'LISTEN 0 4096 127.0.0.1:8000 0.0.0.0:* users:(("python3",pid=999,fd=3))' > "$CF_DIR/ss.out"
+run_cf fail 'port 8000 is already in use (pid 999, python3)' -- --dry-run --centrifugo
+: > "$CF_DIR/ss.out"
+# The plan never prints a secret: <generated> on a fresh host, <kept> with
+# secrets.env, and no 96-hex value either way.
+run_cf ok 'secrets <generated>' -- --dry-run --centrifugo
+if ! grep -qE '[0-9a-f]{96}' <<<"$CF_OUT"; then PASS=$((PASS + 1)); printf 'PASS  the --centrifugo plan prints no secret (fresh host)\n'
+else FAIL=$((FAIL + 1)); printf 'FAIL  the --centrifugo plan printed a 96-hex value\n'; fi
+printf 'HMAC_SECRET=%s\nAPI_KEY=%s\n' "$(printf 'a%.0s' {1..96})" "$(printf 'b%.0s' {1..96})" > "$CF_DIR/etc/secrets.env"
+run_cf ok 'secrets <kept>' -- --dry-run --centrifugo rotate=secret
+if ! grep -qE '[0-9a-f]{96}' <<<"$CF_OUT" && grep -qF 'token secret rotated' <<<"$CF_OUT"; then
+  PASS=$((PASS + 1)); printf 'PASS  the --centrifugo plan prints no secret (kept, rotate=secret)\n'
+else FAIL=$((FAIL + 1)); printf 'FAIL  the --centrifugo plan printed a secret or missed the rotation\n'; fi
+rm -f "$CF_DIR/etc/secrets.env"
+# A mistyped secret= never reaches the run log.
+CFLOG=$TMP/cf-log
+mkdir -p "$CFLOG"
+( cd "$CFLOG" && env PATH="$CF_DIR/stub:$PATH" NGINX_BIN="$CF_DIR/nginx" CENTRIFUGO_BUILD_SYSTEMD_DIR="$CF_DIR/units" \
+    bash "$SCRIPT_DIR/setup.sh" --dry-run --centrifugo secret=topsecretvalue >/dev/null 2>&1 )
+if ! grep -rqF topsecretvalue "$CFLOG"; then PASS=$((PASS + 1)); printf 'PASS  the run log never records a --centrifugo secret= value\n'
+else FAIL=$((FAIL + 1)); printf 'FAIL  the run log recorded a --centrifugo secret= value\n'; fi
 
 # The removed migration unit's hidden mode is an unknown argument.
 run fail --dry-run --optimize --migrate-1.22-unit /tmp/report

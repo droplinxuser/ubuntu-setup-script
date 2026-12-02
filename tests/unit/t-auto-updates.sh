@@ -28,6 +28,10 @@ trap 'rm -rf "$TMP"' EXIT
 
 export SETUP_TEST_SOURCE_ONLY=1
 export SETUP_STATE_DIR="$TMP/state"
+# Hermetic against the host's own Centrifugo (1.22.48): the chain runs every
+# installed build tool, so the real one would fetch and rewrite system files.
+export SETUP_BUILD_TOOL_CENTRIFUGO="$TMP/no-centrifugo-build.sh"
+export CENTRIFUGO_BUILD_ROOT="$TMP/no-setup-centrifugo" CENTRIFUGO_BUILD_SYSTEMD_DIR="$TMP/no-systemd" CENTRIFUGO_BUILD_UNIT_DIR="$TMP/no-systemd" CENTRIFUGO_BUILD_LINK_DIR="$TMP/no-bin"
 # A runner with the knob set would change every default below.
 unset SETUP_AUTO_UPDATES AUTO_UPDATES
 export APT_AUTO_UPGRADES_FILE="$TMP/apt/20auto-upgrades"

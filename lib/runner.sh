@@ -57,11 +57,15 @@ print_summary() {
   done
   printf '%-10s %-8s %s\n' 'TOTAL' '' "$(format_duration "$total")"
 
-  local failed=0
+  ! services_failed
+}
+# 0 when a step of this run FAILED.
+services_failed() {
+  local s
   for s in "${SERVICE_ORDER[@]}"; do
-    [[ ${SVC_STATUS[$s]:-} == FAILED ]] && failed=1
+    [[ ${SVC_STATUS[$s]:-} == FAILED ]] && return 0
   done
-  return "$failed"
+  return 1
 }
 
 print_plan() {
@@ -73,6 +77,8 @@ print_plan() {
     printf 'Purge order: %s\n' "${PURGE_ORDER[*]}"
     printf 'Notes: services are stopped/disabled; packages, data, configuration and logs are preserved.\n'
     printf '       nginx/php/valkey: the compiled build, its unit, PATH links, tmpfiles and build units are removed;\n'
+    printf '       centrifugo: its unit, binaries, vhost includes and config.php blocks are removed; /etc/centrifugo\n'
+    printf '       (secrets included), /etc/default/centrifugo and the credentials file stay;\n'
     printf '       /etc/nginx, /etc/php, /etc/valkey, data, logs and /var/backups/setup-1.22 stay.  The shared\n'
     printf '       refresh/CPU-rebuild units and LLVM go only with the last remaining build.\n'
     printf '       Packages that existed before setup.sh are preserved for --others.\n'
@@ -119,6 +125,10 @@ print_plan() {
           "${OPT[valkey.ram]:-auto (memory plan)}" \
           "${OPT[valkey.policy]:-allkeys-lru}"
         printf '  %-10s %s\n' "" "$(valkey_build_plan 2>/dev/null || true)"
+        ;;
+      centrifugo)
+        printf '  %-10s install after the other services (origins and wiring come from the XenForo vhosts)\n' "$s"
+        centrifugo_plan
         ;;
       elastic)
         printf '  %-10s host=%s ram=%s\n' "$s" \

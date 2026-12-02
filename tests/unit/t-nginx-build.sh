@@ -905,7 +905,7 @@ tnb_last_case() ( # component-being-purged layout... -> "kept|removed|partial di
   shift
   set +eE; trap - ERR
   rm -rf "$T"; mkdir -p "$T/units"
-  NGINX_ROOT=$T/nginx SETUP_BUILD_PHP_ROOT=$T/php SETUP_BUILD_VALKEY_ROOT=$T/valkey
+  NGINX_ROOT=$T/nginx SETUP_BUILD_PHP_ROOT=$T/php SETUP_BUILD_VALKEY_ROOT=$T/valkey SETUP_BUILD_CENTRIFUGO_ROOT=$T/centrifugo
   SETUP_BUILD_CPU_UNIT=$T/units/setup-build-cpu.service
   SETUP_BUILD_REFRESH_UNIT=$T/units/setup-build-refresh.service
   SETUP_BUILD_REFRESH_TIMER=$T/units/setup-build-refresh.timer

@@ -65,12 +65,15 @@ RUN_LOG_START_EPOCH=0
 
 # Never write a password into the log header.  --mariadb pass=... is the only
 # secret accepted on the command line today; keep the pattern broad enough to
-# cover future password= options too.
+# cover future password= options too.  secret=/key=/apikey= are refused
+# (--centrifugo generates its secrets and takes none), but a mistyped one is
+# masked before the refusal reaches the log.
 log_safe_args() {
   local arg out=()
   for arg in "$@"; do
     case "$arg" in
       pass=*|password=*|*[Pp]assword=*) arg="${arg%%=*}=***" ;;
+      secret=*|*[_-]secret=*|key=*|apikey=*|api_key=*|*[_-]key=*) arg="${arg%%=*}=***" ;;
     esac
     out+=("$arg")
   done

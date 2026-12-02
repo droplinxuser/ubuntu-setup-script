@@ -22,7 +22,11 @@
 #     gc_probability=1/gc_divisor=1000 from php.ini-production) and one
 #     /var/lib/php/sessions-<user> per pool that runs as another user;
 #   - one active version (/etc/php/setup-active) that owns the shared socket
-#     /run/php/php-fpm.sock, /usr/local/bin/php and the CPU-change chain.
+#     /run/php/php-fpm.sock, /usr/local/bin/php and the CPU-change chain;
+#   - the PGO gate of --optimize (1.22.48: SETUP_PHP_PGO / PHP_PGO, on by
+#     default; the tool's `pgo` does the work) and the sites it trains on
+#     (php_build_pgo_targets: the vhosts of /etc/nginx/conf.d, their Host
+#     names and the live pool that serves each).
 #
 # It can also be sourced on its own (the tool's daily refresh sources the
 # installed copy, ROOT/php-build-lib.sh): helpers that live elsewhere in
@@ -35,6 +39,7 @@ PHP_BUILD_TOOL="${PHP_BUILD_ROOT}/php-build.sh"
 PHP_BUILD_CONF_FILE="${PHP_BUILD_ROOT}/php-build.conf"
 PHP_BUILD_COMMON_FILE="${PHP_BUILD_ROOT}/build-common.sh"
 PHP_BUILD_LIB_FILE="${PHP_BUILD_ROOT}/php-build-lib.sh"
+PHP_BUILD_PGO_FILE="${PHP_BUILD_ROOT}/php-pgo.sh"
 PHP_BUILD_TEMPLATES="${PHP_BUILD_ROOT}/templates"
 PHP_BUILD_LOG_DIR="${PHP_BUILD_ROOT}/logs"
 PHP_BUILD_CACHE=${PHP_BUILD_CACHE:-/var/cache/setup-php-build}
@@ -62,6 +67,60 @@ PHP_BUILD_CHANGED=0
 # only those need a restart (systemd applies them only to a new process);
 # everything else (a binary, ini, pools) is applied by a reload (1.22.18).
 PHP_BUILD_UNIT_CHANGED=0
+
+# PHP PGO (1.22.48, operator decision 2026-12-02): php-fpm is compiled with
+# LLVM IR profile-guided optimisation from a guest crawl of this host's own
+# sites (tools/php-build.sh `pgo`, tools/php-pgo.sh).  Measured
+# (tests/stress-site/RESULTS.md): EPYC 7401P PGO +6.1 to +8.4 % req/s on
+# every XenForo tier; Xeon E-2236 PGO+BOLT +7 to +10 % over the plain build.
+#   SETUP_PHP_PGO=0|1 (PHP_PGO in /etc/default/setup-tuning): 0 keeps the
+#     plain php-fpm (a PGO build is rebuilt plain at the next --optimize).
+# The environment wins over the host file.  off|no|false|0 mean 0,
+# on|yes|true|1 or empty mean 1 (any case).  Any other environment value is
+# recorded in PHP_PGO_INVALID and refused by validate_all before anything
+# changes (this runs while setup.sh is sourced); an unknown value in the
+# host file means the default.  The tool reads the same file itself (the
+# refresh and rebuild units run without setup.sh).
+PHP_PGO_PERSIST=0
+# shellcheck disable=SC2034 # read by lib/validate.sh (validate_all)
+PHP_PGO_INVALID=""
+# shellcheck disable=SC2034 # PHP_PGO_INVALID: read by lib/validate.sh
+php_build_pgo_opts_load() {
+  local v
+  if [[ -n ${SETUP_PHP_PGO+x} ]]; then
+    PHP_PGO_PERSIST=1
+    case ${SETUP_PHP_PGO,,} in
+      off|no|false|0) PHP_PGO=0 ;;
+      on|yes|true|1|'') PHP_PGO=1 ;;
+      *) PHP_PGO_INVALID=$SETUP_PHP_PGO
+         PHP_PGO=1 PHP_PGO_PERSIST=0 ;;
+    esac
+    return 0
+  fi
+  v=${PHP_PGO:-1}
+  case ${v,,} in
+    off|no|false|0) PHP_PGO=0 ;;
+    *) PHP_PGO=1 ;;
+  esac
+  return 0
+}
+php_build_pgo_opts_load
+
+# Persist the PGO choice: always when the environment set it this run;
+# otherwise re-write the opt-out read from the host file when the file no
+# longer carries it (the profile reset keeps PHP_PGO, RESET_KEEP_PINS).
+php_build_pgo_persist() {
+  local value=${PHP_PGO:-1} f=${SETUP_TUNING_FILE:-/etc/default/setup-tuning}
+  declare -F persist_tuning_var >/dev/null || return 0
+  if (( ${PHP_PGO_PERSIST:-0} )); then
+    persist_tuning_var PHP_PGO "$value"
+    _pb_note "PHP: PHP_PGO=${value} persisted in /etc/default/setup-tuning"
+    PHP_PGO_PERSIST=0
+  elif [[ $value != 1 ]] && ! grep -qx "PHP_PGO=${value}" "$f" 2>/dev/null; then
+    persist_tuning_var PHP_PGO "$value"
+  fi
+  return 0
+}
 
 # ---------------------------------------------------------------------------
 # Extension sets (REVISION 3)
@@ -195,6 +254,193 @@ php_build_detect_apps() {
     seen[$root]=1
     printf '%s\t%s\n' "$app" "$root"
   done
+}
+
+# "root<TAB>server names<TAB>fastcgi_pass" of every top-level server block
+# of an nginx vhost file (roots without quotes or a trailing slash).
+_pb_vhost_blocks() { # file
+  [[ -r $1 ]] || return 0
+  awk -v q="'" '
+    { l = $0; sub(/#.*/, "", l) }
+    depth == 0 && l ~ /^[[:space:]]*server[[:space:]]*\{/ { inb = 1; names = ""; root = ""; pass = "" }
+    inb && l ~ /^[[:space:]]*server_name[[:space:]]/ { v = l; sub(/^[[:space:]]*server_name[[:space:]]+/, "", v); sub(/;.*/, "", v); names = names " " v }
+    inb && root == "" && l ~ /^[[:space:]]*root[[:space:]]/ {
+      v = l; sub(/^[[:space:]]*root[[:space:]]+/, "", v); sub(/;.*/, "", v); gsub(/"/, "", v); gsub(q, "", v)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", v); sub(/\/$/, "", v); root = v }
+    inb && pass == "" && l ~ /fastcgi_pass[[:space:]]/ { v = l; sub(/.*fastcgi_pass[[:space:]]+/, "", v); sub(/;.*/, "", v); gsub(/[[:space:]]/, "", v); pass = v }
+    { t = l; o = gsub(/\{/, "", t); t = l; c = gsub(/\}/, "", t); depth += o - c
+      if (inb && depth <= 0) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", names); print root "\t" names "\t" pass; inb = 0; depth = 0 } }' "$1"
+}
+
+# The unix socket of an nginx upstream NAME (its first `server unix:PATH`)
+# in the nginx tree, empty when there is none.
+_pb_nginx_upstream_unix() { # name
+  local t=${PHP_BUILD_NGINX:-/etc/nginx} f
+  [[ ${1:-} =~ ^[A-Za-z0-9_.-]+$ ]] || return 0
+  for f in "$t"/nginx.conf "$t"/http.d/*.conf "$t"/conf.d/*.conf; do
+    [[ -r $f ]] || continue
+    awk -v n="$1" '
+      { l = $0; sub(/#.*/, "", l) }
+      l ~ /^[[:space:]]*upstream[[:space:]]/ { v = l; sub(/^[[:space:]]*upstream[[:space:]]+/, "", v); sub(/[[:space:]{].*/, "", v); inb = (v == n); next }
+      inb && l ~ /^[[:space:]]*server[[:space:]]+unix:/ { v = l; sub(/^[[:space:]]*server[[:space:]]+unix:/, "", v); sub(/[[:space:];].*/, "", v); print v; exit }
+      inb && l ~ /\}/ { inb = 0 }' "$f"
+  done | sed -n 1p
+}
+
+# "pool-file<TAB>section" of the X.Y pool that listens on PATH; the [www]
+# pool when none does ("-" as the file when there is no pool file: a field
+# is never empty, tab-separated reads would merge it).
+_pb_pool_for_listen() { # X.Y path
+  local f hit=""
+  if [[ -n ${2:-} ]]; then
+    for f in "$PHP_BUILD_ETC/$1"/fpm/pool.d/*.conf; do
+      [[ -r $f ]] || continue
+      hit=$(awk -v p="$2" -v f="$f" '
+        /^[[:space:]]*[;#]/ { next }
+        /^[[:space:]]*\[[^]]+\]/ { s = $0; gsub(/^[[:space:]]*\[|\].*$/, "", s); next }
+        /^[[:space:]]*listen[[:space:]]*=/ { v = $0; sub(/^[^=]*=/, "", v); gsub(/^[[:space:]"]+|[[:space:]"]+$/, "", v)
+          if (v == p && s != "") { print f "\t" s; exit } }' "$f")
+      [[ -n $hit ]] && { printf '%s' "$hit"; return 0; }
+    done
+  fi
+  for f in "$PHP_BUILD_ETC/$1"/fpm/pool.d/*.conf; do
+    [[ -r $f ]] && grep -qE '^[[:space:]]*\[www\]' "$f" && { printf '%s\twww' "$f"; return 0; }
+  done
+  printf -- '-\twww'
+}
+
+# A vhost file with its include lines replaced by what they include (paths
+# relative to the nginx tree, globs expanded, three levels deep); a line that
+# holds more than the include is kept as it is.
+_pb_nginx_expand() { # file [level]
+  local f=$1 lvl=${2:-0} t=${PHP_BUILD_NGINX:-/etc/nginx} line inc p
+  local re='^[[:space:]]*include[[:space:]]+([^;[:space:]]+)[[:space:]]*;[[:space:]]*(#.*)?$'
+  [[ -r $f ]] || return 0
+  while IFS= read -r line || [[ -n $line ]]; do
+    if (( lvl < 3 )) && [[ $line =~ $re ]]; then
+      inc=${BASH_REMATCH[1]}; inc=${inc//\"/}; inc=${inc//\'/}
+      [[ $inc == /* ]] || inc=$t/$inc
+      # shellcheck disable=SC2086 # nginx include globs
+      for p in $inc; do [[ -f $p ]] && _pb_nginx_expand "$p" $(( lvl + 1 )); done
+      continue
+    fi
+    printf '%s\n' "$line"
+  done < "$f"
+}
+
+# 0 when the top-level server block of FILE that holds ROOT keeps anonymous
+# guests out of its home page or its PHP: auth_basic or auth_request (not
+# off), `deny all` or satisfy at server level, in `location /` (=, ^~), or
+# in a regex location for .php that is not tied to one path (`~ \.php$`,
+# not `~ ^/xmlrpc\.php`); includes are read too.  Such a site is never
+# trained: the temporary nginx would serve it to the crawl without them.
+_pb_vhost_restricted() { # file root
+  _pb_nginx_expand "$1" | awk -v r="$2" -v q="'" '
+    function gate(s,   a, n) {
+      n = split(s, a, /[[:space:]]+/)
+      if (a[1] == "auth_basic" || a[1] == "auth_request") { v = tolower(a[2]); gsub(/"/, "", v); gsub(q, "", v); return v != "off" }
+      if (a[1] == "deny" && a[2] == "all") return 1
+      return a[1] == "satisfy"
+    }
+    function home_or_php(s,   a, n) {
+      n = split(s, a, /[[:space:]]+/)
+      if (a[1] != "location") return 0
+      if (n == 2 && a[2] == "/") return 1
+      if (n == 3 && (a[2] == "=" || a[2] == "^~") && a[3] == "/") return 1
+      return n >= 3 && (a[2] == "~" || a[2] == "~*") && index(a[3], "\\.php") > 0 && substr(a[3], 1, 2) != "^/"
+    }
+    { l = $0; sub(/#.*/, "", l); buf = buf " " l
+      while (match(buf, /[{};]/)) {
+        st = substr(buf, 1, RSTART - 1); ch = substr(buf, RSTART, 1); buf = substr(buf, RSTART + 1)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", st)
+        if (ch == "{") {
+          d++
+          if (d == 1 && st == "server") { srv = 1; root = ""; hit = 0 }
+          chk[d] = (srv && d == 2 && home_or_php(st))
+          continue
+        }
+        if (ch == "}") {
+          if (d == 1 && srv) { if (root == r && hit) { found = 1 } srv = 0 }
+          if (d > 0) d--
+          continue
+        }
+        if (!srv) continue
+        if (d == 1 && root == "" && st ~ /^root[[:space:]]/) {
+          v = st; sub(/^root[[:space:]]+/, "", v); gsub(/"/, "", v); gsub(q, "", v); sub(/\/$/, "", v); root = v
+        }
+        if ((d == 1 || (d == 2 && chk[2])) && gate(st)) hit = 1
+      }
+    }
+    END { exit found ? 0 : 1 }'
+}
+
+# The sites a PGO pass trains on, one per line:
+#   app<TAB>docroot<TAB>host<TAB>pool-file<TAB>pool-section<TAB>aliases
+# From each vhost of /etc/nginx/conf.d whose root is a PHP application (or
+# holds *.php): host is the first real server_name of the server block that
+# holds the root (not _, a wildcard, a regex or an address; aliases are the
+# others, comma-separated), the pool is the one whose listen= is the vhost's
+# fastcgi_pass socket (directly or through an upstream), else [www].  Roots
+# only the /var/www walk finds (no vhost, so no Host name) are not trained.
+# Only sites the live nginx serves to anonymous guests: a server block that
+# restricts its home page or its PHP (_pb_vhost_restricted: auth_basic,
+# auth_request, deny all, satisfy) is skipped, since the training nginx
+# carries none of the live access rules.  A PHP root that is none of the
+# three applications (app type php: an admin or job tool, whose GET links
+# may have side effects the crawl's URL filter does not know) is trained
+# only with PHP_BUILD_PGO_GENERIC=1.  XenForo first, then WordPress,
+# Chevereto and the rest; one line per root; at most
+# PHP_BUILD_PGO_MAX_TARGETS (6).  Read-only.
+php_build_pgo_targets() { # [X.Y]
+  local ver=${1:-} t=${PHP_BUILD_NGINX:-/etc/nginx} max=${PHP_BUILD_PGO_MAX_TARGETS:-6}
+  local file root app blk names pass host aliases n path pool line count=0
+  local -A seen=()
+  local -a ox=() ow=() oc=() op=() nm=()
+  [[ -n $ver ]] || ver=$(php_active_version)
+  [[ $max =~ ^[0-9]+$ ]] || max=6
+  for file in "$t"/conf.d/*.conf; do
+    [[ -f $file ]] || continue
+    root=$(_pb_vhost_root "$file"); root=${root%/}
+    [[ -n $root && -d $root && -z ${seen[$root]:-} ]] || continue
+    app=$(_pb_app_type "$root")
+    if [[ -z $app ]]; then
+      [[ ${PHP_BUILD_PGO_GENERIC:-0} == 1 ]] || continue
+      compgen -G "$root/*.php" >/dev/null || continue; app=php
+    fi
+    blk=$(_pb_vhost_blocks "$file" | awk -F'\t' -v r="$root" '$1 == r { print; exit }')
+    [[ -n $blk ]] || continue
+    _pb_vhost_restricted "$file" "$root" && continue
+    IFS=$'\t' read -r _ names pass <<<"$blk"
+    host=""; aliases=""
+    # read -a, not $names: a wildcard name must not glob.
+    read -ra nm <<<"$names"
+    for n in ${nm[@]+"${nm[@]}"}; do
+      [[ $n != _ && $n =~ ^[A-Za-z0-9.-]+$ && ! $n =~ ^[0-9.]+$ ]] || continue
+      if [[ -z $host ]]; then host=$n; else aliases+="${aliases:+,}$n"; fi
+    done
+    [[ -n $host ]] || continue
+    path=""
+    case $pass in
+      unix:*) path=${pass#unix:} ;;
+      ''|*'$'*|*:*) ;;
+      *) path=$(_pb_nginx_upstream_unix "$pass") ;;
+    esac
+    pool=$(_pb_pool_for_listen "$ver" "$path")
+    seen[$root]=1
+    line=$app$'\t'$root$'\t'$host$'\t'$pool$'\t'$aliases
+    case $app in
+      xenforo) ox+=("$line") ;;
+      wordpress) ow+=("$line") ;;
+      chevereto) oc+=("$line") ;;
+      *) op+=("$line") ;;
+    esac
+  done
+  for line in ${ox[@]+"${ox[@]}"} ${ow[@]+"${ow[@]}"} ${oc[@]+"${oc[@]}"} ${op[@]+"${op[@]}"}; do
+    (( count < max )) || break
+    printf '%s\n' "$line"
+    count=$((count + 1))
+  done
+  return 0
 }
 
 # redis (+ igbinary) a configured site cannot run without: XenForo's own
@@ -669,6 +915,8 @@ php_build_install_support() {
   # serves the old tool, so this order has no window where the unit's
   # ExecStartPre misreads a missing helper as a CPU change.
   _pb_install_if_changed 644 "${SCRIPT_DIR}/tools/build-common.sh" "$PHP_BUILD_COMMON_FILE" || return 1
+  # The PGO training harness (1.22.48), sourced by the tool: before it too.
+  _pb_install_if_changed 644 "${SCRIPT_DIR}/tools/php-pgo.sh" "$PHP_BUILD_PGO_FILE" || return 1
   _pb_install_if_changed 755 "${SCRIPT_DIR}/tools/php-build.sh" "$PHP_BUILD_TOOL" || return 1
   _pb_install_if_changed 644 "${SCRIPT_DIR}/lib/php-build.sh" "$PHP_BUILD_LIB_FILE" || return 1
   # The versions file beside setup.sh is the source of truth; the installed
@@ -703,7 +951,7 @@ ExecStart=${PHP_BUILD_TOOL} rebuild %i
 Nice=10
 IOSchedulingClass=idle
 OOMScoreAdjust=900
-TimeoutStartSec=4h
+TimeoutStartSec=6h
 EOF
 }
 
@@ -1141,11 +1389,32 @@ php_build_current() { # X.Y
   local ver=$1 rc=0
   PHP_BUILD_CHECK_OUT=""
   [[ -f $PHP_BUILD_ROOT/$ver/build.info && -x $(php_fpm_bin "$ver") ]] || { PHP_BUILD_CHECK_OUT="no build"; return 1; }
-  PHP_BUILD_CHECK_OUT=$("$PHP_BUILD_TOOL" check "$ver" 2>&1) || rc=$?
+  PHP_BUILD_CHECK_OUT=$(PHP_BUILD_PGO=${PHP_PGO:-1} "$PHP_BUILD_TOOL" check "$ver" 2>&1) || rc=$?
   (( rc != 10 ))
 }
 
 php_build_bolted() { grep -qx 'bolt=1' "$PHP_BUILD_ROOT/$1/build.info" 2>/dev/null; }
+# A build.info field of X.Y (empty when absent).
+_pb_info() { awk -F= -v k="$2" '$1 == k { print substr($0, length(k) + 2); exit }' "$PHP_BUILD_ROOT/$1/build.info" 2>/dev/null || true; } # X.Y key
+# build.info pgo= (0, 1, off, skipped:*, failed:*; empty on a build from
+# before 1.22.48, which counts as 0) and whether a PGO pass is due: the
+# tool's pgo_retry_due (the same rules: the cheap skips and a training no
+# site answered (noanswer) or an interrupted pass always, thin and
+# failed passes PHP_BUILD_PGO_MAX_TRIES times per build, off once PGO is
+# on again).
+php_build_pgo_state() { _pb_info "$1" pgo; } # X.Y
+php_build_pgo_due() { # X.Y
+  local t
+  t=$(_pb_info "$1" pgo_tries); [[ $t =~ ^[0-9]+$ ]] || t=0
+  case $(php_build_pgo_state "$1") in
+    ''|0) return 0 ;;
+    1) return 1 ;;
+    off) [[ ${PHP_PGO:-1} != 0 ]] ;;
+    skipped:noapp|skipped:nonginx|skipped:memory|skipped:disk|skipped:noanswer) return 0 ;;
+    skipped:thin|failed:*) (( t < ${PHP_BUILD_PGO_MAX_TRIES:-2} )) ;;
+    *) return 0 ;;
+  esac
+}
 # build.info bolt= (0, 1, nolbr, noperf) and whether a BOLT pass may run:
 # not when the tool found no branch samples (nolbr) or no perf sampling at
 # all (noperf) on this host; the next build resets it (1.22.5).
@@ -1167,7 +1436,7 @@ _pb_run_build() { # X.Y
   # The tool's own messages (and its reason on failure) land in the same log.
   local rc=0
   heartbeat_start "PHP ${ver}: build" "$log"
-  PHP_BUILD_LOG_FILE=$log "$PHP_BUILD_TOOL" build "$ver" >>"$log" 2>&1 || rc=$?
+  PHP_BUILD_PGO=${PHP_PGO:-1} PHP_BUILD_LOG_FILE=$log "$PHP_BUILD_TOOL" build "$ver" >>"$log" 2>&1 || rc=$?
   heartbeat_stop
   return "$rc"
 }
@@ -1215,6 +1484,49 @@ php_build_start() { # X.Y OUT
   return 0
 }
 
+# The PGO pass of --optimize (context optimize, mode full, the active
+# version), before the BOLT pass: the tool's `pgo` when it is due.  Never
+# fails the run: a failure leaves the running build serving and is retried
+# by the next --optimize (twice per build).
+_pb_pgo_step() { # X.Y OUT
+  local ver=$1 out=$2 rc=0 log state why
+  state=$(php_build_pgo_state "$ver")
+  if [[ ${PHP_UPGRADE_IN_FLIGHT:-0} == 1 ]]; then
+    # The switch's closing tuner pass holds the build lock and must not swap
+    # binaries before it is verified (R2.5/R14).
+    [[ $state == 1 ]] || _pb_report "$out" "- PHP ${ver}: PGO deferred to the next --optimize (not during the --upgrade-php switch)"
+    return 0
+  fi
+  if [[ ${PHP_PGO:-1} == 0 ]]; then
+    _pb_report "$out" "- PHP ${ver}: PGO off (PHP_PGO=0); php-fpm is the plain build"
+    return 0
+  fi
+  if [[ ${SETUP_PHP_BUILD_PGO:-1} == 0 ]]; then
+    _pb_report "$out" "- PHP ${ver}: PGO skipped for this run (SETUP_PHP_BUILD_PGO=0)"
+    return 0
+  fi
+  if [[ $state == 1 ]]; then
+    _pb_report "$out" "- PHP ${ver}: php-fpm built with PGO ($(_pb_info "$ver" pgo_built), $(_pb_info "$ver" pgo_apps))"
+    return 0
+  fi
+  if ! php_build_pgo_due "$ver"; then
+    _pb_report "$out" "- PHP ${ver}: PGO not retried (pgo=${state}: $(_pb_info "$ver" pgo_why)); the next build tries again (PHP_BUILD_PGO_FORCE=1 ${PHP_BUILD_TOOL} pgo ${ver} forces a run)"
+    return 0
+  fi
+  _pb_report "$out" "- PHP ${ver}: PGO: instrumented build, ~3 min guest crawl of this host's sites on a temporary php-fpm + nginx (127.0.0.1), profile-use build of php-fpm (about 10-15 minutes; the running build keeps serving; the CLI stays the plain build)"
+  log="${PHP_BUILD_LOG_DIR}/pgo-${ver}.log"
+  heartbeat_start "PHP ${ver}: PGO" "$log"
+  PHP_BUILD_PGO=${PHP_PGO:-1} "$PHP_BUILD_TOOL" pgo "$ver" > "$log" 2>&1 || rc=$?
+  heartbeat_stop
+  why=$(_pb_info "$ver" pgo_why)
+  case $rc in
+    0) _pb_report "$out" "- PHP ${ver}: PGO applied to php-fpm ($(_pb_info "$ver" pgo_funcs) functions profiled from $(_pb_info "$ver" pgo_apps))" ;;
+    3) _pb_report "$out" "- PHP ${ver}: PGO skipped (${why:-$(tail -n 1 "$log" 2>/dev/null)})" ;;
+    *) _pb_report "$out" "- PHP ${ver}: PGO not applied (${why:-$(tail -n 1 "$log" 2>/dev/null)}); php-fpm keeps the current build; the next --optimize retries (log: ${PHP_BUILD_LOG_DIR}/pgo-${ver}-*.log)" ;;
+  esac
+  return 0
+}
+
 # Bring PHP X.Y to its build.
 #   MODE     build-only  build into staging when stale (the running build
 #                        keeps serving)
@@ -1235,6 +1547,8 @@ php_build_ensure() { # X.Y MODE CONTEXT OUT
     return 1
   fi
   php_build_install_support || { _pb_report "$out" "- **FAILED** PHP ${ver}: build support files missing from this checkout"; return 1; }
+  # The PGO choice is in the host file before `check` and the build read it.
+  php_build_pgo_persist
   PHP_BUILD_CHANGED=0; PHP_BUILD_UNIT_CHANGED=0
   if [[ $mode != activate ]]; then
     # --php ext=LIST of this run (lib/validate.sh php_ext_request_apply:
@@ -1299,6 +1613,11 @@ php_build_ensure() { # X.Y MODE CONTEXT OUT
       ;;
     *) return 0 ;;
   esac
+  # PGO before BOLT (1.22.48): an activated PGO build records bolt=0 (nolbr
+  # and noperf are kept), so the BOLT gates below work on it unchanged.
+  if [[ $context == optimize && $mode == full && $(php_active_version) == "$ver" ]]; then
+    _pb_pgo_step "$ver" "$out"
+  fi
   # Never inside an --upgrade-php switch (PHP_UPGRADE_IN_FLIGHT=1: its
   # closing tuner pass runs this with the build lock held): the 60 s sample,
   # the binary swap and the restart would land before the switch is
@@ -1334,11 +1653,17 @@ php_build_ensure() { # X.Y MODE CONTEXT OUT
 
 # Dry-run line(s).
 php_build_plan() { # [X.Y]
-  local ver=${1:-} exts
+  local ver=${1:-} exts pgo sites
   [[ -n $ver ]] || ver=$(php_active_version)
   exts=$(php_build_effective_exts "$ver" 2>/dev/null || true)
-  printf 'PHP %s FPM + CLI compiled from upstream sources (versions in php-build.conf); extensions: %s; BOLT under traffic on --optimize' \
-    "${ver:-<newest php.net release>}" "${exts:-<computed at run time>}"
+  if [[ ${PHP_PGO:-1} == 0 ]]; then
+    pgo="PGO off (PHP_PGO=0)"
+  else
+    sites=$(php_build_pgo_targets "$ver" 2>/dev/null | awk -F'\t' '{ printf "%s%s:%s", (NR > 1 ? ", " : ""), $1, $3 }' || true)
+    pgo="php-fpm PGO from a guest crawl of this host's PHP sites (${sites:-none yet: after --domain}) with the CLI left plain"
+  fi
+  printf 'PHP %s FPM + CLI compiled from upstream sources (versions in php-build.conf); extensions: %s; %s; BOLT under traffic on --optimize' \
+    "${ver:-<newest php.net release>}" "${exts:-<computed at run time>}" "$pgo"
 }
 
 # --purge php [ver=X.Y]: stop, disable and remove our unit, the build and
@@ -1375,7 +1700,7 @@ php_build_purge() { # [X.Y]
     _pb_unlink_ours "${PHP_BUILD_USR_BIN}/php"
     rm -f "$PHP_ACTIVE_FILE"
     rm -f "$PHP_BUILD_REBUILD_UNIT" "$PHP_BUILD_TOOL" "$PHP_BUILD_CONF_FILE" "$PHP_BUILD_COMMON_FILE" "$PHP_BUILD_LIB_FILE" \
-      "$PHP_BUILD_TMPFILES" "$PHP_BUILD_TMPFILES_POOLS"
+      "$PHP_BUILD_PGO_FILE" "$PHP_BUILD_TMPFILES" "$PHP_BUILD_TMPFILES_POOLS"
     rm -rf "$PHP_BUILD_TEMPLATES" "${PHP_BUILD_CACHE:?}"
     setup_build_llvm_release php
     # Last-consumer rule (R81): the CPU chain, the refresh timer and the
@@ -1407,7 +1732,8 @@ setup_build_llvm_release() { # php|nginx|valkey: the build being removed
 }
 
 # The clang-N/lld-N/llvm-N/bolt-N packages the tools installed from
-# apt.llvm.org go with the source: left behind, they would stay installed
+# apt.llvm.org (and libclang-rt-N-dev, PHP's PGO profile runtime, 1.22.48)
+# go with the source: left behind, they would stay installed
 # with no update source (R81).  Only packages whose installed version is an
 # apt.llvm.org build ("~++" in the version: Ubuntu's own clang-N never has
 # it, and an operator's Ubuntu toolchain stays), and only when apt's dry run
@@ -1421,7 +1747,7 @@ _pb_llvm_packages_purge() {
     [[ -d $d ]] || continue
     n=${d##*/llvm-}
     [[ $n =~ ^[0-9]+$ ]] || continue
-    for p in "clang-$n" "lld-$n" "llvm-$n" "bolt-$n"; do
+    for p in "clang-$n" "lld-$n" "llvm-$n" "bolt-$n" "libclang-rt-$n-dev"; do
       v=$(dpkg-query -W -f='${Status} ${Version}' "$p" 2>/dev/null || true)
       [[ $v == "install ok installed "* && $v == *'~++'* ]] && pkgs+=("$p")
     done
