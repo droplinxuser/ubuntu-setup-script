@@ -140,8 +140,8 @@ or with --basic on a fresh 26.04 install):
       domain    browser origins: auto = every server_name of the 443 blocks
                 of each XenForo vhost that runs the add-on; or a list
                 (no wildcards)
-      prefix    channel namespaces, one per board (the add-on's
-                ussAccRealtimeChannelPrefix; default xf)
+      prefix    channel namespaces, one per board plus its <prefix>_typing
+                twin (the add-on's ussAccRealtimeChannelPrefix; default xf)
       conns     expected peak member sockets (auto: 2000 below the 4 GB class,
                 else 10000; N plans more); sizes LimitNOFILE, the memory
                 booking and nginx's connection table

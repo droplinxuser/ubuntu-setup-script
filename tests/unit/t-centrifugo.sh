@@ -584,13 +584,20 @@ check "config: the token secret and API key from secrets.env" \
   eq "$(cfj "$CJ" 'print $d->{client}{token}{hmac_secret_key}, ",", $d->{http_api}{key}')" "$s1,$k1"
 check "config: connection_limit is LimitNOFILE - 4096 (10000 sockets: 65536 - 4096)" \
   bash -c '[[ $1 == 61440 && $1 == $(( $2 - 4096 )) ]]' _ "$(cfj "$CJ" 'print $d->{client}{connection_limit}')" "$(centrifugo_nofile)"
-check "config: one namespace with exactly the six add-on keys (no allow_*_for_client)" \
-  eq "$(cfj "$CJ" 'my $n = $d->{channel}{namespaces}; print scalar(@$n), ":", join(",", sort keys %{ $n->[0] })')" \
-  "1:allow_presence_for_subscriber,allow_publish_for_subscriber,force_push_join_leave,join_leave,name,presence,publication_data_format"
+check "config: two namespaces per prefix (xf, xf_typing), each with exactly the add-on's keys (no allow_*_for_client)" \
+  eq "$(cfj "$CJ" 'my $n = $d->{channel}{namespaces}; print scalar(@$n), ":", join(" ", map { $_->{name} } @$n), ":", join(",", sort keys %{ $n->[0] }), ":", join(",", sort keys %{ $n->[1] })')" \
+  "2:xf xf_typing:allow_presence_for_subscriber,allow_publish_for_subscriber,force_push_join_leave,join_leave,name,presence,publication_data_format:allow_presence_for_subscriber,allow_publish_for_subscriber,force_push_join_leave,join_leave,name,presence,publication_data_format"
+check "config: the main namespace is server-publish only with presence; the typing twin is subscriber-publish without presence" \
+  eq "$(cfj "$CJ" 'print join(";", map { my $x = $_; join(",", (map { $x->{$_} ? 1 : 0 } qw(presence allow_presence_for_subscriber allow_publish_for_subscriber join_leave force_push_join_leave)), $x->{publication_data_format}) } @{ $d->{channel}{namespaces} })')" \
+  "1,1,0,0,0,json_object;0,0,1,0,0,json_object"
+check "config: a browser message is capped at 16384 bytes (websocket.message_size_limit)" \
+  eq "$(cfj "$CJ" 'print $d->{websocket}{message_size_limit}')" 16384
 check "config: nothing grants a client publish/subscribe without a token" not grep -q 'for_client' "$CJ"
 CENTRIFUGO_PREFIXES=xf,xf2,board3
 centrifugo_render_config > "$CJ.3"
-check "config: N prefixes give N namespaces in order" eq "$(cfj "$CJ.3" 'print join(" ", map { $_->{name} } @{ $d->{channel}{namespaces} })')" "xf xf2 board3"
+check "config: N prefixes give N namespace pairs in order" eq "$(cfj "$CJ.3" 'print join(" ", map { $_->{name} } @{ $d->{channel}{namespaces} })')" "xf xf_typing xf2 xf2_typing board3 board3_typing"
+check "config: more prefixes change only namespace lines (SIGHUP class)" \
+  eq "$(centrifugo_config_skeleton "$CJ")" "$(centrifugo_config_skeleton "$CJ.3")"
 CENTRIFUGO_PREFIXES=xf
 check "config: no wildcard address and no empty address" bash -c '! grep -qE "0\.0\.0\.0|\"address\": \"\"|\[::\]" "$1"' _ "$CJ"
 centrifugo_render_config > "$CJ.2"
@@ -738,6 +745,8 @@ check "validate: the defaults pass" eq "$(vo_case)" ok
 check "validate: a wildcard origin is refused" has "$(vo_case 'domain=*.site-a.example')" "wildcard origins are refused"
 check "validate: a one-character prefix is refused" has "$(vo_case prefix=x)" "prefix=x is invalid"
 check "validate: a duplicated prefix is refused" has "$(vo_case prefix=xf,xf)" "listed twice"
+check "validate: a prefix equal to another prefix's typing namespace is refused, in either order" \
+  bash -c '[[ $1 == *"collides with the typing namespace"* && $2 == *"collides with the typing namespace"* && $3 == ok ]]' _ "$(vo_case prefix=xf,xf_typing)" "$(vo_case prefix=xf_typing,xf)" "$(vo_case prefix=xf_typing)"
 check "validate: conns must be auto or 100-500000" \
   bash -c '[[ $1 == *"conns=abc is invalid"* && $2 == *"conns=50 is invalid"* && $3 == ok ]]' _ "$(vo_case conns=abc)" "$(vo_case conns=50)" "$(vo_case conns=500000)"
 check "validate: v5 and v7 are refused" bash -c '[[ $1 == *"only Centrifugo v6"* && $2 == *"only Centrifugo v6"* ]]' _ "$(vo_case version=7.0.0)" "$(vo_case version=5.4.0)"
@@ -852,6 +861,12 @@ cf_reset; fx_reset; CF_HMAC_SECRET=$s1 CF_API_KEY=$k1
 
 # ---------------------------------------------------------------- origins
 check "boards: only XenForo roots that run the add-on" eq "$(centrifugo_xf_roots | tr '\n' ' ')" "$BOARD_A "
+check "message limit: an add-on without a 1.1.2+ version_id keeps Centrifugo's 65536" eq "$(centrifugo_ws_message_limit)" 65536
+printf '{ "version_id": 1010170 }\n' > "$BOARD_A/$CENTRIFUGO_ADDON_JSON"
+check "message limit: add-on 1.1.1 keeps 65536" eq "$(centrifugo_ws_message_limit)" 65536
+printf '{ "version_id": 1010270 }\n' > "$BOARD_A/$CENTRIFUGO_ADDON_JSON"
+check "message limit: every board on 1.1.2+ gets 16384" eq "$(centrifugo_ws_message_limit)" 16384
+printf '{}\n' > "$BOARD_A/$CENTRIFUGO_ADDON_JSON"
 centrifugo_origins_detect
 check "origins (auto): every 443 server_name of the add-on's vhost, www included; port-80, wildcard and catch-all names never" \
   eq "${CENTRIFUGO_ORIGINS[*]}" "https://site-a.example https://www.site-a.example"

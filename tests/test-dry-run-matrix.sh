@@ -593,7 +593,8 @@ run_cf() {
   CF_OUT=$out
 }
 run_cf ok   'verified fail-closed (checksums.txt + GitHub asset digest' -- --dry-run --centrifugo
-run_cf ok   'origins site-a.example; namespaces xf xf2' -- --dry-run --centrifugo domain=site-a.example prefix=xf,xf2 conns=5000
+run_cf ok   'origins site-a.example; namespaces xf xf2 (each with its _typing twin)' -- --dry-run --centrifugo domain=site-a.example prefix=xf,xf2 conns=5000
+run_cf fail 'collides with the typing namespace of prefix=xf' -- --dry-run --centrifugo prefix=xf,xf_typing
 run_cf ok   'conns 5000 -> LimitNOFILE 65536, connection_limit 61440' -- --dry-run --centrifugo conns=5000
 run_cf ok   '' -- --dry-run --centrifugo domain=site-a.example,www.site-a.example version=latest
 run_cf ok   '' -- --dry-run --centrifugo version=6.11.0 xf=off nginx=off

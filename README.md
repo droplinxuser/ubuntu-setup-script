@@ -1028,7 +1028,7 @@ a non-zero exit and the optimize report, exactly like `--optimize`.
 | Option | Default | Effect |
 |---|---|---|
 | `domain=auto\|NAME[,NAME]` | `auto` | browser origins (`client.allowed_origins`): `auto` takes every `server_name` of the 443 server blocks of each XenForo vhost whose board has the add-on installed (`src/addons/USS/Accelerator/addon.json`), the `www` redirect block included; port-80 blocks, `_`, regex and wildcard names never.  A list is used as given; a wildcard is refused |
-| `prefix=xf[,xf2]` | `xf` | one channel namespace per board: the add-on's `ussAccRealtimeChannelPrefix` (2-32 of `a-z A-Z 0-9 _ -`) |
+| `prefix=xf[,xf2]` | `xf` | the channel namespaces of each board: the add-on's `ussAccRealtimeChannelPrefix` (2-32 of `a-z A-Z 0-9 _ -`) and its typing twin `<prefix>_typing`.  A prefix equal to another's `<prefix>_typing` is refused |
 | `conns=auto\|N` | 2000 below the 4 GB class, else 10000 (the largest boards peak near 10k members online) | expected peak member sockets (one per open member tab; guests never connect).  It sizes `LimitNOFILE`, the memory booking and nginx's connection table; it never caps members |
 | `version=pin\|6.X.Y\|latest` | `pin` ([`centrifugo-build.conf`](centrifugo-build.conf), 6.10.4, the version the add-on was tested with) | `latest` follows the newest stable 6.x; a v5 or v7 is refused |
 | `xf=auto\|off` | `auto` | write the add-on's settings into each add-on board's `src/config.php` (managed block); `off` leaves config.php alone |
@@ -1074,11 +1074,19 @@ and a mistyped one is masked in the run log.
   `CENTRIFUGO_*` environment names (setup.sh writes it once and never
   again).  `systemd-analyze security` score: 1.1 ("OK") on the test host.
 - **`/etc/centrifugo/config.json`** (root:centrifugo 0640) is fully owned by
-  setup.sh and rendered from `secrets.env` and the options.  The
-  namespaces carry exactly the add-on's keys (presence, presence and
-  publish for subscribers, `json_object` data, no join/leave); nothing
-  lets a client publish or subscribe without a token.  It is checked with
-  `checkconfig --strict` before it replaces the live file.
+  setup.sh and rendered from `secrets.env` and the options.  Each prefix
+  gets two namespaces with exactly the add-on's keys (USS Accelerator
+  1.1.1+): `<prefix>` with presence for subscribers and no subscriber
+  publish (only the board publishes, through the API), and
+  `<prefix>_typing`, the only one browsers publish to (typing signals),
+  without presence; both take `json_object` data only, with no
+  join/leave.  Nothing lets a client publish or subscribe without a
+  token.  `websocket.message_size_limit` (the largest message a browser
+  may send) is 16384 when every board with the add-on runs 1.1.2 or
+  later, which splits its command batches into frames of at most 8000
+  characters; with an older add-on on any board it stays at Centrifugo's
+  65536 until the next run after the upgrade.  It is checked with `checkconfig --strict` before
+  it replaces the live file.
 - **nginx.**  `include h5bp/location/xf_centrifugo.conf;` goes between
   `# BEGIN/END setup.sh centrifugo` markers into the serving 443 block of
   each add-on vhost (server-configs-nginx 1.7.8).  It is one exact
@@ -1121,7 +1129,7 @@ the credentials file:
 
 | Add-on option | Value |
 |---|---|
-| `ussAccRealtimeApiUrl` | `http://127.0.0.1:8001/api` (the internal port, not the add-on's `:8000/api` example) |
+| `ussAccRealtimeApiUrl` | `http://127.0.0.1:8001/api` (the internal port; the add-on's default since 1.1.2) |
 | `ussAccRealtimeApiKey` | `API_KEY` |
 | `ussAccRealtimeSecret` | `HMAC_SECRET` |
 | `ussAccRealtimeWsUrl` | empty (same origin: `wss://<forum host>/connection/websocket`) |

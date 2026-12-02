@@ -8,6 +8,31 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.49 (2026-12-03)
+
+- **`--centrifugo`: a typing namespace per board, and no browser publish
+  on the main one (USS Accelerator 1.1.1+).**  Each `prefix=` now
+  renders two namespaces: `<prefix>` keeps presence for subscribers but
+  turns `allow_publish_for_subscriber` off (only the board publishes,
+  through the server API), and `<prefix>_typing` is the only namespace
+  browsers publish to (typing signals), with presence off.  Both accept
+  `json_object` data only, with no join/leave.  Add-on 1.1.0 published
+  typing on the main namespace, so with this release its typing
+  indicator stops; update the add-on.
+  - A prefix list where one prefix equals another's `<prefix>_typing`
+    (`prefix=xf,xf_typing`) is refused before anything changes.
+  - `websocket.message_size_limit` drops from 65536 to 16384, the largest
+    message a browser may send, once every board with the add-on runs
+    1.1.2 or later (read from each board's `addon.json`); 1.1.2 splits
+    its command batches into frames of at most 8000 characters.  While
+    any board runs 1.1.1 or older, which can send one ~50 KB subscribe
+    frame after a reconnect, the limit stays 65536; re-run after the
+    add-on upgrade to lower it.
+  - Upgrade: the next run rewrites `config.json`.  The namespaces alone
+    would be a SIGHUP; the new message size limit makes it one restart,
+    and the sockets it drops are counted first.  The credentials file
+    names the typing twins.
+
 ## 1.22.48 (2026-12-02)
 
 - **New `--centrifugo` (operator decision): Centrifugo v6 for the USS

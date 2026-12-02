@@ -47,6 +47,17 @@ CENTRIFUGO_HEALTH_URL="http://127.0.0.1:${CENTRIFUGO_API_PORT}/health"
 # The add-on's maximum token lifetime (86400 s) plus 5 minutes: a token
 # signed with the old key just before a rotation stays valid to its end.
 CENTRIFUGO_PREV_WINDOW=86700
+# The largest WebSocket message a browser may send
+# (websocket.message_size_limit; Centrifugo's default is 65536).  The
+# add-on sends a connect, batches of subscribe / sub_refresh commands
+# (about 320 bytes each; USS Accelerator 1.1.2+ splits a batch into
+# frames of at most half this limit) and small typing publishes.
+CENTRIFUGO_WS_MESSAGE_LIMIT=16384
+# Centrifugo's default, kept while any board runs an add-on older than
+# 1.1.2 (version_id 1010270), which sends a reconnect's subscribes in one
+# frame of up to ~50 KB.
+CENTRIFUGO_WS_MESSAGE_LIMIT_LEGACY=65536
+CENTRIFUGO_ADDON_SPLIT_VERSION_ID=1010270
 CENTRIFUGO_NGINX_BEGIN='# BEGIN setup.sh centrifugo'
 CENTRIFUGO_NGINX_END='# END setup.sh centrifugo'
 CENTRIFUGO_NGINX_INCLUDE='include h5bp/location/xf_centrifugo.conf;'
@@ -172,6 +183,10 @@ centrifugo_values_check() {
     [[ $p =~ $CENTRIFUGO_PREFIX_RE ]] || { REPLY="--centrifugo prefix=${p} is invalid (2-32 of a-z A-Z 0-9 _ -, the add-on's ussAccRealtimeChannelPrefix)"; return 1; }
     [[ $seen != *" $p "* ]] || { REPLY="--centrifugo prefix=${p} is listed twice"; return 1; }
     seen+="$p "
+  done
+  # Each prefix also owns <prefix>_typing; no prefix may be another's twin.
+  for p in $(centrifugo_list "$CENTRIFUGO_PREFIXES"); do
+    [[ $seen != *" ${p}_typing "* ]] || { REPLY="--centrifugo prefix=${p}_typing collides with the typing namespace of prefix=${p} (each board uses <prefix> and <prefix>_typing)"; return 1; }
   done
   [[ -n ${CENTRIFUGO_PREFIXES//,/} ]] || { REPLY="--centrifugo prefix= is empty"; return 1; }
   if [[ $CENTRIFUGO_CONNS != auto ]]; then
@@ -373,6 +388,20 @@ centrifugo_xf_roots() { # [all]
   return 0
 }
 
+# websocket.message_size_limit: 16384 when every board with the add-on
+# runs 1.1.2 or later (or none is found), else Centrifugo's 65536.
+centrifugo_ws_message_limit() {
+  local root v
+  while IFS= read -r root; do
+    v=$(grep -o '"version_id"[[:space:]]*:[[:space:]]*[0-9]*' "${root}/${CENTRIFUGO_ADDON_JSON}" 2>/dev/null | grep -o '[0-9]*$' || true)
+    if [[ ! $v =~ ^[0-9]+$ ]] || (( v < CENTRIFUGO_ADDON_SPLIT_VERSION_ID )); then
+      printf '%s' "$CENTRIFUGO_WS_MESSAGE_LIMIT_LEGACY"
+      return 0
+    fi
+  done < <(centrifugo_xf_roots)
+  printf '%s' "$CENTRIFUGO_WS_MESSAGE_LIMIT"
+}
+
 # Top-level server blocks of a vhost file, one line each:
 # "endline<TAB>443<TAB>main<TAB>ws<TAB>names".  443: a listen on 443; main:
 # a root or the XenForo PHP include (the block that serves, not a
@@ -467,11 +496,15 @@ centrifugo_render_config() {
   printf '    "connection_limit": %s\n  },\n' "$(centrifugo_connection_limit)"
   printf '  "channel": {\n    "namespaces": [\n'
   for p in $(centrifugo_list "$CENTRIFUGO_PREFIXES"); do
-    ns="{ \"name\": \"${p}\", \"presence\": true, \"allow_presence_for_subscriber\": true, \"allow_publish_for_subscriber\": true, \"publication_data_format\": \"json_object\", \"join_leave\": false, \"force_push_join_leave\": false }"
+    # <p>: only the board (server API) publishes; presence for subscribers
+    ns="{ \"name\": \"${p}\", \"presence\": true, \"allow_presence_for_subscriber\": true, \"allow_publish_for_subscriber\": false, \"publication_data_format\": \"json_object\", \"join_leave\": false, \"force_push_join_leave\": false }"
     if (( first )); then printf '      %s' "$ns"; first=0; else printf ',\n      %s' "$ns"; fi
+    # <p>_typing: the only namespace browsers publish to (typing signals)
+    ns="{ \"name\": \"${p}_typing\", \"presence\": false, \"allow_presence_for_subscriber\": false, \"allow_publish_for_subscriber\": true, \"publication_data_format\": \"json_object\", \"join_leave\": false, \"force_push_join_leave\": false }"
+    printf ',\n      %s' "$ns"
   done
   printf '\n    ]\n  },\n'
-  printf '  "websocket": { "message_size_limit": 65536 },\n'
+  printf '  "websocket": { "message_size_limit": %s },\n' "$(centrifugo_ws_message_limit)"
   printf '  "http_api": {\n    "key": "%s",\n    "insecure": false\n  },\n' "$CF_API_KEY"
   printf '  "admin": { "enabled": false },\n  "prometheus": { "enabled": false },\n'
   printf '  "health": { "enabled": true },\n  "swagger": { "enabled": false },\n'
@@ -871,7 +904,7 @@ centrifugo_credentials_text() {
   printf 'WebSocket      127.0.0.1:%s, browsers: wss://<forum host>/connection/websocket\n' "$CENTRIFUGO_WS_PORT"
   printf 'API, health    127.0.0.1:%s (never proxied)\n' "$CENTRIFUGO_API_PORT"
   printf 'Origins        %s\n' "${CENTRIFUGO_ORIGINS[*]:-(none yet: re-run setup.sh --centrifugo once the add-on and its vhost exist)}"
-  printf 'Namespaces     %s (ussAccRealtimeChannelPrefix must equal one of them)\n\n' "${CENTRIFUGO_PREFIXES//,/ }"
+  printf 'Namespaces     %s, each with its <prefix>_typing twin (ussAccRealtimeChannelPrefix must equal one of the prefixes)\n\n' "${CENTRIFUGO_PREFIXES//,/ }"
   printf 'src/config.php (setup.sh writes it between "%s" and "%s" with xf=auto):\n' "$CENTRIFUGO_XF_BEGIN" "$CENTRIFUGO_XF_END"
   printf '%s\n\n' "$(centrifugo_xf_line)"
   printf 'Or ACP > Options > USS Accelerator:\n'
@@ -1066,7 +1099,7 @@ centrifugo_plan() {
   printf '  %-10s unit %s (hardened, no egress, no writable path), user centrifugo\n' "" "$CENTRIFUGO_UNIT_FILE"
   printf '  %-10s ws 127.0.0.1:%s, api/health 127.0.0.1:%s; memory engine\n' "" "$CENTRIFUGO_WS_PORT" "$CENTRIFUGO_API_PORT"
   printf '  %-10s secrets %s: HMAC_SECRET, API_KEY in %s\n' "" "$secrets" "$CENTRIFUGO_SECRETS"
-  printf '  %-10s origins %s; namespaces %s\n' "" "$( [[ $CENTRIFUGO_DOMAINS == auto ]] && echo "auto (server_name of the add-on's XenForo vhosts)" || echo "$CENTRIFUGO_DOMAINS")" "${CENTRIFUGO_PREFIXES//,/ }"
+  printf '  %-10s origins %s; namespaces %s (each with its _typing twin)\n' "" "$( [[ $CENTRIFUGO_DOMAINS == auto ]] && echo "auto (server_name of the add-on's XenForo vhosts)" || echo "$CENTRIFUGO_DOMAINS")" "${CENTRIFUGO_PREFIXES//,/ }"
   printf '  %-10s conns %s -> LimitNOFILE %s, connection_limit %s, memory booking %s MB\n' "" "$(centrifugo_conns)" "$(centrifugo_nofile)" "$(centrifugo_connection_limit)" "$(centrifugo_mem_mb)"
   printf '  %-10s nginx=%s xf=%s: %s XenForo root(s) with the add-on; credentials %s (0600)\n' "" "$CENTRIFUGO_NGINX" "$CENTRIFUGO_XF" "$roots" "$CENTRIFUGO_CREDENTIALS"
 }
