@@ -6998,8 +6998,12 @@ check_tree "proxy guest cache: XenForo proxy never stores an unknown-cookie requ
   grep -qE '^proxy_no_cache .*\$guest_cookie_unlisted' "$NGINX_TREE/h5bp/xf_proxy_pass.conf"
 check_tree "proxy guest cache: XenForo proxy never answers an unknown-cookie request from cache" \
   grep -qE '^proxy_cache_bypass .*\$guest_cookie_unlisted' "$NGINX_TREE/h5bp/xf_proxy_pass.conf"
+# h5bp/anubis/ is not a page cache: its proxy_cache keeps Anubis's verdict on
+# the pass cookie (1.7.10), keyed by the cookie and the address.
 check_tree "proxy guest cache: every proxy_no_cache/proxy_cache_bypass carries the cookie allowlist" \
-  bash -c 'bad=$(grep -rhE "^[[:space:]]*proxy_(no_cache|cache_bypass)[[:space:]]" "$1/h5bp" "$1/conf.d" | grep -v guest_cookie_unlisted || true); [[ -z $bad ]] || { printf "%s\n" "$bad"; exit 1; }' _ "$NGINX_TREE"
+  bash -c 'bad=$(grep -rhE --exclude-dir=anubis "^[[:space:]]*proxy_(no_cache|cache_bypass)[[:space:]]" "$1/h5bp" "$1/conf.d" | grep -v guest_cookie_unlisted || true); [[ -z $bad ]] || { printf "%s\n" "$bad"; exit 1; }' _ "$NGINX_TREE"
+check_tree "Anubis verdict cache: never looked up or stored without a pass cookie" \
+  bash -c 'b=$(cat "$1/h5bp/anubis/locations.conf"); [[ $b == *"proxy_no_cache \$anubis_pass_none;"* && $b == *"proxy_cache_bypass \$anubis_pass_none;"* && $b == *"proxy_cache_valid any 0;"* ]]' _ "$NGINX_TREE"
 # 1.7.8: an AJAX request (X-Requested-With) is neither stored nor answered by
 # the front-proxy cache, as on the FastCGI path (the key has no header in it).
 check_tree "proxy guest cache: XenForo proxy never stores an XHR request" \
@@ -7525,8 +7529,8 @@ check "nginx-build: only the modules server-configs-nginx uses (no mail/stream/s
   bash -c 'for w in http_realip_module http_stub_status_module with-threads without-http_ssi_module without-http_grpc_module; do grep -q -- "$w" <<<"$1" || exit 1; done; ! grep -qE -- "--with-(mail|stream|http_dav|http_mp4|http_sub|http_acme|http_gzip_static|http_v3)" <<<"$1"' _ "$nginx_modules"
 check "nginx-build: only the Brotli filter is compiled in statically (--add-module=ngx_brotli/filter, no brotli_static, never a dynamic module)" \
   bash -c 'grep -qF -- "--add-module=\"\$work/ngx_brotli/filter\"" "$1" && ! grep -qF -- "--add-module=\"\$work/ngx_brotli\"" "$1" && ! grep -qE -- "^[^#]*--add-dynamic-module" "$1"' _ "$ROOT/tools/nginx-build.sh"
-check "nginx-build: auth_basic and limit_req compiled in, limit_conn left out; recipe 8" \
-  bash -c '! grep -q -- "--without-http_auth_basic_module" <<<"$1" && ! grep -q -- "--without-http_limit_req_module" <<<"$1" && grep -q -- "--without-http_limit_conn_module" <<<"$1" && grep -q "^BUILD_RECIPE=8" "$2"' \
+check "nginx-build: auth_basic and limit_req compiled in, limit_conn left out; recipe 9" \
+  bash -c '! grep -q -- "--without-http_auth_basic_module" <<<"$1" && ! grep -q -- "--without-http_limit_req_module" <<<"$1" && grep -q -- "--without-http_limit_conn_module" <<<"$1" && grep -q "^BUILD_RECIPE=9" "$2"' \
   _ "$nginx_modules" "$ROOT/tools/nginx-build.sh"
 unset nginx_modules
 # install_stripped under set -euo pipefail with no GitHub toolchain directory

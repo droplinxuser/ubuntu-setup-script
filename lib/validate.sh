@@ -742,6 +742,13 @@ validate_all() {
   fi
   auto_updates_cli_apply
 
+  # The Anubis challenge (1.22.51): SETUP_ANUBIS was read while setup.sh was
+  # sourced (anubis_opts_load); anubis= of --nginx or --optimize wins.
+  if [[ -n ${ANUBIS_INVALID:-} ]]; then
+    die "SETUP_ANUBIS='${ANUBIS_INVALID}' is invalid (use 0/off/no/false or 1/on/yes/true)"
+  fi
+  anubis_cli_apply
+
   # SETUP_MEM_TOTAL_MB is a dry-run/test stand-in for the host's RAM only.
   if [[ -n ${SETUP_MEM_TOTAL_MB+x} ]] && ! mem_override_allowed; then
     warn "SETUP_MEM_TOTAL_MB is ignored outside --dry-run; the memory class comes from the host (${MEM_GATE_MIN_MB} MB = 4 GB class)"

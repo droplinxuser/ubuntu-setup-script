@@ -349,8 +349,10 @@ check "configure-args: limit_conn, SSI, userid, autoindex, referer and the unuse
     --without-http_autoindex_module --without-http_referer_module --without-http_split_clients_module \
     --without-http_memcached_module --without-http_empty_gif_module --without-http_browser_module \
     --without-http_uwsgi_module --without-http_scgi_module --without-http_grpc_module --without-http_mirror_module
-check "configure-args: no mail, stream, DAV, sub, mp4/flv, auth_request, secure_link or other extra module" \
-  bash -c '! grep -qE -- "^--with-(mail|stream|http_dav|http_sub|http_mp4|http_flv|http_addition|http_auth_request|http_secure_link|http_slice|http_image_filter|http_xslt|http_perl|http_geoip|http_random_index|http_gunzip|compat)" <<<"$1"' _ "$TNB_ARGS"
+check "configure-args: no mail, stream, DAV, sub, mp4/flv, secure_link or other extra module" \
+  bash -c '! grep -qE -- "^--with-(mail|stream|http_dav|http_sub|http_mp4|http_flv|http_addition|http_secure_link|http_slice|http_image_filter|http_xslt|http_perl|http_geoip|http_random_index|http_gunzip|compat)" <<<"$1"' _ "$TNB_ARGS"
+check "configure-args: auth_request is built (recipe 9, the Anubis gate)" \
+  tnb_args_have --with-http_auth_request_module
 check "configure-args: the paths of the compiled layout (ROOT/sbin/nginx, /etc/nginx, /run/nginx.pid, www-data)" \
   tnb_args_have "--sbin-path=$TMP/tnb-args/root/sbin/nginx" --conf-path=/etc/nginx/nginx.conf \
     --pid-path=/run/nginx.pid --user=www-data --group=www-data
@@ -373,7 +375,8 @@ tnb_res_ok() {
   # Left out since 1.22.1: commented out with the marker, never a blocker.
   [[ gzip_static =~ $drop && brotli_static =~ $drop ]] || return 1
   [[ gzip_static =~ $unb || brotli_static =~ $unb ]] && return 1
-  [[ auth_request =~ $unb && grpc_pass =~ $unb && valid_referers =~ $unb ]] || return 1
+  [[ auth_request =~ $unb || auth_request =~ $drop ]] && return 1
+  [[ secure_link =~ $unb && grpc_pass =~ $unb && valid_referers =~ $unb ]] || return 1
   # Built-in modules are neither droppable nor blockers.
   local d
   for d in auth_basic auth_basic_user_file limit_req limit_req_zone brotli brotli_comp_level gzip gzip_comp_level stub_status; do
@@ -381,11 +384,11 @@ tnb_res_ok() {
   done
   return 0
 }
-check "directive classes: limit_conn/ssi/gzip_static/brotli_static droppable, auth_request blocks, auth_basic/limit_req/brotli/gzip are built in" tnb_res_ok
+check "directive classes: limit_conn/ssi/gzip_static/brotli_static droppable, secure_link blocks, auth_request/auth_basic/limit_req/brotli/gzip are built in" tnb_res_ok
 check "the tool's droppable list includes gzip_static, brotli_static and the HTTP/3 directives" \
   bash -c 'v=$(sed -n "s/^DROPPABLE_RE='"'"'\(.*\)'"'"'\$/\1/p" "$1" | sed -n 1p); [[ gzip_static =~ $v && brotli_static =~ $v && http3 =~ $v && http3_hq =~ $v && quic_gso =~ $v ]]' _ "$TNB_REPO/tools/nginx-build.sh"
-check "build recipe 8 (1.22.47): a host built with recipe 7 is stale and rebuilds without HTTP/3" \
-  grep -qx 'BUILD_RECIPE=8' "$TNB_REPO/tools/nginx-build.sh"
+check "build recipe 9 (1.22.51): a host built with recipe 8 is stale and rebuilds with auth_request" \
+  grep -qx 'BUILD_RECIPE=9' "$TNB_REPO/tools/nginx-build.sh"
 
 # ---------------------------------------------------------------------------
 # nginx.service and tmpfiles.d (lib/nginx-build.sh)

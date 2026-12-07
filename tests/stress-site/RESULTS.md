@@ -1,11 +1,41 @@
 # Full-stack stress test reports
 
 One section per audit cycle, newest first, from 1.22.0 on.  The current
-cycle report is `AUDIT-20261208-1.22.50.md`.  Older cycle reports and the
+cycle report is `AUDIT-20261208-1.22.51.md`.  Older cycle reports and the
 1.21.x sections of this file were removed from the tree;
 every one is still in git history, for example
 `git show b066be9:tests/stress-site/RESULTS.md` (sections back to 1.19.1)
 or `git show b066be9:tests/stress-site/AUDIT-20261130-1.22.36.md`.
+
+## 1.22.51 Anubis gate on/off A/B — Xeon E-2236 (2026-12-08)
+
+The same nginx (recipe 9), PHP and running Anubis, with the gate's
+includes present (on) or removed (off).  `bench-anubis.sh`, clock 3.6 GHz,
+5 interleaved rounds, wrk -t4 -c100 -d10s over loopback HTTPS (loopback
+never counts, so T2 measures the gate's maps and `limit_req` without a
+challenge).  T1 is the uncompressed 107 KB home page, so it is bounded by
+TLS bytes, not by nginx's request path.
+
+| Tier | off req/s [min-max] | on req/s [min-max] | p99 off → on |
+|---|---:|---:|---:|
+| T1 guest cached home | 31,172 [30,019-31,455] | 32,011 (+2.7 %) [31,128-32,777] | 4.33 → 3.68 ms |
+| T2 guest uncached home | 401 [397-401] | 400 (-0.2 %) [397-401] | 263.7 → 263.7 ms |
+| T3 pass holder, uncached | 401 [398-402] | 399 (-0.5 %) [395-403] | 263.3 → 263.5 ms |
+| T4 Anubis check (verdict cache) | — | 91,791 [91,660-91,884] | 1.81 ms |
+
+A tie on every tier (the arms' ranges overlap; T1's +2.7 % is not a gain
+the gate can cause: a hit is served before it).  Before the verdict cache
+(an unpinned-clock run) T3 was -3.1 % (459 → 445, p99 231 → 238 ms) and
+the check answered 27,990/s from Anubis; with the cache the check answers
+from nginx (110,834/s unpinned, 91,791/s at 3.6 GHz) and T3 ties, so the
+cache ships as part of the gate.
+
+nginx recipe 9 (`auth_request` compiled in, which every host gets) against
+recipe 8, both unBOLTed from the installed recipe, gate off, 5 interleaved
+rounds: guest cached home (br/gzip) 111,624 → 112,675 req/s (+0.9 %, p99
+1.12 → 1.19 ms), guest uncached home 397 → 398 (+0.3 %, p99 274.8 → 270.3
+ms).  A tie.  A challenge flood (500 /64s x 20 requests, 64 at a time)
+peaked Anubis at 28.4 MiB.  Report: `AUDIT-20261208-1.22.51.md`.
 
 ## 1.22.50 nginx tree A/B — Xeon E-2236 (2026-12-08)
 

@@ -470,6 +470,9 @@ OPT_CENTRIFUGO_MB=0
 # Node.js services (1.22.50): their measured RSS plus a quarter, booked the
 # same way (node_mem_mb); 0 without one.
 OPT_NODE_MB=0
+# The Anubis challenge (1.22.51): its GOMEMLIMIT, booked the same way
+# (anubis_mem_mb); 0 when ANUBIS is off.
+OPT_ANUBIS_MB=0
 # Set while plan_install_budget() runs.  A fresh install has no live database
 # or index to measure, so the planner must use the same empty-data floors that
 # --optimize applies instead of the larger "unmeasured" fallbacks.
@@ -805,7 +808,9 @@ plan_memory_budget() {
   # Node.js services (soketi, file shares, pm2) the operator runs: 1.22.50.
   OPT_NODE_MB=$(node_mem_mb 2>/dev/null || true)
   [[ $OPT_NODE_MB =~ ^[0-9]+$ ]] || OPT_NODE_MB=0
-  svc_usable=$(( usable - hp_mb - OPT_CENTRIFUGO_MB - OPT_NODE_MB ))
+  OPT_ANUBIS_MB=$(anubis_mem_mb "$total" 2>/dev/null || true)
+  [[ $OPT_ANUBIS_MB =~ ^[0-9]+$ ]] || OPT_ANUBIS_MB=0
+  svc_usable=$(( usable - hp_mb - OPT_CENTRIFUGO_MB - OPT_NODE_MB - OPT_ANUBIS_MB ))
   (( svc_usable < 0 )) && svc_usable=0
   # Below the 4 GB class (MEM_GATE_MIN_MB; no huge pages) the Elasticsearch
   # direct ceiling first uses the headroom above a 10% OS floor.  It is a
@@ -1373,7 +1378,7 @@ plan_memory_budget() {
   # hardware php_floor is capped at half the budget for the data-tier split) and
   # includes the booked Elasticsearch direct memory and OPcache huge pages.
   OPT_MEM_OVERCOMMIT_MB=0
-  booked=$(( maria_alloc + valkey_alloc + es_alloc + es_book + php_budget + hp_mb + OPT_CENTRIFUGO_MB + OPT_NODE_MB ))
+  booked=$(( maria_alloc + valkey_alloc + es_alloc + es_book + php_budget + hp_mb + OPT_CENTRIFUGO_MB + OPT_NODE_MB + OPT_ANUBIS_MB ))
   # The snapshot fork of the cache may copy up to its maxmemory (1.22.5):
   # report the room left for it; the plan does not shrink the cache for it.
   OPT_VALKEY_COW_ROOM_MB=$(( total - booked - total / 10 ))
@@ -1400,7 +1405,7 @@ plan_memory_budget() {
   fi
   if (( booked > usable )); then
     OPT_MEM_OVERCOMMIT_MB=$(( booked - usable ))
-    warn "Memory plan: service floors and reserved memory (Elasticsearch direct ${es_book} MB, huge pages ${hp_mb} MB, Centrifugo ${OPT_CENTRIFUGO_MB} MB, Node.js ${OPT_NODE_MB} MB) exceed the ${usable} MB budget by ${OPT_MEM_OVERCOMMIT_MB} MB; this host is too small for the selected services"
+    warn "Memory plan: service floors and reserved memory (Elasticsearch direct ${es_book} MB, huge pages ${hp_mb} MB, Centrifugo ${OPT_CENTRIFUGO_MB} MB, Node.js ${OPT_NODE_MB} MB, Anubis ${OPT_ANUBIS_MB} MB) exceed the ${usable} MB budget by ${OPT_MEM_OVERCOMMIT_MB} MB; this host is too small for the selected services"
   fi
 
   OPT_MARIADB_BUDGET_MB=$maria_alloc
@@ -2036,6 +2041,9 @@ memory_plan_summary() {
   fi
   if (( ${OPT_NODE_MB:-0} > 0 )); then
     printf ' Node.js=%sMB' "$OPT_NODE_MB"
+  fi
+  if (( ${OPT_ANUBIS_MB:-0} > 0 )); then
+    printf ' Anubis=%sMB' "$OPT_ANUBIS_MB"
   fi
   printf ')'
   return 0

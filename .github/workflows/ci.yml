@@ -66,7 +66,7 @@ jobs:
           # minute and reports the same findings.
           {
             echo "setup.sh lib/*.sh"
-            echo "tools/build-common.sh tools/php-build.sh tools/php-pgo.sh tools/nginx-build.sh tools/valkey-build.sh tools/centrifugo-build.sh"
+            echo "tools/build-common.sh tools/php-build.sh tools/php-pgo.sh tools/nginx-build.sh tools/valkey-build.sh tools/centrifugo-build.sh tools/anubis-build.sh"
             for f in tests/test-dry-run-matrix.sh tests/test-tuning.sh tests/unit/*.sh \
               tests/stress-site/setup-stress-site.sh tests/stress-site/run-stress.sh \
               tests/stress-site/run-stress-remote.sh tests/stress-site/collect-metrics.sh tools/diff_configs.sh \

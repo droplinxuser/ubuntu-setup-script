@@ -354,6 +354,10 @@ purge_nginx() {
   # tmpfiles and build units; the shared refresh/CPU units and LLVM only
   # when no other build remains (lib/nginx-build.sh).
   nginx_build_purge
+  # The Anubis challenge goes with nginx (unit, binary, key, crawler list,
+  # enabled includes); ANUBIS in /etc/default/setup-tuning is kept, so a
+  # reinstall brings the gate back as it was.
+  anubis_purge
   # The packaged nginx (and Angie) may be installed again.
   purge_apt_pin_remove "nginx nginx-* libnginx-mod-* angie angie-*"
   # Configuration and logs are left on disk.  Reinstalling nginx then

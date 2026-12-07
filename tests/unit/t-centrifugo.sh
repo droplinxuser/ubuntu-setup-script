@@ -1133,7 +1133,7 @@ check "memory: no cliff at the 4 GB class (3499 vs 3501 MB within 1 MB of bookin
 check "memory: the booking is capped at 2048 MB" eq "$(CENTRIFUGO_CONNS=200000; centrifugo_mem_mb)" 2048
 CENTRIFUGO_CONNS=10000; CF_TEST_MEM_MB=8192
 check "memory: booked off the services' share and counted as booked" \
-  bash -c 'b=$(sed -n "/^plan_memory_budget()/,/^}/p" "$1"); [[ $b == *"svc_usable=\$(( usable - hp_mb - OPT_CENTRIFUGO_MB - OPT_NODE_MB ))"* && $b == *"+ hp_mb + OPT_CENTRIFUGO_MB + OPT_NODE_MB ))"* && $b == *"OPT_CENTRIFUGO_MB=\$(centrifugo_mem_mb"* ]]' _ "$ALL_SRC_FILE"
+  bash -c 'b=$(sed -n "/^plan_memory_budget()/,/^}/p" "$1"); [[ $b == *"svc_usable=\$(( usable - hp_mb - OPT_CENTRIFUGO_MB - OPT_NODE_MB - OPT_ANUBIS_MB ))"* && $b == *"+ hp_mb + OPT_CENTRIFUGO_MB + OPT_NODE_MB + OPT_ANUBIS_MB ))"* && $b == *"OPT_CENTRIFUGO_MB=\$(centrifugo_mem_mb"* ]]' _ "$ALL_SRC_FILE"
 out0=$(OPT_CENTRIFUGO_MB=0 memory_plan_summary Memory); out1=$(OPT_CENTRIFUGO_MB=299 memory_plan_summary Memory)
 check "memory: the summary names Centrifugo only when booked (old string otherwise)" \
   bash -c '[[ $1 != *Centrifugo* && $2 == *" Centrifugo=299MB)" && ${2% Centrifugo=299MB)} == "${1%)}" ]]' _ "$out0" "$out1"

@@ -108,6 +108,7 @@ print_plan() {
         printf '  %-10s install\n' "$s"
         printf '  %-10s %s\n' "" "$(nginx_build_plan 2>/dev/null || true)"
         printf '  %-10s the first build takes minutes (LLVM toolchain + compile); nothing serves until it passes\n' ""
+        printf '  %-10s %s\n' "" "$(anubis_plan_text)"
         ;;
       php)
         printf '  %-10s version=%s workers=auto (hardware target)\n' "$s" \

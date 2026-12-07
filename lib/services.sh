@@ -384,6 +384,9 @@ install_nginx() {
     warn "Cloudflare IP update failed; keeping the existing cloudflare.conf"
     "$NGINX_BIN" -t && systemctl reload nginx || true
   fi
+  # The optional Anubis challenge (lib/anubis.sh): after the build, which
+  # carries auth_request.  A failure leaves the gate off, nginx serving.
+  anubis_apply info || warn "Anubis: the challenge is not active (see above); nginx serves without it"
 
   systemctl status nginx --no-pager -l || true
   "$NGINX_BIN" -v || true

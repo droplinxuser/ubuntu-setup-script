@@ -72,11 +72,19 @@ Basic (always required for an install; all values are optional):
              regularly.
 
 Services (optional; only the ones listed are installed):
-  --nginx
+  --nginx [anubis=on|off]
       nginx (latest mainline from nginx.org, built from source) and its
       configuration tree (server-configs-nginx layout under /etc/nginx).
-      There is no bot filter: put Cloudflare or another CDN/WAF in front of
-      the origin.
+      anubis=on (off by default; recorded as ANUBIS in
+      /etc/default/setup-tuning, SETUP_ANUBIS=0|1 for one run) adds a
+      proof-of-work challenge to uncached PHP pages only: 4 a minute per
+      address, the 5th gets the challenge (429) in place of the page, and a
+      solved challenge sets a signed 7-day pass cookie bound to the address.
+      Guest-cache hits, static files, WebSockets, loopback and the search
+      engines' published crawler ranges (refreshed daily) never count.
+      Anubis is compiled on the host from the project's fork with a
+      temporary Go toolchain; if it stops, pages are served without the
+      check.  off removes the gate, its unit, binary, key and verdict cache.
   --php       [ver=8.5] [ext=LIST]
       ver          PHP series to build (default: the newest php.net release;
                    any series from 8.1 on)
@@ -215,12 +223,14 @@ Domain setup (standalone; nginx + MariaDB must already be installed/running):
       no --purge for domains; remove the files/database manually.
 
 Optimize-only mode (Ubuntu 22.04, 24.04 or 26.04):
-  --optimize [ext=LIST] [auto_updates=on|off] [--dry-run]
+  --optimize [ext=LIST] [auto_updates=on|off] [anubis=on|off] [--dry-run]
       Every run first upgrades the OS packages (apt-get update, upgrade,
       dist-upgrade, autoremove --purge, autoclean, clean; daemon-reload);
       services on upgraded libraries are reported, not restarted.
       SETUP_OPTIMIZE_APT=0 skips that step for one run.
       auto_updates=on|off records AUTO_UPDATES like --basic auto_updates=.
+      anubis=on|off records ANUBIS like --nginx anubis= (the challenge for
+      uncached PHP pages; nginx is rebuilt first when it lacks auth_request).
       Without it every --optimize switches the automatic updates off unless
       /etc/default/setup-tuning holds AUTO_UPDATES=1.
       ext=LIST changes the PHP extension set like --php ext= (NAME adds,
@@ -453,6 +463,7 @@ kv_set() {
     elastic:host|elastic:ram) ;;
     centrifugo:domain|centrifugo:prefix|centrifugo:conns|centrifugo:version) ;;
     centrifugo:xf|centrifugo:nginx|centrifugo:rotate|centrifugo:takeover) ;;
+    nginx:anubis) ;;
     *) die "--${ctx}: unknown option '${key}'" ;;
   esac
   # An empty ver= (a shell variable that was not set) used to mean "auto" on
@@ -548,6 +559,9 @@ parse_args() {
         ;;
       --nginx)
         ENABLED[nginx]=1; shift
+        kv_consume nginx 0 "$@"
+        shift "$KV_CONSUMED"
+        if [[ -n ${OPT[nginx.anubis]+x} ]]; then ANUBIS_CLI=${OPT[nginx.anubis]:-(empty)}; fi
         ;;
       --valkey)
         ENABLED[valkey]=1; shift
@@ -626,13 +640,15 @@ parse_args() {
         ;;
       --optimize)
         OPTIMIZE=1; shift
-        while (( $# )) && [[ $1 == mitigations=* || $1 == ext=* || $1 == auto_updates=* ]]; do
+        while (( $# )) && [[ $1 == mitigations=* || $1 == ext=* || $1 == auto_updates=* || $1 == anubis=* ]]; do
           case $1 in
             # 1.22.13: the PHP extension set on any supported release
             # (--php needs 26.04): same NAME, -NAME and none as --php ext=.
             ext=*)    OPT[php.ext]=${1#*=} ;;
             # 1.22.38: unattended-upgrades and the build refresh timer.
             auto_updates=*) AUTO_UPDATES_CLI=${1#*=}; AUTO_UPDATES_CLI=${AUTO_UPDATES_CLI:-(empty)} ;;
+            # 1.22.51: the Anubis challenge (lib/anubis.sh).
+            anubis=*) ANUBIS_CLI=${1#*=}; ANUBIS_CLI=${ANUBIS_CLI:-(empty)} ;;
             *)        removed_option "--optimize mitigations=" ;;
           esac
           shift

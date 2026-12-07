@@ -961,12 +961,24 @@ redact_diagnostics() {
     "$file" || true
 }
 
+# The optional Anubis challenge (lib/anubis.sh): the tool's status, the
+# enabled includes and a check request on the socket (401 = answering).
+diag_anubis() {
+  printf 'ANUBIS=%s\n' "${ANUBIS:-0}"
+  if [[ -x $ANUBIS_BUILD_TOOL ]]; then bash "$ANUBIS_BUILD_TOOL" status 2>&1 || true; else printf 'no %s\n' "$ANUBIS_BUILD_TOOL"; fi
+  printf 'enabled: %s\n' "$(ls "${ANUBIS_NGINX_DIR}/h5bp/anubis/enabled" 2>/dev/null | tr '\n' ' ')"
+  [[ -S /run/anubis/anubis.sock ]] && printf 'check without a pass: %s\n' \
+    "$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 --unix-socket /run/anubis/anubis.sock -H 'X-Real-IP: 192.0.2.1' http://anubis/.within.website/x/cmd/anubis/api/check || true)"
+  return 0
+}
+
 run_diagnostics() {
   local out="${SCRIPT_DIR}/diagnostics.log"
   local u ver fpm_bin f es_url redis_unit redis_bin redis_cli web_bin web_etc php_cli
   local -a units=(nginx mariadb valkey-server elasticsearch setup-build-cpu.service setup-build-refresh.service)
   # setup.sh's Centrifugo only (status, show, cat, the 24 h journal).
   centrifugo_unit_is_ours && units+=(centrifugo.service)
+  anubis_unit_is_ours && units+=(anubis.service)
   web_bin=$(diag_web_bin || true)
   web_etc=$(diag_web_etc)
   php_cli=$(php_cli_path 2>/dev/null || true)
@@ -1193,6 +1205,7 @@ run_diagnostics() {
   diag "Valkey resolved log files" diag_redis_log_files
   diag "Valkey instances (INFO per local socket)" diag_valkey_instances
   diag "Centrifugo" diag_centrifugo
+  diag "Anubis" diag_anubis
 
   if ! diag_elasticsearch_installed; then
     diag_sh "Elasticsearch" 'printf "%s\n" "Elasticsearch is not installed."'

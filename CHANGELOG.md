@@ -8,6 +8,68 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.51 (2026-12-08)
+
+New:
+
+- **Optional Anubis challenge for uncached PHP pages (`--nginx
+  anubis=on|off`, `--optimize anubis=on|off`; off by default).**  Recorded
+  as `ANUBIS` in `/etc/default/setup-tuning` (`SETUP_ANUBIS=0|1` for one
+  run).  On a XenForo vhost every uncached PHP request counts 4 a minute
+  per address (IPv6 per /64); the 5th gets Anubis's proof-of-work page in
+  its place (429, no-store) and solving it sets a signed 7-day pass cookie
+  (`uss_pass-auth`, bound to the address or an IPv6 client's /64) that
+  `auth_request` verifies on later uncached pages.  Guest-cache hits,
+  static files, WebSockets, `/job.php`, loopback and the search engines'
+  published crawler ranges (refreshed daily, a User-Agent alone is never
+  trusted) never count.  Anubis stopped or failing: pages are served
+  without the check (fail open, 2 s timeouts).  nginx tree 1.7.10 holds the
+  gate (`h5bp/anubis/`).
+- **Anubis is compiled on each host** (`tools/anubis-build.sh`, pinned
+  commit and SHA-256 in `anubis-build.conf`) from the project's stripped
+  fork with a temporary Go toolchain that is removed afterwards: `GOAMD64`
+  from the CPU (v1-v3), `-trimpath`, no cgo, the policy and the page
+  compiled in (no policy file; branding, WebAssembly challenges, unused
+  store backends and gRPC removed).  About 20 s on the Xeon E-2236 test
+  host.  Unit `anubis.service` runs it as its own
+  user on a Unix socket with `GOMEMLIMIT` 64-512 MB and `GOMAXPROCS` from
+  the CPU count; `--optimize` books that memory.  The fork treats an IPv6
+  client as its /64, so a pass survives privacy-address rotation.
+- **nginx recipe 9: `auth_request` compiled in** (idle unless a location
+  names it).  Hosts rebuild nginx once on the next `--nginx` or
+  `--optimize`; `--optimize anubis=on` rebuilds first when the binary lacks
+  it.
+- Anubis's "valid" verdict is kept by nginx 5 minutes per cookie and
+  address, so a pass holder's pages skip the signature check (refusals are
+  never stored).  `--diagnostics` reports Anubis; `--purge nginx` removes it
+  with nginx; the daily refresh updates the crawler list whatever
+  `AUTO_UPDATES` says and rebuilds Anubis when the CPU lost its `GOAMD64`
+  level.
+
+Fixed (found while testing the gate, nginx tree 1.7.10):
+
+- The `auth_request` subrequest inherited a POST's `Content-Length`, so
+  Anubis waited for a body that never came: every POST over the limit
+  failed open and a forged cookie passed on any POST.  The check now asks
+  with GET and no body (CI guard).
+- nginx's error_page latch served a guest miss the 502 page: the counted
+  locations set `recursive_error_pages on` (CI guard) and the 403/404
+  limiter's named locations keep their answer final.
+- A missing `.php` file counted against the challenge; it is now a 404
+  before the counter, meeting only the 404 limiter.
+- `variables_hash_max_size 4096`: nginx warned at every reload on a
+  XenForo host with the gate (CI fails on the warning).
+- `anubis-build.sh` accepted a malformed IPv6 crawler range such as
+  `2001:::1/64` from a search engine's list.
+
+Measured (Xeon E-2236, clock 3.6 GHz, interleaved rounds): see
+`tests/stress-site/RESULTS.md`, 1.22.51 section.
+
+Tests: `tests/unit/t-anubis.sh` (52 checks), `tests/stress-site/
+anubis-probe.sh` (25 checks on a live host: limit, solve, /64 rotation,
+forged cookies, POSTs, crawlers, 404s) and `tests/bench-php-matrix/
+bench-anubis.sh` (gate on/off A/B).
+
 ## 1.22.50 (2026-12-08)
 
 Security:

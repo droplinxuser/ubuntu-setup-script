@@ -42,7 +42,7 @@ umask 022
 export LC_ALL=C.UTF-8
 
 readonly SCRIPT_NAME="${0##*/}"
-readonly SCRIPT_VERSION="1.22.50"
+readonly SCRIPT_VERSION="1.22.51"
 # Congestion control and qdisc for the OS profile.  BBR is a good default on
 # lossy long-haul links, but it can regress a busy reverse proxy badly (a
 # 40% throughput drop was measured on one host).  Operators can pin a host
@@ -162,6 +162,10 @@ CENTRIFUGO_CONNS="${SETUP_CENTRIFUGO_CONNS:-${CENTRIFUGO_CONNS:-auto}}"
 CENTRIFUGO_XF="${SETUP_CENTRIFUGO_XF:-${CENTRIFUGO_XF:-auto}}"
 CENTRIFUGO_NGINX="${SETUP_CENTRIFUGO_NGINX:-${CENTRIFUGO_NGINX:-auto}}"
 [[ $CENTRIFUGO == 1 ]] || CENTRIFUGO=0
+# The optional Anubis challenge for uncached PHP pages (--nginx anubis=on,
+# --optimize anubis=on, 1.22.51; lib/anubis.sh).  Off by default; the host
+# file's ANUBIS is read above, SETUP_ANUBIS wins for one run.
+ANUBIS="${ANUBIS:-0}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_DIR
 # The path shown in the run log.  Captured here because BASH_SOURCE[0] inside
@@ -305,6 +309,9 @@ source "${SCRIPT_DIR}/lib/valkey-build.sh"
 source "${SCRIPT_DIR}/lib/centrifugo-build.sh"
 # shellcheck source=lib/centrifugo.sh
 source "${SCRIPT_DIR}/lib/centrifugo.sh"
+# shellcheck source=lib/anubis.sh
+source "${SCRIPT_DIR}/lib/anubis.sh"
+anubis_opts_load
 # shellcheck source=lib/watchdog.sh
 source "${SCRIPT_DIR}/lib/watchdog.sh"
 

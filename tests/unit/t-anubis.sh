@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# Unit tests for the optional Anubis gate (1.22.51): tools/anubis-build.sh
+# (the GOAMD64 level from the CPU flags, the runtime sizing from the
+# hardware, the hardened unit text, the staleness check, the crawler-list
+# validation) and lib/anubis.sh (option precedence and parsing, the memory
+# booking, the available/ -> enabled/ include sync, the dry-run plan line).
+# No root, no network, no services: every path is a test hook under a
+# private /tmp directory and the tool runs sourced in subshells.
+# Usage: bash tests/unit/t-anubis.sh
+# shellcheck disable=SC1090,SC1091,SC2034,SC2016
+set -Eeuo pipefail
+# tests/test-tuning.sh sources unit files after setup.sh; run fresh instead.
+if [[ -n ${SCRIPT_VERSION:-} ]]; then
+  exec bash "${BASH_SOURCE[0]}"
+fi
+
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+PASS=0
+FAIL=0
+TMP=$(mktemp -d /tmp/setup-test-anubis.XXXXXX)
+trap 'rm -rf -- "$TMP"' EXIT
+t_pass() { PASS=$((PASS + 1)); printf 'PASS  %s\n' "$*"; }
+t_fail() {
+  FAIL=$((FAIL + 1))
+  printf 'FAIL  %s\n' "$*"
+  printf '::error file=tests/unit/t-anubis.sh,title=Anubis test failed::%s\n' "$*"
+}
+check() { local d=$1; shift; if "$@"; then t_pass "$d"; else t_fail "$d"; fi; }
+has() { [[ $1 == *"$2"* ]]; }
+lacks() { [[ $1 != *"$2"* ]]; }
+line() { grep -qxF -- "$2" <<<"$1"; }
+
+# ------------------------------------------------------------ the tool
+CPU=$ROOT/tests/fixtures/cpuinfo
+sed 's/ avx2//; s/ bmi2//' "$CPU/x86-a" > "$TMP/cpu-v2"
+sed 's/ avx2//; s/ bmi2//; s/ sse4_2//; s/ popcnt//' "$CPU/x86-a" > "$TMP/cpu-v1"
+printf 'MemTotal:       %s kB\n' 1048576 > "$TMP/mem-1g"
+printf 'MemTotal:       %s kB\n' 8388608 > "$TMP/mem-8g"
+printf 'MemTotal:       %s kB\n' 67108864 > "$TMP/mem-64g"
+
+# tool CMD... : runs CMD in a subshell with the tool sourced and its paths
+# under TMP (env vars of the caller pass through).
+tool() {
+  ( export ANUBIS_BUILD_SOURCE_ONLY=1 ANUBIS_BUILD_ROOT=$TMP/root ANUBIS_BUILD_CACHE=$TMP/cache \
+      ANUBIS_BUILD_ETC=$TMP/etc ANUBIS_BUILD_UNIT_DIR=$TMP/units ANUBIS_BUILD_NGINX=$TMP/nginx \
+      ANUBIS_BUILD_CONF=$ROOT/anubis-build.conf ANUBIS_BUILD_ARCH=${ARCH:-amd64}
+    . "$ROOT/tools/anubis-build.sh"; set +eE; trap - ERR
+    say() { printf '%s\n' "$*" >&2; }
+    "$@" )
+}
+lvl() { SETUP_CPUINFO=$1 tool cpu_level 2>/dev/null; }
+check "cpu_level: AVX2/BMI2/FMA CPU builds GOAMD64 v3" test "$(lvl "$CPU/x86-a")" = v3
+check "cpu_level: no AVX2 -> v2" test "$(lvl "$TMP/cpu-v2")" = v2
+check "cpu_level: no SSE4.2/POPCNT -> v1" test "$(lvl "$TMP/cpu-v1")" = v1
+check "cpu_level: arm64 has no GOAMD64 level" test "$(ARCH=arm64 lvl "$CPU/arm64")" = -
+check "every x86 fixture of the suite (real CPUs) is v3" \
+  bash -c 'for f in "$1"/x86-*; do [[ $(SETUP_CPUINFO=$f ANUBIS_BUILD_SOURCE_ONLY=1 ANUBIS_BUILD_ARCH=amd64 ANUBIS_BUILD_CONF=$2 bash -c ". \"\$0\"; cpu_level" "$3") == v3 ]] || exit 1; done' _ "$CPU" "$ROOT/anubis-build.conf" "$ROOT/tools/anubis-build.sh"
+
+memlim() { SETUP_MEMINFO=$1 tool rt_memlimit_mb; }
+check "GOMEMLIMIT is RAM/32 clamped to 64..512 MiB (1, 8, 64 GiB)" \
+  test "$(memlim "$TMP/mem-1g"),$(memlim "$TMP/mem-8g"),$(memlim "$TMP/mem-64g")" = "64,256,512"
+procs() { local n=$1; tool eval "build_cpus() { printf $n; }; rt_gomaxprocs"; }
+check "GOMAXPROCS is half the CPUs, 1..4 (1, 6, 12 CPUs)" test "$(procs 1),$(procs 6),$(procs 12)" = "1,3,4"
+
+U=$(SETUP_MEMINFO=$TMP/mem-8g tool eval 'build_cpus() { printf 6; }; unit_text')
+check "unit: marker line first (ownership)" test "$(head -1 <<<"$U")" = "# setup-anubis-unit 1.22"
+check "unit: sized from the hardware (GOMAXPROCS 3, GOMEMLIMIT 256MiB, MemoryMax 512M)" \
+  bash -c 'grep -qx "Environment=SOCKET_MODE=0660 GOMAXPROCS=3 GOMEMLIMIT=256MiB GOGC=200" <<<"$1" && grep -qx "MemoryMax=512M" <<<"$1"' _ "$U"
+for l in User=anubis RuntimeDirectory=anubis RuntimeDirectoryMode=0750 RestrictAddressFamilies=AF_UNIX \
+         NoNewPrivileges=yes CapabilityBoundingSet= ProtectSystem=strict MemoryDenyWriteExecute=yes \
+         SystemCallFilter=@system-service SystemCallFilter=~@privileged SystemCallErrorNumber=EPERM; do
+  check "unit: $l" line "$U" "$l"
+done
+check "unit: no network family, no writable path, no capability" \
+  bash -c '! grep -qE "AF_INET|ReadWritePaths|AmbientCapabilities=.+|CapabilityBoundingSet=.+" <<<"$1"' _ "$U"
+
+# check: 10 when stale, 0 when current
+mkdir -p "$TMP/root/bin"
+COMMIT=$(sed -n 's/^ANUBIS_COMMIT=//p' "$ROOT/anubis-build.conf")
+printf '#!/bin/sh\n' > "$TMP/root/bin/anubis-x-v3"; chmod 755 "$TMP/root/bin/anubis-x-v3"
+ln -sfn bin/anubis-x-v3 "$TMP/root/anubis"
+SUM=$(sha256sum "$TMP/root/bin/anubis-x-v3" | awk '{print $1}')
+info() { printf 'commit=%s\nlevel=%s\nsha256=%s\nversion=1.28.2-uss\n' "$1" "$2" "$3" > "$TMP/root/build.info"; }
+ck() { local rc=0; SETUP_CPUINFO=${1:-$CPU/x86-a} tool cmd_check >/dev/null 2>&1 || rc=$?; printf %s "$rc"; }
+info "$COMMIT" v3 "$SUM"; check "check: pinned commit, CPU level and hash -> current (0)" test "$(ck)" = 0
+info deadbeef v3 "$SUM"; check "check: another commit -> stale (10)" test "$(ck)" = 10
+info "$COMMIT" v3 "$SUM"; check "check: a v3 binary on a v2 CPU (moved host) -> stale" test "$(ck "$TMP/cpu-v2")" = 10
+info "$COMMIT" v2 "$SUM"; check "check: a v2 binary on a v3 CPU -> rebuilt for v3" test "$(ck)" = 10
+info "$COMMIT" v3 0000;   check "check: binary hash differs from build.info -> stale" test "$(ck)" = 10
+rm -f "$TMP/root/anubis"; check "check: no binary -> stale" test "$(ck)" = 10
+
+# seo_extract: strict CIDRs only
+cat > "$TMP/seo.json" <<'EOF'
+{"creationTime":"x","prefixes":[{"ipv4Prefix":"192.0.2.0/24"},{"ipv6Prefix":"2001:DB8:1::/48"},
+ {"ipv4Prefix":"198.51.100.0/33"},{"ipv4Prefix":"256.1.1.0/24"},{"ipv4Prefix":"203.0.113.0/24; deny all"},
+ {"ipv6Prefix":"2001:db8::/129"},{"ipv6Prefix":"include /etc/passwd"},{"ipv4Prefix":"example.com/24"},
+ {"ipv6Prefix":"2001:::1/64"},{"ipv6Prefix":"2001:db8::1::/64"},{"ipv6Prefix":"2001:db8:1/48"},
+ {"ipv6Prefix":"2001:db8:0:0:0:0:0:1/128"},{"ipv4Prefix":"203.0.113.0/24"}]}
+EOF
+SEO=$(tool seo_extract "$TMP/seo.json" 2>/dev/null || true)
+# (an invalid range reaching the geo file fails nginx -t, and the whole
+# update is rolled back: one bad entry must not cost the fresh list)
+check "seo: valid ranges kept, IPv6 lower-cased, malformed IPv6 (:::, two ::, too few groups) dropped" \
+  test "$(printf '%s,' $SEO)" = "192.0.2.0/24,2001:db8:1::/48,2001:db8:0:0:0:0:0:1/128,203.0.113.0/24,"
+printf '{"prefixes":[]}' > "$TMP/empty.json"; printf 'not json' > "$TMP/bad.json"
+r1=0; tool seo_extract "$TMP/empty.json" >/dev/null 2>&1 || r1=$?
+r2=0; tool seo_extract "$TMP/bad.json" >/dev/null 2>&1 || r2=$?
+check "seo: an empty or malformed list fails (the last good list stays)" test "$r1,$r2" = "1,1"
+check "seo: a failed engine keeps its cached list (no drop to zero)" \
+  bash -c 'grep -q "keeping its last list" "$1"' _ "$ROOT/tools/anubis-build.sh"
+
+# ------------------------------------------------------------ lib/anubis.sh
+export SETUP_TEST_SOURCE_ONLY=1 SETUP_STATE_DIR=$TMP/state SETUP_TUNING_FILE=$TMP/setup-tuning
+unset ANUBIS SETUP_ANUBIS ANUBIS_CLI
+source "$ROOT/setup.sh"
+trap - ERR
+trap 'rm -rf -- "$TMP"' EXIT
+set +e
+
+check "option: off by default" test "$( unset ANUBIS SETUP_ANUBIS; anubis_opts_load; printf %s "$ANUBIS$ANUBIS_PERSIST" )" = 00
+check "option: SETUP_ANUBIS=on wins over the host file and is recorded" \
+  test "$( ANUBIS=0 SETUP_ANUBIS=on; anubis_opts_load; printf %s "$ANUBIS$ANUBIS_PERSIST" )" = 11
+check "option: a bad SETUP_ANUBIS is reported, not guessed" \
+  test "$( SETUP_ANUBIS=maybe; anubis_opts_load; printf %s "$ANUBIS:$ANUBIS_INVALID" )" = "0:maybe"
+check "option: the host file's ANUBIS=1 is kept, not re-recorded" \
+  test "$( unset SETUP_ANUBIS; ANUBIS=1; anubis_opts_load; printf %s "$ANUBIS$ANUBIS_PERSIST" )" = 10
+check "option: anubis= of the command line wins and is recorded" \
+  test "$( ANUBIS=0 ANUBIS_CLI=on; anubis_cli_apply; printf %s "$ANUBIS$ANUBIS_PERSIST" )" = 11
+check "option: anubis=bogus dies" bash -c '! ( "$@" ) >/dev/null 2>&1' _ bash -c "source '$ROOT/setup.sh'; ANUBIS_CLI=bogus; anubis_cli_apply"
+pa() { ( ANUBIS_CLI=""; parse_args "$@" >/dev/null 2>&1; printf '%s' "${ANUBIS_CLI:-none}" ); }
+check "parse: --nginx anubis=on" test "$(pa --nginx anubis=on)" = on
+check "parse: --nginx anubis=off" test "$(pa --nginx anubis=off)" = off
+check "parse: --optimize anubis=on" test "$(pa --optimize anubis=on)" = on
+check "parse: plain --nginx leaves the option alone" test "$(pa --nginx)" = none
+U=$(usage 2>&1)
+check "help: --nginx [anubis=on|off] documented" has "$U" "--nginx [anubis=on|off]"
+check "help: --optimize ... anubis=on|off documented" has "${U#*--optimize}" "anubis=on|off"
+
+check "memory: nothing booked when off" test "$( ANUBIS=0; anubis_mem_mb 65536 )" = 0
+check "memory: GOMEMLIMIT booked when on (2, 16, 64 GiB)" \
+  test "$( ANUBIS=1; printf '%s,%s,%s' "$(anubis_mem_mb 2048)" "$(anubis_mem_mb 16384)" "$(anubis_mem_mb 65536)" )" = "64,512,512"
+check "memory: the plan's formula matches the tool's" \
+  bash -c 'grep -q "m / 32" "$1/lib/anubis.sh" && grep -q "mem_total_mb) / 32" "$1/tools/anubis-build.sh"' _ "$ROOT"
+
+# includes sync: available -> enabled, only the shipped files
+ANUBIS_NGINX_DIR=$TMP/ng
+mkdir -p "$TMP/ng/h5bp/anubis/available"
+printf 'a\n' > "$TMP/ng/h5bp/anubis/available/http.conf"
+printf 'b\n' > "$TMP/ng/h5bp/anubis/available/xf_server.conf"
+anubis_includes_sync on; r1=$?
+anubis_includes_sync on; r2=$?
+check "sync on: copies available/ (changed), then nothing to do" test "$r1,$r2,$(ls "$TMP/ng/h5bp/anubis/enabled" | tr '\n' ' ')" = "0,1,http.conf xf_server.conf "
+printf 'stale\n' > "$TMP/ng/h5bp/anubis/enabled/old.conf"; printf 'c\n' > "$TMP/ng/h5bp/anubis/available/http.conf"
+anubis_includes_sync on; r3=$?
+check "sync on: an updated file is replaced, a file no longer shipped removed" \
+  test "$r3,$(cat "$TMP/ng/h5bp/anubis/enabled/http.conf"),$([[ -e $TMP/ng/h5bp/anubis/enabled/old.conf ]] && echo kept || echo gone)" = "0,c,gone"
+anubis_includes_sync off; r4=$?; anubis_includes_sync off; r5=$?
+check "sync off: removes the includes once, then reports nothing to do" test "$r4,$r5,$(ls "$TMP/ng/h5bp/anubis/enabled" | wc -l | tr -d ' ')" = "0,1,0"
+
+check "plan: on names the 4-a-minute rule" has "$( ANUBIS=1; anubis_plan_text )" "4 a minute"
+check "plan: off on a host without it says off" test "$( ANUBIS=0; anubis_present() { return 1; }; anubis_plan_text )" = "Anubis challenge off"
+check "apply: refuses an nginx without auth_request and leaves the gate off" \
+  bash -c 'grep -q -- "--with-http_auth_request_module" "$1/lib/anubis.sh" && grep -q -- "--with-http_auth_request_module" "$1/tools/nginx-build.sh"' _ "$ROOT"
+check "refresh: the daily chain refreshes the crawler list whatever AUTO_UPDATES says" \
+  bash -c 'b=$(sed -n "/^build_chain_refresh()/,/^}/p" "$1/tools/build-common.sh"); [[ $b == *BUILD_TOOL_ANUBIS*refresh* ]]' _ "$ROOT"
+
+printf -- '---------------- t-anubis: %s passed, %s failed\n' "$PASS" "$FAIL"
+(( FAIL == 0 ))

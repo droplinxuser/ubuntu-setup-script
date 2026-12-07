@@ -118,7 +118,9 @@ BUILD_COMMON=${NGINX_BUILD_COMMON:-$(dirname "$SELF")/build-common.sh}
 # 401/403/404/500/502/503/504; a recipe-5 host rebuilds the same way.
 # 7 = 1.22.46: application (PHP) HTML 404s get the same page (app404_patch).
 # 8 = 1.22.47: no HTTP/3 (--with-http_v3_module left out).
-BUILD_RECIPE=8
+# 9 = 1.22.51: auth_request (--with-http_auth_request_module) for the
+# optional Anubis gate (h5bp/anubis); idle unless a location names it.
+BUILD_RECIPE=9
 NGINX_FALLBACK_DEFAULT=1.31.10
 if [[ $CI == 1 ]]; then
   COMPONENTS=(nginx aws-lc pcre2 zlib-ng brotli ngx-brotli)
@@ -132,10 +134,10 @@ LOG_FILE=""
 
 # Directives of left-out modules that fit_config may comment out so the build
 # can serve the configuration.  Only ones whose removal stops a response
-# transformation or a connection limit; never access control (auth_request,
-# secure_link, valid_referers, ...) or a content handler (uwsgi_pass,
-# grpc_pass, memcached_pass, empty_gif, ...): without those a location would
-# serve its root as static files, so the activation stops instead.
+# transformation or a connection limit; never access control (secure_link,
+# valid_referers, ...) or a content handler (uwsgi_pass, grpc_pass,
+# memcached_pass, empty_gif, ...): without those a location would serve its
+# root as static files, so the activation stops instead.
 # limit_conn stays out of the build (operator rule, 1.21.71); commenting it
 # out is reported as a removed security control, never silently.
 # gzip_static and brotli_static (left out since 1.22.1) only choose a
@@ -147,7 +149,7 @@ DROPPABLE_RE='^(gzip_static|brotli_static|sub_filter(_once|_types|_last_modified
 # Directives of modules this build does not have that are NOT droppable
 # (access control, content handlers, left-out modules nginx never builds by
 # default): a configuration using one blocks the activation.
-UNBUILT_RE='^(valid_referers|referer_hash_(max|bucket)_size|auth_request(_set)?|secure_link(_md5|_secret)?|slice|dav_(methods|access)|create_full_put_path|min_delete_depth|uwsgi_[a-z_]+|scgi_[a-z_]+|grpc_[a-z_]+|memcached_[a-z_]+|empty_gif|mirror(_request_body)?|split_clients|image_filter(_[a-z_]+)?|xslt_[a-z_]+|perl(_[a-z_]+)?|geoip_[a-z_]+|ancient_browser(_value)?|modern_browser(_value)?)$'
+UNBUILT_RE='^(valid_referers|referer_hash_(max|bucket)_size|secure_link(_md5|_secret)?|slice|dav_(methods|access)|create_full_put_path|min_delete_depth|uwsgi_[a-z_]+|scgi_[a-z_]+|grpc_[a-z_]+|memcached_[a-z_]+|empty_gif|mirror(_request_body)?|split_clients|image_filter(_[a-z_]+)?|xslt_[a-z_]+|perl(_[a-z_]+)?|geoip_[a-z_]+|ancient_browser(_value)?|modern_browser(_value)?)$'
 OFF_MARK='# setup-nginx-build-off: '
 conf_dir() { dirname "$NGINX_CONF"; }
 
@@ -933,7 +935,7 @@ EOF
 CONFIGURE_MODULES=(
   --with-threads --with-file-aio
   --with-http_ssl_module --with-http_v2_module
-  --with-http_realip_module --with-http_stub_status_module
+  --with-http_realip_module --with-http_stub_status_module --with-http_auth_request_module
   --without-http_ssi_module --without-http_userid_module --without-http_autoindex_module
   --without-http_split_clients_module --without-http_memcached_module --without-http_empty_gif_module
   --without-http_browser_module --without-http_uwsgi_module --without-http_scgi_module

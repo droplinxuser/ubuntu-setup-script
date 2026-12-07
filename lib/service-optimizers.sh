@@ -228,6 +228,12 @@ optimize_nginx() {
   if (( rc == 0 )); then
     nginx_error_page_takeover opt_report_live /etc/nginx || true
   fi
+  # The optional Anubis challenge (lib/anubis.sh): after the build, so a host
+  # on recipe 8 has auth_request before the gate's includes are tested.  A
+  # failure leaves the gate off and nginx serving, and is reported.
+  if (( rc == 0 )) && ! anubis_apply opt_report_live; then
+    rc=1
+  fi
   return "$rc"
 }
 
@@ -3333,6 +3339,7 @@ optimize_plan() {
     local nginx_plan
     nginx_plan=$(nginx_build_plan)
     [[ -n $nginx_plan ]] && printf '  nginx: %s\n' "$nginx_plan"
+    printf '  %s\n' "$(anubis_plan_text)"
     printf '  XenForo jobs: managed xf:run-jobs crontab %s for every XenForo root (SETUP_XF_JOB_CRON)\n' \
       "$( (( XF_JOB_CRON )) && printf on || printf off )"
     printf '  nginx repository: sync %s (%s), then apply the hardware profile\n' \

@@ -116,7 +116,7 @@ took 10 min 15 s, including building nginx 1.31.10, PHP 8.5.13 and Valkey
 | Command | Purpose | Details |
 |---|---|---|
 | `--basic [host=] [time=] [auto_updates=]` | OS baseline; required for every install | [`--basic`](#--basic) |
-| `--nginx` | nginx built from source and its configuration tree | [nginx](#nginx---nginx) |
+| `--nginx [anubis=on\|off]` | nginx built from source and its configuration tree; optional Anubis challenge for uncached PHP pages | [nginx](#nginx---nginx), [Anubis](#anubis-challenge-anubison) |
 | `--php [ver=] [ext=]` | PHP-FPM and the PHP CLI, built from source | [PHP](#php---php) |
 | `--mariadb user= pass= [size=] [bind=]` | MariaDB | [MariaDB](#mariadb---mariadb) |
 | `--valkey [ram=] [policy=]` | Valkey cache, built from source | [Valkey](#valkey---valkey) |
@@ -124,7 +124,7 @@ took 10 min 15 s, including building nginx 1.31.10, PHP 8.5.13 and Valkey
 | `--centrifugo [opts]` | Realtime server for the USS Accelerator add-on | [Centrifugo](#centrifugo) |
 | `--others ITEM... \| all` | helper packages | [Other packages](#other-packages---others) |
 | `--domain DOMAIN [app=] [db=] [user=] [pass=] [sql=]` | vhost, certificate and optional database | [Domains](#domains---domain) |
-| `--optimize [ext=] [auto_updates=]` | tune the OS and every installed service in place, rebuild stale source builds. Recorded tuning overrides are always ignored; a host still in a 1.21 state is refused | [`--optimize`](#--optimize), [Upgrading from 1.21.x](#upgrading-from-121x) |
+| `--optimize [ext=] [auto_updates=] [anubis=]` | tune the OS and every installed service in place, rebuild stale source builds. Recorded tuning overrides are always ignored; a host still in a 1.21 state is refused | [`--optimize`](#--optimize), [Upgrading from 1.21.x](#upgrading-from-121x) |
 | `--upgrade-php=X.Y` | switch PHP to another series in place | [`--upgrade-php`](#--upgrade-phpxy) |
 | `--diagnostics` | write a redacted `diagnostics.log`; read-only | [Maintenance](#--diagnostics---restart-all---purge) |
 | `--restart-all` | ordered restart of every active service | [Maintenance](#--diagnostics---restart-all---purge) |
@@ -504,8 +504,53 @@ Notes:
   making `nginx -t` fail with *host not found in upstream*. The include is
   regenerated on each install/`--optimize` and retired once the repository
   defines the name again.
-- There is no bot filter in the nginx tier (Cloudflare or another CDN/WAF
-  belongs in front of the origin).
+- There is no bot filter by default (Cloudflare or another CDN/WAF belongs
+  in front of the origin); the opt-in Anubis challenge below covers
+  uncached PHP pages.
+
+### Anubis challenge (`anubis=on`)
+
+`--nginx anubis=on` (install) or `--optimize anubis=on` (later) puts a
+proof-of-work challenge in front of the PHP pages nginx cannot serve from
+its cache (1.22.51; off by default, recorded as `ANUBIS` in
+`/etc/default/setup-tuning`, `SETUP_ANUBIS` for one run).
+
+| Request | Counted | Challenged |
+|---|---|---|
+| static files, guest-cache hits, WebSockets, `/job.php`, `/.within.website/` | never | never |
+| loopback, the search engines' crawler ranges (Google, Bing, Apple, DuckDuckGo: their published lists, refreshed daily; a User-Agent alone is never trusted) | never | never |
+| any other uncached PHP request (guest cache miss, member page, POST, XHR) | 4 a minute per address (IPv6 per /64) | the 5th within the minute |
+| a request with a valid pass cookie | no | no (its login/search POSTs still meet the credential limit) |
+
+The challenge replaces the page with a small page (about 6 KB, status
+`429`, `no-store`) whose script finds a SHA-256 proof of work (difficulty
+4, under a second on a phone) and reloads the page.  Solving it sets
+`uss_pass-auth`: signed with the host's ed25519 key, bound to the address
+(an IPv6 client's /64, so privacy-address rotation keeps it), valid 7
+days.  Members count like everyone else until they pass once.  A browser
+without JavaScript cannot pass.
+
+Anubis is compiled on each host from the project's fork
+([`droplinxuser/anubis-compiled`](https://github.com/droplinxuser/anubis-compiled),
+branch `uss`: upstream 1.28.2 without the branding, the WebAssembly
+challenges, the unused store backends, gRPC and the Kubernetes YAML code;
+the gate's settings compiled in) with a temporary Go toolchain; both
+archives are pinned by SHA-256 in `anubis-build.conf`, and only the binary
+(about 21 MB, static, `GOAMD64` v3/v2/v1 from the CPU flags) stays.  The
+unit is sized from the hardware (`GOMAXPROCS` half the CPUs, 1-4;
+`GOMEMLIMIT` RAM/32, 64-512 MiB, booked in the memory plan; `MemoryMax`
+twice that), listens only on `/run/anubis/anubis.sock` (group `anubis`,
+which nginx's user joins) and has no network access at all
+(`RestrictAddressFamilies=AF_UNIX`; `systemd-analyze security` 1.1).  The
+daily `setup-build-refresh.timer` refreshes the crawler list and rebuilds
+when the pinned commit or the CPU level changed.  If Anubis is down, nginx
+serves every page without the check (fail open, 2 s timeouts).  nginx
+keeps Anubis's "valid" verdict 5 minutes per cookie and address
+(`/home/anubis_cache`, a 4 MB zone), so a pass holder's pages skip the
+signature check; a refusal is never stored.  `anubis=off` removes the
+gate, the unit, the binary, the key, the crawler list and the verdict
+cache; `--purge nginx` does too.  The gate needs nginx with `auth_request` (build recipe 9,
+1.22.51) and the nginx tree 1.7.10.
 
 ### PHP (`--php`)
 
@@ -1249,6 +1294,7 @@ secrets.
 | `--optimize` | tune the OS and every installed service in place (Ubuntu 22.04, 24.04, 26.04) |
 | `--optimize auto_updates=on\|off` | the same, after recording `AUTO_UPDATES` (see `auto_updates=` under `--basic`).  Without it every `--optimize` switches unattended-upgrades off (and the build refresh to CPU-change recovery only) unless `/etc/default/setup-tuning` holds `AUTO_UPDATES=1` (kept by the profile reset) |
 | `--optimize ext=LIST` | the same, after changing the PHP extension set exactly like `--php ext=` (`NAME` adds, `-NAME` drops one added earlier, `none` clears the list, `minimal` (1.22.15) keeps only imagick of the extras so the build carries just what the detected applications need; persisted as `PHP_EXT_EXTRA`); the source build is rebuilt when the set changed.  Works on 22.04 and 24.04, where `--php` is refused.  An extension a detected application needs stays (1.22.13) |
+| `--optimize anubis=on\|off` | the same, after recording `ANUBIS` (see [Anubis](#anubis-challenge-anubison)): `on` compiles and starts Anubis if needed and enables the gate, `off` removes the gate, the unit, the binary and the key |
 | `--optimize --dry-run` | print the planned OS and service values and the build plan; runs as a normal user |
 
 Tunes the OS and every installed service in place. It never installs a new
@@ -1653,6 +1699,7 @@ Feature choices (honoured by `--optimize`):
 | `SETUP_PHP_OPCACHE_FILE_OVERRIDE` | `0\|1` | default `1` writes `opcache.enable_file_override = 1`, `0` leaves it out; persisted as `PHP_OPCACHE_FILE_OVERRIDE` |
 | `SETUP_MARIADB_QUERY_CACHE` | `0\|off\|no\|false`, `1\|on\|yes\|true` (any case; empty = `1`; anything else is refused) | default `1` turns the MariaDB query cache on (1.22.36), `0` writes `query_cache_size = 0` / `query_cache_type = 0`; persisted as `MARIADB_QUERY_CACHE` |
 | `SETUP_AUTO_UPDATES` | `0\|off\|no\|false`, `1\|on\|yes\|true` (any case; empty or anything else is refused) | default `0` (1.22.38) disables unattended-upgrades and limits `setup-build-refresh.timer` to CPU-change recovery; `1` enables both updaters; persisted as `AUTO_UPDATES`; `--basic`/`--optimize auto_updates=` wins over it |
+| `SETUP_ANUBIS` | `0\|off\|no\|false`, `1\|on\|yes\|true` (any case; empty or anything else is refused) | default `0`; `1` enables the Anubis challenge (1.22.51); persisted as `ANUBIS`; `--nginx anubis=` and `--optimize anubis=` win over it |
 | `SETUP_OPTIMIZE_APT` | `0` | skips the OS package step of this `--optimize` run (update, upgrade, dist-upgrade, autoremove --purge, autoclean, clean); not persisted (1.22.44) |
 | `SETUP_WP_DB_SPLIT` | `0` | keeps a WordPress `DB_USER` with global privileges as it is |
 | `SETUP_WP_ALLOW_FILE_MODS` | `1` | keeps WordPress plugin installs enabled |

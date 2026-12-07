@@ -1256,6 +1256,10 @@ BUILD_TOOL_VALKEY=${SETUP_BUILD_TOOL_VALKEY:-/usr/local/lib/setup-valkey/valkey-
 # Refresh only: a release binary is not -march specific, so a CPU change
 # never touches it (not in build_chain_cpu or build_chain_recover).
 BUILD_TOOL_CENTRIFUGO=${SETUP_BUILD_TOOL_CENTRIFUGO:-/usr/local/lib/setup-centrifugo/centrifugo-build.sh}
+# Daily whatever AUTO_UPDATES says (1.22.51): the Anubis crawler list is data,
+# not a software update, and a CPU without the binary's GOAMD64 level needs
+# a rebuild (the commit stays pinned; only setup.sh changes it).
+BUILD_TOOL_ANUBIS=${SETUP_BUILD_TOOL_ANUBIS:-/usr/local/lib/setup-anubis/anubis-build.sh}
 BUILD_PHP_ACTIVE=${SETUP_PHP_ACTIVE_FILE:-/etc/php/setup-active}
 BUILD_UNIT_DIR=${SETUP_BUILD_UNIT_DIR:-/etc/systemd/system}
 BUILD_CPU_ATTEMPTS=${SETUP_BUILD_CPU_ATTEMPTS:-/run/setup-build-cpu.attempts}
@@ -1506,6 +1510,9 @@ build_chain_refresh() {
   # would race the handover (R65 c/e).  The timer is Persistent: the next
   # day's run picks the refresh up.
   if setup_run_active; then say "refresh skipped: a setup.sh run is in progress ($BUILD_RUN_LOCK)"; return 0; fi
+  if [[ -f $BUILD_TOOL_ANUBIS ]]; then
+    bash "$BUILD_TOOL_ANUBIS" refresh || say "refresh: anubis-build.sh refresh failed (status $?); the running Anubis keeps serving"
+  fi
   if [[ $(build_auto_updates) != 1 ]]; then
     say "refresh: automatic updates are off (AUTO_UPDATES in $BUILD_TUNING_FILE); only a failed CPU-change rebuild and missing PGO/BOLT passes are retried"
     build_chain_recover || say "refresh: a CPU-change rebuild failed again; the next daily run retries"
