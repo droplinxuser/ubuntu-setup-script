@@ -29,6 +29,8 @@ trap 'rm -rf "$TMP"' EXIT
 
 export SETUP_TEST_SOURCE_ONLY=1
 export SETUP_STATE_DIR="$TMP/state"
+# The host's own reboot flag must not decide the "no reboot" checks.
+export SETUP_REBOOT_REQUIRED_FILE="$TMP/reboot-required"
 unset SETUP_OPTIMIZE_APT
 # shellcheck disable=SC1090,SC1091
 source "$ROOT/setup.sh"

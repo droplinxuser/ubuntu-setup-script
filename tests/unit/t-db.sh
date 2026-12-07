@@ -9,6 +9,9 @@
 #        OPTIMIZE (-Aos) job is rewritten to ANALYZE.
 #   DB3  xpack.ml.enabled: false in the managed Elasticsearch block.
 # (DB4, the fd ceilings, is covered in tests/unit/t-nofile.sh.)
+#   DB6  1.22.50 InnoDB full-text caches sized from the XenForo search index
+#        (none when XFES serves search), deferred to the next restart; the
+#        11.0+ per-file flush knobs.
 # No root, no services and no system changes: every probe is a stub, the
 # crontab and the host tuning file are fixtures under /tmp.
 # Usage: bash tests/unit/t-db.sh
@@ -692,6 +695,66 @@ check "qc: the plan line follows the planned profile" \
   bash -c '[[ $1 == *"size_mb=\$OPT_MARIADB_BUDGET_MB"*"mariadb_compute_profile \"\$size_mb\""*"mariadb_query_cache_summary"* ]]' _ "$plan_body"
 check "qc summary: on" eq "$(MARIADB_PROFILE_QC_MB=64 mariadb_query_cache_summary)" "query_cache=64M (type 1, limit 1M)"
 check "qc summary: off" eq "$(MARIADB_PROFILE_QC_MB=0 mariadb_query_cache_summary)" "query_cache=off (SETUP_MARIADB_QUERY_CACHE=0)"
+
+# ---------------------------------------------------------------------------
+# DB6 (1.22.50): InnoDB full-text caches for XenForo MySQL search
+# ---------------------------------------------------------------------------
+check "fts cache: 100M/512M/4G index -> 8/16/76 MB" \
+  eq "$(mariadb_fts_cache_mb 100 1):$(mariadb_fts_cache_mb 512 1):$(mariadb_fts_cache_mb 4096 1)" "8:16:76"
+check "fts cache: no searched table -> no key" eq "$(mariadb_fts_cache_mb 4096 0)" 0
+check "fts cache: junk input -> no key" eq "$(mariadb_fts_cache_mb abc 1)" 0
+check "fts total: 8 tables x 76 MB is under the 640 MB default -> no key" eq "$(mariadb_fts_total_mb 76 8)" 0
+check "fts total: 9 tables x 76 MB -> 684 MB" eq "$(mariadb_fts_total_mb 76 9)" 684
+check "fts total: capped at 1525 MB (MariaDB's 1,600,000,000-byte maximum)" eq "$(mariadb_fts_total_mb 76 40)" 1525
+check "fts result limit: RAM/16 in 64 MB steps, 64..1907" \
+  eq "$(mariadb_fts_result_limit_mb 512):$(mariadb_fts_result_limit_mb 4096):$(mariadb_fts_result_limit_mb 32768):$(mariadb_fts_result_limit_mb 65536)" "64:256:1907:1907"
+check "fts booking: one cache per searched table" eq "$(MARIADB_FTS_TABLES=3 MARIADB_FTS_MAX_INDEX_MB=512 mariadb_fts_booked_mb)" 48
+check "fts booking: none without a searched table" eq "$(MARIADB_FTS_TABLES=0 MARIADB_FTS_MAX_INDEX_MB=0 mariadb_fts_booked_mb)" 0
+check "fts booking: part of the fixed non-pool memory" \
+  eq "$(MARIADB_FTS_TABLES=2 MARIADB_FTS_MAX_INDEX_MB=512 mariadb_fixed_nonpool_mb 32768)" $(( 64 + 256 + 32 + 32 + 32 ))
+fts_dropin() { # tables index-MB [version]
+  ( MARIADB_FTS_TABLES=$1 MARIADB_FTS_MAX_INDEX_MB=$2 FTS_VER=${3:-11.8.3}
+    mem_total_mb() { printf '32768'; }; effective_cpus() { printf '12'; }
+    mariadb_storage_class() { printf 'nvme'; }; mariadb_io_capacity() { printf '4000 8000'; }
+    php_pool_max_children() { printf '12'; }; app_persistent_db_configs() { printf '0'; }
+    effective_backlog() { printf '4096'; }; mariadb_server_version() { printf '%s' "$FTS_VER"; }
+    command() { [[ $1 == -v && $2 == mariadb ]] && return 1; builtin command "$@"; }
+    mariadb_performance_settings 8192 )
+}
+out=$(fts_dropin 1 512)
+check "fts drop-in: innodb_ft_cache_size for a searched table" has "$out" "innodb_ft_cache_size = 16M"
+check "fts drop-in: no total key while the default covers it" lacks "$out" "innodb_ft_total_cache_size"
+check "fts drop-in: result limit always written" has "$out" "innodb_ft_result_cache_limit = 1907M"
+out=$(fts_dropin 0 0)
+check "fts drop-in: XFES on or no search table -> no cache key" lacks "$out" "innodb_ft_cache_size"
+out=$(fts_dropin 9 4096)
+check "fts drop-in: many large tables raise the total" has "$out" "innodb_ft_total_cache_size = 684M"
+check "fts: the cache keys are deferred, never a restart" \
+  bash -c '[[ "|$1|" == *"|innodb_ft_cache_size|"* && "|$1|" == *"|innodb_ft_total_cache_size|"* ]]' _ "$MARIADB_DEFERRED_KEYS"
+check "fts: the result limit is set online" \
+  bash -c '[[ "|$1|" == *"|innodb_ft_result_cache_limit|"* ]]' _ "$MARIADB_ONLINE_KEYS"
+printf '[mysqld]\ninnodb_buffer_pool_size = 1G\n' > "$TMP/fts-a.cnf"
+printf '[mysqld]\ninnodb_buffer_pool_size = 1G\ninnodb_ft_cache_size = 16M\ninnodb_ft_result_cache_limit = 1907M\n' > "$TMP/fts-b.cnf"
+check "fts: adding the keys alone needs no restart" cnf_only_pool_changed "$TMP/fts-a.cnf" "$TMP/fts-b.cnf"
+check "fts: the summary names the cache" has "$(MARIADB_FTS_TABLES=1 MARIADB_FTS_MAX_INDEX_MB=512 mariadb_fts_summary)" "innodb_ft_cache_size=16M"
+check "fts: the summary says when there is nothing to size" has "$(MARIADB_FTS_TABLES=0 mariadb_fts_summary)" "no XenForo search table on MySQL search"
+check "fts: the plan measures the search tables" has "$(declare -f plan_memory_budget)" "mariadb_fts_plan"
+check "fts: XFES detection needs the add-on active and xfesEnabled" \
+  bash -c '[[ $1 == *XFES* && $1 == *active* && $1 == *xfesEnabled* ]]' _ "$(declare -f mariadb_xf_uses_es)"
+check "fts: InnoDB conversion skips a search index Elasticsearch serves" has "$(declare -f mariadb_innodb_convert)" "mariadb_xf_uses_es"
+# 1.22.50: the per-file knobs exist from 11.0; innodb_flush_method is deprecated there.
+out=$(fts_dropin 0 0 11.4.5)
+check "flush: 11.4 gets the per-file knobs" has "$out" "innodb_data_file_buffering = OFF"
+check "flush: ... and not the deprecated innodb_flush_method" lacks "$out" "innodb_flush_method"
+out=$(fts_dropin 0 0 10.11.14)
+check "flush: 10.11 keeps innodb_flush_method = O_DIRECT" has "$out" "innodb_flush_method = O_DIRECT"
+check "flush: ... and no per-file knobs" lacks "$out" "innodb_data_file_buffering"
+not_cnf_same() { ! cnf_only_pool_changed "$1" "$2"; }
+printf '[mysqld]\ninnodb_buffer_pool_size = 1G\n# MariaDB <= 11.7 uses the legacy flush method.\ninnodb_flush_method = O_DIRECT\nsort_buffer_size = 1M\n' > "$TMP/fl-old.cnf"
+printf '[mysqld]\ninnodb_buffer_pool_size = 1G\n# MariaDB 11.0+ per-file buffering knobs (OFF = O_DIRECT).\ninnodb_data_file_buffering = OFF\ninnodb_data_file_write_through = OFF\ninnodb_log_file_buffering = OFF\ninnodb_log_file_write_through = OFF\nsort_buffer_size = 1M\n' > "$TMP/fl-new.cnf"
+printf '[mysqld]\ninnodb_buffer_pool_size = 1G\ninnodb_flush_method = fsync\nsort_buffer_size = 1M\n' > "$TMP/fl-fsync.cnf"
+check "flush: O_DIRECT -> the 11.0+ per-file knobs alone needs no restart" cnf_only_pool_changed "$TMP/fl-old.cnf" "$TMP/fl-new.cnf"
+check "flush: fsync -> the per-file knobs is still a restart-only change" not_cnf_same "$TMP/fl-fsync.cnf" "$TMP/fl-new.cnf"
 
 printf '\nTOTAL: %d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

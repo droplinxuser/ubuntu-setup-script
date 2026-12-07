@@ -15,7 +15,9 @@
 #     whatever Host it carries;
 #   - a bounded guest crawl (GET only, no cookies, no forms; login, admin,
 #     account, install, search and token URLs never requested) of the pages
-#     the sites link from their home pages.
+#     the sites link from their home pages, led since 1.22.50 by the URLs
+#     live visitors requested (guest cache keys, an operator's vhost access
+#     log; read-only), with the time split by each site's live hits.
 # Everything lives in one run directory under /run (tmpfs, gone at boot)
 # that is deleted afterwards; the masters and nginx are stopped by PID and
 # process group, and a leftover of a killed run is cleaned at the next one.
@@ -74,6 +76,7 @@ PGO_TPORT=""
 PGO_OK=0
 PGO_TOTAL=0
 PGO_APPS=""
+PGO_LIVE_SITES=0
 
 # Crawl time weight of an application (at least PGO_MIN_SHARE, 20 s, per
 # target).
@@ -573,6 +576,108 @@ pgo_crawl_failing() { # total failed streak
   (( $3 >= PGO_ABORT_STREAK ))
 }
 
+# ------------------------------------------------------- live traffic (1.22.50)
+# What real visitors request, read without touching the live stack, so a
+# host with several sites (or several applications) trains on its own mix
+# instead of an even crawl of each home page's links:
+#   - the guest page caches (every fastcgi_cache_path in the nginx tree):
+#     each entry's KEY line carries "|host|port|/uri|" (every managed key
+#     has that order), written by a visitor's request within the cache's
+#     inactive window;
+#   - the vhost's own access log, when the operator turned one on
+#     (access_log is off in the managed tree): GET requests answered 2xx,
+#     counted, so the hottest URLs repeat most.
+# The URLs pass the same guest filters as the crawl (pgo_url_ok); the time
+# each site trains follows its share of the live hits when every site has
+# some, else the application weights.  PHP_BUILD_PGO_LIVE=0 turns it off.
+PGO_LIVE=${PHP_BUILD_PGO_LIVE:-1}
+# Cache entries read per cache directory (newest first) and access log lines
+# read per log (the last ones).
+PGO_LIVE_FILES=${PHP_BUILD_PGO_LIVE_FILES:-20000}
+PGO_LIVE_LOG_LINES=${PHP_BUILD_PGO_LIVE_LOG_LINES:-200000}
+# The most a live URL repeats in the crawl list (the hottest one).
+PGO_LIVE_MAX_REPEAT=10
+
+# The fastcgi cache directories of the nginx tree.
+pgo_live_cache_dirs() {
+  local d
+  grep -rhoE '^[[:space:]]*fastcgi_cache_path[[:space:]]+[^[:space:];]+' "$PGO_NGINX_DIR" --include='*.conf' 2>/dev/null \
+    | awk '{ print $2 }' | sort -u | while IFS= read -r d; do
+      [[ $d == /* && -d $d && ! -L $d ]] && printf '%s\n' "$d"
+    done
+  return 0
+}
+
+# Paths in the cache keys of HOSTS (comma-separated, any case), one per
+# cache entry.
+pgo_live_cache_paths() { # hosts
+  local d
+  while IFS= read -r d; do
+    find "$d" -xdev -type f -printf '%T@\t%h/%f\n' 2>/dev/null \
+      | sort -rn -k1,1 | head -n "$PGO_LIVE_FILES" | cut -f2- \
+      | tr '\n' '\0' | xargs -0 -r grep -a -m1 -h '^KEY: ' 2>/dev/null \
+      | awk -F'|' -v hs="${1,,}" '
+          BEGIN { n = split(hs, a, ","); for (i = 1; i <= n; i++) if (a[i] != "") want[a[i]] = 1 }
+          { for (i = 1; i < NF - 1; i++)
+              if ((tolower($i) in want) && $(i + 1) ~ /^[0-9]*$/ && substr($(i + 2), 1, 1) == "/") { print $(i + 2); break } }'
+  done < <(pgo_live_cache_dirs)
+  return 0
+}
+
+# The vhost files of a document root.
+pgo_live_vhosts() { # root
+  local f r
+  for f in "$PGO_NGINX_DIR"/conf.d/*.conf; do
+    [[ -f $f ]] || continue
+    r=$(awk '/^[[:space:]]*root[[:space:]]+/ { sub(/^[[:space:]]*root[[:space:]]+/, ""); sub(/;.*/, ""); sub(/\/+$/, ""); print; exit }' "$f" 2>/dev/null)
+    [[ -n $r && $r == "${1%/}" ]] && printf '%s\n' "$f"
+  done
+  return 0
+}
+
+# Paths of the 2xx GET requests in the access logs the vhost files name
+# (not off, not syslog:; combined-style "GET /path HTTP/x" STATUS).
+pgo_live_log_paths() { # root
+  local f l
+  while IFS= read -r f; do
+    grep -hoE '^[[:space:]]*access_log[[:space:]]+[^[:space:];]+' "$f" 2>/dev/null | awk '{ print $2 }'
+  done < <(pgo_live_vhosts "$1") | sort -u | while IFS= read -r l; do
+    [[ $l == /* && -f $l && ! -L $l ]] || continue
+    tail -n "$PGO_LIVE_LOG_LINES" "$l" 2>/dev/null \
+      | awk 'match($0, /"GET [^ "]+ HTTP\/[0-9.]+" 2[0-9][0-9] /) {
+               r = substr($0, RSTART + 5, RLENGTH - 5); sub(/ HTTP\/.*/, "", r); print r }'
+  done
+  return 0
+}
+
+# "COUNT<TAB>PATH" of a target's live URLs in OUT, hottest first, at most
+# PGO_MAX_URLS, guest-safe only.  Prints the hits they add up to (0: none).
+pgo_live_urls() { # root hosts out
+  local c p n=0 hits=0
+  : > "$3"
+  (( PGO_LIVE )) || { printf '0'; return 0; }
+  while read -r c p; do
+    (( n < PGO_MAX_URLS )) || break
+    [[ $c =~ ^[0-9]+$ ]] || continue
+    pgo_url_ok "$p" || continue
+    printf '%s\t%s\n' "$c" "$p" >> "$3"
+    n=$((n + 1)); hits=$((hits + c))
+  done < <({ pgo_live_cache_paths "$2"; pgo_live_log_paths "$1"; } | sort | uniq -c | sort -s -rn -k1,1)
+  printf '%s' "$hits"
+}
+
+# The crawl list from a live file (each URL repeated 1..PGO_LIVE_MAX_REPEAT
+# times by its share of the hottest URL's hits) and the discovered URLs the
+# live file lacks (once each).
+pgo_live_merge() { # live crawl-urls
+  local max
+  max=$(head -n 1 "$1" 2>/dev/null | cut -f1)
+  [[ $max =~ ^[1-9][0-9]*$ ]] || max=1
+  awk -F'\t' -v m="$max" -v r="$PGO_LIVE_MAX_REPEAT" '
+    NR == FNR { k = 1 + int((r - 1) * $1 / m); for (j = 0; j < k; j++) print $2; seen[$2] = 1; next }
+    !($0 in seen) { print }' "$1" "$2"
+}
+
 pgo_why() { printf '%s\n' "$*" > "$PGO_OUT/why"; } # line
 # The one-line reason of the last pgo_train (status 1 or 2).
 pgo_train_why() { # out
@@ -593,9 +698,11 @@ pgo_train_why() { # out
 pgo_train() { # X.Y INSTR TARGETS OUT
   local ver=$1 instr=$2 targets=$3 out=$4 app root host pf sect aliases key n=0 i k t0 nu ng
   local port tries sumw=0 share oc="" got=0 started=0 tag h list
+  local livew=0 live_all=1 lv
+  local -a T_LIVE=()
   local -A pool_n=()
   local -a T_APP=() T_ROOT=() T_HOST=() T_POOL=() T_ALIAS=() P_FILE=() P_SECT=()
-  PGO_OUT=$out PGO_OK=0 PGO_TOTAL=0 PGO_APPS=""
+  PGO_OUT=$out PGO_OK=0 PGO_TOTAL=0 PGO_APPS="" PGO_LIVE_SITES=0
   install -d -m 700 "$out" "$out/prof"
   rm -f "$out/why" "$out/summary"
   t0=$SECONDS
@@ -633,6 +740,16 @@ pgo_train() { # X.Y INSTR TARGETS OUT
     pgo_fpm_conf_text "$PGO_RUN" "$i" "${P_FILE[i]}" "${P_SECT[i]}" "$nu" "$ng" > "$PGO_RUN/etc/fpm-$i.conf"
     chmod 644 "$PGO_RUN/etc/fpm-$i.conf"
   done
+  # Live traffic first (read-only): with hits for every site the time split
+  # follows them; otherwise the application weights stand.
+  for (( i = 0; i < ${#T_APP[@]}; i++ )); do
+    lv=$(pgo_live_urls "${T_ROOT[i]}" "${T_HOST[i]}${T_ALIAS[i]:+,${T_ALIAS[i]}}" "$PGO_RUN/crawl/live-$i")
+    [[ $lv =~ ^[0-9]+$ ]] || lv=0
+    T_LIVE[i]=$lv
+    livew=$(( livew + lv ))
+    (( lv > 0 )) || live_all=0
+  done
+  (( livew > 0 )) || live_all=0
   list=""
   for (( i = 0; i < ${#T_APP[@]}; i++ )); do
     list+="${T_POOL[i]}"$'\t'"${T_APP[i]}"$'\t'"${T_ROOT[i]}"$'\t'"${T_HOST[i]}"$'\t'"${T_ALIAS[i]}"$'\n'
@@ -656,12 +773,23 @@ pgo_train() { # X.Y INSTR TARGETS OUT
     started=$((started + 1))
     for (( i = 0; i < ${#T_APP[@]}; i++ )); do
       (( T_POOL[i] == k )) || continue
-      share=$(( PGO_TRAIN_SECONDS * $(pgo_weight "${T_APP[i]}") / sumw ))
+      if (( live_all )); then
+        share=$(( PGO_TRAIN_SECONDS * T_LIVE[i] / livew ))
+      else
+        share=$(( PGO_TRAIN_SECONDS * $(pgo_weight "${T_APP[i]}") / sumw ))
+      fi
       (( share >= PGO_MIN_SHARE )) || share=$PGO_MIN_SHARE
       tag="t$i-${T_APP[i]}"
       PGO_TPORT=$(( PGO_PORT + i ))
       h=$(pgo_discover "${T_HOST[i]}" "$PGO_RUN/crawl/$tag.urls")
-      say "PGO training: ${T_APP[i]} $h: $(wc -l < "$PGO_RUN/crawl/$tag.urls") URLs"
+      if [[ -s $PGO_RUN/crawl/live-$i ]]; then
+        pgo_live_merge "$PGO_RUN/crawl/live-$i" "$PGO_RUN/crawl/$tag.urls" > "$PGO_RUN/crawl/$tag.mix"
+        say "PGO training: ${T_APP[i]} $h: $(wc -l < "$PGO_RUN/crawl/live-$i") live URLs (${T_LIVE[i]} hits) + $(wc -l < "$PGO_RUN/crawl/$tag.urls") crawled, ${share} s"
+        mv -f "$PGO_RUN/crawl/$tag.mix" "$PGO_RUN/crawl/$tag.urls"
+        PGO_LIVE_SITES=$(( PGO_LIVE_SITES + 1 ))
+      else
+        say "PGO training: ${T_APP[i]} $h: $(wc -l < "$PGO_RUN/crawl/$tag.urls") URLs, ${share} s"
+      fi
       pgo_crawl "$h" "$PGO_RUN/crawl/$tag.urls" "$share" "$tag" "$k"
       PGO_APPS+="${PGO_APPS:+,}${T_APP[i]}:$h"
     done
@@ -678,9 +806,10 @@ pgo_train() { # X.Y INSTR TARGETS OUT
     printf 'requests=%s/%s\n' "$PGO_OK" "$PGO_TOTAL"
     printf 'seconds=%s\n' "$(( SECONDS - t0 ))"
     printf 'pools=%s\n' "$n"
+    printf 'live=%s/%s\n' "$PGO_LIVE_SITES" "${#T_APP[@]}"
     printf 'profiles=%s\n' "$got"
   } > "$out/summary"
-  say "PGO training: $PGO_OK of $PGO_TOTAL requests answered 2xx; $got raw profile(s)"
+  say "PGO training: $PGO_OK of $PGO_TOTAL requests answered 2xx; $got raw profile(s); live traffic for $PGO_LIVE_SITES of ${#T_APP[@]} site(s)"
   pgo_cleanup
   if (( started == 0 )); then pgo_why "no temporary php-fpm started (see the log)"; return 1; fi
   if (( PGO_OK == 0 )); then pgo_why "no site answered a PHP page with 2xx ($PGO_TOTAL requests: redirects or errors only; see the log)"; return 4; fi

@@ -67,6 +67,13 @@ source "$ROOT/setup.sh"
 # deliberately exercise failure paths, so drop the trap; set -e still catches
 # genuinely unexpected errors.
 trap - ERR
+# The memory plan reads two live facts (1.22.50): the host's Node.js
+# services and the InnoDB full-text tables of a running MariaDB.  The
+# planner cases below are fixed host classes, so neither may leak in from
+# the machine running the suite (tests/unit/t-glue.sh and t-db.sh cover
+# both).
+node_mem_mb() { printf 0; }
+mariadb_fts_plan() { MARIADB_FTS_TABLES=0 MARIADB_FTS_MAX_INDEX_MB=0; return 0; }
 
 t_pass() { PASS=$((PASS + 1)); printf 'PASS  %s\n' "$*"; }
 t_skip() { SKIP=$((SKIP + 1)); printf 'SKIP  %s\n' "$*"; }
@@ -1367,7 +1374,8 @@ check "huge pages: 4 GB PHP host gets a smaller reservation" \
   test "$(sysctl_hugepages_target 4096 1)" = 152
 check "huge pages: no reservation on a host without PHP" \
   test "$(sysctl_hugepages_target 31775 0)" = 0
-check "huge pages: none below 4 GB" test "$(sysctl_hugepages_target 3910 1)" = 0
+check "huge pages: none below the 4 GB class (3400 MB)" test "$(sysctl_hugepages_target 3400 1)" = 0
+check "huge pages: a 4 GB VM (3910 MB) gets them (MEM_GATE_MIN_MB, 1.22.50)" test "$(sysctl_hugepages_target 3910 1)" -gt 0
 check "huge pages: capped for a 128 GB host" \
   test "$(sysctl_hugepages_target 131072 1)" = 296
 # A --php run after a PHP-less --basic brings the managed line to the target.
@@ -1415,23 +1423,23 @@ check "the OPcache file cache stays empty (restored scripts are never JIT-compil
   test "$(grep -cx 'opcache.file_cache =' "$ALL_SRC")" -eq 1
 check "no opcache_file_cache variable or /var/cache/php/opcache directory code remains" \
   test "$(grep -cE 'opcache_file_cache|mkdir -p /var/cache/php/opcache' "$ALL_SRC")" -eq 0
-# [PATH=] sections: only for WordPress roots and only when
-# SETUP_PHP_JIT_WORDPRESS=0 exempts WordPress from the always-on JIT.
+# [PATH=] sections: the WordPress JIT opt-out was removed in 1.22.50, so a
+# WordPress root never gets `opcache.jit = off`.
 mkdir -p "$TMP/jit-nginx/conf.d" "$TMP/jit-wp/public" "$TMP/jit-xf/public/src"
 : > "$TMP/jit-wp/public/wp-config.php"
 : > "$TMP/jit-xf/public/src/XF.php"
 printf 'server {\n    root %s/jit-wp/public;\n    include h5bp/php_wp.conf;\n}\n' "$TMP" > "$TMP/jit-nginx/conf.d/wp.conf"
 printf 'server {\n    root %s/jit-xf/public;\n    include h5bp/php_xf.conf;\n}\n' "$TMP" > "$TMP/jit-nginx/conf.d/xf.conf"
-PHP_JIT_WORDPRESS=0
-check "WordPress roots get a [PATH=] section with the JIT off" \
-  test "$(php_jit_path_sections "$TMP/jit-nginx" | grep -c "^\[PATH=$TMP/jit-wp/public\]")" -eq 1
-check "the [PATH=] section turns the JIT off, not disabled" \
-  test "$(php_jit_path_sections "$TMP/jit-nginx" | grep -c '^opcache\.jit = off$')" -eq 1
-check "XenForo roots get no [PATH=] section" \
-  test "$(php_jit_path_sections "$TMP/jit-nginx" | grep -c 'jit-xf')" -eq 0
-PHP_JIT_WORDPRESS=1
-check "PHP_JIT_WORDPRESS=1 (the default) writes no [PATH=] section" \
+check "WordPress roots never get the JIT turned off (1.22.50)" \
+  test "$(SETUP_PHP_JIT_WORDPRESS=0 PHP_JIT_WORDPRESS=0 php_jit_path_sections "$TMP/jit-nginx" | grep -c '^opcache\.jit = off$')" -eq 0
+check "no WordPress or page-gzip section without an encoding-aware cache" \
   test -z "$(php_jit_path_sections "$TMP/jit-nginx")"
+check "the two removed options are read nowhere (1.22.50)" \
+  test "$(cat "$ROOT/setup.sh" "$ROOT"/lib/*.sh | grep -vE '^[[:space:]]*#' | grep -cE '\(\( *!? *PHP_(JIT_WORDPRESS|PAGE_GZIP)|PHP_(JIT_WORDPRESS|PAGE_GZIP)_PERSIST')" -eq 0
+printf 'TCP_CC=bbr\nPHP_JIT_WORDPRESS=0\nexport PHP_PAGE_GZIP=0\nXF_JOB_CRON=1\n' > "$TMP/retired-tuning"
+( SETUP_TUNING_FILE="$TMP/retired-tuning"; tune_note() { :; }; persist_php_retired_opts )
+check "an older release's PHP_JIT_WORDPRESS / PHP_PAGE_GZIP pins are dropped from the host file" \
+  test "$(paste -sd' ' "$TMP/retired-tuning")" = "TCP_CC=bbr XF_JOB_CRON=1"
 
 # Guest-cache page compression and Chevereto session GC ([PATH=] sections).
 mkdir -p "$TMP/jit-nginx/h5bp" "$TMP/jit-chev/public/app"
@@ -1440,7 +1448,6 @@ printf 'server {\n    root %s/jit-wp/public;\n    include h5bp/wordpress_cache.c
 printf 'server {\n    root %s/jit-chev/public;\n    include h5bp/php_chev_cache.conf;\n}\n' "$TMP" > "$TMP/jit-nginx/conf.d/chev.conf"
 printf 'fastcgi_cache_key "$scheme$request_method$host$request_uri";\n' > "$TMP/jit-nginx/h5bp/wordpress_cache.conf"
 printf 'fastcgi_cache_key "$request_method$scheme$host$request_uri";\n' > "$TMP/jit-nginx/h5bp/php_chev_cache.conf"
-PHP_PAGE_GZIP=1
 check "a cache key without the encoding token gets no page compression" \
   test "$(php_jit_path_sections "$TMP/jit-nginx" | grep -c '^zlib\.output_compression = On$')" -eq 0
 # 1.22.4: PHP's GC in requests scanned the whole session directory while the
@@ -1528,14 +1535,8 @@ check "an empty WordPress/Chevereto root behind an encoding-aware cache compress
 rm -f "$TMP/jit-nginx/conf.d/wp2.conf" "$TMP/jit-nginx/conf.d/chev2.conf"
 check "XenForo roots get no page compression (XenForo compresses itself)" \
   test "$(php_jit_path_sections "$TMP/jit-nginx" | grep -c 'jit-xf')" -eq 0
-PHP_JIT_WORDPRESS=0
-check "JIT exemption and page compression share one WordPress section" \
-  test "$(php_jit_path_sections "$TMP/jit-nginx" | grep -A6 "^\[PATH=$TMP/jit-wp/public\]" | grep -cE '^(opcache\.jit = off|zlib\.output_compression = On)$')" -eq 2
-PHP_JIT_WORDPRESS=1
-PHP_PAGE_GZIP=0
-check "SETUP_PHP_PAGE_GZIP=0 writes no compression section" \
-  test "$(php_jit_path_sections "$TMP/jit-nginx" | grep -c '^zlib\.output_compression')" -eq 0
-PHP_PAGE_GZIP=1
+check "SETUP_PHP_PAGE_GZIP=0 no longer turns page compression off (1.22.50)" \
+  test "$(SETUP_PHP_PAGE_GZIP=0 PHP_PAGE_GZIP=0 php_jit_path_sections "$TMP/jit-nginx" | grep -c '^zlib\.output_compression = On$')" -ge 1
 rm -f "$TMP/jit-nginx/conf.d/chev.conf" "$TMP/jit-nginx/h5bp/wordpress_cache.conf"
 printf 'server {\n    root %s/jit-wp/public;\n    include h5bp/php_wp.conf;\n}\n' "$TMP" > "$TMP/jit-nginx/conf.d/wp.conf"
 
@@ -2038,7 +2039,7 @@ hp_case() { # ram predicate container -> MB
 check "huge pages booked on a 128 GB host with PHP: 592 MB" test "$(hp_case 131072 1 0)" = 592
 check "huge pages booked on a 62 GB host with PHP: 592 MB" test "$(hp_case 63488 1 0)" = 592
 check "huge pages booked on a 4 GB host with PHP: 304 MB" test "$(hp_case 4096 1 0)" = 304
-check "no huge pages below 4 GB" test "$(hp_case 3910 1 0)" = 0
+check "no huge pages below the 4 GB class (3400 MB)" test "$(hp_case 3400 1 0)" = 0
 check "no huge pages without PHP" test "$(hp_case 131072 0 0)" = 0
 check "no huge pages booked in a container" test "$(hp_case 131072 1 1)" = 0
 check "the booking is the sysctl reservation (pages x 2 MB)" \
@@ -3514,12 +3515,12 @@ OPT_DETECTED=(nginx php:8.5 mariadb valkey elastic)
 OPT_INSTALL_PLAN=1
 plan_memory_budget
 OPT_INSTALL_PLAN=0
-check "fresh install sizes MariaDB from the RAM floor (RAM/16)" \
-  test "$OPT_MARIADB_BUDGET_MB" -eq "$(mariadb_floor_mb "$(mem_total_mb)")"
+check "fresh install plans an empty database at 128 MB, like --optimize (1.22.50)" \
+  test "$OPT_MARIADB_BUDGET_MB" -eq 128
 check "fresh install uses the empty-index minimum" \
   test "$OPT_ES_BUDGET_MB" -eq 512
-check "fresh install keeps the empty-database floor" \
-  test "$OPT_MARIADB_BUDGET_MB" -eq "$(mariadb_floor_mb "$(mem_total_mb)")"
+check "fresh install keeps the empty-database minimum" \
+  test "$OPT_MARIADB_BUDGET_MB" -eq 128
 check "fresh install full-stack plan stays inside the 80% budget" \
   test $(( OPT_PHP_BUDGET_MB + OPT_MARIADB_BUDGET_MB + OPT_VALKEY_BUDGET_MB + OPT_ES_BUDGET_MB + OPT_ES_DIRECT_BOOKED_MB + OPT_HUGEPAGES_MB )) \
        -le $(( 27812 * 80 / 100 ))
@@ -3678,8 +3679,8 @@ OPT_DETECTED=(mariadb)
 OPT_INSTALL_PLAN=1
 plan_memory_budget
 OPT_INSTALL_PLAN=0
-check "database-only fresh install uses the RAM floor for an empty database" \
-  test "$OPT_MARIADB_BUDGET_MB" -eq "$(mariadb_floor_mb "$(mem_total_mb)")"
+check "database-only fresh install plans 128 MB for an empty database, like --optimize" \
+  test "$OPT_MARIADB_BUDGET_MB" -eq 128
 
 # ---------------------------------------------------------------------------
 # --restart-all plan de-duplicates the Valkey unit alias
@@ -3847,7 +3848,7 @@ check "the removed valkey_clamp_io_threads is gone (1.22.5)" \
 # service_mem_mb: the planned value wins; a stand-alone call uses the same
 # floors as the planner so an install and a later --optimize agree.
 OPT_MARIADB_BUDGET_MB=0; OPT_VALKEY_BUDGET_MB=0; OPT_ES_BUDGET_MB=0
-check "service_mem_mb mariadb fallback is the RAM/16 planner floor" test "$(service_mem_mb mariadb)" -eq 4096
+check "service_mem_mb mariadb fallback is the empty-database 128 MB (1.22.50)" test "$(service_mem_mb mariadb)" -eq 128
 check "service_mem_mb valkey fallback is the RAM/64 planner floor (1 GB cap)" test "$(service_mem_mb valkey)" -eq 1024
 check "service_mem_mb elastic fallback is 25% of RAM on a 512 MB step" test "$(service_mem_mb elastic)" -eq 16384
 OPT_ES_BUDGET_MB=1000
@@ -4232,6 +4233,24 @@ printf 'changed\n' > "$TMP/live/etc/a.conf"; printf 'b\n' > "$TMP/live/etc/99-ne
 opt_restore "$TMP/live/etc" live-etc
 check "opt_restore puts back the recorded file" test "$(cat "$TMP/live/etc/a.conf")" = a
 check "opt_restore moves a file created after the backup out of the tree" test ! -e "$TMP/live/etc/99-new.cnf"
+check "a successful opt_restore reports the restore" bash -c 'grep -q "ROLLBACK: restored" <<<"$1"' _ "$(printf '%s\n' "${OPT_REPORT[@]}")"
+# 1.22.50: a failed restore is reported as FAILED (not "restored") and
+# returns 1; the FAILED line used to be written in a subshell and lost.
+OPT_REPORT=()
+restore_snapshot_dir() { return 1; }
+rc=0; opt_restore "$TMP/live/etc" live-etc || rc=$?
+check "a failed directory restore returns 1" test "$rc" -eq 1
+check "a failed directory restore is reported as FAILED" bash -c 'grep -q "ROLLBACK: \*\*FAILED\*\* to fully restore" <<<"$1"' _ "$(printf '%s\n' "${OPT_REPORT[@]}")"
+check "a failed directory restore is never reported as restored" bash -c '! grep -q "ROLLBACK: restored" <<<"$1"' _ "$(printf '%s\n' "${OPT_REPORT[@]}")"
+eval "$(sed -n '/^restore_snapshot_dir() {/,/^}/p' "$ROOT/lib/common.sh")"
+OPT_REPORT=()
+printf 'f\n' > "$TMP/live/one.conf"; opt_backup "$TMP/live/one.conf" one-conf
+cp() { return 1; }
+rc=0; opt_restore "$TMP/live/one.conf" one-conf || rc=$?
+unset -f cp
+check "a failed single-file restore returns 1 and is reported as FAILED" \
+  bash -c '[[ $1 == 1 ]] && grep -q "FAILED" <<<"$2"' _ "$rc" "$(printf '%s\n' "${OPT_REPORT[@]}")"
+OPT_REPORT=()
 OPT_BACKUP_DIR=""
 
 
@@ -4240,10 +4259,8 @@ OPT_BACKUP_DIR=""
 # restore, PHP ini profile, gzip level, ES JSON readers, sysctl/cnf parsers,
 # multi-zone cache keep.
 # ---------------------------------------------------------------------------
-check "mariadb_floor_mb keeps the 256 MB minimum on a 1 GB host" test "$(mariadb_floor_mb 1024)" -eq 256
-check "mariadb_floor_mb is 1/16 of RAM (16384 MB -> 1024)" test "$(mariadb_floor_mb 16384)" -eq 1024
-check "mariadb_floor_mb caps at 4 GB" test "$(mariadb_floor_mb 131072)" -eq 4096
-check "mariadb_floor_mb tolerates garbage" test "$(mariadb_floor_mb x)" -eq 256
+check "the RAM/16 MariaDB floor is gone (1.22.50: install and --optimize plan 128 MB for an empty database)" \
+  bash -c '! grep -q "mariadb_floor_mb" "$1"/lib/*.sh' _ "$ROOT"
 
 # The nvme* name wins before any sysfs or lsblk probe; a device without a
 # sysfs rotational flag is treated as spinning when the transport is not
@@ -4355,7 +4372,7 @@ check "cnf_key_bytes prints nothing for an absent key" test -z "$(cnf_key_bytes 
 printf '[mysqld]\ninnodb_buffer_pool_size = 1G\ninnodb_log_file_size = 256M\ninnodb_io_capacity = 2000\n' > "$TMP/cnf-online-a"
 printf '[mysqld]\ninnodb_buffer_pool_size = 2G\ninnodb_log_file_size = 512M\ninnodb_io_capacity = 2000\n' > "$TMP/cnf-online-b"
 printf '[mysqld]\ninnodb_buffer_pool_size = 1G\ninnodb_log_file_size = 256M\ninnodb_io_capacity = 4000\n' > "$TMP/cnf-online-c"
-printf '[mysqld]\ninnodb_buffer_pool_size = 1G\ninnodb_log_file_size = 256M\ninnodb_flush_method = O_DIRECT\n' > "$TMP/cnf-online-d"
+printf '[mysqld]\ninnodb_buffer_pool_size = 1G\ninnodb_log_file_size = 256M\ninnodb_flush_method = fsync\n' > "$TMP/cnf-online-d"
 check "cnf_only_pool_changed accepts pool and redo-log changes together" \
   cnf_only_pool_changed "$TMP/cnf-online-a" "$TMP/cnf-online-b"
 check "cnf_only_pool_changed accepts an innodb_io_capacity change (dynamic)" \
@@ -4921,11 +4938,11 @@ check "the profile reset sets fq without honouring SETUP_QDISC" \
   bash -c '! grep -q "SETUP_QDISC+x" <<< "$1"' _ "$reset_body"
 ignored_env=$( (
   export SETUP_TCP_CC=cubic SETUP_PHP_WORKERS_PER_CPU=2.0 \
-         SETUP_XF_JOB_CRON=0 SETUP_PHP_JIT_WORDPRESS=0
+         SETUP_XF_JOB_CRON=0 SETUP_MARIADB_IO_CAPACITY=500
   optimize_ignore_tuning_env >/dev/null 2>&1
   printf '%s;%s;%s;%s\n' \
     "${SETUP_TCP_CC-none}" "${SETUP_PHP_WORKERS_PER_CPU-none}" \
-    "${SETUP_XF_JOB_CRON-none}" "${SETUP_PHP_JIT_WORDPRESS-none}"
+    "${SETUP_XF_JOB_CRON-none}" "${SETUP_MARIADB_IO_CAPACITY-none}"
 ) )
 check "optimize ignores tuning environment overrides but keeps feature choices" \
   test "$ignored_env" = "none;none;0;none"
@@ -7595,14 +7612,14 @@ check "valkey_build_purge applies the same last-consumer rule" \
 unset -f pb_sdnotify_ok pb_sdnotify_case bc_strip_ok llvm_case shared_units_case
 
 # ---- 1.21.71: login limiter only, auth_basic, auto-commented directives
-check "server-configs fixture: only the credential limit_req zone is left (generic GET/POST zones removed)" \
-  bash -c '[[ $(grep -cE "^[[:space:]]*limit_req_zone" "$1") -eq 1 ]] && grep -qE "zone=limit_req_login:" "$1" && ! grep -qE "limit_req_post_head|limit_req_get_perip|limit_req_whitelist" "$1"' \
+check "server-configs fixture: the credential zone and the 403/404 zones only (generic GET/POST zones removed)" \
+  bash -c '[[ $(grep -cE "^[[:space:]]*limit_req_zone" "$1") -eq 3 ]] && grep -qE "zone=limit_req_login:" "$1" && ! grep -qE "limit_req_post_head|limit_req_get_perip|limit_req_whitelist" "$1"' \
   _ "$FIXTURES/http.d/limit_req.conf"
 lr_tuned() {
   local T="$TMP/lr71"; rm -rf "$T"; mkdir -p "$T"; cp -a "$FIXTURES/." "$T/"
   tune_reset_changes
   tune_nginx_configs "$T" >/dev/null 2>&1 || true
-  [[ $(grep -cE "^[[:space:]]*limit_req_zone" "$T/http.d/limit_req.conf") -eq 1 ]] \
+  [[ $(grep -cE "^[[:space:]]*limit_req_zone" "$T/http.d/limit_req.conf") -eq 3 ]] \
     && grep -qE '^[[:space:]]*limit_req_log_level[[:space:]]+info;' "$T/http.d/limit_req.conf" \
     && ! grep -q 'setup.sh exempt' "$T/http.d/limit_req.conf"
 }
@@ -7882,8 +7899,8 @@ cf_nginx_delta() { # sockets -> extra connection slots over all workers
 check "centrifugo: nginx's connection table covers two connections per member socket" \
   bash -c '(( $1 >= 2 * 20000 ))' _ "$( (cf_nginx_delta 20000) )"
 cf_booking() { local cf_ram=$1; ( mem_total_mb() { printf "%s" "$cf_ram"; }; CENTRIFUGO_CONNS=auto; centrifugo_mem_mb ); }
-check "centrifugo: memory booking by RAM class at 2, 8 and 64 GB (128 MB floor, 10000 sockets at most)" \
-  test "$(cf_booking 2048),$(cf_booking 8192),$(cf_booking 65536)" = "237,800,800"
+check "centrifugo: memory booking by RAM at 2, 8 and 64 GB (one socket per MB, 2000..10000)" \
+  test "$(cf_booking 2048),$(cf_booking 8192),$(cf_booking 65536)" = "240,672,800"
 unset -f cf_nginx_delta cf_booking
 # server-configs-nginx 1.7.8: the upstream, one exact location and the lean
 # WebSocket include.
@@ -7916,7 +7933,9 @@ pgo_live_refs() { # code
     | grep -vF 'install -m 644 "$PHP_ETC/$ver/fpm/php.ini" "php.ini"' \
     | grep -vF 'pgo_why "no $PHP_ETC/$ver/fpm/php.ini to train with"' \
     | grep -vF 'pgo_confd_copy "$PHP_ETC/$ver/fpm/conf.d" "conf.d"' \
-    | grep -vF '"$PGO_NGINX_DIR/nginx.conf" 2>/dev/null) || true' || true
+    | grep -vF '"$PGO_NGINX_DIR/nginx.conf" 2>/dev/null) || true' \
+    | grep -vF 'grep -rhoE ' \
+    | grep -vF 'for f in "$PGO_NGINX_DIR"/conf.d/*.conf; do' || true
 }
 check "php-pgo.sh: the live /etc/php, /etc/nginx and /run/php are only read" test -z "$(pgo_live_refs "$PGO_CODE")"
 check "php-pgo.sh: the read-only check sees the reads it allows (not vacuous)" \

@@ -90,7 +90,7 @@ auto_updates_summary() {
       printf 'automatic updates on (unattended-upgrades and the daily build refresh; AUTO_UPDATES=0 or --optimize auto_updates=off disables them)'
     fi
   else
-    printf 'automatic updates off (unattended-upgrades disabled; the daily build refresh installs no new release and only retries a failed CPU-change rebuild; AUTO_UPDATES=1 or --optimize auto_updates=on enables them)'
+    printf 'automatic updates off (unattended-upgrades disabled; the daily build refresh installs no new release, only retries a failed CPU-change rebuild and the missing PGO/BOLT passes; AUTO_UPDATES=1 or --optimize auto_updates=on enables them)'
   fi
 }
 
@@ -99,7 +99,7 @@ auto_updates_plan_text() {
   if [[ ${AUTO_UPDATES:-0} == 1 ]]; then
     printf 'automatic updates on (apt security upgrades; compiled builds refresh daily)'
   else
-    printf 'automatic updates off (apt periodic upgrades disabled; the daily build refresh only retries a failed CPU-change rebuild; auto_updates=on or AUTO_UPDATES=1 enables them)'
+    printf 'automatic updates off (apt periodic upgrades disabled; the daily build refresh only retries a failed CPU-change rebuild and the missing PGO/BOLT passes; auto_updates=on or AUTO_UPDATES=1 enables them)'
   fi
 }
 

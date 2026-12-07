@@ -436,6 +436,7 @@ purge_mariadb() {
   cron_remove_line '/usr/local/bin/mysqlbkup.sh' || true
   cron_remove_line '/usr/bin/mariadb-check' || true
   systemctl daemon-reload || true
+  purged_mark mariadb
   ok "MariaDB purged (files preserved)"
 }
 
@@ -486,6 +487,7 @@ purge_elastic() {
   restore_original /etc/sysctl.d/99-elasticsearch.conf sysctl.d-99-elasticsearch.conf
   info "Leaving Elasticsearch data, configuration and logs in place"
   systemctl daemon-reload || true
+  purged_mark elastic
   ok "Elasticsearch purged (files preserved)"
 }
 

@@ -69,6 +69,13 @@ OPENSSL_TRIM="no-idea no-camellia no-seed no-aria no-sm2 no-sm3 no-sm4 no-whirlp
 # file's path) also report progress.
 say() { printf '%s\n' "$*" >&2; logger -t "$LOG_TAG" -- "$*" 2>/dev/null || true; }
 die() { say "ERROR: $*" >&2; exit 1; }
+# A source that downloaded but failed its integrity check (published SHA-256
+# or the hash pinned on first download): exit 65, which fetch_first treats
+# as fatal instead of trying the next source (1.22.50).  A tampered file on
+# the first source used to fall through to a Git tag snapshot that has no
+# published hash and was accepted on first use.
+INTEGRITY_RC=65
+die_integrity() { say "ERROR: $*" >&2; exit "$INTEGRITY_RC"; }
 
 ver_ge() { [[ $(printf '%s\n%s\n' "$1" "$2" | sort -V | sed -n 1p) == "$2" ]]; } # $1 >= $2
 conf_key() { local k=${1^^}; printf '%s_VERSION' "${k//-/_}"; }
@@ -706,7 +713,7 @@ tofu_check() { # file
   db=$SRC_CACHE/sums; mkdir -p "$db"
   sum=$(sha256sum "$f" | awk '{print $1}')
   if [[ -s $db/${f##*/} ]]; then
-    [[ $(cat "$db/${f##*/}") == "$sum" ]] || { rm -f "$f"; die "${f##*/} changed upstream since it was first fetched"; }
+    [[ $(cat "$db/${f##*/}") == "$sum" ]] || { rm -f "$f"; die_integrity "${f##*/} changed upstream since it was first fetched (hash pinned on this host's first download in $db/${f##*/}; if the new archive is genuine, e.g. a regenerated GitHub tag archive, delete that file to pin it again)"; }
   else
     printf '%s' "$sum" > "$db/${f##*/}"
   fi
@@ -725,7 +732,7 @@ fetch_to() { # urls file [sha256]: download unless the cached copy verifies
     mv -f "$out.part" "$out"
   fi
   if [[ -n $want ]]; then
-    [[ $(sha256sum "$out" | awk '{print $1}') == "$want" ]] || { rm -f "$out"; die "${out##*/}: SHA-256 mismatch"; }
+    [[ $(sha256sum "$out" | awk '{print $1}') == "$want" ]] || { rm -f "$out"; die_integrity "${out##*/}: SHA-256 mismatch against the published checksum"; }
     # On record too, so a CPU-change rebuild (offline) can reuse the file.
     mkdir -p "$SRC_CACHE/sums"; printf '%s' "$want" > "$SRC_CACHE/sums/${out##*/}"
   else
@@ -775,9 +782,19 @@ fetch_first() {
     done
     say "offline rebuild: ${file##*/} is not cached; fetching the pinned version"
   fi
+  local rc
   for s in "$@"; do
     IFS='|' read -r urls file sum <<<"$s"
-    if ( fetch_to "$urls" "$file" "$sum" ); then printf '%s' "$file"; return 0; fi
+    if ( fetch_to "$urls" "$file" "$sum" ); then printf '%s' "$file"; return 0; else rc=$?; fi
+    if (( rc == INTEGRITY_RC )); then
+      # A file that downloaded but does not match its checksum is never
+      # replaced by another upstream source (a tag snapshot has no published
+      # hash and would be pinned on first use).  Only the project's mirror
+      # may stand in, and it must match the very hash this file failed.
+      say "integrity check failed for ${file##*/}: no other upstream source is tried"
+      if fetch_mirror "$file" "$sum"; then printf '%s' "$file"; return 0; fi
+      die_integrity "${file##*/}: refused (checksum mismatch; the mirror has no matching copy)"
+    fi
     say "source failed: ${urls%% *}"
   done
   for s in "$@"; do
@@ -1296,7 +1313,7 @@ chain_php_versions() {
 # first (proxy-only sites come back first), then the active PHP version, then
 # Valkey, each from the exact versions in its build.info with cached sources
 # and the recorded LLVM (the tools' rebuild-cpu mode), no BOLT (the next
-# --optimize applies it, or the refresh with AUTO_UPDATES=1).  At most two
+# --optimize applies it, or the daily refresh, 1.22.50).  At most two
 # attempts per boot; after that the daily refresh retries (R13).
 build_chain_cpu() {
   local n=0 rc=0 v
@@ -1398,18 +1415,23 @@ chain_cpu_stale() { # check-output
   [[ $1 =~ $re ]]
 }
 
-# The refresh with AUTO_UPDATES off (1.22.38): no newer upstream release, no
-# extension-set change and no BOLT pass; only the recovery the refresh owes
-# a host the CPU chain gave up on (R13: two failed attempts left a unit
-# down).  A component whose build still names another CPU is rebuilt from
-# its recorded versions (the tools' rebuild-cpu mode, as the chain does) and
-# its enabled unit is started.  A host whose builds match the CPU does
-# nothing.
+# The refresh with AUTO_UPDATES off (1.22.38): no newer upstream release and
+# no extension-set change; only what the refresh owes a host from its
+# recorded versions.  First the recovery after a CPU chain that gave up (R13:
+# two failed attempts left a unit down): a component whose build still names
+# another CPU is rebuilt from its recorded versions (the tools' rebuild-cpu
+# mode, as the chain does) and its enabled unit is started.  Then (1.22.50)
+# each tool's `retune`: the PGO and BOLT passes a serving build lacks, from
+# its recorded versions.  The CPU chain and --upgrade-php leave pgo=0 bolt=0,
+# and with automatic updates off nothing gave the passes back before the
+# next --optimize (about 7-10 % on the PHP tiers, measured 1.22.48).  A host
+# whose builds are current and tuned does nothing.
 build_chain_recover() {
-  local out v rc=0
+  local out v rc=0 staged=0
   if [[ -f $BUILD_TOOL_NGINX ]]; then
     out=$(bash "$BUILD_TOOL_NGINX" check 2>/dev/null || true)
     if chain_cpu_stale "$out"; then
+      staged=1
       chain_stage nginx "$BUILD_CHAIN_T_NGINX" nginx.service "$BUILD_TOOL_NGINX" rebuild-cpu || rc=1
     fi
   fi
@@ -1418,6 +1440,7 @@ build_chain_recover() {
       [[ -n $v ]] || continue
       out=$(bash "$BUILD_TOOL_PHP" check "$v" 2>/dev/null || true)
       if chain_cpu_stale "$out"; then
+        staged=1
         chain_stage "PHP $v" "$BUILD_CHAIN_T_PHP" "php$v-fpm.service" "$BUILD_TOOL_PHP" rebuild-cpu "$v" || rc=1
       fi
     done < <(chain_php_versions)
@@ -1425,10 +1448,45 @@ build_chain_recover() {
   if [[ -f $BUILD_TOOL_VALKEY ]]; then
     out=$(bash "$BUILD_TOOL_VALKEY" check 2>/dev/null || true)
     if chain_cpu_stale "$out"; then
+      staged=1
       chain_stage Valkey "$BUILD_CHAIN_T_VALKEY" valkey-server.service "$BUILD_TOOL_VALKEY" rebuild-cpu || rc=1
     fi
   fi
+  # A CPU-change rebuild just restarted its service: a BOLT sample now would
+  # see almost no traffic.  The next daily run retunes (1.22.50).
+  if (( staged )); then
+    say "refresh: a CPU-change rebuild ran; the missing PGO/BOLT passes wait for the next daily run"
+  else
+    build_chain_retune
+  fi
   return "$rc"
+}
+
+# Each tool's `retune` (nginx and Valkey: BOLT; PHP: PGO, then BOLT), in the
+# chain order.  A failure is reported and never stops the next tool; the
+# running builds keep serving.
+build_chain_retune() {
+  local t i=0 load cpus pick=-1
+  local -a tools=()
+  for t in "$BUILD_TOOL_NGINX" "$BUILD_TOOL_PHP" "$BUILD_TOOL_VALKEY"; do
+    [[ -f $t ]] && tools+=("$t")
+  done
+  (( ${#tools[@]} )) || return 0
+  # The same load gate as the refresh (1.22.50): a PGO pass is an
+  # instrumented build plus training, so a busy host retunes one tool a day.
+  load=$(awk '{ printf "%d", $1 }' /proc/loadavg 2>/dev/null || echo 0)
+  cpus=$(build_cpus)
+  if (( load >= cpus )); then
+    pick=$(( 10#$(date +%j) % ${#tools[@]} ))
+    say "refresh: load $load on $cpus CPUs; retuning only ${tools[$pick]##*/} today"
+  fi
+  for t in "${tools[@]}"; do
+    if (( pick < 0 || pick == i )); then
+      bash "$t" retune || say "refresh: ${t##*/} retune failed (status $?); the running build keeps serving"
+    fi
+    i=$(( i + 1 ))
+  done
+  return 0
 }
 
 # setup-build-refresh.service (daily timer, always enabled while a compiled
@@ -1436,7 +1494,8 @@ build_chain_recover() {
 # checks for newer upstream releases, rebuilds in the background and swaps
 # the binary only after the new one passed verify; it never takes a service
 # down.  Otherwise (the default since 1.22.38) it installs no update and
-# only retries a failed CPU-change rebuild (build_chain_recover).  Runs
+# only retries a failed CPU-change rebuild and the PGO/BOLT passes a serving
+# build lacks (build_chain_recover).  Runs
 # under build_lock_try (skips while another build or the CPU chain holds the
 # lock).  Under high load only one component (rotating by day) is refreshed.
 build_chain_refresh() {
@@ -1448,7 +1507,7 @@ build_chain_refresh() {
   # day's run picks the refresh up.
   if setup_run_active; then say "refresh skipped: a setup.sh run is in progress ($BUILD_RUN_LOCK)"; return 0; fi
   if [[ $(build_auto_updates) != 1 ]]; then
-    say "refresh: automatic updates are off (AUTO_UPDATES in $BUILD_TUNING_FILE); only a failed CPU-change rebuild is retried"
+    say "refresh: automatic updates are off (AUTO_UPDATES in $BUILD_TUNING_FILE); only a failed CPU-change rebuild and missing PGO/BOLT passes are retried"
     build_chain_recover || say "refresh: a CPU-change rebuild failed again; the next daily run retries"
     return 0
   fi

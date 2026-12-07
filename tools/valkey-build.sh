@@ -1134,6 +1134,21 @@ cmd_refresh() {
   return 0
 }
 
+# The daily refresh with AUTO_UPDATES off (build-common.sh
+# build_chain_recover, 1.22.50): the BOLT pass the serving build lacks (a
+# CPU-change rebuild records bolt=0), with no new release and no rebuild.
+cmd_retune() {
+  unit_is_ours || return 0
+  [[ -f $INFO ]] || return 0
+  lock_busy && { say "Valkey retune skipped: build lock held"; return 0; }
+  cpu_fingerprint_matches "$(info_get "$INFO" cpu)" "$(info_get "$INFO" cpu_info)" || return 0
+  if [[ $(info_get "$INFO" bolt) == 0 ]]; then
+    say "Valkey: the serving build has no BOLT pass yet; running it"
+    "$BASH" "$SELF" bolt-tolerant || true
+  fi
+  return 0
+}
+
 cmd_status() {
   local bcpu cpu=no unit=no act
   if [[ -f $INFO ]]; then
@@ -1174,6 +1189,7 @@ main() {
   case $cmd in
     build|activate|restart|bolt|bolt-tolerant|rebuild|rebuild-cpu|fetch) need_root; run_locked "$@" ;;
     refresh)    cmd_refresh ;;
+    retune)     cmd_retune ;;
     check)      cmd_check ;;
     versions)   resolve_all ;;
     layout)     cmd_layout ;;
@@ -1181,7 +1197,7 @@ main() {
     post)       cmd_post ;;
     status)     cmd_status ;;
     unit-text)  unit_text ;;
-    *) die "usage: $0 build [--cpu-only]|activate|restart|bolt|rebuild|rebuild-cpu|refresh|check|fetch|layout|pre|post|versions|status|unit-text" ;;
+    *) die "usage: $0 build [--cpu-only]|activate|restart|bolt|rebuild|rebuild-cpu|refresh|retune|check|fetch|layout|pre|post|versions|status|unit-text" ;;
   esac
 }
 

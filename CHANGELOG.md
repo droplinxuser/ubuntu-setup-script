@@ -8,6 +8,125 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.50 (2026-12-08)
+
+Security:
+
+- **XenForo guest cache: no CSRF token leak (nginx tree 1.7.9).**  The
+  cached location passed the visitor's whole Cookie header to PHP, so the
+  first guest's `xf_csrf` cookie decided the token in the stored page and
+  every later guest received a page whose token matched that one
+  visitor's cookie.  PHP now gets only the style, variation and language
+  cookies the cache key carries; XenForo's keep-alive gives each guest a
+  fresh token.  `guest-cache-cookie-test.sh` checks that a cached page's
+  token no longer validates a login for the cookie it was made for.
+- **HEAD and GET share one guest-cache entry, and a HEAD never stores an
+  empty page.**  The cached FastCGI locations send PHP `GET` for a HEAD
+  (nginx drops the body on the way out), the proxy cache keeps
+  `proxy_cache_convert_head on`, and the keys no longer carry the method.
+  A HEAD-first and a GET-first sequence both serve the full page to the
+  next GET (new probes); a CI guard in the nginx tree fails a key without
+  the method that lacks the override.
+- **Archives are denied at any depth on XenForo** (`.zip`, `.tar(.gz|.bz2|
+  .xz|.zst)`, `.tgz`, `.7z`, `.rar`, `.wpress`), not only at the root.
+- **A source archive that fails its checksum stops the build (exit 65).**
+  It used to fall through to the next source; a Git tag snapshot has no
+  published hash and was pinned on first use.  Only the project mirror's
+  copy with the very same hash may stand in.  A first-use pin mismatch
+  stops it too, and the message names the pin file to delete when the
+  upstream archive changed on purpose.  A bad SQLite SHA3 drops the pin it
+  recorded.
+- **403 and 404 answers are rate-limited per address (nginx tree 1.7.9).**
+  Each 403 or 404 nginx itself produces is served from a named location
+  with its own zone: 30 denials a minute after a burst of 20, and 2
+  misses a second after a burst of 120; past that the answer is 429.
+  IPv6 counts per /64, loopback is exempt; PHP's own 404 pages pass
+  untouched.  Behind a CDN the limit counts the visitor only when
+  `real_ip` is set up for it (README troubleshooting: `429` instead of
+  `403`/`404`).
+
+Fixes:
+
+- **Install and `--optimize` plan an empty database the same: 128 MB.**
+  A fresh install booked `clamp(RAM/16, 256 MB, 4 GB)` for the buffer
+  pool, which the first `--optimize` shrank.
+- **A failed rollback is reported as failed.**  `opt_restore` said
+  "restored" when copying a snapshot back failed; it now reports FAILED,
+  names the path to restore by hand and returns 1.
+- **The missing PGO and BOLT passes run with `AUTO_UPDATES=0` too.**  The
+  daily refresh runs a new `retune` step for nginx, PHP and Valkey
+  (CPU fingerprint must match; nothing is rebuilt, only a missing pass is
+  retried), so a host with automatic updates off no longer waits for the
+  next `--optimize`.  It runs one tool a day while the load is at or above
+  the CPU count, and not at all the day a CPU-change rebuild ran (the
+  passes follow the next day).
+  The `--optimize` report and the BOLT skip note now say so; they said
+  the refresh only retried a failed CPU-change rebuild, or ran only with
+  `AUTO_UPDATES=1`.
+- **`php-build.sh rebuild` re-checks the active build under the lock.**  Two
+  rebuilds started together (cron and an operator) both built; the second
+  now sees the first one's result and stops.
+- **MariaDB 11.0-11.7 get the per-file flush knobs.**  They used to get
+  `innodb_flush_method`, which 11.0 deprecated.  Swapping `O_DIRECT` for the
+  knobs (both `O_DIRECT` buffering) is not a reason to restart MariaDB.
+- **A purged MariaDB or Elasticsearch no longer counts as installed.**
+  `--purge` keeps their packages and data, so `--optimize` planned memory
+  for them and put the backup and check cron jobs back.  The purge now
+  leaves a marker; the service counts again once it runs or setup.sh
+  installs it.
+- **Node.js services are in the memory plan.**  Every `node` process in a
+  systemd service (soketi, a file share, pm2) is booked at its RSS plus a
+  quarter, 64 MB each at least, off the services' share (`Node.js=` in
+  the summary line).
+- **Centrifugo books by RAM, without a cliff.**  `conns=auto` is one socket
+  per MB of RAM, 2000..10000; it jumped from 2000 to 10000 at the 4 GB
+  class and booked about 800 MB on a 4 GB host (now about 380 MB).
+- **The 4 GB class is 3500 MB everywhere.**  OPcache huge pages, the
+  `min_free_kbytes` floor, the socket buffer maxima and the Elasticsearch
+  direct-memory credit used 4096 MB, so a 4 GB VM (3.7-3.9 GiB of
+  MemTotal) ran PHP but got the small-host values.
+
+Performance:
+
+- **InnoDB full-text caches sized for XenForo's MySQL search.**  For each
+  InnoDB `xf_search_index` that MySQL search queries (not when the XFES
+  add-on is active and `xfesEnabled` is on), `innodb_ft_cache_size` is
+  the largest index/32 in 8 MB steps (8..76 MB), with
+  `innodb_ft_total_cache_size` only when the tables need more than the
+  default (at most 1525 MB, under MariaDB's 1.6 GB ceiling); both are
+  booked in the memory plan and wait for the next restart.
+  `innodb_ft_result_cache_limit` is RAM/16 (64..1907 MB), set online.  The
+  InnoDB conversion skips a search table Elasticsearch serves.
+  `--optimize` prints an `InnoDB full-text:` line.
+- **PHP PGO trains on live traffic where the host has it.**  The training
+  replays the URLs real visitors requested (the guest caches' keys, and
+  a vhost access log when the operator turned one on), the hottest most
+  often, and splits its 3 minutes between sites by their live hits.  It
+  is all read-only; the instrumented php-fpm still runs only on the
+  temporary stack.  The training line names the sites that had live
+  traffic.  `PHP_BUILD_PGO_LIVE=0` turns it off.
+
+Test tooling:
+
+- `arm-tree.sh` swaps whole nginx trees for `ab-rounds.sh` (`save NAME`,
+  then the arm names).
+- The probes: `security-probe.sh` checks the 403/404 limiter (first 429
+  within the burst window, loopback exempt) and waits out a 429 elsewhere;
+  `guest-cache-cookie-test.sh` checks the CSRF token and HEAD/GET entries.
+- `loopback-tiers.sh` finds its helpers next to itself, not in
+  `/root/work`.
+- `t-optimize-apt.sh` no longer reads the host's own
+  `/var/run/reboot-required` (`SETUP_REBOOT_REQUIRED_FILE`).
+
+Removed:
+
+- `SETUP_PHP_JIT_WORDPRESS` and `SETUP_PHP_PAGE_GZIP` (operator decision):
+  the tracing JIT runs for WordPress roots and the guest-cache page gzip
+  is always on.  A pin an older release wrote to
+  `/etc/default/setup-tuning` is dropped; the variables are ignored with
+  a note.
+
+
 ## 1.22.49 (2026-12-03)
 
 - **`--centrifugo`: a typing namespace per board, and no browser publish

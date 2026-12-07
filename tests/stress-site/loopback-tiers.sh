@@ -17,7 +17,7 @@
 # file is missing (a host without WordPress or Chevereto) is skipped.
 set -u
 C=${1:-100}; S=${2:-10}; F=${3:-.}; T=${WRK_T:-4}
-R=/root/work/ubuntu-setup-script/tests/stress-site
+R=$(cd "$(dirname "$0")" && pwd)
 J=/root/audit/cookies
 CK=$J/cookies.tsv
 ck() { awk -F'\t' -v k="$1" '$1 == k { print $2 }' "$CK"; }

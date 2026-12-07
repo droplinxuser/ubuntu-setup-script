@@ -272,7 +272,7 @@ system_packages_update() { # install|optimize
   if (( ${#outdated[@]} )); then
     opt_report "- Services still running an upgraded library (not restarted by this run): ${outdated[*]}; restart them in a quiet moment (setup.sh --restart-all) or reboot"
   fi
-  if [[ $ksta == 2 || $ksta == 3 || -f /var/run/reboot-required ]]; then
+  if [[ $ksta == 2 || $ksta == 3 || -f ${SETUP_REBOOT_REQUIRED_FILE:-/var/run/reboot-required} ]]; then
     opt_report "- **Reboot needed** to run the upgraded kernel or libraries"
     info "OS packages: a reboot is needed to run the upgraded kernel or libraries"
   fi
@@ -1191,7 +1191,9 @@ EOF
 sysctl_hugepages_target() {
   local ram_mb=${1:-0} has_php=${2:-0} opcache_mb jit_mb pages
   [[ $ram_mb =~ ^[0-9]+$ ]] || { printf 0; return 0; }
-  (( ram_mb >= 4096 )) || { printf 0; return 0; }
+  # The 4 GB class (MEM_GATE_MIN_MB, 1.22.50): a 4 GB VM reports 3.7-3.9 GiB
+  # and used to get no reservation although the gate runs PHP there.
+  (( ram_mb >= ${MEM_GATE_MIN_MB:-3500} )) || { printf 0; return 0; }
   (( has_php )) || { printf 0; return 0; }
   php_ini_profile "$ram_mb"
   opcache_mb=$PHP_PROFILE_OPCACHE_MB
@@ -1371,7 +1373,7 @@ configure_sysctl() {
   min_free=$(( ram_mb * 1024 / 100 ))       # 1% of RAM, in kB
   # The 66 MB floor suits hosts with a few GB of RAM; on a 1-2 GB VPS it
   # would reserve 3-6% of memory that nothing may use, so the floor scales.
-  if (( ram_mb >= 4096 )); then
+  if (( ram_mb >= ${MEM_GATE_MIN_MB:-3500} )); then
     (( min_free < 67584 ))  && min_free=67584
   else
     (( min_free < 16384 ))  && min_free=16384
@@ -1422,11 +1424,13 @@ configure_sysctl() {
   # Socket buffer maxima: 32 MB is plenty for 1-10G links; a small host
   # cannot afford 32 MB per socket.
   rmem_max=33554432
-  (( ram_mb < 4096 )) && rmem_max=16777216
+  # The 4 GB class starts at MEM_GATE_MIN_MB (3500 MB of MemTotal), as for
+  # the other small-host branches below (1.22.50; they used 4096).
+  (( ram_mb < ${MEM_GATE_MIN_MB:-3500} )) && rmem_max=16777216
   # The per-socket *default* buffer is what every idle keep-alive connection
   # costs; 256 KB on a 1-2 GB VPS with 10k sockets is most of its RAM.
   local tcp_default=262144 swappiness=10 shmmax=1073741824
-  if (( ram_mb < 4096 )); then
+  if (( ram_mb < ${MEM_GATE_MIN_MB:-3500} )); then
     tcp_default=87380
   elif (( ram_mb < 16384 )); then
     tcp_default=131072

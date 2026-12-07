@@ -916,7 +916,7 @@ php_upgrade_optimize() {
   # next --optimize trains it.
   local -x SETUP_PHP_BUILD_BOLT=0
   # The same profile reset as run_optimize (1.22.2): tuning environment
-  # (SETUP_PHP_WORKERS_PER_CPU, SETUP_PHP_JIT_WORDPRESS...) and recorded pins are
+  # (SETUP_PHP_WORKERS_PER_CPU, SETUP_QDISC...) and recorded pins are
   # ignored, so the pool this switch writes is the one the next --optimize
   # computes, not one sized from overrides --optimize discards.
   RESET_ACTIONS=()

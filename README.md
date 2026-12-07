@@ -263,8 +263,8 @@ file.
 | Event | What happens |
 |---|---|
 | Install (`--nginx`, `--php`, `--valkey`) | builds, verifies, then activates.  Order: nginx, PHP, Valkey.  A build failure stops the install with the build log's path; nothing is half-installed, and nothing serves on that host until a re-run succeeds |
-| `--optimize` | rebuilds a component whose release, recipe, CPU or extension set is stale, then (PHP, 1.22.48) runs the PGO pass when it is due (about 10-15 minutes more: an instrumented build, the 3-minute guest crawl, the profile-use build of php-fpm), then BOLTs it from live traffic.  The running binary serves until the new one passed its checks.  On an idle server BOLT reports "too little traffic, BOLT skipped" (or "build lock held" when another build ran) and the next `--optimize` (or the daily `setup-build-refresh.timer` with `AUTO_UPDATES=1`) retries it (PHP since 1.22.4, nginx before) |
-| Daily `setup-build-refresh.timer` | one timer for all builds (daily, randomised by up to 4 h).  With `AUTO_UPDATES=1` it rebuilds in the background when a component publishes a newer release or PHP's detected extension set grew.  The running binary serves until the new one passed every check, so library security fixes arrive within a day; PHP's rebuild unit runs the PGO pass before BOLT, and a current PHP build whose PGO pass is due is retried before its BOLT retry (a PGO build the refresh has just activated gets its BOLT pass at the next refresh, once its workers served real traffic).  It never takes a service down.  With the default `AUTO_UPDATES=0` (1.22.38) it installs no newer release (the next `--optimize` builds it) and only retries a CPU-change rebuild the boot chain gave up on (see CPU change) |
+| `--optimize` | rebuilds a component whose release, recipe, CPU or extension set is stale, then (PHP, 1.22.48) runs the PGO pass when it is due (about 10-15 minutes more: an instrumented build, the 3-minute guest crawl, the profile-use build of php-fpm), then BOLTs it from live traffic.  The running binary serves until the new one passed its checks.  On an idle server BOLT reports "too little traffic, BOLT skipped" (or "build lock held" when another build ran) and the next `--optimize` (or the daily `setup-build-refresh.timer`, with any `AUTO_UPDATES` since 1.22.50) retries it (PHP since 1.22.4, nginx before) |
+| Daily `setup-build-refresh.timer` | one timer for all builds (daily, randomised by up to 4 h).  With `AUTO_UPDATES=1` it rebuilds in the background when a component publishes a newer release or PHP's detected extension set grew.  The running binary serves until the new one passed every check, so library security fixes arrive within a day; PHP's rebuild unit runs the PGO pass before BOLT, and a current PHP build whose PGO pass is due is retried before its BOLT retry (a PGO build the refresh has just activated gets its BOLT pass at the next refresh, once its workers served real traffic).  It never takes a service down.  With the default `AUTO_UPDATES=0` (1.22.38) it installs no newer release (the next `--optimize` builds it); it retries a CPU-change rebuild the boot chain gave up on (see CPU change) and, since 1.22.50, runs the PGO and BOLT passes a serving build still lacks (after a CPU-change rebuild or `--upgrade-php`), from its recorded versions |
 | CPU change | see below |
 | Version file edited | `sudo ./setup.sh --optimize` rebuilds what changed; `<tool> check` shows what a rebuild would change |
 
@@ -288,7 +288,7 @@ native rebuild finishes**, by design (there is no generic fallback binary).
 The chain rebuilds nginx, then the active PHP version, then Valkey, each
 from the exact versions recorded in `build.info` and the cached sources in
 `/var/cache/setup-*-build` (no network lookups, no BOLT, no PHP PGO: the
-next `--optimize` trains it again), and starts each
+next daily refresh, or `--optimize`, adds them again), and starts each
 service as soon as its own rebuild passes.  A failing stage is reported and
 the chain goes on, so a PHP failure never keeps nginx down.  The PHP CLI is
 rebuilt with the FPM; until the chain finishes, a cron job that runs `php`
@@ -366,7 +366,8 @@ same flags without LTO), then rewritten by LLVM BOLT from a 60 s perf sample of 
 `server-configs-nginx` uses are built: the http core with SSL, HTTP/2,
 realip, stub_status (the metrics script polls it on
 127.0.0.1), threads, dynamic Brotli, `limit_req` (the login limiter, which
-since 1.22.5 also covers XenForo search and contact-form POSTs) and
+since 1.22.5 also covers XenForo search and contact-form POSTs, and since
+1.22.50 the 403/404 limiter) and
 `auth_basic` (password-protected areas).  HTTP/3 (QUIC, since 1.22.47: Cloudflare
 reaches origins over TCP only), mail, stream, ACME, DAV, mp4/flv,
 sub, SSI, uwsgi, scgi, grpc, memcached, userid, autoindex, split_clients,
@@ -519,8 +520,6 @@ Environment options:
 | Variable | Default | Effect |
 |---|---|---|
 | `SETUP_PHP_WORKERS_PER_CPU` | by host class (see the pool table) | pins the workers-per-CPU factor for an install/one run; `--optimize` ignores it |
-| `SETUP_PHP_JIT_WORDPRESS=0` | 1 (WordPress uses the JIT) | keeps `opcache.jit = off` for every WordPress document root through a `[PATH=<root>]` section of the managed ini, for a site that misbehaves with the JIT.  Tuning override: ignored by `--optimize` |
-| `SETUP_PHP_PAGE_GZIP=0` | 1 | by default the managed ini turns `zlib.output_compression` (level 4) on in a `[PATH=<root>]` section for every WordPress and Chevereto document root whose guest cache key carries the encoding token, so the FastCGI cache stores the gzip page (0.12 ms of nginx CPU per hit instead of about 1 ms to compress each hit); tuning override: ignored by `--optimize` (profile default 1) |
 | `SETUP_PHP_OPCACHE_FILE_OVERRIDE=0` | on | `opcache.enable_file_override = 1` is written by default since 1.22.5 (`file_exists`/`is_file`/`is_readable` on cached scripts answered from OPcache; XenForo member pages measured 2-4 % faster, no tier slower).  A deleted PHP file can still read as present until OPcache revalidates it (60 s).  `=0` leaves the line out; persisted as `PHP_OPCACHE_FILE_OVERRIDE` |
 | `SETUP_PHP_ALLOW_MISSING_EXT=1` | off | accept that a detected application loses an extension the source build cannot provide (install, `--upgrade-php`); the affected sites may fail |
 | `SETUP_PHP_BUILD_BOLT=0` | 1 | skip the BOLT pass of `--optimize` |
@@ -546,8 +545,19 @@ a site the live nginx keeps from anonymous guests with `auth_basic`,
 only, no cookies, no forms, no login, admin, account, cart, checkout,
 install, search, token or action URLs; about 3 minutes; each site on its own
 127.0.0.1 port, so a home page that redirects to the public name of a
-proxied origin is still crawled),
-then php-fpm (and, before 8.5, `opcache.so`) is rebuilt with the profile.
+proxied origin is still crawled).
+Since 1.22.50 the crawl replays live traffic where the host has it, read
+without touching the live stack: the URLs in the guest page caches' keys
+(written by real visitors within the cache's inactive window) and, when the
+operator turned one on for a vhost, the 2xx GETs of its access log, through
+the same guest filters; the hottest URLs repeat most, the crawl fills the
+rest, and on a host with several sites the 3 minutes are split by each
+site's share of the live hits (application weights when a site has none;
+`PHP_BUILD_PGO_LIVE=0` turns it off; the `live=` field of the training
+summary counts the sites that used it).  The instrumented php-fpm never
+serves visitors (instrumented code is slower): live traffic is replayed on
+the temporary stack, not routed to it.
+Then php-fpm (and, before 8.5, `opcache.so`) is rebuilt with the profile.
 Where the CPU has branch records (LBR), BOLT then rewrites php-fpm from a
 60 s perf sample of live traffic (at least 300 profiled php-fpm functions);
 without LBR (AMD Zen 1-3, most VMs) PGO is the only layout optimisation
@@ -603,7 +613,13 @@ the new one has passed every check.  The binary php-fpm runs is stripped
 | hardened + zlib-ng, before BOLT | +3.7 % | +2.4 % | +2.9 % | **+9.8 %** |
 
 The hardening costs 0.5-2 % and stays.  zlib-ng speeds up the gzip PHP
-does itself for WordPress and Chevereto pages (`SETUP_PHP_PAGE_GZIP`).
+does itself for WordPress and Chevereto pages (always on: the managed ini
+turns `zlib.output_compression` level 6 on for every WordPress and Chevereto
+root behind an encoding-aware guest cache key, so the cache stores the gzip
+page; the tracing JIT covers WordPress roots too.  The
+`SETUP_PHP_PAGE_GZIP` and `SETUP_PHP_JIT_WORDPRESS` opt-outs were removed in
+1.22.50; a pin an older release wrote is dropped from
+`/etc/default/setup-tuning`).
 There is no ImageMagick: WordPress, XenForo and Chevereto all use
 GD.  `intl` is not built by default: XenForo ships Symfony's intl
 polyfills, WordPress checks `function_exists`, and Chevereto does not use it.
@@ -775,7 +791,7 @@ stack.
 |---|---|---|
 | `user=U` | required | admin user, created for `localhost`, `127.0.0.1` and `::1` (needed with `skip_name_resolve`) |
 | `pass=P` | required | its password; also written to `/etc/mysqlbkup.cnf` (mode 600) |
-| `size=auto\|4gb` | `auto` | InnoDB buffer pool: `auto` = live data+index plus 5% (128 MB minimum; the whole database fits whenever RAM allows: the ceiling is the shared 80%-of-RAM budget after the PHP, Valkey, Elasticsearch and HugePages reservations, trimmed only when they do not all fit; 1.22.22, before it a host with other services capped the pool at half of RAM). A live pool more than one 5% step plus one InnoDB chunk (128 MB, or the live `innodb_buffer_pool_chunk_size` when larger) above the target is shrunk to it online (no restart on MariaDB 10.9+, where the redo log resizes online too; the first 1.21.49 run restarts once where a small pool had capped the redo log buffer), so the pool never holds RAM the data does not use; a live empty database gets 128 MB, and only a fresh install with nothing to measure uses the RAM-proportional floor (`clamp(RAM/16, 256 MB, 4 GB)`). The redo log is 25% of the pool (at least the log buffer, so a shrink stays online). `loose-innodb_buffer_pool_size_max` = 80% of RAM lets a pool grow online after a restart (address space only; ignored by releases without it, and never itself a reason to restart). An explicit size is reserved verbatim |
+| `size=auto\|4gb` | `auto` | InnoDB buffer pool: `auto` = live data+index plus 5% (128 MB minimum; the whole database fits whenever RAM allows: the ceiling is the shared 80%-of-RAM budget after the PHP, Valkey, Elasticsearch and HugePages reservations, trimmed only when they do not all fit; 1.22.22, before it a host with other services capped the pool at half of RAM). A live pool more than one 5% step plus one InnoDB chunk (128 MB, or the live `innodb_buffer_pool_chunk_size` when larger) above the target is shrunk to it online (no restart on MariaDB 10.9+, where the redo log resizes online too; the first 1.21.49 run restarts once where a small pool had capped the redo log buffer), so the pool never holds RAM the data does not use; an empty database gets 128 MB on a fresh install and on `--optimize` alike (1.22.50; a fresh install used to book `clamp(RAM/16, 256 MB, 4 GB)`, which the next `--optimize` shrank), and an import re-plans from its data. The redo log is 25% of the pool (at least the log buffer, so a shrink stays online). `loose-innodb_buffer_pool_size_max` = 80% of RAM lets a pool grow online after a restart (address space only; ignored by releases without it, and never itself a reason to restart). An explicit size is reserved verbatim |
 | `bind=ADDR[,ADDR...]` | `127.0.0.1` | comma-separated IPv4 addresses and/or `::1`; `IPV4` resolves the public address and falls back to the local outbound IPv4 behind NAT. TCP 3306 is never opened in the firewall |
 
 MariaDB stays the apt package (`mariadb-server`, `mariadb-client`) and needs
@@ -863,6 +879,8 @@ Hardware profile (`99-setup-optimize.cnf`):
 | Table caches | `clamp(max_connections x 16, 4000, 32768)` |
 | Temp tables | `clamp(RAM/256, 32, 256) MB`, capped at pool/8 |
 | Query cache | `query_cache_type = 1`, `query_cache_size` = RAM/1024 rounded down to 8 MB, clamped to 16-64 MB, `query_cache_limit = 1M` (1.22.36; off with `SETUP_MARIADB_QUERY_CACHE=0`) |
+| Full-text (1.22.50) | for each InnoDB XenForo `xf_search_index` that MySQL search queries (not when the XFES add-on is active and `xfesEnabled` is on): `innodb_ft_cache_size` = largest index/32 in 8 MB steps, 8..76 MB, and `innodb_ft_total_cache_size` only when tables x cache exceeds the 640,000,000-byte default (up to 1525 MB, the server's maximum); both are booked in the memory plan and are restart-only, so a change waits for the next MariaDB restart.  `innodb_ft_result_cache_limit` = RAM/16 in 64 MB steps, 64..1907 MB, set online.  An index Elasticsearch serves keeps its engine (the InnoDB conversion skips it) |
+| Flush method | MariaDB 11.0+: `innodb_data_file_buffering`, `innodb_data_file_write_through`, `innodb_log_file_buffering`, `innodb_log_file_write_through` = OFF (O_DIRECT; 11.0-11.7 got the deprecated `innodb_flush_method` before 1.22.50); 10.x: `innodb_flush_method = O_DIRECT` |
 | `flush_log_at_trx_commit` | 2: the redo log is written at each commit but flushed to disk about once a second, so an OS crash or power loss can lose up to about 1 s of committed transactions (a MariaDB crash alone loses none).  For full durability put `[mysqld]` `innodb_flush_log_at_trx_commit = 1` in a file that sorts after the managed one, e.g. `/etc/mysql/mariadb.conf.d/99-zz-local.cnf` (setup.sh never edits it), and restart MariaDB; it costs one fsync per commit |
 | Logs | slow log (1 s, 100 rows, plan+explain) and `log_error` under `/var/www/logs/mariadb/` |
 
@@ -1029,7 +1047,7 @@ a non-zero exit and the optimize report, exactly like `--optimize`.
 |---|---|---|
 | `domain=auto\|NAME[,NAME]` | `auto` | browser origins (`client.allowed_origins`): `auto` takes every `server_name` of the 443 server blocks of each XenForo vhost whose board has the add-on installed (`src/addons/USS/Accelerator/addon.json`), the `www` redirect block included; port-80 blocks, `_`, regex and wildcard names never.  A list is used as given; a wildcard is refused |
 | `prefix=xf[,xf2]` | `xf` | the channel namespaces of each board: the add-on's `ussAccRealtimeChannelPrefix` (2-32 of `a-z A-Z 0-9 _ -`) and its typing twin `<prefix>_typing`.  A prefix equal to another's `<prefix>_typing` is refused |
-| `conns=auto\|N` | 2000 below the 4 GB class, else 10000 (the largest boards peak near 10k members online) | expected peak member sockets (one per open member tab; guests never connect).  It sizes `LimitNOFILE`, the memory booking and nginx's connection table; it never caps members |
+| `conns=auto\|N` | one per MB of RAM, 2000..10000 (1.22.50; it jumped from 2000 to 10000 at the 4 GB class, booking ~800 MB on a 4 GB host; the largest boards peak near 10k members online) | expected peak member sockets (one per open member tab; guests never connect).  It sizes `LimitNOFILE`, the memory booking and nginx's connection table; it never caps members |
 | `version=pin\|6.X.Y\|latest` | `pin` ([`centrifugo-build.conf`](centrifugo-build.conf), 6.10.4, the version the add-on was tested with) | `latest` follows the newest stable 6.x; a v5 or v7 is refused |
 | `xf=auto\|off` | `auto` | write the add-on's settings into each add-on board's `src/config.php` (managed block); `off` leaves config.php alone |
 | `nginx=auto\|off` | `auto` | add the WebSocket include to each add-on vhost; `off` prints the line to add |
@@ -1184,7 +1202,7 @@ never worked, and over loopback TCP it was no faster
   below 65536.  `client.connection_limit` is that value minus 4096, an
   EMFILE guard only.
 - The shared memory plan books 96 MB plus 72 KB per expected socket
-  (128-2048 MB; 800 MB for the default 10,000) off the services' share.
+  (128-2048 MB; 800 MB for 10,000 sockets) off the services' share; `conns=auto` is one socket per MB of RAM, 2000..10000 (about 380 MB on a 4 GB host).
   Measured on the Xeon E-2236 test host: Centrifugo idles at 84 MB and
   grows about 43 KB per member socket, and nginx about 29 KB per tunnelled
   socket with the 8k buffers.
@@ -1347,10 +1365,15 @@ the run exits non-zero; a tuner must therefore check its own writes, because
    the pool. The plan also books memory no setting names:
    the Elasticsearch direct (off-heap) ceiling -- heap/2 by JVM ergonomics,
    or an operator `-XX:MaxDirectMemorySize` from `jvm.options` or
-   `jvm.options.d` (below 4 GB part of it may sit in the OS headroom above a
-   10% floor) -- and the OPcache huge-page reservation.  Neither is written
-   to any configuration; the summary line shows them as `ES-direct=` and
-   `HugePages=`.  A kept MariaDB pool that no longer fits gives up its
+   `jvm.options.d` (below the 4 GB class part of it may sit in the OS
+   headroom above a 10% floor) -- the OPcache huge-page reservation, and
+   (1.22.50) the Node.js services the operator runs (soketi, file shares, a
+   pm2 daemon: every `node` process in a systemd service, measured RSS plus
+   a quarter, 64 MB each at least).  None is written to any configuration;
+   the summary line shows them as `ES-direct=`, `HugePages=` and
+   `Node.js=`.  A MariaDB or Elasticsearch removed with `--purge` (which
+   keeps the packages and data) is not planned or tuned, and its cron jobs
+   are not put back, until it runs again or setup.sh installs it (1.22.50).  A kept MariaDB pool that no longer fits gives up its
    surplus over the data target first (never below 256 MB), so one run
    settles it.  A MariaDB restart pauses nginx and PHP
    first and resumes them after `SELECT 1`; when only dynamic variables
@@ -1450,7 +1473,7 @@ What the reset does on every `--optimize`:
 |---|---|
 | `/etc/default/setup-tuning` | rewritten with only host facts/feature choices: `XF_JOB_CRON`, `NODE_MAJOR`, `NODE_ALLOW_MAJOR_UPGRADE`, `PHP_EXT_EXTRA`, `AUTO_UPDATES`, ... Old `TCP_CC`, `QDISC`, `STORAGE_CLASS`, compression/JIT/page-cache and rate-limit pins no longer survive |
 | `/var/lib/setup.sh/explicit-options.conf` | moved to `/tmp`; recorded MariaDB/Valkey/ES sizes are dropped and the shared memory plan recomputes them |
-| tuning environment | `SETUP_TCP_CC`, `SETUP_QDISC`, `SETUP_STORAGE_CLASS`, `SETUP_PHP_WORKERS_PER_CPU`, `SETUP_BROTLI_LEVEL`, `SETUP_NGINX_COMPRESSION`, `SETUP_MARIADB_IO_CAPACITY`, `SETUP_PHP_PAGE_GZIP`, `SETUP_PHP_JIT_WORDPRESS` are unset for the run and listed in the report/warning |
+| tuning environment | `SETUP_TCP_CC`, `SETUP_QDISC`, `SETUP_STORAGE_CLASS`, `SETUP_PHP_WORKERS_PER_CPU`, `SETUP_BROTLI_LEVEL`, `SETUP_NGINX_COMPRESSION`, `SETUP_MARIADB_IO_CAPACITY` are unset for the run and listed in the report/warning |
 
 Feature choices are not performance overrides and still apply: `NODE_MAJOR`,
 `PHP_EXT_EXTRA`, the WordPress/Chevereto cache and security toggles, and the
@@ -1588,7 +1611,7 @@ data directory (NVMe / SSD / HDD) and the host class (`dedi`/`vps`).
 | Area | Rule |
 |---|---|
 | PHP-FPM | `pm = static`, `pm.max_children` = logical CPUs x the host's blocking factor (1.0 for a local database on flash, 1.5 for a shared/virtual CPU or a remote database, 2.0 for spinning disks), bounded by the RAM plan; a pool sized by hand is normalised to the same count, so a fresh install and `--optimize` write the same value (a 64-thread board left on 512 static workers is set to 64). `SETUP_PHP_WORKERS_PER_CPU` pins the factor for an install/one run; `--optimize` ignores it and uses the hardware count. `pm.max_requests = threads x 1024`, `request_terminate_timeout 300s`, slow log at 10 s, `rlimit_files 524288`, systemd `LimitNOFILE=524288`/`UMask=0027`/`KillSignal=SIGQUIT`. `opcache.max_accelerated_files` = PHP files under the vhost roots x 1.5 (16384..128256), written as the OPcache hash-table prime PHP rounds it up to (32531, 65407 or 130987), so the ini only changes when the file count crosses a step; 130987 when no root is found; `memory_limit`, OPcache, JIT buffer and realpath sizes from one RAM profile shared with the dry run |
-| MariaDB | see the service section: pool = live data +5% (128 MB minimum, shrunk online when larger), floor `clamp(RAM/16, 256 MB, 4 GB)` only for a fresh install with nothing to measure, io_capacity by disk x host, thread pool, connections from the PHP pool, table caches from connections, Aria page cache `clamp(RAM/128, 16, 256) MB`; the memory plan books the non-pool memory (log buffer + Aria page cache + 32 MB key buffer, plus `thread_pool_size` active queries x (2.5 MB session buffers + `tmp_table_size`/2)) from the room PHP leaves, never by cutting PHP workers; when it does not fit, `tmp_table_size`/`max_heap_table_size` are capped (16 MB steps, 16 MB minimum) and the rest is named in the report and stays in the 20% OS margin |
+| MariaDB | see the service section: pool = live data +5% (128 MB minimum, also for an empty database on a fresh install; shrunk online when larger), io_capacity by disk x host, thread pool, connections from the PHP pool, table caches from connections, Aria page cache `clamp(RAM/128, 16, 256) MB`; the memory plan books the non-pool memory (log buffer + Aria page cache + 32 MB key buffer, plus `thread_pool_size` active queries x (2.5 MB session buffers + `tmp_table_size`/2)) from the room PHP leaves, never by cutting PHP workers; when it does not fit, `tmp_table_size`/`max_heap_table_size` are capped (16 MB steps, 16 MB minimum) and the rest is named in the report and stays in the 20% OS margin |
 | Elasticsearch | heap = store/4 (512 MB..25% RAM..31 GB); `node.processors` = effective CPUs; search threads cpus/2 (max 16), write threads cpus/4 (max 8); `xpack.ml.enabled: false` (no machine-learning controller on a search-only node; static, applied by the restart the changed block already causes) |
 | Valkey | maxmemory = live +20% (128 MB minimum, shrunk online when more than 10% larger), floor `clamp(RAM/64, 128 MB, 1 GB)` only on a fresh install with nothing to measure; maxclients from the PHP pool; io-threads 1 (fixed; `io_threads=` was removed in 1.22.5) |
 | nginx | `worker_processes` = **2/3 of CPUs** (`worker_cpu_affinity auto` commented out under a cgroup CPU quota, a cpuset smaller than the online CPUs or more than one NUMA node, with the reason in the comment), `worker_connections = clamp(cpus x 2048, 8192, 65535)` and `worker_rlimit_nofile = clamp(cpus x 8192, 65536, 524288)` (VPS: 1024 and 4096 per core), **no PHP upstream keepalive cache** (an idle FastCGI connection pins one PHP-FPM worker; see the live-origin.example audit in `git show b066be9:tests/stress-site/RESULTS.md`), `open_file_cache max = clamp(RAM_MB x 8, 10000, 200000)` bounded by `rlimit - connections`, FastCGI buffers and cache zones by RAM, cache disk budget by RAM/cache filesystem size (capped at half its free space)/installed services (50% RAM nginx-only, 30% nginx+PHP, 25% full stack; a populated FastCGI, proxy or CDN cache is never shrunk below its live size), `directio 16m` on NVMe/SSD (4m on HDD), Brotli 1 (`SETUP_BROTLI_LEVEL` overrides it) and gzip 4 (3 on 1-2 CPUs) |
@@ -1606,8 +1629,8 @@ hardware (with a warning), see
 [Profile pins and tuning overrides](#profile-pins-and-tuning-overrides).
 
 The `SETUP_*` names below are environment inputs for the run that applies
-them.  `SETUP_XF_JOB_CRON`, `SETUP_CF_SELF_SIGNED`, `SETUP_PHP_JIT_WORDPRESS`,
-`SETUP_PHP_PAGE_GZIP`, `SETUP_PHP_OPCACHE_FILE_OVERRIDE`,
+them.  `SETUP_XF_JOB_CRON`, `SETUP_CF_SELF_SIGNED`,
+`SETUP_PHP_OPCACHE_FILE_OVERRIDE`,
 `SETUP_MARIADB_QUERY_CACHE`, `SETUP_AUTO_UPDATES`,
 `--php ext=` (`PHP_EXT_EXTRA`) and the
 XenForo gzip choice are written to
@@ -1664,8 +1687,6 @@ Tuning overrides (ignored by `--optimize`, which uses the hardware profile):
 | `SETUP_BROTLI_LEVEL` | dynamic Brotli compression level |
 | `SETUP_NGINX_COMPRESSION` | 0 turns the managed compression profile off |
 | `SETUP_MARIADB_IO_CAPACITY` | `innodb_io_capacity`/`_max` |
-| `SETUP_PHP_PAGE_GZIP` | PHP page gzip for the guest cache (profile default 1) |
-| `SETUP_PHP_JIT_WORDPRESS` | 0 exempts WordPress roots from the tracing JIT (profile default 1) |
 
 ## `--diagnostics`, `--restart-all`, `--purge`
 
@@ -1746,10 +1767,12 @@ The nginx configuration, the MariaDB backup utility (`mysqlbackup`, since
   `guest-cache-cookie-test.sh` are the security and cookie suites,
   `loopback-tiers.sh` measures the load tiers on the host with `wrk`, and
   `sweep-php.sh jit|fpm|stock` A/Bs JIT profiles, worker counts and the
-  distribution defaults.  Only login, registration and password-reset POSTs
-  are limited, so a remote load generator needs no exemption. Results and
+  distribution defaults.  Login, registration and password-reset POSTs and the
+  403/404 answers nginx itself produces are limited per address (loopback is
+  exempt), so a remote load generator needs no exemption unless it requests
+  missing or denied URLs. Results and
   findings: `tests/stress-site/RESULTS.md` (one section per audit cycle) and
-  the current cycle report `tests/stress-site/AUDIT-20261201-1.22.41.md`.
+  the current cycle report `tests/stress-site/AUDIT-20261208-1.22.50.md`.
 - `tests/deploy-audit/`: `host-manifest.sh` and `state-snapshot.sh` capture a
   host or the managed configuration for diffing (install/`--optimize`
   parity), `restore-baseline.sh` returns a disposable test host to a
@@ -1823,6 +1846,7 @@ The nginx configuration, the MariaDB backup utility (`mysqlbackup`, since
 | `smartd could not be enabled` | no SMART-capable disk (VMs); a warning only |
 | `429` on logins behind Cloudflare/a proxy | the login limiter keys on the direct client address: enable real-IP (`/etc/nginx/scripts/cloudflare.sh`, `cloudflare.conf`); tune `http.d/limit_req.conf` and `h5bp/limit_req/*.conf` |
 | `429` on XenForo search or the contact form | since 1.22.5 `POST /search/search` and `POST /misc/contact` share the login limiter (20 a minute per address after a burst of 10); result pages and every GET stay unlimited.  Behind Cloudflare the key is the visitor only when real-IP is on (see above) |
+| `429` instead of `403`/`404` | the 403/404 limiter (nginx tree 1.7.9, `h5bp/errors/limit_req_errors.conf`): more than 20 denials, then 30 a minute, or more than 120 missing files, then 2 a second, from one address (IPv6 per /64; loopback exempt).  Behind Cloudflare or a proxy every visitor shares the proxy's address unless real-IP is on (see above).  PHP's own 404 pages are never counted |
 | `524` behind Cloudflare on a long admin job (XenForo rebuild, Chevereto import, WordPress update) | Cloudflare's proxy waits 100 s for the origin's response (every plan below Enterprise), while PHP may run up to `request_terminate_timeout` 300 s, so the job usually finished.  Run long jobs from the CLI or cron (XenForo's `php cmd.php` rebuild and import commands, WP-CLI) or through a DNS-only (grey-cloud) admin host name; the origin timeouts are not changed |
 | PHP-FPM slow log full of queued requests | `request_slowlog_timeout` counts from accept; check `listen queue` in `/fpm-status.php`, add workers or cache the endpoint |
 | "upstream prematurely closed connection" during a load test | worker recycling at `pm.max_requests` or an FPM reload; set `pm.max_requests = 0` for a benchmark |

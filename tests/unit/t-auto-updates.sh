@@ -59,7 +59,7 @@ eq() { [[ $1 == "$2" ]]; }
 
 OFF_TEXT=$'APT::Periodic::Update-Package-Lists "0";\nAPT::Periodic::Unattended-Upgrade "0";\nAPT::Periodic::AutocleanInterval "7";'
 ON_TEXT=$'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\nAPT::Periodic::AutocleanInterval "7";'
-OFF_LINE="- OS updates: automatic updates off (unattended-upgrades disabled; the daily build refresh installs no new release and only retries a failed CPU-change rebuild; AUTO_UPDATES=1 or --optimize auto_updates=on enables them)"
+OFF_LINE="- OS updates: automatic updates off (unattended-upgrades disabled; the daily build refresh installs no new release, only retries a failed CPU-change rebuild and the missing PGO/BOLT passes; AUTO_UPDATES=1 or --optimize auto_updates=on enables them)"
 
 # ---------------------------------------------------------------------------
 # AU1: the knob (environment, host file, validation)
@@ -277,15 +277,17 @@ au_chain() { # tuning-line [CHECK_x=...]... -> the chain log
     bash -c '. "$1/tools/build-common.sh"; set +eE; trap - ERR; build_cpus() { echo 100000; }; build_chain_refresh' _ "$ROOT" >/dev/null 2>&1
   tr '\n' ';' < "$CH/log"
 }
-check "refresh: no AUTO_UPDATES line means checks only, nothing rebuilt" \
-  eq "$(au_chain "")" "nginx check;php check 8.5;valkey check;"
+# 1.22.50: off still runs each tool's `retune` (the PGO/BOLT passes a
+# serving build lacks, from its recorded versions; never an update).
+check "refresh: no AUTO_UPDATES line means checks and retunes only, nothing rebuilt" \
+  eq "$(au_chain "")" "nginx check;php check 8.5;valkey check;nginx retune;php retune;valkey retune;"
 check "refresh: AUTO_UPDATES=0 ignores a newer upstream release" \
   eq "$(au_chain AUTO_UPDATES=0 'CHECK_nginx=stale: nginx 1.31.1 -> 1.31.2' 'CHECK_php=stale: php 8.5.1 -> 8.5.2, extensions a -> a,b')" \
-  "nginx check;php check 8.5;valkey check;"
+  "nginx check;php check 8.5;valkey check;nginx retune;php retune;valkey retune;"
 check "refresh: AUTO_UPDATES=0 rebuilds a CPU-stale PHP from its recorded versions and starts it" \
   eq "$(au_chain AUTO_UPDATES=0 'CHECK_php=stale: php 8.5.1 -> 8.5.2, cpu old -> new')" \
   "nginx check;php check 8.5;php rebuild-cpu 8.5;start php8.5-fpm.service;valkey check;"
-check "refresh: AUTO_UPDATES=0 recovers nginx and Valkey too" \
+check "refresh: AUTO_UPDATES=0 recovers nginx and Valkey too (no retune the day a CPU rebuild ran, 1.22.50)" \
   eq "$(au_chain AUTO_UPDATES=0 'CHECK_nginx=stale: cpu old -> new' 'CHECK_valkey=stale: recipe 3 -> 4, cpu a -> b')" \
   "nginx check;nginx rebuild-cpu;start nginx.service;php check 8.5;valkey check;valkey rebuild-cpu;start valkey-server.service;"
 check "refresh: AUTO_UPDATES=1 runs each tool's refresh (updates)" \
@@ -293,14 +295,14 @@ check "refresh: AUTO_UPDATES=1 runs each tool's refresh (updates)" \
 check "refresh: AUTO_UPDATES=on (a word setup.sh accepts) also updates" \
   eq "$(au_chain "AUTO_UPDATES='on'")" "nginx refresh;php refresh;valkey refresh;"
 check "refresh: an unknown host-file value means off" \
-  eq "$(au_chain AUTO_UPDATES=sometimes)" "nginx check;php check 8.5;valkey check;"
+  eq "$(au_chain AUTO_UPDATES=sometimes)" "nginx check;php check 8.5;valkey check;nginx retune;php retune;valkey retune;"
 # Hand-edited opt-ins that bash reads as on are on for the refresh too.
 for l in 'export AUTO_UPDATES=1' 'AUTO_UPDATES=1   # security fixes' '  AUTO_UPDATES=on ' \
          $'\texport  AUTO_UPDATES="yes" # c'; do
   check "refresh: '$l' updates" eq "$(au_chain "$l")" "nginx refresh;php refresh;valkey refresh;"
 done
 check "refresh: the last AUTO_UPDATES line wins (as when sourced)" \
-  eq "$(au_chain $'AUTO_UPDATES=1\nexport AUTO_UPDATES=0')" "nginx check;php check 8.5;valkey check;"
+  eq "$(au_chain $'AUTO_UPDATES=1\nexport AUTO_UPDATES=0')" "nginx check;php check 8.5;valkey check;nginx retune;php retune;valkey retune;"
 
 # AU5b: one reading of the host file.  setup.sh sources it; the refresh
 # (build_auto_updates) and setup.sh's own check (auto_updates_file_value)

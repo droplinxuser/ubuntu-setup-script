@@ -9,7 +9,7 @@
 # stop the current profile from taking effect:
 #
 #   * pins in /etc/default/setup-tuning (TCP_CC=cubic, QDISC=fq_codel,
-#     PHP_JIT_WORDPRESS=0, ...) that a plain --optimize honours by design;
+#     PHP_WORKERS_PER_CPU=..., ...) that a plain --optimize honours by design;
 #   * explicit sizes in /var/lib/setup.sh/explicit-options.conf
 #     (mariadb_size_mb, valkey_mb, elastic_mb);
 #   * third-party sysctl drop-ins or units that write the same keys after
@@ -300,10 +300,8 @@ optimize_ignore_tuning_env() {
   for v in \
     SETUP_TCP_CC SETUP_QDISC SETUP_STORAGE_CLASS \
     SETUP_PHP_WORKERS_PER_CPU \
-    SETUP_PHP_JIT_WORDPRESS \
     SETUP_BROTLI_LEVEL SETUP_NGINX_COMPRESSION \
-    SETUP_MARIADB_IO_CAPACITY \
-    SETUP_PHP_PAGE_GZIP; do
+    SETUP_MARIADB_IO_CAPACITY; do
     if [[ -n ${!v+x} ]]; then
       OPTIMIZE_IGNORED_ENV+=("$v=${!v}")
       unset "$v"
@@ -385,8 +383,6 @@ reset_operator_overrides() {
     # memory plan matches the real run.
     TCP_CC=bbr
     QDISC=fq
-    PHP_JIT_WORDPRESS=1
-    PHP_PAGE_GZIP=1
     unset STORAGE_CLASS 2>/dev/null || true
     RESET_ACTIONS+=("recomputed network profile: TCP_CC=${TCP_CC} QDISC=${QDISC}")
   fi

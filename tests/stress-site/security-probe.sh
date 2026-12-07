@@ -27,11 +27,19 @@ bad() { F=$((F+1)); printf 'FAIL  %s   [%s]\n' "$1" "$2"; }
 # probe NAME HOST PATH EXPECTED_CODES...
 # PROBE_IP can override the address that is connected to, which changes the
 # source address nginx sees (used for the loopback-only wp-cron rule).
+# A 429 is the 403/404 limiter of nginx 1.7.9 (h5bp/errors/limit_req_errors.conf,
+# 30 denials a minute per address after 20): the probe waits for the next
+# token and asks again, so the code checked is the rule's, not the limiter's.
+LIMITED=0
 probe() {
   local name=$1 host=$2 path=$3; shift 3
-  local code ip=${PROBE_IP:-$IP}
-  code=$(curl -sk --max-time 20 --path-as-is --resolve "$host:443:$ip" \
-           -o "$T/body" -D "$T/hdr" -w '%{http_code}' "https://$host$path")
+  local code ip=${PROBE_IP:-$IP} _try
+  for _try in 1 2 3 4; do
+    code=$(curl -sk --max-time 20 --path-as-is --resolve "$host:443:$ip" \
+             -o "$T/body" -D "$T/hdr" -w '%{http_code}' "https://$host$path")
+    [[ $code == 429 ]] || break
+    LIMITED=$((LIMITED + 1)); sleep 2.2
+  done
   local c
   for c in "$@"; do
     if [[ $code == "$c" ]]; then ok "$name ($code)"; return 0; fi
@@ -100,6 +108,14 @@ probe "xf internal_data is internal"      "$XF" /internal_data/attachments/1.dat
 probe "xf internal_data PHP is not run"   "$XF" /internal_data/audit.php 403 404
 probe "xf nested .sql.xz dump is denied"   "$XF" /data/audit.sql.xz 403
 probe "xf nested .sql.7z dump is denied"   "$XF" /styles/audit.sql.7z 403
+# Archives at any depth (1.22.50): only the document root was covered, so
+# /data/x.zip or /backups/x.tar.gz was served when the file existed.  The
+# deny answers 403 whether or not the file exists.
+probe "xf nested zip is denied"           "$XF" /styles/audit.zip 403
+probe "xf nested tar.gz is denied"        "$XF" /backups/audit.tar.gz 403
+probe "xf nested 7z is denied"            "$XF" /data/audit.7z 403
+probe "xf nested wpress is denied"        "$XF" /install/audit.wpress 403
+probe "xf static JavaScript still served" "$XF" /js/xf/core-compiled.js 200
 probe "xf src is internal"                "$XF" /src/config.php 403 404
 probe "xf src PHP is not served"          "$XF" /src/XF.php 403 404
 probe "xf library PHP is not served"      "$XF" /library/audit.php 403 404
@@ -254,6 +270,33 @@ if [[ $EUID -eq 0 ]] && command -v ip >/dev/null 2>&1 \
 else
   printf 'SKIP  IPv6 /64 login bucket (needs root and iproute2)\n'
 fi
+
+# 403 / 404 limiter (nginx tree 1.7.9): from the host's network address a
+# run of denied or missing paths turns into 429 once the burst is spent
+# (403: 20, 404: 120); loopback is exempt.  A missing .php file is the 404
+# nginx itself answers (try_files $uri =404) on WordPress and XenForo alike;
+# a pretty URL would reach PHP, whose own 404 page is not limited.
+burst_first429() { # ip host path count -> attempt of the first 429 (0: none)
+  local i code
+  for (( i = 1; i <= $4; i++ )); do
+    code=$(curl -sk --max-time 10 --path-as-is --resolve "$2:443:$1" -o /dev/null -w '%{http_code}' "https://$2$3?n=$i" || true)
+    [[ $code == 429 ]] && { printf '%s' "$i"; return 0; }
+  done
+  printf 0
+}
+LGEN=$GEN
+# The probes above spent this address's buckets: 60 s refills both.
+sleep 61
+n=$(burst_first429 "$EXT_IP" "$LGEN" /.git/config 60)
+if (( n > 15 && n <= 40 )); then ok "403 answers are rate-limited per address (429 at attempt $n)"
+else bad "403 answers are rate-limited per address" "first 429 at attempt $n of 60 (want 16-40)"; fi
+n=$(burst_first429 "$EXT_IP" "$LGEN" /audit-missing.php 220)
+if (( n > 100 && n <= 200 )); then ok "404 answers are rate-limited per address (429 at attempt $n)"
+else bad "404 answers are rate-limited per address" "first 429 at attempt $n of 220 (want 101-200)"; fi
+n=$(burst_first429 127.0.0.1 "$LGEN" /.git/config 60)
+if (( n == 0 )); then ok "loopback is exempt from the 403/404 limiter (60 denials, no 429)"
+else bad "loopback is exempt from the 403/404 limiter" "429 at attempt $n"; fi
+printf 'INFO  probes that waited for the 403/404 limiter: %s\n' "$LIMITED"
 
 echo
 echo "TOTAL pass=$P fail=$F"

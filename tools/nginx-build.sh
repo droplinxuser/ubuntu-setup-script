@@ -1590,6 +1590,23 @@ cmd_refresh() {
   return 0
 }
 
+# The daily refresh with AUTO_UPDATES off (build-common.sh
+# build_chain_recover, 1.22.50): no new release and no rebuild, only the
+# BOLT pass the serving build still lacks (a CPU-change rebuild records
+# bolt=0, and with automatic updates off nothing gave it back before the
+# next --optimize).  Never on a build made for another CPU.
+cmd_retune() {
+  [[ -f $STATE/build.info ]] || return 0
+  if setup_run_active; then say "nginx retune skipped: a setup.sh run is in progress"; return 0; fi
+  CONTEXT=refresh
+  cpu_fingerprint_matches "$(info_get cpu)" "$(info_get cpu_info)" || return 0
+  if bolt_retry_due "$(info_get bolt)" && master_pid >/dev/null; then
+    say "nginx: the serving build has no BOLT pass yet (bolt=$(info_get bolt)); running it"
+    self bolt 60 || true
+  fi
+  return 0
+}
+
 # build-arm DIR: a benchmark build into its own prefix, never activated.
 # A child `build` with NGINX_BUILD_ROOT=DIR (so --prefix/--sbin-path are DIR,
 # the staging is DIR/staging), this nginx-build.conf (or NGINX_BUILD_CONF,
@@ -1658,6 +1675,10 @@ main() {
       build_lock_try cmd_refresh || rc=$?
       if (( rc == 75 )); then say "nginx refresh skipped: build lock held"; return 0; fi
       return "$rc" ;;
+    retune)
+      build_lock_try cmd_retune || rc=$?
+      if (( rc == 75 )); then say "nginx retune skipped: build lock held"; return 0; fi
+      return "$rc" ;;
     check)          cmd_check ${2:+"$2"} ;;
     versions)       resolve_all ;;
     status)         cmd_status ;;
@@ -1679,7 +1700,7 @@ main() {
     configure-args) configure_paths; printf '%s\n' "${CONFIGURE_MODULES[@]}" --add-module=ngx_brotli/filter ;;
     directive-res)  printf 'droppable=%s\nunbuilt=%s\n' "$DROPPABLE_RE" "$UNBUILT_RE" ;;
     error-page)     error_page_document "${2:-}" || die "error-page: one of ${ERROR_PAGE_CODES[*]%%|*}" ;;
-    *) die "usage: $0 build|build-only|build-arm DIR|activate|bolt [S]|rebuild|rebuild-cpu|refresh|check|versions|status|pre|fit [CONF [BIN]]|restore|remove|configure-args|directive-res|error-page CODE" ;;
+    *) die "usage: $0 build|build-only|build-arm DIR|activate|bolt [S]|rebuild|rebuild-cpu|refresh|retune|check|versions|status|pre|fit [CONF [BIN]]|restore|remove|configure-args|directive-res|error-page CODE" ;;
   esac
 }
 

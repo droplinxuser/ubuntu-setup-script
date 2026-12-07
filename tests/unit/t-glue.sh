@@ -540,5 +540,66 @@ check "the tools never tail their own log to stderr directly" \
 check "builds cap the size of any file they write (ulimit -f)" \
   bash -c 'sed -n "/^build_deprioritize()/,/^}/p" "$1" | grep -q "ulimit -f"' _ "$ROOT/tools/build-common.sh"
 
+# ---------------------------------------------------------------------------
+# 1.22.50: Node.js services in the memory plan, the 4 GB class everywhere,
+# purged services
+# ---------------------------------------------------------------------------
+eq() { [[ $1 == "$2" ]]; }
+NP="$TMP/fakeproc"
+mkproc() { # pid exe cgroup rss-kB
+  mkdir -p "$NP/$1"
+  ln -sfn "$2" "$NP/$1/exe"
+  printf '0::%s\n' "$3" > "$NP/$1/cgroup"
+  printf 'Name:\tx\nVmRSS:\t%s kB\n' "$4" > "$NP/$1/status"
+}
+mkproc 101 /usr/bin/node /system.slice/soketi.service 204800
+mkproc 102 /usr/local/bin/nodejs /system.slice/pm2-root.service 102400
+mkproc 103 /usr/bin/node /user.slice/user-1000.slice/session-4.scope 512000
+mkproc 104 /usr/sbin/nginx /system.slice/nginx.service 409600
+mkproc 105 /usr/bin/node /user.slice/user-1000.slice/user@1000.service/app.slice/x.service 307200
+check "node: only node processes in system services are measured" eq "$(NODE_PROC_ROOT=$NP node_services_rss)" "2 300"
+check "node: booked RSS + 1/4" eq "$(NODE_PROC_ROOT=$NP node_mem_mb)" 375
+rm -rf "$NP"; mkproc 201 /usr/bin/node /system.slice/tiny.service 10240
+check "node: 64 MB a process at least" eq "$(NODE_PROC_ROOT=$NP node_mem_mb)" 64
+rm -rf "$NP"; mkdir -p "$NP"
+check "node: no Node service books nothing" eq "$(NODE_PROC_ROOT=$NP node_mem_mb)" 0
+check "node: the plan takes the booking off the services' share and reports it" \
+  bash -c '[[ $1 == *"OPT_NODE_MB=\$(node_mem_mb"* && $1 == *"- OPT_CENTRIFUGO_MB - OPT_NODE_MB ))"* && $1 == *"+ OPT_CENTRIFUGO_MB + OPT_NODE_MB ))"* ]]' _ "$(declare -f plan_memory_budget)"
+check "node: the memory summary names Node.js" has "$(OPT_NODE_MB=375 memory_plan_summary Memory 2>/dev/null)" "Node.js=375MB"
+node_plan() { # node-MB -> overcommit MB of a 4 GB PHP+MariaDB plan
+  ( OPT_DETECTED=(nginx php:8.5 mariadb); OPT_INSTALL_PLAN=1; stub_node=$1
+    mem_total_mb() { printf 4096; }; effective_cpus() { printf 4; }
+    hugepages_reserved_mb() { printf 0; }; node_mem_mb() { printf '%s' "$stub_node"; }
+    mariadb_fts_plan() { :; }; mariadb_data_size_mb() { printf 0; }; mariadb_data_dir_size_mb() { printf 0; }
+    mariadb_current_pool_mb() { printf 0; }; mariadb_current_chunk_mb() { printf 128; }; php_primary_version() { :; }
+    plan_memory_budget >/dev/null 2>&1
+    printf '%s' "${OPT_MEM_OVERCOMMIT_MB:-0}" )
+}
+n0=$(node_plan 0 || true); n1=$(node_plan 3000 || true)
+check "node: 3000 MB of Node services on a 4 GB host overcommits the plan ($n0 -> $n1 MB over)" bash -c '[[ $1 == 0 && $2 =~ ^[0-9]+$ ]] && (( $2 > 0 ))' _ "$n0" "$n1"
+
+check "4 GB class: OPcache huge pages from 3500 MB (3900 MB VM gets them)" \
+  bash -c '(( $1 > 0 && $2 == 0 ))' _ "$(sysctl_hugepages_target 3900 1)" "$(sysctl_hugepages_target 3400 1)"
+check "4 GB class: no 4096 MB RAM threshold left in os.sh / optimize.sh" \
+  bash -c '! grep -nE "(ram_mb|total)[[:space:]]*(<|>=)[[:space:]]*4096" "$1/lib/os.sh" "$1/lib/optimize.sh"' _ "$ROOT"
+
+purge_probe() ( # marker active -> rc of service_purged
+  rm -f "$STATE_DIR/purged-mariadb"
+  (( $1 )) && purged_mark mariadb
+  PA=$2
+  systemctl() { [[ $1 == is-active ]] && { (( PA )); return; }; return 0; }
+  service_purged mariadb mariadb
+)
+check "purge: a marked, stopped MariaDB counts as purged" purge_probe 1 0
+check "purge: a marked MariaDB the operator started again counts as installed" not purge_probe 1 1
+check "purge: no marker, not purged" not purge_probe 0 0
+check "purge: --purge mariadb / elastic leave the marker" \
+  bash -c 'grep -q "purged_mark mariadb" "$1" && grep -q "purged_mark elastic" "$1"' _ "$ROOT/lib/purge.sh"
+check "purge: installing again removes the marker" \
+  bash -c 'grep -q "purged_unmark mariadb" "$1" && grep -q "purged_unmark elastic" "$1"' _ "$ROOT/lib/services.sh"
+check "purge: detection and the MariaDB cron honour the marker" \
+  bash -c '[[ $1 == *"service_purged mariadb mariadb"* && $1 == *"service_purged elastic elasticsearch"* && $2 == *"service_purged mariadb mariadb"* ]]' _ \
+  "$(declare -f detect_installed_services)" "$(declare -f cron_mariadb_configured)"
+
 printf '\nTOTAL pass=%d fail=%d\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]

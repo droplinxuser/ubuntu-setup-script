@@ -1497,10 +1497,12 @@ check "ext option: redis-zstd is refused by --php ext= (removed)" not php_build_
 out=$( (PHP_EXT_EXTRA=""; rc=0; php_build_ext_option redis-zstd || rc=$?; echo "rc=$rc") 2>&1 )
 check "--php ext=redis-zstd is refused before anything changes" bash -c '[[ $1 == *"--php ext=redis-zstd is not buildable from source"* && $1 == *rc=1* ]]' _ "$out"
 check "ext option: names with a dash are refused" not php_build_ext_buildable gd-webp
+check "rebuild: the active version is checked again under the build lock (1.22.50)" \
+  bash -c 'r=$(sed -n "/^cmd_rebuild()/,/^}/p" "$1"); l=$(sed -n "/^rebuild_locked()/,/^}/p" "$1"); [[ $r == *"build_lock_run rebuild_locked \"\$ver\""* && $r == *"(( brc == 75 )) && return 0"* && $l == *"active=\$(active_version)"*"return 75"*"cmd_build_activate \"\$1\""* ]]' _ "$ROOT/tools/php-build.sh"
 # The daily refresh's BOLT retry (1.22.4) skips hosts without branch records
 # (1.22.5: bolt=nolbr / noperf until the next build).
 check "refresh: a current build that is due a BOLT pass gets one (bolt_retry_due)" \
-  bash -c 'sed -n "/^cmd_refresh()/,/^}/p" "$1" | grep -qF "elif (( rc == 0 )); then" && sed -n "/^cmd_refresh()/,/^}/p" "$1" | grep -qF "elif bolt_retry_due \"\$(info_get \"\$ver\" bolt)\" && unit_runs_build \"\$ver\"; then" && sed -n "/^cmd_refresh()/,/^}/p" "$1" | grep -qF "bash \"\$SELF\" bolt \"\$ver\" 60"' _ "$ROOT/tools/php-build.sh"
+  bash -c 'r=$(sed -n "/^cmd_refresh()/,/^}/p" "$1"); t=$(sed -n "/^retune_ver()/,/^}/p" "$1"); [[ $r == *"elif (( rc == 0 )); then"*"retune_ver \"\$ver\""* && $t == *"elif bolt_retry_due \"\$(info_get \"\$ver\" bolt)\" && unit_runs_build \"\$ver\"; then"* && $t == *"bash \"\$SELF\" bolt \"\$ver\" 60"* ]]' _ "$ROOT/tools/php-build.sh"
 
 # ---------------------------------------------------------------------------
 # 1.22.6 live host (QEMU generic CPU, PHP 8.3): RTLD_DEEPBIND made

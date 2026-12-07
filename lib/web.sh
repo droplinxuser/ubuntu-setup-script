@@ -1879,7 +1879,7 @@ persist_tuning_var() {
   # The host file is sourced as root on every run, so the value is written
   # shell-quoted (%q) rather than wrapped in double quotes: a value that
   # contains a quote, $(...) or a backtick (an operator typo in
-  # SETUP_PHP_PAGE_GZIP, say) must stay data, not become a command.
+  # SETUP_PHP_OPCACHE_FILE_OVERRIDE, say) must stay data, not become a command.
   printf -v line '%s=%q' "$key" "$value"
   if [[ -f $f ]] && grep -qE "^${key}=" "$f"; then
     sed_in_place -E "s|^${key}=.*|$(sed_replacement_escape "$line")|" "$f"
@@ -2685,8 +2685,8 @@ php_pool_set_listener() {
 # it is reserved once per PHP-FPM pool, not per worker (vm.nr_hugepages and
 # the memory plan count it once, lib/os.sh).  512 MB OPcache / 8 = 64 MB of
 # JIT buffer.  The tracing JIT measured ~5% faster than no JIT on XenForo
-# members (910 vs 864 req/s) and was neutral on WordPress members, which
-# is why WordPress roots can still be exempted with SETUP_PHP_JIT_WORDPRESS=0.
+# members (910 vs 864 req/s) and was neutral on WordPress members; every
+# root uses it (the WordPress opt-out was removed in 1.22.50).
 php_jit_settings() {
   local opcache_mb=${1:-128} buf
   [[ $opcache_mb =~ ^[0-9]+$ ]] || opcache_mb=128
@@ -2741,14 +2741,13 @@ php_jit_threshold_lines() {
 # req/s), the way XenForo's self-compressed pages always did.  Only roots
 # whose deployed cache key carries the encoding token are listed, so a gzip
 # body can never be handed to a client that did not ask for one.
-# SETUP_PHP_PAGE_GZIP=0 (persisted as PHP_PAGE_GZIP) turns it off.
+# Always on (the SETUP_PHP_PAGE_GZIP opt-out was removed in 1.22.50).
 # The vhost decides, not the files in its root: a site created with --domain
 # app=wordpress|chevereto and filled afterwards (the usual order) used to get
 # no section until the next --optimize found wp-config.php / app/env.php.
 # Compressing PHP output is safe for any root behind an encoding-aware key.
 php_page_gzip_roots() {
   local target=${1:-/etc/nginx} file root
-  (( PHP_PAGE_GZIP )) || return 0
   [[ -d $target/conf.d ]] || return 0
   local -a incs=()
   grep -qE '^[[:space:]]*fastcgi_cache_key[[:space:]].*_cache_enc' "$target/h5bp/wordpress_cache.conf" 2>/dev/null \
@@ -2889,8 +2888,6 @@ EOF
 }
 
 # [PATH=] sections of the managed ini, one per document root:
-#   * `opcache.jit = off` for every WordPress root when
-#     SETUP_PHP_JIT_WORDPRESS=0 asks for it;
 #   * `zlib.output_compression` for the roots php_page_gzip_roots lists.
 #   * PHP's own session GC for Chevereto roots.
 # php-fpm applies a PATH section at request start and restores the global
@@ -2901,13 +2898,6 @@ php_jit_path_sections() {
   local target=${1:-/etc/nginx} file root
   local -A body=()
   [[ -d $target/conf.d ]] || return 0
-  if (( ! PHP_JIT_WORDPRESS )); then
-    while IFS= read -r file; do
-      root=$(nginx_vhost_root "$file")
-      [[ -n $root ]] || continue
-      body[$root]+=$'; WordPress keeps the bytecode cache only (SETUP_PHP_JIT_WORDPRESS=1 lifts this)\nopcache.jit = off\n'
-    done < <(nginx_wordpress_vhosts "$target" | sort -u)
-  fi
   # Chevereto keeps its PHP sessions in its own directory (/tmp unless
   # CHEVERETO_SESSION_SAVE_PATH says otherwise) and starts one for every
   # cookie-less request.  Nothing visited that directory (one load test left
@@ -2927,7 +2917,7 @@ php_jit_path_sections() {
   # hit, so its size is what guests pay.
   while IFS= read -r root; do
     [[ -n $root ]] || continue
-    body[$root]+=$'; guest cache stores the compressed page (SETUP_PHP_PAGE_GZIP=0 turns this off)\nzlib.output_compression = On\nzlib.output_compression_level = 6\n'
+    body[$root]+=$'; guest cache stores the compressed page\nzlib.output_compression = On\nzlib.output_compression_level = 6\n'
   done < <(php_page_gzip_roots "$target" | sort -u)
   (( ${#body[@]} > 0 )) || return 0
   while IFS= read -r root; do
@@ -2935,9 +2925,6 @@ php_jit_path_sections() {
   done < <(printf '%s\n' "${!body[@]}" | sort)
 }
 
-# Keep the operator's WordPress JIT and page-gzip choices in
-# /etc/default/setup-tuning so a plain --optimize does not silently change
-# them.  Written once per run.
 PHP_JIT_PERSISTED=0
 
 # OPcache knob (1.22.5), persisted like the choices above and read back from
@@ -2976,17 +2963,26 @@ php_opcache_persist_one() {
   return 0
 }
 
+# The WordPress JIT and page-gzip opt-outs were removed in 1.22.50: drop a
+# line an older release persisted (the --optimize profile reset clears it too)
+# and say once that the environment variable is ignored.
+persist_php_retired_opts() {
+  local f=${SETUP_TUNING_FILE:-/etc/default/setup-tuning} v
+  for v in SETUP_PHP_JIT_WORDPRESS SETUP_PHP_PAGE_GZIP; do
+    [[ -n ${!v+x} ]] && tune_note "PHP: ${v} was removed in 1.22.50 and is ignored (the JIT and page gzip are always on)"
+  done
+  [[ ${EUID} -eq 0 || -n ${SETUP_TUNING_FILE:-} ]] || return 0
+  if [[ -f $f && ! -L $f ]] && grep -qE '^(export[[:space:]]+)?(PHP_JIT_WORDPRESS|PHP_PAGE_GZIP)=' "$f"; then
+    sed_in_place -E '/^(export[[:space:]]+)?(PHP_JIT_WORDPRESS|PHP_PAGE_GZIP)=/d' "$f"
+    tune_note "PHP: removed the retired PHP_JIT_WORDPRESS / PHP_PAGE_GZIP pins from ${f}"
+  fi
+  return 0
+}
+
 persist_php_jit() {
   # PHP_BUILD / PHP_FPM_MODULES are no longer persisted: 1.22 always builds
   # PHP from source with a static extension set (lib/php-build.sh).
-  if (( PHP_JIT_WORDPRESS_PERSIST )); then
-    persist_tuning_var PHP_JIT_WORDPRESS "$PHP_JIT_WORDPRESS"
-    tune_note "PHP: PHP_JIT_WORDPRESS=${PHP_JIT_WORDPRESS} persisted in /etc/default/setup-tuning"
-  fi
-  if (( PHP_PAGE_GZIP_PERSIST )); then
-    persist_tuning_var PHP_PAGE_GZIP "$PHP_PAGE_GZIP"
-    tune_note "PHP: PHP_PAGE_GZIP=${PHP_PAGE_GZIP} persisted in /etc/default/setup-tuning"
-  fi
+  persist_php_retired_opts
   php_opcache_persist_one PHP_OPCACHE_FILE_OVERRIDE "${PHP_OPCACHE_FILE_OVERRIDE:-1}" "${PHP_OPCACHE_FILE_OVERRIDE_PERSIST:-0}" 1
 }
 
@@ -3127,8 +3123,8 @@ tune_php_fpm_version() {
 
   php_ini_profile "$ram_mb"
   opcache_mb=$PHP_PROFILE_OPCACHE_MB
-  # The tracing JIT is always on (see the top of the file); WordPress roots
-  # can be exempted through [PATH=] sections with SETUP_PHP_JIT_WORDPRESS=0.
+  # The tracing JIT is always on, WordPress roots included (see the top of
+  # the file).
   local jit_mode jit_buffer_mb jit_buffer
   read -r jit_mode jit_buffer_mb < <(php_jit_settings "$opcache_mb")
   jit_buffer="${jit_buffer_mb}M"
@@ -3275,7 +3271,6 @@ EOF
     PHP_JIT_PERSISTED=1
   fi
   local ini_after jit_desc="${jit_mode}/${jit_buffer}"
-  (( PHP_JIT_WORDPRESS )) || jit_desc+=" (WordPress roots off)"
   ini_after=$(file_md5 "$ini")
   if [[ $ini_before != "$ini_after" ]]; then
     tune_note "PHP ${ver}: memory_limit=${memory_mb}M opcache=${opcache_mb}M jit=${jit_desc}"

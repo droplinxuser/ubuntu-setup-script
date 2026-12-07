@@ -1,11 +1,31 @@
 # Full-stack stress test reports
 
 One section per audit cycle, newest first, from 1.22.0 on.  The current
-cycle report is `AUDIT-20261201-1.22.41.md`.  Older cycle reports and the
+cycle report is `AUDIT-20261208-1.22.50.md`.  Older cycle reports and the
 1.21.x sections of this file were removed from the tree;
 every one is still in git history, for example
 `git show b066be9:tests/stress-site/RESULTS.md` (sections back to 1.19.1)
 or `git show b066be9:tests/stress-site/AUDIT-20261130-1.22.36.md`.
+
+## 1.22.50 nginx tree A/B — Xeon E-2236 (2026-12-08)
+
+The whole 1.22.49 nginx tree against 1.22.50 (guest cache without CSRF
+cookie or method in the key, HEAD as GET, archive deny at any depth,
+403/404 limiter), the same binaries.  `ab-rounds.sh` + `arm-tree.sh`,
+clock 3.6 GHz, 100 connections, 10 s, guest cache emptied per arm.
+
+| Tier | 1.22.49 req/s [min-max] | 1.22.50 | p99 |
+|---|---:|---:|---:|
+| guest home (cached), 6 rounds | 140,474 [138,179-141,064] | 140,271 (-0.1 %) [138,438-142,535] | 1.22 → 0.99 ms |
+| guest thread (cached), 6 rounds | 131,217 [129,636-131,966] | 130,496 (-0.5 %) [129,717-131,359] | 1.53 → 1.13 ms |
+| guest home (uncached), 3 rounds | 409 [407-410] | 408 (-0.2 %) [408-409] | 286 → 302 ms |
+| guest thread (uncached), 3 rounds | 517 [507-520] | 517 (0.0 %) [516-518] | 204 → 212 ms |
+| member home, 3 rounds | 339 [338-339] | 340 (+0.3 %) [338-340] | 394 → 380 ms |
+| member thread, 3 rounds | 369 [366-369] | 369 (0.0 %) [368-372] | 329 → 324 ms |
+
+A tie within the spread on every tier.  The first three rounds showed
+-2.8 % on cached home, inside the arms' overlapping ranges; six more
+rounds put it at -0.1 %.  Report: `AUDIT-20261208-1.22.50.md`.
 
 ## PHP 8.5 LLVM IR PGO experiment — Xeon E-2236 (2026-12-02)
 

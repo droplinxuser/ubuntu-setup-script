@@ -530,7 +530,7 @@ check "F9 valkey: a flag a newer kernel names still matches (cpu_info)" test "$(
 check "F9 valkey: ... but not without the recorded text" test "$(vk_status "$VC/a" "$VC/b" notext)" = "cpu match=no"
 check "F9 valkey: a flag that disappears is a mismatch" test "$(vk_status "$VC/a" "$VC/c")" = "cpu match=no"
 check "F9 valkey: every gate passes cpu_info" \
-  test "$(grep -c 'cpu_fingerprint_matches .*cpu_info' "$ROOT/tools/valkey-build.sh")" -eq 4
+  test "$(grep -c 'cpu_fingerprint_matches .*cpu_info' "$ROOT/tools/valkey-build.sh")" -eq 5
 
 check "F4: the report says a crash starts empty" \
   bash -c 'sed -n "/^optimize_valkey_tune()/,/^}/p" "$1" | grep -q "Snapshot loaded only after a clean stop"' _ "$ALL_SRC_FILE"

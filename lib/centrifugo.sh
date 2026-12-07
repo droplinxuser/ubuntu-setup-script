@@ -130,9 +130,13 @@ centrifugo_conns() {
   # members online (3-4k typical); a bigger planned figure only books
   # memory, file descriptors and nginx connections nobody uses.  conns=N
   # plans more.
-  if (( mb < MEM_GATE_MIN_MB )); then printf 2000
-  else printf 10000
-  fi
+  # Below that, one socket per MB of RAM, 2000 at least (1.22.50): the old
+  # step from 2000 to 10000 at the small-host gate booked ~800 MB of
+  # Centrifugo on a 4 GB host.
+  [[ $mb =~ ^[0-9]+$ ]] || mb=4096
+  (( mb < 2000 )) && mb=2000
+  (( mb > 10000 )) && mb=10000
+  printf '%s' "$mb"
 }
 # One fd per socket plus a quarter of headroom and 4096 for everything else.
 centrifugo_nofile_need() { local c=${1:-$(centrifugo_conns)}; printf '%s' $(( (c * 5 + 3) / 4 + 4096 )); }

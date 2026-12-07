@@ -142,8 +142,8 @@ or with --basic on a fresh 26.04 install):
                 (no wildcards)
       prefix    channel namespaces, one per board plus its <prefix>_typing
                 twin (the add-on's ussAccRealtimeChannelPrefix; default xf)
-      conns     expected peak member sockets (auto: 2000 below the 4 GB class,
-                else 10000; N plans more); sizes LimitNOFILE, the memory
+      conns     expected peak member sockets (auto: one per MB of RAM,
+                2000..10000; N plans more); sizes LimitNOFILE, the memory
                 booking and nginx's connection table
       version   pin (centrifugo-build.conf, 6.10.4) | 6.X.Y | latest (newest
                 6.x; never v7)
@@ -284,8 +284,7 @@ Optimize-only mode (Ubuntu 22.04, 24.04 or 26.04):
         - tuning environment variables (SETUP_TCP_CC, SETUP_QDISC,
           SETUP_STORAGE_CLASS, SETUP_PHP_WORKERS_PER_CPU,
           SETUP_BROTLI_LEVEL, SETUP_NGINX_COMPRESSION,
-          SETUP_MARIADB_IO_CAPACITY, SETUP_PHP_PAGE_GZIP,
-          SETUP_PHP_JIT_WORDPRESS) are ignored with a
+          SETUP_MARIADB_IO_CAPACITY) are ignored with a
           warning, so two servers with the same hardware get the same
           profile.  Feature choices (Node major, application cache
           and security toggles) and the CONFIG_* source knobs still apply.

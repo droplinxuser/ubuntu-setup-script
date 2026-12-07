@@ -78,6 +78,9 @@
 #   php-build.sh refresh           daily: recompute the extension set (add
 #                                  only), rebuild the active version in the
 #                                  background when stale
+#   php-build.sh retune            daily with AUTO_UPDATES off: the PGO and
+#                                  BOLT passes the active build lacks, from
+#                                  its recorded versions (no update)
 #   php-build.sh versions X.Y      the versions php-build.conf resolves to
 #   php-build.sh series            the newest released PHP X.Y
 #   php-build.sh release  X.Y      the newest released X.Y.Z (empty: none)
@@ -611,7 +614,7 @@ fetch_component() { # name version -> path of the source archive
       arc=$(fetch_first "$urls|$c/sqlite-autoconf-$n.tar.gz|")
       if [[ -n $sha3 ]] && openssl dgst -sha3-256 /dev/null >/dev/null 2>&1; then
         [[ $(openssl dgst -sha3-256 -r "$arc" | awk '{print $1}') == "$sha3" ]] \
-          || { rm -f "$arc"; die "sqlite-autoconf-$n.tar.gz: SHA3-256 differs from sqlite.org's download page"; }
+          || { rm -f "$arc" "$SRC_CACHE/sums/${arc##*/}"; die_integrity "sqlite-autoconf-$n.tar.gz: SHA3-256 differs from sqlite.org's download page (first-use pin dropped)"; }
       fi
       printf '%s' "$arc" ;;
     icu)
@@ -1790,6 +1793,18 @@ start_if_due() { # X.Y
 # unit and leaves the plain build serving), release the lock while the new
 # workers serve real traffic, then BOLT (which only tries the lock: another
 # build in progress skips it until the next refresh).
+# cmd_rebuild's build under the lock: status 75 when the version stopped
+# being the active one while the rebuild waited for the lock.
+rebuild_locked() { # X.Y
+  local active
+  active=$(active_version)
+  if [[ -n $active && $active != "$1" ]]; then
+    say "PHP $1: no longer the active version (PHP $active) after the wait for the build lock; rebuild skipped"
+    return 75
+  fi
+  cmd_build_activate "$1"
+}
+
 cmd_rebuild() {
   local ver=$1 active
   # The refresh queues only the active version.  A rebuild queued before an
@@ -1797,12 +1812,18 @@ cmd_rebuild() {
   # version is the kept, disabled rollback build: nothing to rebuild there
   # (the refresh never rebuilds inactive versions either), and its unit is
   # never started (start_if_due).
+  # The check runs again under the lock (rebuild_locked, 1.22.50): a unit
+  # that started while the switch held the lock passed it before the switch
+  # and then rebuilt, activated and BOLTed the rollback version.
   active=$(active_version)
   if [[ -n $active && $active != "$ver" ]]; then
     say "PHP $ver: not the active version (PHP $active); rebuild skipped"
     return 0
   fi
-  build_lock_run cmd_build_activate "$ver"
+  local brc=0
+  build_lock_run rebuild_locked "$ver" || brc=$?
+  (( brc == 75 )) && return 0
+  (( brc == 0 )) || exit "$brc"
   local rc=0 left
   # The unit's TimeoutStartSec (lib/php-build.sh, 6h) is a hard stop: the
   # PGO pass runs only when its cap, its lock wait and what follows it (the
@@ -1822,7 +1843,7 @@ cmd_rebuild() {
 # setup-build-cpu.service's PHP stage: the exact versions build.info names,
 # cached sources, the recorded LLVM, no network lookup, no BOLT and no PGO
 # (the unit is down until this succeeds; the plain build records pgo=0, so
-# the next --optimize, or the refresh with AUTO_UPDATES=1, trains again
+# the next --optimize, or the daily refresh (any AUTO_UPDATES, 1.22.50), trains again
 # while it serves).  The chain starts the unit.
 cmd_rebuild_cpu() {
   local ver=$1
@@ -1924,7 +1945,7 @@ active_version() {
 # ACTIVE version in the background when anything is stale.  Inactive
 # versions (kept for one --upgrade-php rollback) are never rebuilt here.
 cmd_refresh() {
-  local ver out rc new old prc=1
+  local ver out rc new old
   # A setup.sh run holds its run lock: --upgrade-php may be switching the
   # active version (it also holds the build lock from the build to the
   # commit), or --optimize is laying /etc/php out.  The chain refresh checks
@@ -1948,31 +1969,53 @@ cmd_refresh() {
     say "PHP $ver: $out; rebuilding in the background (setup-php-build@$ver.service); the running build keeps serving"
     systemctl start --no-block "setup-php-build@$ver.service" 2>/dev/null || true
   elif (( rc == 0 )); then
-    # A current build whose PGO pass is due (never run, a cheap skip such as
-    # no site yet, or a failure under the retry cap) is retried first: the
-    # BOLT pass then works on the PGO binary (1.22.48).
-    # A training no site answered (skipped:noanswer) waits for --optimize:
-    # each try costs an instrumented build.
-    if pgo_enabled && [[ $(info_get "$ver" pgo) != skipped:noanswer ]] \
-       && pgo_retry_due "$(info_get "$ver" pgo)" "$(info_get "$ver" pgo_tries)" && unit_runs_build "$ver"; then
-      prc=0; bash "$SELF" pgo "$ver" || prc=$?
-    fi
-    # (bolt=nolbr / noperf: this host cannot record the profile; not
-    # retried until the next build.)
-    # A current build that never got its BOLT pass (the pass found the build
-    # lock held, or too little traffic) is retried here, as nginx's refresh
-    # does.  Before 1.22.4 only a manual --optimize retried it: on the EPYC
-    # replica the post-migration pass and an --optimize started inside its
-    # five-minute delay each found the other holding the lock, and PHP
-    # stayed on the ThinLTO build.  A PGO build this refresh has just
-    # activated restarted php-fpm: its workers have served no real traffic
-    # yet (cmd_rebuild waits PHP_BUILD_BOLT_DELAY for that), so its BOLT
-    # pass waits for the next refresh or --optimize.
-    if (( prc == 0 )); then
-      say "PHP $ver: BOLT waits for the next refresh (the PGO build has just started serving)"
-    elif bolt_retry_due "$(info_get "$ver" bolt)" && unit_runs_build "$ver"; then
-      bash "$SELF" bolt "$ver" 60 || true
-    fi
+    retune_ver "$ver"
+  fi
+  return 0
+}
+
+# The daily refresh with AUTO_UPDATES off (build-common.sh
+# build_chain_recover, 1.22.50): the active build gets the PGO and BOLT
+# passes it still lacks, from its recorded versions (the PGO builds use
+# build.info's exact set), with no new release and no extension change.  A
+# CPU-change rebuild and --upgrade-php leave pgo=0 bolt=0, and with automatic
+# updates off nothing gave them back before the next --optimize.
+cmd_retune() {
+  local ver
+  if setup_run_active; then say "PHP retune skipped: a setup.sh run is in progress"; return 0; fi
+  ver=$(active_version)
+  [[ -n $ver ]] || return 0
+  cpu_fingerprint_matches "$(info_get "$ver" cpu)" "$(info_get "$ver" cpu_info)" || return 0
+  retune_ver "$ver"
+}
+
+# PGO then BOLT for the serving build of X.Y, each only when due.
+retune_ver() { # X.Y
+  local ver=$1 prc=1
+  # A build whose PGO pass is due (never run, a cheap skip such as
+  # no site yet, or a failure under the retry cap) is retried first: the
+  # BOLT pass then works on the PGO binary (1.22.48).
+  # A training no site answered (skipped:noanswer) waits for --optimize:
+  # each try costs an instrumented build.
+  if pgo_enabled && [[ $(info_get "$ver" pgo) != skipped:noanswer ]] \
+     && pgo_retry_due "$(info_get "$ver" pgo)" "$(info_get "$ver" pgo_tries)" && unit_runs_build "$ver"; then
+    prc=0; bash "$SELF" pgo "$ver" || prc=$?
+  fi
+  # (bolt=nolbr / noperf: this host cannot record the profile; not
+  # retried until the next build.)
+  # A build that never got its BOLT pass (the pass found the build lock
+  # held, or too little traffic) is retried here, as nginx's refresh does.
+  # Before 1.22.4 only a manual --optimize retried it: on the EPYC replica
+  # the post-migration pass and an --optimize started inside its five-minute
+  # delay each found the other holding the lock, and PHP stayed on the
+  # ThinLTO build.  A PGO build this refresh has just activated restarted
+  # php-fpm: its workers have served no real traffic yet (cmd_rebuild waits
+  # PHP_BUILD_BOLT_DELAY for that), so its BOLT pass waits for the next
+  # refresh or --optimize.
+  if (( prc == 0 )); then
+    say "PHP $ver: BOLT waits for the next refresh (the PGO build has just started serving)"
+  elif bolt_retry_due "$(info_get "$ver" bolt)" && unit_runs_build "$ver"; then
+    bash "$SELF" bolt "$ver" 60 || true
   fi
   return 0
 }
@@ -2032,6 +2075,7 @@ main() {
     release)     v=$(latest_of php "$ver") || true; [[ ${v:-} =~ ^${ver//./\\.}\.[0-9]+$ ]] && printf '%s\n' "$v"; return 0 ;;
     pre)         cmd_pre "$ver" ;;
     refresh)     need_root; cmd_refresh ;;
+    retune)      need_root; cmd_retune ;;
     status)      cmd_status "${2:-}" ;;
     remove)      need_root; rm -rf "${ROOT:?}/${ver:?}" ;;
     *) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 2 ;;

@@ -411,7 +411,7 @@ else
   printf 'FAIL  run log leaks or omits a password argument\n'
 fi
 # Environment overrides are validated and fall back safely.
-run_env ok SETUP_PHP_JIT_WORDPRESS=1 --dry-run --optimize
+run_env ok SETUP_PHP_JIT_WORDPRESS=0 --dry-run --optimize
 # Network tuning overrides.
 run_env ok SETUP_TCP_CC=cubic --dry-run --optimize
 run_env ok SETUP_QDISC=fq_codel --dry-run --optimize

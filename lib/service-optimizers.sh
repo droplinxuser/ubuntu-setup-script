@@ -234,7 +234,7 @@ optimize_nginx() {
 # Roll /etc/nginx back to the --optimize snapshot and put the restored
 # configuration live again.
 nginx_restore_live() {
-  opt_restore /etc/nginx nginx
+  opt_restore /etc/nginx nginx || true
   if "$(opt_nginx_bin)" -t >/dev/null 2>&1; then
     systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true
   fi
@@ -445,8 +445,8 @@ optimize_php_services() {
     # php_build_unit_write and must not be written again here.)
     sync_php_ini_template "$ver"
     if ! tune_php_fpm_version "$ver"; then
-      opt_restore "/etc/php/${ver}" "php-${ver}"
-      opt_restore "/etc/systemd/system/php${ver}-fpm.service.d" "php-${ver}-systemd"
+      opt_restore "/etc/php/${ver}" "php-${ver}" || true
+      opt_restore "/etc/systemd/system/php${ver}-fpm.service.d" "php-${ver}-systemd" || true
       systemctl daemon-reload || true
       opt_report "- **FAILED** PHP-FPM configuration test; rolled back"
       rc=1
@@ -575,7 +575,8 @@ MARIADB_ONLINE_ORDER=(innodb_buffer_pool_size innodb_log_file_size tmp_table_siz
                       max_heap_table_size innodb_io_capacity innodb_io_capacity_max
                       table_open_cache table_definition_cache max_connections
                       thread_pool_size innodb_flush_neighbors
-                      query_cache_limit query_cache_size query_cache_type)
+                      query_cache_limit query_cache_size query_cache_type
+                      innodb_ft_result_cache_limit)
 # One list, two views: the array drives the SET order and the ERE used to
 # ignore those keys when deciding whether a restart is needed.  Keeping a
 # separate regex string here let the two drift apart.
@@ -591,13 +592,22 @@ MARIADB_ONLINE_KEYS=$(IFS='|'; printf '%s' "${MARIADB_ONLINE_ORDER[*]}")
 # without rounding between their clamps, so a kernel update that moved
 # MemTotal by a few MB restarted the database (web tier paused) for a 1 MB
 # change; the next natural restart applies them.
-MARIADB_DEFERRED_KEYS='loose-innodb_buffer_pool_size_max|innodb_open_files|innodb_log_buffer_size|aria_pagecache_buffer_size'
+# innodb_ft_cache_size and innodb_ft_total_cache_size (1.22.50) are
+# read-only too and follow the search index size in 8 MB steps: a larger
+# full-text cache is worth having, not worth a restart with the web tier
+# paused.  innodb_ft_result_cache_limit is dynamic (online list above).
+MARIADB_DEFERRED_KEYS='loose-innodb_buffer_pool_size_max|innodb_open_files|innodb_log_buffer_size|aria_pagecache_buffer_size|innodb_ft_cache_size|innodb_ft_total_cache_size'
+# innodb_flush_method = O_DIRECT and the four 11.0+ per-file knobs at OFF are
+# one setting written two ways: 1.22.50 moved MariaDB 11.0-11.7 from the
+# first (deprecated there) to the second, and that swap alone must not
+# restart the database.  Any other flush method still differs.
+MARIADB_FLUSH_SAME='innodb_flush_method[[:space:]]*=[[:space:]]*O_DIRECT[[:space:]]*$|innodb_(data|log)_file_(buffering|write_through)[[:space:]]*=[[:space:]]*OFF[[:space:]]*$'
 cnf_only_pool_changed() {
   local old=$1 new=$2
   [[ -f $old && -f $new ]] || return 1
   diff -q \
-    <(grep -vE "^[[:space:]]*(${MARIADB_ONLINE_KEYS}|${MARIADB_DEFERRED_KEYS})[[:space:]]*=" "$old") \
-    <(grep -vE "^[[:space:]]*(${MARIADB_ONLINE_KEYS}|${MARIADB_DEFERRED_KEYS})[[:space:]]*=" "$new") \
+    <(grep -vE "^[[:space:]]*(${MARIADB_ONLINE_KEYS}|${MARIADB_DEFERRED_KEYS})[[:space:]]*=" "$old" | grep -vE "^[[:space:]]*(${MARIADB_FLUSH_SAME})" | grep -vE '^# MariaDB (11\.[08]\+ per-file buffering knobs|<= 11\.7 uses the legacy flush method|10\.x uses the legacy flush method)') \
+    <(grep -vE "^[[:space:]]*(${MARIADB_ONLINE_KEYS}|${MARIADB_DEFERRED_KEYS})[[:space:]]*=" "$new" | grep -vE "^[[:space:]]*(${MARIADB_FLUSH_SAME})" | grep -vE '^# MariaDB (11\.[08]\+ per-file buffering knobs|<= 11\.7 uses the legacy flush method|10\.x uses the legacy flush method)') \
     >/dev/null 2>&1
 }
 
@@ -801,7 +811,7 @@ mariadb_innodb_long_queries() { # schema table
 mariadb_innodb_convert() { # [dry]  dry=1 prints the plan
   local dry=${1:-0} rows s t e mb ft mrg err max=${SETUP_MARIADB_INNODB_MAX_MB:-256}
   local smax=${SETUP_MARIADB_INNODB_SEARCH_MAX_MB:-512} cap lwt t0 late=${MARIADB_INNODB_LATE_S:-5}
-  local -a conv=() ftx=() big=() mrgd=() busy=() swap=() bad=() odd=()
+  local -a conv=() ftx=() big=() mrgd=() busy=() swap=() bad=() odd=() idle=()
   if [[ ${SETUP_MARIADB_INNODB:-1} != 1 ]]; then
     if (( dry )); then printf '  MariaDB: non-InnoDB application tables left as they are (SETUP_MARIADB_INNODB=0)\n'
     else opt_report "- Non-InnoDB application tables: conversion off (SETUP_MARIADB_INNODB=0)"; fi
@@ -825,6 +835,9 @@ mariadb_innodb_convert() { # [dry]  dry=1 prints the plan
     cap=$max
     if [[ $ft == 1 ]]; then
       [[ $t == xf_search_index ]] || { ftx+=("${s}.${t}"); continue; }
+      # A board searching on XFES (Elasticsearch) never queries this table:
+      # a copy of up to 512 MB would block its writes for nothing (1.22.50).
+      if mariadb_xf_uses_es "$s"; then idle+=("${s}.${t}"); continue; fi
       cap=$smax
     fi
     if (( mb > cap )); then big+=("${s}.${t} (${mb}MB > ${cap}MB)"); continue; fi
@@ -853,6 +866,7 @@ mariadb_innodb_convert() { # [dry]  dry=1 prints the plan
     (( ${#big[@]} )) && printf '  MariaDB: left as they are (over the size cap, the copy would block writes; by hand off-peak: %s): %s\n' "$hint" "${big[*]}"
     (( ${#mrgd[@]} )) && printf '  MariaDB: left as they are (MyISAM in a schema with a MERGE table): %s\n' "${mrgd[*]}"
     (( ${#odd[@]} )) && printf '  MariaDB: left as they are (unusual names): %s\n' "${odd[*]}"
+    (( ${#idle[@]} )) && printf '  MariaDB: left as they are (XenForo searches on Elasticsearch, XFES: the table is idle): %s\n' "${idle[*]}"
     return 0
   fi
   (( ${#conv[@]} )) && opt_report "- Moved to InnoDB (row locks instead of table locks): ${conv[*]}"
@@ -863,6 +877,7 @@ mariadb_innodb_convert() { # [dry]  dry=1 prints the plan
   (( ${#swap[@]} )) && opt_report "- **WARNING** Copied but not moved: a long query held the table at the final swap, so the copy was discarded (run it off-peak: \`${hint}\`): ${swap[*]}"
   (( ${#bad[@]} )) && opt_report "- **WARNING** MariaDB refused the move to InnoDB (fix the table by hand; nothing was copied): ${bad[*]}"
   (( ${#odd[@]} )) && opt_report "- Left on their engine (unusual names): ${odd[*]}"
+  (( ${#idle[@]} )) && opt_report "- Left on their engine (XenForo searches on Elasticsearch, XFES: the search table is idle): ${idle[*]}"
   return 0
 }
 
@@ -1018,6 +1033,7 @@ optimize_mariadb() {
   fi
   opt_report "- Slow/error logging: /var/www/logs/mariadb/slow.log and error.log"
   opt_report "- innodb_io_capacity=${io_read}/${io_write}, thread_pool_size=${threads}"
+  opt_report "- $(mariadb_fts_summary)"
   local nonpool_line
   nonpool_line=$(mariadb_nonpool_summary)
   if [[ -n $nonpool_line ]]; then opt_report "- Memory plan: ${nonpool_line}"; fi
@@ -1109,8 +1125,8 @@ optimize_mariadb() {
   if command -v mariadbd >/dev/null 2>&1; then
     if ! mariadbd --defaults-file=/etc/mysql/my.cnf --help --verbose >/dev/null 2>&1; then
       opt_report "- **FAILED** MariaDB rejected the generated configuration; rolled back"
-      opt_restore /etc/mysql mysql
-      opt_restore /etc/systemd/system/mariadb.service.d mariadb-systemd
+      opt_restore /etc/mysql mysql || true
+      opt_restore /etc/systemd/system/mariadb.service.d mariadb-systemd || true
       systemctl daemon-reload || true
       return 1
     fi
@@ -1349,17 +1365,6 @@ valkey_floor_mb() {
   printf '%s' "$floor"
 }
 
-# InnoDB buffer-pool floor for a database with little or no measured data:
-# RAM/16 clamped to 256 MB..4 GB (1 GB on a 16 GB host, 1.7 GB on 27 GB).
-# The planner still trims it when the budget is short.
-mariadb_floor_mb() {
-  local ram_mb=${1:-0} floor
-  [[ $ram_mb =~ ^[0-9]+$ ]] || ram_mb=0
-  floor=$(( ram_mb / 16 ))
-  (( floor < 256 )) && floor=256
-  (( floor > 4096 )) && floor=4096
-  printf '%s' "$floor"
-}
 
 valkey_data_size_mb() {
   local file size

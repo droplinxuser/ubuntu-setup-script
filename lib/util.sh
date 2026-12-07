@@ -707,9 +707,25 @@ cron_php_command() {
   printf '%s' "${cmd//\/usr\/bin\/php /${cli} }"
 }
 
+# --purge keeps the MariaDB and Elasticsearch packages (and their data and
+# configuration) and only stops and disables the units, so the binary and
+# the config still looked installed: --optimize planned a buffer pool or a
+# heap for a service that was gone and write_cron put back the backup and
+# check jobs the purge had removed (1.22.50).  The purge leaves a marker; a
+# marked service counts as installed again only while its unit runs (an
+# operator who starts it by hand) or after setup.sh installs it again, which
+# removes the marker.
+purged_mark() { mkdir -p "$STATE_DIR" 2>/dev/null && { : > "${STATE_DIR}/purged-$1"; } 2>/dev/null; return 0; }
+purged_unmark() { rm -f "${STATE_DIR}/purged-$1" 2>/dev/null; return 0; }
+service_purged() { # tag unit
+  [[ -f ${STATE_DIR}/purged-$1 ]] || return 1
+  ! systemctl is-active --quiet "${2:-$1}" 2>/dev/null
+}
+
 cron_mariadb_configured() {
   pkg_ok mariadb-server && [[ -x /usr/local/bin/mysqlbkup.sh ]] \
-    && { [[ -f /etc/mysqlbkup.cnf ]] || [[ -f /etc/mysqlbkup.config ]]; }
+    && { [[ -f /etc/mysqlbkup.cnf ]] || [[ -f /etc/mysqlbkup.config ]]; } \
+    && ! service_purged mariadb mariadb
 }
 
 # Monthly MariaDB maintenance (1.22.5).  The default is ANALYZE (-a): online

@@ -69,9 +69,15 @@ opt_backup() {
   fi
 }
 
+# Returns 1 when the snapshot could not be put back completely; the report
+# says so (1.22.50: a failed restore was reported as "restored", because the
+# FAILED line was written in a process substitution's subshell and never
+# reached the report, and a failed plain-file copy was not checked).  Callers
+# go on with their restart either way: the restored part is still better
+# than the failed tune.
 opt_restore() {
   local path=$1 name=$2
-  local src="${OPT_BACKUP_DIR}/${name}" moved
+  local src="${OPT_BACKUP_DIR}/${name}" moved rc=0
   [[ -n $OPT_BACKUP_DIR ]] || return 1
   if [[ -e $src ]]; then
     # Overwrite in place; never unlink the live path before restoring it.
@@ -80,16 +86,23 @@ opt_restore() {
     # snapshot and would win again on the rollback restart; the shared
     # restore moves such files to /tmp like the single-file `.absent` path.
     if [[ -d $src ]]; then
-      local line extra
+      local line extra out
+      out=$(tmp_file) || return 1
+      restore_snapshot_dir "$src" "$path" > "$out" || rc=1
       while IFS= read -r line; do
         [[ $line == moved\ * ]] || continue
         extra=${line#moved }
         moved=${extra##* }
         extra=${extra% *}
         opt_report "ROLLBACK: moved new \`${extra}\` to \`${moved}\` (not deleted)"
-      done < <(restore_snapshot_dir "$src" "$path" || opt_report "ROLLBACK: **FAILED** to fully restore \`${path}\`")
+      done < "$out"
     else
-      cp -a "$src" "$path"
+      cp -a "$src" "$path" || rc=1
+    fi
+    if (( rc )); then
+      opt_report "ROLLBACK: **FAILED** to fully restore \`${path}\` from \`${src}\`; restore it by hand"
+      warn "Rollback could not fully restore ${path} from ${src}"
+      return 1
     fi
     opt_report "ROLLBACK: restored \`${path}\` from backup"
   elif [[ -e "${OPT_BACKUP_DIR}/${name}.absent" ]]; then
@@ -105,8 +118,8 @@ opt_restore() {
 # previous files.  Shared by the MariaDB, Valkey and Elasticsearch paths.
 opt_rollback_restart() {
   local unit=$1 conf_dir=$2 conf_name=$3 dropin_name=$4
-  opt_restore "$conf_dir" "$conf_name"
-  opt_restore "/etc/systemd/system/${unit}.service.d" "$dropin_name"
+  opt_restore "$conf_dir" "$conf_name" || true
+  opt_restore "/etc/systemd/system/${unit}.service.d" "$dropin_name" || true
   systemctl daemon-reload || true
   systemctl restart "$unit" 2>/dev/null || true
 }
@@ -285,8 +298,14 @@ detect_installed_services() {
   # The server binary, not the client: a web node with mariadb-client and a
   # remote database is not a local MariaDB host (it was planned a buffer pool,
   # 1.0 PHP workers per core and a systemd drop-in for a unit it lacks).
-  if command -v mariadbd >/dev/null 2>&1; then
-    [[ -d /etc/mysql ]] && OPT_DETECTED+=(mariadb)
+  # A purged MariaDB keeps its packages (purge_mariadb): not a MariaDB host
+  # until it runs again or setup.sh installs it (1.22.50).
+  if command -v mariadbd >/dev/null 2>&1 && [[ -d /etc/mysql ]]; then
+    if service_purged mariadb mariadb; then
+      OPT_DETECT_NOTES+=("MariaDB: purged (--purge mariadb; packages and data kept), not tuned")
+    else
+      OPT_DETECTED+=(mariadb)
+    fi
   fi
   # A valkey.conf with no Valkey server left (`--purge valkey` keeps the
   # configuration) is not a Valkey host.
@@ -316,8 +335,52 @@ detect_installed_services() {
   if declare -F centrifugo_unit_is_ours >/dev/null && centrifugo_unit_is_ours && [[ -x $CENTRIFUGO_BIN ]]; then
     OPT_DETECTED+=(centrifugo)
   fi
-  [[ -f /etc/elasticsearch/elasticsearch.yml ]] && OPT_DETECTED+=(elastic)
+  if [[ -f /etc/elasticsearch/elasticsearch.yml ]]; then
+    if service_purged elastic elasticsearch; then
+      OPT_DETECT_NOTES+=("Elasticsearch: purged (--purge elastic; package and data kept), not tuned")
+    else
+      OPT_DETECTED+=(elastic)
+    fi
+  fi
   return 0
+}
+
+# Node.js services (1.22.50).  setup.sh installs Node but no Node service of
+# its own; operators run soketi, Pingvin-style file shares, build workers or
+# a pm2 daemon as systemd services, and the planner gave their memory to PHP,
+# MariaDB and the cache.  Every process whose executable is node (or nodejs)
+# and that lives in a systemd service's cgroup is measured (an interactive
+# npm in a login session is not a service).  Prints "processes rss-MB".
+# NODE_PROC_ROOT is a test hook (a fake /proc).
+node_services_rss() {
+  local root=${NODE_PROC_ROOT:-/proc} d exe cg rss n=0 kb=0
+  for d in "$root"/[0-9]*; do
+    [[ -d $d ]] || continue
+    exe=$(readlink "$d/exe" 2>/dev/null || true)
+    exe=${exe% (deleted)}
+    case ${exe##*/} in node|nodejs) ;; *) continue ;; esac
+    cg=$(cat "$d/cgroup" 2>/dev/null || true)
+    [[ $cg == *.service* ]] || continue
+    [[ $cg == */user@*.service/* || $cg == *session-*.scope* ]] && continue
+    rss=$(awk '/^VmRSS:/ {print $2; exit}' "$d/status" 2>/dev/null || true)
+    [[ $rss =~ ^[0-9]+$ ]] || continue
+    n=$(( n + 1 ))
+    kb=$(( kb + rss ))
+  done
+  printf '%s %s\n' "$n" $(( (kb + 1023) / 1024 ))
+}
+
+# Memory booked for the Node services: the measured RSS plus a quarter (V8's
+# heap grows with traffic and a quiet moment is when --optimize runs), and
+# 64 MB a process at least.  0 without a Node service.
+node_mem_mb() {
+  local n rss mb
+  read -r n rss < <(node_services_rss)
+  [[ $n =~ ^[0-9]+$ && $rss =~ ^[0-9]+$ ]] || { printf '0'; return 0; }
+  (( n > 0 )) || { printf '0'; return 0; }
+  mb=$(( (rss * 5 + 3) / 4 ))
+  (( mb < n * 64 )) && mb=$(( n * 64 ))
+  printf '%s' "$mb"
 }
 
 # ---------------------------------------------------------------------------
@@ -404,6 +467,9 @@ OPT_HUGEPAGES_MB=0
 # Centrifugo (1.22.48): booked like the huge pages, off the services'
 # share, from its expected sockets (centrifugo_mem_mb); 0 without it.
 OPT_CENTRIFUGO_MB=0
+# Node.js services (1.22.50): their measured RSS plus a quarter, booked the
+# same way (node_mem_mb); 0 without one.
+OPT_NODE_MB=0
 # Set while plan_install_budget() runs.  A fresh install has no live database
 # or index to measure, so the planner must use the same empty-data floors that
 # --optimize applies instead of the larger "unmeasured" fallbacks.
@@ -736,13 +802,17 @@ plan_memory_budget() {
     OPT_CENTRIFUGO_MB=$(centrifugo_mem_mb 2>/dev/null || true)
     [[ $OPT_CENTRIFUGO_MB =~ ^[0-9]+$ ]] || OPT_CENTRIFUGO_MB=0
   fi
-  svc_usable=$(( usable - hp_mb - OPT_CENTRIFUGO_MB ))
+  # Node.js services (soketi, file shares, pm2) the operator runs: 1.22.50.
+  OPT_NODE_MB=$(node_mem_mb 2>/dev/null || true)
+  [[ $OPT_NODE_MB =~ ^[0-9]+$ ]] || OPT_NODE_MB=0
+  svc_usable=$(( usable - hp_mb - OPT_CENTRIFUGO_MB - OPT_NODE_MB ))
   (( svc_usable < 0 )) && svc_usable=0
-  # Below 4 GB (no huge pages) the Elasticsearch direct ceiling first uses
-  # the headroom above a 10% OS floor.  It is a ceiling that a small forum
-  # index rarely touches, and booking all of it cut a 2 GB all-in-one's
-  # buffer pool by 256 MB.  At 4 GB and above it is booked in full.
-  if (( total < 4096 )); then
+  # Below the 4 GB class (MEM_GATE_MIN_MB; no huge pages) the Elasticsearch
+  # direct ceiling first uses the headroom above a 10% OS floor.  It is a
+  # ceiling that a small forum index rarely touches, and booking all of it
+  # cut a 2 GB all-in-one's buffer pool by 256 MB.  From the 4 GB class up
+  # it is booked in full.
+  if (( total < ${MEM_GATE_MIN_MB:-3500} )); then
     es_credit=$(( total - usable - total / 10 ))
     (( es_credit < 0 )) && es_credit=0
   fi
@@ -804,7 +874,11 @@ plan_memory_budget() {
   # MariaDB target: live data+index plus 5%.  Nothing is added for an empty
   # database beyond a small operational minimum, so spare RAM is not wasted
   # on an idle buffer pool.
+  # The InnoDB full-text caches of XenForo's MySQL search are measured first:
+  # they are fixed non-pool memory (mariadb_fixed_nonpool_mb, 1.22.50).
+  MARIADB_FTS_TABLES=0 MARIADB_FTS_MAX_INDEX_MB=0
   if (( has_maria )); then
+    mariadb_fts_plan
     explicit=$(plan_explicit_option mariadb_size_mb 2>/dev/null || true)
     if [[ $explicit =~ ^[0-9]+$ ]] && (( explicit >= 128 )); then
       maria_target=$explicit
@@ -816,9 +890,7 @@ plan_memory_budget() {
       # An installed one is measured on the install path too, so a re-run
       # of the installer and --optimize plan the same pool for the same data
       # (an empty database: 128 MB on both, not RAM/16 on one of them).
-      local maria_measured=0
       if (( ! OPT_INSTALL_PLAN )) || pkg_ok mariadb-server; then
-        maria_measured=1
         data=$(mariadb_data_size_mb)
         [[ $data =~ ^[0-9]+$ ]] || data=$(mariadb_data_dir_size_mb)
       fi
@@ -837,17 +909,18 @@ plan_memory_budget() {
       # all of them together do not fit.  Until 1.22.22 a host that also ran
       # PHP, Valkey or Elasticsearch capped the pool at half of RAM even with
       # room to spare: a 71 GB database on a 125 GB host got a 64 GB pool
-      # while ~25 GB of the budget stayed unbooked.  A fresh install has no
-      # data at all, so it keeps the RAM-proportional operational floor; an
-      # existing but empty database gets the 128 MB operational minimum.
+      # while ~25 GB of the budget stayed unbooked.  An empty database, on
+      # a fresh install or an existing host, gets the 128 MB operational
+      # minimum (1.22.50: a fresh install used to book RAM/16, up to 4 GB,
+      # which the first --optimize then shrank online to 128 MB, so the two
+      # paths left the same host in two states).  An import (--domain ...
+      # sql=) re-plans from the loaded data in its closing pass.
       if (( data > 0 )); then
         maria_target=$(( data + data / 20 ))
         local pool_cap=$(( total * 80 / 100 ))
         (( pool_cap < 256 )) && pool_cap=256
         (( maria_target > pool_cap )) && maria_target=$pool_cap maria_capped=1
         (( maria_target < 128 )) && maria_target=128
-      elif (( OPT_INSTALL_PLAN && ! maria_measured )); then
-        maria_target=$(mariadb_floor_mb "$total")
       else
         maria_target=128
       fi
@@ -1300,7 +1373,7 @@ plan_memory_budget() {
   # hardware php_floor is capped at half the budget for the data-tier split) and
   # includes the booked Elasticsearch direct memory and OPcache huge pages.
   OPT_MEM_OVERCOMMIT_MB=0
-  booked=$(( maria_alloc + valkey_alloc + es_alloc + es_book + php_budget + hp_mb + OPT_CENTRIFUGO_MB ))
+  booked=$(( maria_alloc + valkey_alloc + es_alloc + es_book + php_budget + hp_mb + OPT_CENTRIFUGO_MB + OPT_NODE_MB ))
   # The snapshot fork of the cache may copy up to its maxmemory (1.22.5):
   # report the room left for it; the plan does not shrink the cache for it.
   OPT_VALKEY_COW_ROOM_MB=$(( total - booked - total / 10 ))
@@ -1327,7 +1400,7 @@ plan_memory_budget() {
   fi
   if (( booked > usable )); then
     OPT_MEM_OVERCOMMIT_MB=$(( booked - usable ))
-    warn "Memory plan: service floors and reserved memory (Elasticsearch direct ${es_book} MB, huge pages ${hp_mb} MB, Centrifugo ${OPT_CENTRIFUGO_MB} MB) exceed the ${usable} MB budget by ${OPT_MEM_OVERCOMMIT_MB} MB; this host is too small for the selected services"
+    warn "Memory plan: service floors and reserved memory (Elasticsearch direct ${es_book} MB, huge pages ${hp_mb} MB, Centrifugo ${OPT_CENTRIFUGO_MB} MB, Node.js ${OPT_NODE_MB} MB) exceed the ${usable} MB budget by ${OPT_MEM_OVERCOMMIT_MB} MB; this host is too small for the selected services"
   fi
 
   OPT_MARIADB_BUDGET_MB=$maria_alloc
@@ -1841,9 +1914,10 @@ service_mem_mb() {
   case $svc in
     mariadb)
       mb=${OPT_MARIADB_BUDGET_MB:-0}
-      # Stand-alone fallback (no plan): use the planner's own floor so a
-      # helper call cannot size the pool differently from an install.
-      (( mb > 0 )) || mb=$(mariadb_floor_mb "$ram") ;;
+      # Stand-alone fallback (no plan): the planner's empty-database
+      # minimum, so a helper call cannot size the pool differently from an
+      # install or --optimize.
+      (( mb > 0 )) || mb=128 ;;
     valkey)
       mb=${OPT_VALKEY_BUDGET_MB:-0}
       (( mb > 0 )) || mb=$(valkey_floor_mb "$ram") ;;
@@ -1959,6 +2033,9 @@ memory_plan_summary() {
   fi
   if (( ${OPT_CENTRIFUGO_MB:-0} > 0 )); then
     printf ' Centrifugo=%sMB' "$OPT_CENTRIFUGO_MB"
+  fi
+  if (( ${OPT_NODE_MB:-0} > 0 )); then
+    printf ' Node.js=%sMB' "$OPT_NODE_MB"
   fi
   printf ')'
   return 0

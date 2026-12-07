@@ -42,7 +42,7 @@ umask 022
 export LC_ALL=C.UTF-8
 
 readonly SCRIPT_NAME="${0##*/}"
-readonly SCRIPT_VERSION="1.22.49"
+readonly SCRIPT_VERSION="1.22.50"
 # Congestion control and qdisc for the OS profile.  BBR is a good default on
 # lossy long-haul links, but it can regress a busy reverse proxy badly (a
 # 40% throughput drop was measured on one host).  Operators can pin a host
@@ -69,31 +69,12 @@ QDISC="${SETUP_QDISC:-$QDISC}"
 # 32..128 MB, with tuned hotness thresholds (64/127/16/64) on 3+ CPU hosts and a
 # conservative set on 1-2 CPU hosts; measured +5% on the CPU-bound XenForo
 # member tiers and neutral-to-positive on WordPress, see
-# tests/stress-site/RESULTS.md); there is no mode switch.  WordPress roots
-# use it too by default; SETUP_PHP_JIT_WORDPRESS=0 (persisted as
-# PHP_JIT_WORDPRESS) keeps `opcache.jit = off` for every WordPress document
-# root through a [PATH=] section of the managed ini (applied per request by
-# php-fpm, unlike a per-vhost fastcgi_param, which sticks to the worker) for
-# a site that misbehaves with the JIT.
-PHP_JIT_WORDPRESS="${PHP_JIT_WORDPRESS:-1}"
-PHP_JIT_WORDPRESS_PERSIST=0
-if [[ -n ${SETUP_PHP_JIT_WORDPRESS+x} ]]; then
-  PHP_JIT_WORDPRESS=$SETUP_PHP_JIT_WORDPRESS
-  PHP_JIT_WORDPRESS_PERSIST=1
-fi
-[[ $PHP_JIT_WORDPRESS == 0 ]] || PHP_JIT_WORDPRESS=1
-# Guest-cache page compression: PHP gzips the output of WordPress and
-# Chevereto document roots that sit behind the FastCGI guest cache, so the
-# cache stores the compressed page instead of nginx compressing every hit
-# (see php_page_gzip_roots).  SETUP_PHP_PAGE_GZIP=0 turns it off and is
-# persisted in the same host file (PHP_PAGE_GZIP).
-PHP_PAGE_GZIP="${PHP_PAGE_GZIP:-1}"
-PHP_PAGE_GZIP_PERSIST=0
-if [[ -n ${SETUP_PHP_PAGE_GZIP+x} ]]; then
-  PHP_PAGE_GZIP=$SETUP_PHP_PAGE_GZIP
-  PHP_PAGE_GZIP_PERSIST=1
-fi
-[[ $PHP_PAGE_GZIP == 0 ]] || PHP_PAGE_GZIP=1
+# tests/stress-site/RESULTS.md); there is no mode switch, and WordPress roots
+# use it too.  Guest-cache page compression: PHP gzips the output of
+# WordPress and Chevereto document roots that sit behind the FastCGI guest
+# cache, so the cache stores the compressed page instead of nginx compressing
+# every hit (see php_page_gzip_roots).  The SETUP_PHP_JIT_WORDPRESS and
+# SETUP_PHP_PAGE_GZIP opt-outs were removed in 1.22.50 and are not read.
 # XenForo job runner.  XenForo runs its job queue (cron tasks, search
 # indexing, XFMG video transcoding) inside member page requests by default
 # ("Job run trigger: activity-based").  With the admin option switched to

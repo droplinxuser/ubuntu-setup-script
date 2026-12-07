@@ -853,11 +853,135 @@ mariadb_tmp_table_mb() {
   fi
   printf '%s' "$mb"
 }
+# InnoDB full-text search (1.22.50).  XenForo searches xf_search_index with
+# MySQL FULLTEXT unless XenForo Enhanced Search is active and switched on
+# (xf_addon XFES active and the xfesEnabled option); --optimize moves that
+# table to InnoDB (up to SETUP_MARIADB_INNODB_SEARCH_MAX_MB).  InnoDB buffers
+# new index entries per FULLTEXT table in innodb_ft_cache_size (MariaDB's
+# default 8,000,000 bytes) and syncs to the index tables whenever it fills;
+# on a large board that is a sync every few posts plus "FTS cache" warnings
+# in the error log.  The cache is sized from the largest such table XenForo
+# really queries: 1/32 of its data+index, 8 MB steps (normal growth does not
+# rewrite the drop-in on every run), 8..76 MB (the server's maximum is
+# 80,000,000 bytes).  innodb_ft_total_cache_size (default 640,000,000
+# bytes, the sum over all tables) is only written when the per-table caches
+# need more, up to 1600 MB.  Both are read-only: a change waits for the next
+# restart (MARIADB_DEFERRED_KEYS).  innodb_ft_result_cache_limit bounds one
+# query's result set (default 2,000,000,000 bytes, also on a 4 GB host):
+# RAM/16 in 64 MB steps, 64..1907 MB, dynamic.  A board on XFES leaves its table idle: no
+# keys for it, and --optimize no longer moves it to InnoDB.
+MARIADB_FTS_TABLES=${MARIADB_FTS_TABLES:-0}
+MARIADB_FTS_MAX_INDEX_MB=${MARIADB_FTS_MAX_INDEX_MB:-0}
+
+# 0 when SCHEMA's XenForo searches on Elasticsearch (XFES active and on).
+# An unreadable schema counts as MySQL search: the cache then stays booked.
+mariadb_xf_uses_es() { # schema
+  local s=$1 v
+  [[ $s =~ ^[A-Za-z0-9_-]+$ ]] || return 1
+  v=$(mariadb -N -B -e "SELECT (SELECT COALESCE(MAX(active), 0) FROM \`${s}\`.xf_addon WHERE addon_id = 'XFES')
+      AND (SELECT COALESCE(MAX(option_value), '0') FROM \`${s}\`.xf_option WHERE option_id = 'xfesEnabled') = '1'" 2>/dev/null) || return 1
+  [[ $v == 1 ]]
+}
+
+# Every xf_search_index: schema TAB engine TAB MB TAB fulltext(0|1) TAB es(0|1).
+mariadb_xf_search_tables() {
+  local rows s e mb ft es
+  rows=$(mariadb -N -B -e "SELECT t.table_schema, t.engine,
+      CAST(CEIL((COALESCE(t.data_length,0) + COALESCE(t.index_length,0)) / 1048576) AS UNSIGNED),
+      EXISTS(SELECT 1 FROM information_schema.statistics s
+             WHERE s.table_schema = t.table_schema AND s.table_name = t.table_name
+               AND s.index_type = 'FULLTEXT')
+    FROM information_schema.tables t
+    WHERE t.table_name = 'xf_search_index' AND t.table_type = 'BASE TABLE'
+      AND t.table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')
+    ORDER BY t.table_schema" 2>/dev/null) || return 0
+  while IFS=$'\t' read -r s e mb ft; do
+    [[ -n $s ]] || continue
+    es=0; mariadb_xf_uses_es "$s" && es=1
+    printf '%s\t%s\t%s\t%s\t%s\n' "$s" "$e" "$mb" "$ft" "$es"
+  done <<<"$rows"
+}
+
+# Fill MARIADB_FTS_TABLES / MARIADB_FTS_MAX_INDEX_MB from the running server:
+# the InnoDB FULLTEXT xf_search_index tables XenForo queries.  Nothing to
+# measure (no server, a fresh install) leaves both at 0: no keys are written
+# but the result limit.
+mariadb_fts_plan() {
+  local s e mb ft es n=0 max=0
+  MARIADB_FTS_TABLES=0 MARIADB_FTS_MAX_INDEX_MB=0
+  command -v mariadb >/dev/null 2>&1 || return 0
+  systemctl is-active --quiet mariadb 2>/dev/null || return 0
+  while IFS=$'\t' read -r s e mb ft es; do
+    [[ $e == InnoDB && $ft == 1 && $es == 0 ]] || continue
+    [[ $mb =~ ^[0-9]+$ ]] || mb=0
+    n=$(( n + 1 ))
+    (( mb > max )) && max=$mb
+  done < <(mariadb_xf_search_tables)
+  MARIADB_FTS_TABLES=$n MARIADB_FTS_MAX_INDEX_MB=$max
+  return 0
+}
+
+# innodb_ft_cache_size in MB for the largest searched index (0: no key).
+mariadb_fts_cache_mb() { # index-MB tables
+  local idx=${1:-0} n=${2:-0} mb
+  [[ $idx =~ ^[0-9]+$ && $n =~ ^[0-9]+$ ]] || { printf '0'; return 0; }
+  (( n > 0 )) || { printf '0'; return 0; }
+  mb=$(( (idx / 32 + 7) / 8 * 8 ))
+  (( mb < 8 )) && mb=8
+  (( mb > 76 )) && mb=76
+  printf '%s' "$mb"
+}
+
+# innodb_ft_total_cache_size in MB when the per-table caches need more than
+# the 640,000,000-byte default (0: leave the default), up to 1525 MB
+# (MariaDB's maximum is 1,600,000,000 bytes).
+mariadb_fts_total_mb() { # cache-MB tables
+  local c=${1:-0} n=${2:-0} t
+  [[ $c =~ ^[0-9]+$ && $n =~ ^[0-9]+$ ]] || { printf '0'; return 0; }
+  t=$(( c * n ))
+  if (( t * 1048576 <= 640000000 )); then printf '0'; return 0; fi
+  (( t > 1525 )) && t=1525
+  printf '%s' "$t"
+}
+
+# innodb_ft_result_cache_limit in MB: RAM/16 in 64 MB steps (MemTotal moves by
+# a few MB with a kernel update; no SET for that), 64..1907 (2,000,000,000
+# bytes).
+mariadb_fts_result_limit_mb() { # ram-MB
+  local ram=${1:-0} mb
+  [[ $ram =~ ^[0-9]+$ ]] || ram=0
+  mb=$(( ram / 16 / 64 * 64 ))
+  (( mb < 64 )) && mb=64
+  (( mb > 1907 )) && mb=1907
+  printf '%s' "$mb"
+}
+
+# One report line for the full-text settings (1.22.50).
+mariadb_fts_summary() {
+  local c t
+  c=$(mariadb_fts_cache_mb "${MARIADB_FTS_MAX_INDEX_MB:-0}" "${MARIADB_FTS_TABLES:-0}")
+  if (( c > 0 )); then
+    t=$(mariadb_fts_total_mb "$c" "${MARIADB_FTS_TABLES:-0}")
+    printf 'InnoDB full-text: %s XenForo search table(s) on MySQL search, largest %s MB: innodb_ft_cache_size=%sM%s (applies at the next MariaDB restart when changed), result limit %sM' \
+      "$MARIADB_FTS_TABLES" "$MARIADB_FTS_MAX_INDEX_MB" "$c" "$( (( t > 0 )) && printf ', innodb_ft_total_cache_size=%sM' "$t")" "$(mariadb_fts_result_limit_mb "$(mem_total_mb)")"
+  else
+    printf 'InnoDB full-text: no XenForo search table on MySQL search (none, or XFES): default caches, result limit %sM' "$(mariadb_fts_result_limit_mb "$(mem_total_mb)")"
+  fi
+}
+
+# Full-text cache memory the plan books: one cache per searched table.
+mariadb_fts_booked_mb() {
+  local c
+  c=$(mariadb_fts_cache_mb "${MARIADB_FTS_MAX_INDEX_MB:-0}" "${MARIADB_FTS_TABLES:-0}")
+  printf '%s' $(( c * ${MARIADB_FTS_TABLES:-0} ))
+}
+
 # Fixed non-pool memory: log buffer + Aria page cache + key_buffer (32 MB)
-# + query_cache_size (allocated in full when set; 0 when opted out).
+# + query_cache_size (allocated in full when set; 0 when opted out) + the
+# InnoDB full-text caches of the searched XenForo tables (1.22.50).
 mariadb_fixed_nonpool_mb() {
   local ram=${1:-0}
-  printf '%s' $(( $(mariadb_log_buffer_mb "$ram") + $(mariadb_aria_mb "$ram") + 32 + $(mariadb_query_cache_mb "$ram") ))
+  printf '%s' $(( $(mariadb_log_buffer_mb "$ram") + $(mariadb_aria_mb "$ram") + 32 + $(mariadb_query_cache_mb "$ram") + $(mariadb_fts_booked_mb) ))
 }
 # Non-pool memory of a busy server: the fixed buffers plus, per active
 # query (thread_pool_size of them run at once under pool-of-threads), the
@@ -1021,18 +1145,16 @@ EOF
 
 mariadb_performance_settings() {
   local size_mb=$1 max_conn=${2:-}
-  local ver major minor
+  local ver major
   mariadb_compute_profile "$size_mb"
   [[ -n $max_conn ]] || max_conn=$MARIADB_PROFILE_MAX_CONN
   ver=$(mariadb_server_version 2>/dev/null || true)
   major=${ver%%.*}
-  minor=${ver#*.}; minor=${minor%%.*}
   if ! [[ $major =~ ^[0-9]+$ ]]; then
     # Fresh install before the server has started: the install target is
     # Ubuntu 26.04 with MariaDB 11.8, which uses the per-file buffering knobs.
-    major=11; minor=8
+    major=11
   fi
-  [[ $minor =~ ^[0-9]+$ ]] || minor=0
 
   cat <<EOF
 max_connections = ${max_conn}
@@ -1066,9 +1188,12 @@ innodb_read_io_threads = ${MARIADB_PROFILE_IO_THREADS}
 innodb_write_io_threads = ${MARIADB_PROFILE_IO_THREADS}
 innodb_flush_log_at_trx_commit = 2
 EOF
-  if (( major > 11 || (major == 11 && minor >= 8) )); then
+  # The per-file knobs arrived in 11.0 (innodb_flush_method is deprecated
+  # there); an 11.4 server from the MariaDB repository used to get the
+  # deprecated key (1.22.50).
+  if (( major >= 11 )); then
     cat <<'EOF'
-# MariaDB 11.8+ per-file buffering knobs (OFF = O_DIRECT).
+# MariaDB 11.0+ per-file buffering knobs (OFF = O_DIRECT).
 innodb_data_file_buffering = OFF
 innodb_data_file_write_through = OFF
 innodb_log_file_buffering = OFF
@@ -1076,7 +1201,7 @@ innodb_log_file_write_through = OFF
 EOF
   else
     cat <<'EOF'
-# MariaDB <= 11.7 uses the legacy flush method.
+# MariaDB 10.x uses the legacy flush method.
 innodb_flush_method = O_DIRECT
 EOF
   fi
@@ -1092,7 +1217,17 @@ table_definition_cache = ${MARIADB_PROFILE_OPEN_CACHE}
 innodb_open_files = ${MARIADB_PROFILE_OPEN_CACHE}
 key_buffer_size = 32M
 aria_pagecache_buffer_size = ${MARIADB_PROFILE_ARIA_MB}M
+innodb_ft_result_cache_limit = $(mariadb_fts_result_limit_mb "$(mem_total_mb)")M
 EOF
+  # InnoDB full-text caches for XenForo's MySQL search (1.22.50, see
+  # mariadb_fts_plan): only when a searched InnoDB FULLTEXT table exists.
+  local fts_c fts_t
+  fts_c=$(mariadb_fts_cache_mb "${MARIADB_FTS_MAX_INDEX_MB:-0}" "${MARIADB_FTS_TABLES:-0}")
+  if (( fts_c > 0 )); then
+    printf 'innodb_ft_cache_size = %sM\n' "$fts_c"
+    fts_t=$(mariadb_fts_total_mb "$fts_c" "${MARIADB_FTS_TABLES:-0}")
+    (( fts_t > 0 )) && printf 'innodb_ft_total_cache_size = %sM\n' "$fts_t"
+  fi
   # Query cache (1.22.36 default; see mariadb_query_cache_opts_load): XenForo
   # pages +7.5..11.9 % on the Intel host, no tier slower.
   if (( ${MARIADB_PROFILE_QC_MB:-0} > 0 )); then
@@ -1373,6 +1508,7 @@ install_mariadb() {
   local bind
   local size_mb
   step "MariaDB"
+  purged_unmark mariadb
 
   if [[ ${size,,} == auto ]]; then
     size_mb=$(service_mem_mb mariadb)
@@ -2134,6 +2270,7 @@ install_elastic() {
   local ram_lc=${ram,,}
   local ram_mb ram_total_mb
   step "Elasticsearch"
+  purged_unmark elastic
 
   ram_total_mb=$(mem_total_mb)
   if [[ $ram_lc == auto ]]; then

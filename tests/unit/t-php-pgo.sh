@@ -894,5 +894,54 @@ sed -i '/^pgo=/d' "$d/root/8.4/build.info"
 out=$(T "$d" 'cpu_fingerprint_matches() { return 0; }; cmd_status')
 check "status: a build from before 1.22.48 shows pgo=0 (due)" has "$out" "pgo=0, bolt=0,"
 
+# ---------------------------------------------------------------------------
+# 1.22.50: live traffic (guest cache keys, vhost access logs)
+# ---------------------------------------------------------------------------
+LV=$TMP/live
+mkdir -p "$LV/etc/nginx/http.d" "$LV/etc/nginx/conf.d" "$LV/cache-a/1/ab" "$LV/www/a" "$LV/www/b" "$LV/logs"
+printf 'fastcgi_cache_path %s/cache-a levels=1:2 keys_zone=x:1m;\nfastcgi_cache_path %s/missing levels=1:2 keys_zone=y:1m;\n' "$LV" "$LV" > "$LV/etc/nginx/http.d/cache.conf"
+printf 'server {\n  server_name site-a.example;\n  root %s/www/a;\n  access_log %s/logs/a.log main;\n}\n' "$LV" "$LV" > "$LV/etc/nginx/conf.d/a.conf"
+printf 'server {\n  server_name site-b.example;\n  root %s/www/b;\n  access_log off;\n}\n' "$LV" > "$LV/etc/nginx/conf.d/b.conf"
+ck=0
+cache_entry() { ck=$((ck + 1)); printf '\001\002binary\000junk\nKEY: %s\nHTTP/1.1 200 OK\n' "$1" > "$LV/cache-a/1/ab/k$ck"; }
+cache_entry 'https|site-a.example|443|/threads/hot.1/|0|1|1|gzip'
+cache_entry 'https|site-a.example|443|/threads/hot.1/|0|2|1|gzip'
+cache_entry 'https|SITE-A.example|443|/forums/x.2/|0|1|1|'
+cache_entry 'https|site-a.example|443|/login/|0|1|1|gzip'
+cache_entry 'https|GET|site-b.example|443|/2026/post/|gzip'
+cache_entry 'GET|https|site-c.example|443|/c/|gzip|en'
+{
+  printf '%s\n' '192.0.2.1 - - [08/Dec/2026:10:00:00 +0000] "GET /threads/hot.1/ HTTP/2.0" 200 512 "-" "UA"' \
+    '192.0.2.1 - - [08/Dec/2026:10:00:01 +0000] "GET /threads/hot.1/ HTTP/2.0" 200 512 "-" "UA"' \
+    '192.0.2.1 - - [08/Dec/2026:10:00:02 +0000] "GET /members/x.3/ HTTP/1.1" 200 512 "-" "UA"' \
+    '192.0.2.1 - - [08/Dec/2026:10:00:03 +0000] "POST /threads/hot.1/add-reply HTTP/2.0" 200 5 "-" "UA"' \
+    '192.0.2.1 - - [08/Dec/2026:10:00:04 +0000] "GET /gone/ HTTP/2.0" 404 5 "-" "UA"' \
+    '192.0.2.1 - - [08/Dec/2026:10:00:05 +0000] "GET /x?_xfToken=1 HTTP/2.0" 200 5 "-" "UA"'
+} > "$LV/logs/a.log"
+L() { T "$LV" "$1" "export PHP_BUILD_NGINX=$LV/etc/nginx${2:+; $2}"; }
+out=$(L 'pgo_live_cache_dirs')
+check "live: the cache directories of the nginx tree (a missing one skipped)" test "$out" = "$LV/cache-a"
+out=$(L 'pgo_live_cache_paths site-a.example | sort | paste -sd" " -')
+check "live: cache keys of the host (any case, every variant counted)" test "$out" = "/forums/x.2/ /login/ /threads/hot.1/ /threads/hot.1/"
+out=$(L 'pgo_live_cache_paths site-b.example; pgo_live_cache_paths site-c.example' | paste -sd' ' -)
+check "live: WordPress and Chevereto key layouts (method before or after the scheme)" test "$out" = "/2026/post/ /c/"
+out=$(L 'pgo_live_log_paths '"$LV"'/www/a | sort | paste -sd" " -')
+check "live: 2xx GETs of the vhost's own access log" test "$out" = "/members/x.3/ /threads/hot.1/ /threads/hot.1/ /x?_xfToken=1"
+check "live: access_log off is never read" test -z "$(L "pgo_live_log_paths $LV/www/b")"
+out=$(L 'h=$(pgo_live_urls '"$LV"'/www/a site-a.example,alias.site-a.example '"$LV"'/out); printf "%s|" "$h"; paste -sd" " '"$LV"'/out')
+check "live: counted, hottest first, the denied and token URLs dropped" \
+  test "$out" = $'6|4\t/threads/hot.1/ 1\t/forums/x.2/ 1\t/members/x.3/'
+out=$(L 'pgo_live_urls '"$LV"'/www/a site-a.example '"$LV"'/out' 'export PHP_BUILD_PGO_LIVE=0')
+check "live: PHP_BUILD_PGO_LIVE=0 reads nothing" test "$out" = 0
+printf '4\t/hot/\n1\t/cold/\n' > "$LV/live"; printf '/\n/cold/\n/new/\n' > "$LV/crawl"
+out=$(L 'pgo_live_merge '"$LV"'/live '"$LV"'/crawl | sort | uniq -c | awk "{print \$1 \$2}" | paste -sd" " -')
+check "live: the hottest URL repeats 10 times, the rest by share, crawled URLs once" test "$out" = "1/ 3/cold/ 10/hot/ 1/new/"
+train_src=$(sed -n '/^pgo_train() {/,/^}/p' "$ROOT/tools/php-pgo.sh")
+check "live: the time split follows the live hits only when every site has some" \
+  bash -c '[[ $1 == *"(( lv > 0 )) || live_all=0"* && $1 == *"share=\$(( PGO_TRAIN_SECONDS * T_LIVE[i] / livew ))"* ]]' _ "$train_src"
+check "live: the summary records how many sites trained on live URLs" has "$train_src" "printf 'live=%s/%s\n'"
+check "live: the harness only reads the live tree (no write, no reload)" \
+  bash -c '! sed -n "/live traffic (1.22.50)/,/^pgo_why()/p" "$1" | grep -qE "nginx -s|systemctl|install |mv -f|rm -"' _ "$ROOT/tools/php-pgo.sh"
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

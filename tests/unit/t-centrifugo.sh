@@ -1128,11 +1128,12 @@ out=$(NOFILE_UNIT_DIRS=$TMP/nf-marked NOFILE_FILE_MAX=10485760 NOFILE_CPUS=12 NO
 check "nofile: the report names the unit value, connection_limit and expected sockets" \
   has "$out" "LimitNOFILE centrifugo: unit 65536 / connection_limit 61440 (10000 expected sockets)"
 mb_case() { CENTRIFUGO_CONNS=auto CF_TEST_MEM_MB=$1; printf '%s:%s' "$(centrifugo_conns)" "$(centrifugo_mem_mb)"; }
-check "memory: auto sockets and booking by RAM class (2, 8, 64 GB; 10000 at most)" eq "$(mb_case 2048),$(mb_case 8192),$(mb_case 65536)" "2000:237,10000:800,10000:800"
+check "memory: auto sockets one per MB of RAM, 2000..10000 (1, 2, 3.9, 8, 64 GB)" eq "$(mb_case 1024),$(mb_case 2048),$(mb_case 3900),$(mb_case 8192),$(mb_case 65536)" "2000:237,2048:240,3900:371,8192:672,10000:800"
+check "memory: no cliff at the 4 GB class (3499 vs 3501 MB within 1 MB of booking)" bash -c '(( $2 - $1 <= 1 ))' _ "$(CENTRIFUGO_CONNS=auto CF_TEST_MEM_MB=3499; centrifugo_mem_mb)" "$(CENTRIFUGO_CONNS=auto CF_TEST_MEM_MB=3501; centrifugo_mem_mb)"
 check "memory: the booking is capped at 2048 MB" eq "$(CENTRIFUGO_CONNS=200000; centrifugo_mem_mb)" 2048
 CENTRIFUGO_CONNS=10000; CF_TEST_MEM_MB=8192
 check "memory: booked off the services' share and counted as booked" \
-  bash -c 'b=$(sed -n "/^plan_memory_budget()/,/^}/p" "$1"); [[ $b == *"svc_usable=\$(( usable - hp_mb - OPT_CENTRIFUGO_MB ))"* && $b == *"+ hp_mb + OPT_CENTRIFUGO_MB ))"* && $b == *"OPT_CENTRIFUGO_MB=\$(centrifugo_mem_mb"* ]]' _ "$ALL_SRC_FILE"
+  bash -c 'b=$(sed -n "/^plan_memory_budget()/,/^}/p" "$1"); [[ $b == *"svc_usable=\$(( usable - hp_mb - OPT_CENTRIFUGO_MB - OPT_NODE_MB ))"* && $b == *"+ hp_mb + OPT_CENTRIFUGO_MB + OPT_NODE_MB ))"* && $b == *"OPT_CENTRIFUGO_MB=\$(centrifugo_mem_mb"* ]]' _ "$ALL_SRC_FILE"
 out0=$(OPT_CENTRIFUGO_MB=0 memory_plan_summary Memory); out1=$(OPT_CENTRIFUGO_MB=299 memory_plan_summary Memory)
 check "memory: the summary names Centrifugo only when booked (old string otherwise)" \
   bash -c '[[ $1 != *Centrifugo* && $2 == *" Centrifugo=299MB)" && ${2% Centrifugo=299MB)} == "${1%)}" ]]' _ "$out0" "$out1"
@@ -1213,8 +1214,8 @@ check "cli: secret=, key=, apikey=, port= and the removed engine= are unknown --
 check "cli: every documented option is accepted" cli_known
 check "cli: an empty --centrifugo value is refused (no silent fall-back)" not eval '( kv_set centrifugo domain "" ) >/dev/null 2>&1'
 out=$(usage 2>&1 | tr -s ' \n' '  ')
-check "cli: --help gives conns=auto as 2000 / 10000 and names nginx's connection table" \
-  bash -c '[[ $1 == *"conns expected peak member sockets (auto: 2000 below the 4 GB class, else 10000;"* && $1 == *"booking and nginx'"'"'s connection table"* && $1 != *50000* ]]' _ "$out"
+check "cli: --help gives conns=auto as one per MB of RAM and names nginx's connection table" \
+  bash -c '[[ $1 == *"conns expected peak member sockets (auto: one per MB of RAM, 2000..10000;"* && $1 == *"booking and nginx'"'"'s connection table"* && $1 != *50000* ]]' _ "$out"
 check "CI: tools/centrifugo-build.sh is syntax-checked and in the build-tools ShellCheck group" \
   bash -c '[[ $(grep -c "tools/centrifugo-build.sh" "$1") -ge 2 ]]' _ "$ROOT/.github/workflows/ci.yml"
 check "CI: tests/bench-centrifugo/*.sh are syntax-checked and ShellChecked" \

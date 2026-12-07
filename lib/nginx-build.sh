@@ -166,7 +166,7 @@ setup_build_refresh_unit_text() {
   cat <<EOF
 # Managed by setup.sh (lib/nginx-build.sh).
 [Unit]
-Description=Daily refresh of the compiled nginx, PHP and Valkey: newer upstream releases with AUTO_UPDATES=1, else only a failed CPU-change rebuild (setup.sh)
+Description=Daily refresh of the compiled nginx, PHP and Valkey: newer upstream releases with AUTO_UPDATES=1, else only a failed CPU-change rebuild and missing PGO/BOLT passes (setup.sh)
 After=network-online.target
 Wants=network-online.target
 
@@ -560,7 +560,7 @@ _nginx_build_bolt() { # out
     3) if grep -q 'BOLT skipped until the next build' <<<"$NGINX_BUILD_LAST_OUT"; then
          "$out" "- nginx: BOLT not possible on this host ($(grep -m1 -E 'no branch samples|cannot sample' <<<"$NGINX_BUILD_LAST_OUT" | sed 's/^nginx: //')); not retried until the next build"
        else
-         "$out" "- nginx: BOLT skipped ($(grep -m1 -E 'skipped|too little' <<<"$NGINX_BUILD_LAST_OUT" | sed 's/^nginx: //')); the next --optimize (or the refresh timer with AUTO_UPDATES=1) retries under load"
+         "$out" "- nginx: BOLT skipped ($(grep -m1 -E 'skipped|too little' <<<"$NGINX_BUILD_LAST_OUT" | sed 's/^nginx: //')); the next --optimize or the daily refresh retries under load"
        fi ;;
     *) "$out" "- nginx: BOLT not applied ($(grep -m1 'ERROR:' <<<"$NGINX_BUILD_LAST_OUT" | sed 's/^ERROR: //')); the ThinLTO build keeps serving" ;;
   esac

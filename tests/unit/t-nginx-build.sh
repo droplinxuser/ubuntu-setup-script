@@ -557,7 +557,7 @@ sed -E '/^Features/ s/$/ sve2p9/' "$TNB_CPU/arm64" > "$TMP/tnb-arm64-new"
 check "cpu_fingerprint_matches: arm64 Features gaining a name keeps the build through its text" \
   tnb_fp_matches "$TMP/tnb-arm64-new" "$(tnb_fp "$TNB_CPU/arm64")" "$(tnb_fp_text "$TNB_CPU/arm64")"
 check "the nginx and PHP CPU gates pass the recorded cpu_info= text" \
-  bash -c '(( $(grep -c "cpu_fingerprint_matches .*cpu_info" "$1/tools/nginx-build.sh") == 4 && $(grep -c "cpu_fingerprint_matches .*cpu_info" "$1/tools/php-build.sh") == 3 ))' _ "$TNB_REPO"
+  bash -c '(( $(grep -c "cpu_fingerprint_matches .*cpu_info" "$1/tools/nginx-build.sh") == 5 && $(grep -c "cpu_fingerprint_matches .*cpu_info" "$1/tools/php-build.sh") == 4 ))' _ "$TNB_REPO"
 unset TNB_FPN TNB_1224 TNB_TXN
 unset -f tnb_fp_1224
 check "cpu_fingerprint_matches: an empty build value is a mismatch" \

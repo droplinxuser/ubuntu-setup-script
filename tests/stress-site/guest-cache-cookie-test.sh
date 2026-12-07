@@ -75,6 +75,32 @@ chk "XF two guests get different xf_csrf cookies" "$([ "$(cookv xka xf_csrf)" !=
 # the guest now has xf_csrf only: still a guest, still cached
 req xgc -b "$T/g.jar" "$X/"
 chk "XF guest with only xf_csrf is still served from the cache" "$(hdr xgc x-cache-status)" HIT
+# No visitor's CSRF token in a stored page (1.22.50).  A guest holding
+# xf_csrf is cacheable, and XenForo writes the page token from that cookie:
+# the guest whose request stored the page published a token valid for its
+# own cookie to every guest.  The oracle is XenForo itself: a login POST with
+# that token and the victim's cookie fails with a security error unless the
+# token was made for that cookie (a wrong password is reported instead).
+VICTIM=AuditVictim12345
+u="$X/?csrfleak=$RANDOM$RANDOM"
+req xcv1 -H "Cookie: xf_csrf=$VICTIM" "$u"; req xcv2 -H "Cookie: xf_csrf=$VICTIM" "$u"
+req xcv3 "$u"
+chk "XF page stored by a guest with xf_csrf is served to a cookie-less guest" "$(hdr xcv3 x-cache-status | sed -E 's/^(HIT|STALE|UPDATING)$/CACHED/')" CACHED
+vtok=$(grep -oE 'data-csrf="[^"]+"' "$T/xcv3.body" | head -1 | sed 's/data-csrf="//;s/"//')
+req xcv4 -H "Cookie: xf_csrf=$VICTIM" --data-urlencode "_xfToken=$vtok" --data 'login=bench5&password=wrong-csrf-probe' "$X/login/login"
+chk "XF stored page carries no token valid for the storing guest's xf_csrf" \
+  "$([ -n "$vtok" ] && grep -qi 'security error' "$T/xcv4.body" && echo y)" y
+# HEAD and GET share one entry (1.22.50): a HEAD that fills it must store
+# the full page, never PHP's empty HEAD body.
+u="$X/?headfirst=$RANDOM$RANDOM"
+req xhd1 -I "$u"; req xhd2 -I "$u"; req xhd3 "$u"
+chk "XF GET after two HEADs is served from the shared entry" "$(hdr xhd3 x-cache-status | sed -E 's/^(HIT|STALE|UPDATING)$/CACHED/')" CACHED
+chk "XF GET after two HEADs gets the whole page" "$(grep -c '</html>' "$T/xhd3.body")" 1
+u="$X/?getfirst=$RANDOM$RANDOM"
+req xgf1 "$u"; req xgf2 "$u"; req xgf3 -I "$u"
+chk "XF HEAD after two GETs is a cache hit" "$(hdr xgf3 x-cache-status | sed -E 's/^(HIT|STALE|UPDATING)$/CACHED/')" CACHED
+req xgf4 "$u"
+chk "XF GET after the HEAD still gets the whole page" "$(grep -c '</html>' "$T/xgf4.body")" 1
 # default-deny: an unknown cookie is not a guest page.  The allowlist covers
 # analytics and consent cookies, so those keep the cache fast; anything else
 # (a plugin session, an SSO token) must be rendered by PHP and never stored.
