@@ -142,6 +142,14 @@ rm -f /etc/systemd/system/centrifugo.service /etc/systemd/system/multi-user.targ
       /usr/local/bin/centrifugo /etc/default/centrifugo /root/centrifugo-credentials.txt
 rm -rf /usr/local/lib/setup-centrifugo /var/cache/setup-centrifugo /etc/centrifugo \
        /opt/centrifugo-arms /opt/go-bench /run/setup-php-pgo-*
+# Anubis (1.22.51), in case --purge did not run: the unit, build, key, run
+# directory, verdict cache and the system user and group.
+systemctl disable --now anubis.service >/dev/null 2>&1 || true
+rm -f /etc/systemd/system/anubis.service /etc/systemd/system/multi-user.target.wants/anubis.service
+rm -rf /usr/local/lib/setup-anubis /var/cache/setup-anubis /etc/anubis /run/anubis /home/anubis_cache \
+       /root/anubis-dev
+id anubis >/dev/null 2>&1 && userdel anubis >/dev/null 2>&1 || true
+getent group anubis >/dev/null && groupdel anubis >/dev/null 2>&1 || true
 rm -rf /usr/local/lib/setup-valkey /var/cache/setup-valkey-build /opt/valkey-* /opt/nginx-* /opt/es-lean \
        /etc/elasticsearch-lean /var/lib/es-lean /var/tmp/es-exp \
        /etc/nginx-ng \
