@@ -465,6 +465,47 @@ qc_parity() { # ram query-cache -> rc
 }
 check "qc parity: install and --optimize drop-ins are byte-identical (cache on)" qc_parity 65536 1
 check "qc parity: install and --optimize drop-ins are byte-identical (opted out)" qc_parity 65536 0
+# 1.22.52: a re-run restarts MariaDB / Elasticsearch only when their
+# configuration changed (service_conf_state before and after).
+mkdir -p "$TMP/scs/a/sub" "$TMP/scs/b"
+printf 'x\n' > "$TMP/scs/a/one.cnf"; printf 'y\n' > "$TMP/scs/a/sub/two.cnf"
+s1=$(service_conf_state "$TMP/scs/a" "$TMP/scs/missing")
+s2=$(service_conf_state "$TMP/scs/a" "$TMP/scs/missing")
+printf 'z\n' > "$TMP/scs/a/sub/two.cnf"
+s3=$(service_conf_state "$TMP/scs/a" "$TMP/scs/missing")
+check "conf state: stable for unchanged files, a missing path counts as empty" test "$s1" = "$s2"
+check "conf state: a changed file changes the state" test "$s1" != "$s3"
+check "install_mariadb: an unchanged configuration is not restarted" \
+  has "$(declare -f install_mariadb)" 'info "MariaDB: configuration unchanged; not restarted"'
+check "install_elastic: an unchanged configuration is not restarted" \
+  has "$(declare -f install_elastic)" 'info "Elasticsearch: configuration unchanged; not restarted"'
+check "configure_dns: an unchanged drop-in does not restart systemd-resolved" \
+  has "$(declare -f configure_dns)" 'info "DNS: drop-in unchanged"'
+# 1.22.52: a write that fails (full disk: /dev/full) keeps the previous
+# drop-in byte for byte, leaves no temporary file and returns 1.
+dropin_full_disk() {
+  (
+    qc_stubs 65536
+    warn() { :; }
+    mariadb_compute_profile 1024
+    printf 'OLD\n' > "$TMP/full.cnf"
+    ln -sf /dev/full "$TMP/full.cnf.setup-new"
+    if write_mariadb_tuning_dropin 1024 "" "$TMP/full.cnf"; then exit 1; fi
+    [[ $(cat "$TMP/full.cnf") == OLD && ! -e $TMP/full.cnf.setup-new && ! -L $TMP/full.cnf.setup-new ]]
+  )
+}
+check "drop-in: a failed write keeps the previous file and returns 1" dropin_full_disk
+dropin_complete() {
+  (
+    qc_stubs 65536
+    mariadb_compute_profile 1024
+    write_mariadb_tuning_dropin 1024 "" "$TMP/ok.cnf" \
+      && [[ $(tail -n 1 "$TMP/ok.cnf") == "# END setup.sh optimize" && ! -e $TMP/ok.cnf.setup-new ]]
+  )
+}
+check "drop-in: a complete write ends with the END marker, no temporary left" dropin_complete
+check "drop-in: --optimize stops (FAILED, no restart) when the write fails" \
+  has "$(declare -f optimize_mariadb)" 'if ! write_mariadb_tuning_dropin "$size_mb" "$max_conn" "$cnf"; then'
 printf '[mysqld]\nbind-address = 127.0.0.1\n' > "$TMP/qc-50.cnf"
 ( mkdir() { :; }; chown() { :; }; chmod() { :; }; nofile_internal() { printf '524288'; }
   mariadb_write_base_block "$TMP/qc-50.cnf" 127.0.0.1 ) >/dev/null 2>&1 || true

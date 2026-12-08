@@ -8,6 +8,105 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.52 (2026-12-08)
+
+Performance:
+
+- **MariaDB redo log: at least 256 MB** when the data directory has 4 GB
+  free.  A small database's pool (128-256 MB) gave a 32-64 MB redo log, and
+  the checkpoint flushing that forced cost write throughput: 64 clients of
+  `mariadb-slap` (1M queries, 3 rotated rounds, Xeon E-2236 test host)
+  took 15.05 s to write with 64 MB and 14.52 s with 256 MB (-3.6 %),
+  updates 23.59 -> 22.95 s (-2.7 %), the mixed load 12.16 -> 11.94 s
+  (-1.8 %); 1 GB measured like 256 MB.  On disk only (O_DIRECT, no RAM).
+- **The redo log is capped at 4 GB** (25 % of the pool below that).  A 47
+  GB pool wrote an 11.7 GB log, which only lengthened crash recovery.
+- **Measured, left unchanged** (`tests/stress-site/RESULTS.md`): the FPM
+  pool at one worker per CPU (10 of 12 workers: -8 %; 14, 16 and 20: within
+  noise) and the tracing JIT profile (function JIT -12 %, JIT off -15 %,
+  lower hot counters within noise).  The guest-cache path: an ablation of
+  every map, regex location and `try_files` step found none costing more
+  than the run-to-run spread, and a cache HIT is served as fast as a static
+  file of the same size; XenForo already stores level-9 gzip, so the
+  cached tiers are bound by bytes and TLS, not by nginx's routing.
+
+Fixed:
+
+- **The Anubis choice survived only one `--optimize`.**  `ANUBIS` was not
+  among the pins the profile reset keeps, so the second plain
+  `--optimize` cleared it and the third removed the gate, its unit and the
+  binary.  It is kept now (`RESET_KEEP_PINS`, test).
+- **The Anubis gate failed open without a limit** (nginx tree 1.7.11): a
+  junk pass cookie skips the page counter, and with Anubis down or slower
+  than 2 s every such page was served unlimited.  The fail-open path is
+  limited to 2 a second after a burst of 30 per address, Anubis's own
+  pages to 5 a second after 20, and the check URL is internal (404 from
+  outside).  `anubis-probe.sh` checks all three (Anubis stopped for the
+  first).
+- **Cached `/proxy.php`, `/css.php`, `/sitemap.php` and `/webmanifest.php`
+  passed the full Cookie header to PHP** while the answer could be stored
+  for every guest (the 1.22.50 CSRF fix covered pages only).  nginx tree
+  1.7.11 gives them the page rules; `guest-cache-cookie-test.sh` checks
+  that no guest's `xf_csrf` comes back and that an unlisted cookie
+  bypasses.
+- **MariaDB 10.6 (Ubuntu 22.04) restarted on every redo-log change.**  The
+  log resizes online only from 10.9; on 10.6 the new size now waits for
+  the next restart ("applies at the next MariaDB restart") instead of
+  restarting the server with the web tier paused.
+- **The MariaDB tuning drop-in is written atomically.**  It was written
+  over the live file and the write was never checked, so a full disk left
+  a cut-off file that passed and reported OK.  It is written beside it,
+  checked for its end marker and renamed; a failure keeps the old file and
+  `--optimize` reports FAILED.
+- **Warnings are reported.**  `nginx -t` and `php-fpm -t` warnings, and new
+  `[warn]`/`WARNING`/`[Warning]` lines in the nginx, PHP-FPM and MariaDB
+  error logs since the run started, are listed in the `--optimize` Verify
+  block (they were shown only on failure).
+- **No needless restarts on a live host.**  A `--basic` re-run on a host
+  that serves traffic no longer lets needrestart restart its services
+  (they are listed for `--restart-all`, as `--optimize` does);
+  `install_mariadb` and `install_elastic` restart only when their
+  configuration changed; the DNS drop-in restarts systemd-resolved only
+  when it changed; the closing `--optimize` pass of `--domain` and
+  `--centrifugo` skips the OS upgrade.
+- **A few MB of MemTotal drift reloaded PHP and Centrifugo.**  A kernel
+  update that left 3797 instead of 3800 MB changed `memory_limit`, the
+  OPcache size and the Centrifugo socket count, and the PHP-FPM reload
+  dropped OPcache and the JIT.  Both are planned from RAM rounded down to
+  256 MB.
+- **Two values only rose.**  `max_connections` kept any larger live value
+  (an earlier run's own), dragging the table caches with it; its floor is
+  now the server's peak (`Max_used_connections`) plus a quarter, at most
+  the live value.  `vm.min_free_kbytes` kept a live value above the plan
+  even when that value was setup.sh's own.
+- **Small fixes:** an Anubis rollback restores `build.info` (the failed
+  binary's record made the daily refresh rebuild forever); the Anubis
+  build runs deprioritized like the other builds; exported
+  `ANUBIS_*_DIR`/`ANUBIS` no longer steer `rm -rf` or the gate (test
+  overrides only under `SETUP_TEST_SOURCE_ONLY=1`); the legacy crontab
+  clean-up removes only bare `find /var/www ... chown`, `mariadb-check`
+  and `mysqlbkup.sh` lines and keeps an operator's chained or piped job;
+  `--purge` refuses install options (`--purge --mariadb user=...` was
+  silently ignored); `anubis=` and `ext=` are accepted after `--dry-run`
+  like `auto_updates=`.  nginx tree 1.7.11: PHP file names in another
+  letter case are denied (they were sent as source), SVG files get a
+  sandbox Content-Security-Policy, and the Centrifugo token route is
+  limited per address as well as per session cookie.
+- `SECURITY-PERFORMANCE.md` no longer says UFW opens 443 over UDP.
+
+Fixed (found by testing this release on the test host):
+
+- **A host with the Anubis gate on could not take a newer nginx tree.**
+  The tree sync leaves `h5bp/anubis/enabled/` alone, so the old copies
+  met the new tree's own files and `nginx -t` failed ("zero size shared
+  memory zone"); setup.sh rolled back and kept the old tree.  An enabled
+  gate now takes the new copies before the test.
+- `--optimize` printed `awk: warning: escape sequence '\.'`: the PHP pool
+  merge passed a regex through `awk -v` (which also made `\.` match any
+  character).
+- A failed `nginx -t` of a new tree was always reported as "needs a module
+  the lean build leaves out"; only an unknown directive or variable is.
+
 ## 1.22.51 (2026-12-08)
 
 New:

@@ -222,6 +222,8 @@ run ok   --dry-run --purge all
 run ok   --dry-run --purge basic nginx php mariadb valkey elastic others
 run ok   --dry-run --purge --nginx --php
 run ok   --dry-run --purge --php ver=8.4
+run fail --dry-run --purge --mariadb user=demo pass=x
+run fail --dry-run --purge --valkey ram=1g
 run ok   --dry-run --purge php mariadb
 
 # Invalid input must fail early.
@@ -457,6 +459,9 @@ run_msg "accepts on or off" --dry-run --basic auto_updates=maybe
 run_msg "accepts on or off" --dry-run --optimize auto_updates=
 run_msg "only valid with --basic or --optimize" --dry-run auto_updates=on
 run fail --dry-run --php auto_updates=on
+run ok   --optimize --dry-run anubis=on
+run ok   --optimize --dry-run ext=imagick
+run_msg "only valid with --nginx or --optimize" --dry-run anubis=on
 run_env ok   SETUP_AUTO_UPDATES=1 --dry-run --optimize
 run_env_msg ok   SETUP_AUTO_UPDATES=on "automatic updates on" --dry-run --basic
 run_env_msg fail SETUP_AUTO_UPDATES=sometimes "SETUP_AUTO_UPDATES='sometimes' is invalid" --dry-run --optimize

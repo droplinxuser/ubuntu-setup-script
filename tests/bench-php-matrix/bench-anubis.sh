@@ -11,8 +11,9 @@
 #                            auth_request to Anubis per page, the path of
 #                            every visitor who passed the challenge (the
 #                            cookie is routed to the gate before any counter)
-#   T4 Anubis check          /.within.website/x/cmd/anubis/api/check with the
-#                            cookie (on only): the subrequest's own cost
+#   (T4, the check URL requested directly, is gone: since 1.22.52 the
+#   location is internal and answers 404 outside the auth_request; T3
+#   carries the subrequest's cost.  The script checks the 404 once.)
 # Each tier: gate (status and marker), warm-up, wrk -t4 -c<C> -d<S>s
 # --latency.  Output: OUTDIR/results-STAMP.tsv (arm round tier rps p50 p99
 # non2xx) and the per-arm medians on stdout.
@@ -69,19 +70,20 @@ for _ in 1 2 3; do
   sleep 1
 done
 [[ -n $PASS ]] || { echo "could not obtain a pass cookie" >&2; exit 1; }
+code=$(curl -sk --max-time 20 -o /dev/null -w '%{http_code}' -H "Cookie: uss_pass-auth=$PASS" \
+  "https://$XF/.within.website/x/cmd/anubis/api/check")
+[[ $code == 404 ]] || { echo "the check URL answered $code from outside (want 404: internal)" >&2; exit 1; }
 
 # tier LABEL URL MARKER CONNECT [header...]
 TIERS=(
   "T1|https://$XF/|id=\"XF\"|127.0.0.1"
   "T2|https://$XF/|data-logged-in=\"false\"|127.0.0.1|Cookie: xf_session=bench-bypass"
   "T3|https://$XF/|data-logged-in=\"false\"|127.0.0.1|Cookie: xf_session=bench-bypass; uss_pass-auth=$PASS"
-  "T4|https://$XF/.within.website/x/cmd/anubis/api/check||127.0.0.1|Cookie: uss_pass-auth=$PASS"
 )
-# wrk connects to the URL's host: T3/T4 use the address with a Host header.
+# wrk connects to the URL's host: T2/T3 use the address with a Host header.
 run_tier() { # arm round spec
   local a=$1 r=$2 label url marker conn hdr code out wurl rps p50 p99 non2xx
   IFS='|' read -r label url marker conn hdr <<<"$3"
-  [[ $label == T4 && $a == off ]] && return 0
   local args=(); [[ -n $hdr ]] && args=(-H "$hdr")
   code=$(curl -sk --max-time 20 ${conn:+--resolve "$XF:443:$conn"} "${args[@]}" -o "$T/g" -w '%{http_code}' "$url")
   if [[ $code != 200 ]] || { [[ -n $marker ]] && ! grep -qF "$marker" "$T/g"; }; then

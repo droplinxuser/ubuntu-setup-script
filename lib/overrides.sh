@@ -39,6 +39,9 @@ RESET_ACTIONS=()
 # version pin...): --optimize re-applies them, and the build tool (refresh
 # timer) reads the version from this file.  A stale CENTRIFUGO_ENGINE line
 # (the removed engine= option) is never read and the reset clears it.
+# ANUBIS (1.22.51) is the operator's --nginx/--optimize anubis= choice: the
+# gate only re-records it when the value came from the command line, so a
+# reset that dropped it switched the gate off on the run after next (1.22.52).
 RESET_KEEP_PINS=(
   XF_JOB_CRON NODE_MAJOR NODE_ALLOW_MAJOR_UPGRADE
   XF_MEMBER_GZIP CF_SELF_SIGNED SSL_REJECT_UNKNOWN_SNI
@@ -48,6 +51,7 @@ RESET_KEEP_PINS=(
   AUTO_UPDATES
   CENTRIFUGO CENTRIFUGO_VERSION CENTRIFUGO_DOMAINS CENTRIFUGO_PREFIXES
   CENTRIFUGO_CONNS CENTRIFUGO_XF CENTRIFUGO_NGINX
+  ANUBIS
 )
 
 # Every sysctl key this host's managed profile actually defines.  A key this

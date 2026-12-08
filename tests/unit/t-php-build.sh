@@ -1767,5 +1767,17 @@ check "purge of the last version: php-pgo.sh goes with the tool" test ! -e "$PG2
 check "LLVM purge: libclang-rt-N-dev (the PGO runtime) goes with clang/lld/llvm/bolt" \
   bash -c 'sed -n "/^_pb_llvm_packages_purge() {/,/^}/p" "$1" | grep -qF "\"libclang-rt-\$n-dev\""' _ "$ROOT/lib/php-build.sh"
 
+# 1.22.52: the keep pattern reaches awk through -v, which expands escapes:
+# "\." warned on every --optimize and matched any character.
+printf '[www]\nuser = www-data\nlisten = /run/php/php-fpm.sock\npm = static\n' > "$TMP/pm-t.conf"
+printf '[www]\nuser = www-data\nlisten = 127.0.0.1:9000\nlisten.backlog = 512\n' > "$TMP/pm-c.conf"
+pm_err=$( { php_build_pool_merge "$TMP/pm-t.conf" "$TMP/pm-c.conf" >"$TMP/pm-out.conf"; } 2>&1 )
+check "pool merge: awk prints no warning" test -z "$pm_err"
+check "pool merge: listen and listen.backlog are kept" \
+  bash -c 'grep -qx "listen = 127.0.0.1:9000" "$1" && grep -qx "listen.backlog = 512" "$1"' _ "$TMP/pm-out.conf"
+check "pool merge: the keep pattern has no backslash (awk -v)" \
+  bash -c '[[ $1 != *\\* ]]' _ "$PHP_BUILD_POOL_KEEP_RE"
+
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

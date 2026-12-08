@@ -1,11 +1,40 @@
 # Full-stack stress test reports
 
 One section per audit cycle, newest first, from 1.22.0 on.  The current
-cycle report is `AUDIT-20261208-1.22.51.md`.  Older cycle reports and the
+cycle report is `AUDIT-20261208-1.22.52.md`.  Older cycle reports and the
 1.21.x sections of this file were removed from the tree;
 every one is still in git history, for example
 `git show b066be9:tests/stress-site/RESULTS.md` (sections back to 1.19.1)
 or `git show b066be9:tests/stress-site/AUDIT-20261130-1.22.36.md`.
+
+## 1.22.52 tuning sweeps and release A/B — Xeon E-2236 (2026-12-08)
+
+Seeded XenForo 2.3.14 (XFES, XFMG; 20,000 users, 10,000 threads, 100,000
+posts), PHP 8.5.13 with PGO, clock 3.6 GHz, `mitigations=off`, wrk -t4
+-c100 over loopback HTTPS, 3 rounds with the order rotated, bodies
+confirmed.  Full method in `AUDIT-20261208-1.22.52.md`.
+
+| Sweep | Result | Decision |
+|---|---|---|
+| Guest-cache route ablation (6 maps/regex locations/`try_files` steps) | none beyond the spread (max 1.7 %); a HIT = a static file of the same size | unchanged |
+| PHP-FPM workers 10/12/14/16/20 | 12 (1 per CPU) best; 10 -8 %; 14-20 within 1.2 % | unchanged |
+| JIT tracing / function / off / lower counters | function -12 %, off -15 %, counters within 1.1 % | unchanged |
+| InnoDB redo 64 MB / 256 MB / 1 GB (`mariadb-slap`) | 256 MB: write -3.6 %, update -2.7 %, mixed -1.8 % s; 1 GB like 256 MB | 256 MB floor (4 GB free), 4 GB cap |
+
+Release A/B, req/s median (change against the 1.22.51 tree, gate off):
+
+| Tier | 1.22.51 off | 1.22.52 off | 1.22.51 on | 1.22.52 on |
+|---|---:|---:|---:|---:|
+| guest home (cached) | 139,331 | -0.6 % | +0.2 % | +0.0 % |
+| guest thread (cached) | 106,285 | +1.0 % | +0.6 % | -0.8 % |
+| guest home (uncached) | 393 | +0.8 % | +0.0 % | +0.3 % |
+| guest thread (uncached) | 394 | -1.0 % | -0.5 % | -0.5 % |
+| member home | 352 | +0.0 % | +0.0 % | +0.0 % |
+| member thread | 302 | +0.0 % | +0.0 % | -0.3 % |
+| pass holder thread (uncached) | 395 | -0.8 % | -0.8 % | -0.8 % |
+
+No tier moved beyond the spread: the 1.7.11 security fixes and the
+Anubis gate cost nothing measurable.
 
 ## 1.22.51 Anubis gate on/off A/B — Xeon E-2236 (2026-12-08)
 

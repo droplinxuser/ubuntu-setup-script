@@ -747,6 +747,12 @@ validate_all() {
   if [[ -n ${ANUBIS_INVALID:-} ]]; then
     die "SETUP_ANUBIS='${ANUBIS_INVALID}' is invalid (use 0/off/no/false or 1/on/yes/true)"
   fi
+  if (( ${ANUBIS_LOOSE:-0} )) && (( ! OPTIMIZE )) && (( ${ENABLED[nginx]:-0} != 1 )); then
+    die "anubis= is only valid with --nginx or --optimize"
+  fi
+  if (( ${EXT_LOOSE:-0} )) && (( ! OPTIMIZE )) && (( ${ENABLED[php]:-0} != 1 )); then
+    die "ext= is only valid with --php or --optimize"
+  fi
   anubis_cli_apply
 
   # SETUP_MEM_TOTAL_MB is a dry-run/test stand-in for the host's RAM only.
@@ -858,6 +864,15 @@ validate_all() {
     done
     [[ -z ${OPT[php.ext]:-} ]] \
       || die "--purge --php ext= is not a purge option (ext= only applies to an install)"
+    # 1.22.52: only --php ver= selects what to purge; an install option
+    # (`--purge --mariadb user=x pass=y`) was accepted and silently ignored.
+    local k
+    for k in "${!OPT[@]}"; do
+      [[ $k == php.ver ]] && continue
+      die "--purge --${k%%.*} ${k#*.}= is not a purge option (only --php ver= is)"
+    done
+    [[ -z ${ANUBIS_CLI:-} && -z ${AUTO_UPDATES_CLI:-} ]] \
+      || die "--purge takes no anubis= or auto_updates= option"
     if [[ ${#PURGE_TARGETS[@]} -eq 0 ]] && [[ ${#ENABLED[@]} -eq 0 ]]; then
       PURGE_TARGETS=(all)
     fi

@@ -108,6 +108,10 @@ r2=0; tool seo_extract "$TMP/bad.json" >/dev/null 2>&1 || r2=$?
 check "seo: an empty or malformed list fails (the last good list stays)" test "$r1,$r2" = "1,1"
 check "seo: a failed engine keeps its cached list (no drop to zero)" \
   bash -c 'grep -q "keeping its last list" "$1"' _ "$ROOT/tools/anubis-build.sh"
+check "build: the Go build is deprioritized like the other builds (OOM score, ionice)" \
+  bash -c 'grep -q "^    build_deprioritize$" "$1"' _ "$ROOT/tools/anubis-build.sh"
+check "ensure: a rollback restores the previous build.info with the binary" \
+  bash -c 'grep -q "cp -pf \"\$INFO\" \"\$INFO.prev\"" "$1" && grep -q "mv -f \"\$INFO.prev\" \"\$INFO\"" "$1"' _ "$ROOT/tools/anubis-build.sh"
 
 # ------------------------------------------------------------ lib/anubis.sh
 export SETUP_TEST_SOURCE_ONLY=1 SETUP_STATE_DIR=$TMP/state SETUP_TUNING_FILE=$TMP/setup-tuning
@@ -126,6 +130,11 @@ check "option: the host file's ANUBIS=1 is kept, not re-recorded" \
   test "$( unset SETUP_ANUBIS; ANUBIS=1; anubis_opts_load; printf %s "$ANUBIS$ANUBIS_PERSIST" )" = 10
 check "option: anubis= of the command line wins and is recorded" \
   test "$( ANUBIS=0 ANUBIS_CLI=on; anubis_cli_apply; printf %s "$ANUBIS$ANUBIS_PERSIST" )" = 11
+check "reset: the profile reset keeps ANUBIS (RESET_KEEP_PINS)" has " ${RESET_KEEP_PINS[*]} " " ANUBIS "
+check "env: an exported ANUBIS_CACHE_DIR never steers the off path's rm -rf" \
+  test "$(ANUBIS_CACHE_DIR=/bogus ANUBIS_NGINX_DIR=/bogus bash -c "SETUP_TEST_SOURCE_ONLY=1; source '$ROOT/lib/anubis.sh'; printf %s \"\$ANUBIS_CACHE_DIR \$ANUBIS_NGINX_DIR\"")" = "/home/anubis_cache /etc/nginx"
+check "env: a bare exported ANUBIS is dropped before the host file is read" \
+  bash -c 'grep -q "|| unset ANUBIS$" "$1"' _ "$ROOT/setup.sh"
 check "option: anubis=bogus dies" bash -c '! ( "$@" ) >/dev/null 2>&1' _ bash -c "source '$ROOT/setup.sh'; ANUBIS_CLI=bogus; anubis_cli_apply"
 pa() { ( ANUBIS_CLI=""; parse_args "$@" >/dev/null 2>&1; printf '%s' "${ANUBIS_CLI:-none}" ); }
 check "parse: --nginx anubis=on" test "$(pa --nginx anubis=on)" = on
@@ -156,6 +165,20 @@ check "sync on: an updated file is replaced, a file no longer shipped removed" \
   test "$r3,$(cat "$TMP/ng/h5bp/anubis/enabled/http.conf"),$([[ -e $TMP/ng/h5bp/anubis/enabled/old.conf ]] && echo kept || echo gone)" = "0,c,gone"
 anubis_includes_sync off; r4=$?; anubis_includes_sync off; r5=$?
 check "sync off: removes the includes once, then reports nothing to do" test "$r4,$r5,$(ls "$TMP/ng/h5bp/anubis/enabled" | wc -l | tr -d ' ')" = "0,1,0"
+
+# 1.22.52: the nginx tree sync refreshes an enabled gate before nginx -t
+mkdir -p "$TMP/rf/h5bp/anubis/available" "$TMP/rf/h5bp/anubis/enabled"
+printf 'zones v2\n' > "$TMP/rf/h5bp/anubis/available/http.conf"
+printf 'zones v1\n' > "$TMP/rf/h5bp/anubis/enabled/http.conf"
+printf 'gone\n' > "$TMP/rf/h5bp/anubis/enabled/retired.conf"
+anubis_includes_refresh "$TMP/rf"
+check "refresh: an enabled gate takes the tree's new copy and drops a retired one" \
+  test "$(cat "$TMP/rf/h5bp/anubis/enabled/http.conf"),$(ls "$TMP/rf/h5bp/anubis/enabled" | tr '\n' ' ')" = "zones v2,http.conf "
+mkdir -p "$TMP/rf2/h5bp/anubis/available"; printf 'x\n' > "$TMP/rf2/h5bp/anubis/available/http.conf"
+anubis_includes_refresh "$TMP/rf2"
+check "refresh: a gate that is off stays off" test "$(ls "$TMP/rf2/h5bp/anubis/enabled" 2>/dev/null | wc -l | tr -d ' ')" = 0
+check "refresh: deploy_nginx_tree refreshes after the rsync and before nginx -t" \
+  bash -c 'b=$(sed -n "/^deploy_nginx_tree()/,/^}/p" "$1"); r=$(grep -n "^  rsync -a" <<<"$b" | cut -d: -f1); a=$(grep -n "anubis_includes_refresh \"\$target\"" <<<"$b" | cut -d: -f1); t=$(grep -n "if ! nginx_test_tree" <<<"$b" | cut -d: -f1); [[ -n $r && -n $a && -n $t ]] && (( r < a && a < t ))' _ "$ROOT/lib/web.sh"
 
 check "plan: on names the 4-a-minute rule" has "$( ANUBIS=1; anubis_plan_text )" "4 a minute"
 check "plan: off on a host without it says off" test "$( ANUBIS=0; anubis_present() { return 1; }; anubis_plan_text )" = "Anubis challenge off"

@@ -512,5 +512,45 @@ out=$(
 )
 check "collations: Verify block has the short MariaDB line" has "$out" "MDBLINE short"
 
+# 1.22.52: warnings of a passing config test and of the service logs written
+# during --optimize reach the report (they were discarded).
+lw_log=$TMP/lw-mariadb.log
+printf '2026-12-08  4:00:00 0 [Warning] old line before the run\n' > "$lw_log"
+out=$(
+  OPT_REPORT=()
+  opt_report() { OPT_REPORT+=("$*"); }
+  OPT_LOG_FILES=("$lw_log")
+  opt_log_mark
+  printf '2026-12-08  4:05:00 0 [Note] ready\n2026-12-08  4:05:01 0 [Warning] innodb_x is deprecated\n' >> "$lw_log"
+  opt_log_warnings "$lw_log" MariaDB '\[(Warning|ERROR)\]'
+  printf '%s\n' "${OPT_REPORT[@]}"
+)
+check "log warnings: a [Warning] written during the run is reported" has "$out" "innodb_x is deprecated"
+check "log warnings: the count names only this run's lines" has "$out" "MariaDB: 1 warning/error line(s)"
+check "log warnings: a line from before the run is not reported" lacks "$out" "old line before the run"
+out=$(
+  OPT_REPORT=()
+  opt_report() { OPT_REPORT+=("$*"); }
+  OPT_LOG_FILES=("$lw_log")
+  opt_log_mark
+  : > "$lw_log"
+  printf '2026-12-08  4:06:00 0 [ERROR] after rotation\n' >> "$lw_log"
+  opt_log_warnings "$lw_log" MariaDB '\[(Warning|ERROR)\]'
+  printf '%s\n' "${OPT_REPORT[@]}"
+)
+check "log warnings: a log truncated or rotated during the run is read from its start" has "$out" "after rotation"
+out=$(
+  OPT_REPORT=()
+  opt_report() { OPT_REPORT+=("$*"); }
+  opt_test_warnings nginx $'nginx: [warn] could not build optimal variables_hash\nnginx: the configuration file /etc/nginx/nginx.conf syntax is ok'
+  opt_test_warnings "PHP 8.5" 'test is successful'
+  printf '%s\n' "${OPT_REPORT[@]}"
+)
+check "test warnings: nginx -t [warn] lines are reported" has "$out" "could not build optimal variables_hash"
+check "test warnings: a clean test adds nothing" lacks "$out" "PHP 8.5"
+check "test warnings: verify_optimized_services keeps nginx -t output" \
+  has "$(declare -f verify_optimized_services)" 'opt_test_warnings nginx "$out"'
+check "log warnings: run_optimize marks the logs at the start" has "$(declare -f run_optimize)" "opt_log_mark"
+
 printf '\nTOTAL pass=%d fail=%d skip=%d\n' "$PASS" "$FAIL" "$SKIP"
 [[ $FAIL -eq 0 ]]

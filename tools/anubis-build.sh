@@ -217,7 +217,10 @@ do_build() {
       GOMODCACHE=$work/gopath/pkg/mod GOTOOLCHAIN=local GOFLAGS=-mod=readonly CGO_ENABLED=0 \
       GOTELEMETRY=off HOME=$work
     [[ $a == amd64 ]] && export GOAMD64=$lvl
-    nice -n 10 go build -trimpath -buildvcs=false \
+    # OOM score 900, idle I/O, nice 10 and the file-size cap of the other
+    # builds: on a 4 GB host the kernel must pick the compiler, never mysqld.
+    build_deprioritize
+    go build -trimpath -buildvcs=false \
       -ldflags "-s -w -X github.com/TecharoHQ/anubis.Version=$(cfg ANUBIS_VERSION)" \
       -o "$out" ./cmd/anubis
   ) > "$work/build.log" 2>&1 || { tail -n 20 "$work/build.log" >&2; die "Anubis: go build failed"; }
@@ -273,6 +276,10 @@ do_ensure() {
     prev=$(readlink -f "$CURRENT" 2>/dev/null || true)
     if [[ $prev != "$BIN"/anubis-* || ! -f $prev || $prev == "$staged" ]]; then prev=""; fi
     ln -sfn "${staged#"$ROOT"/}" "$CURRENT.new"; mv -Tf "$CURRENT.new" "$CURRENT"
+    # The active build's record goes back with the binary on a rollback: a
+    # build.info naming the failed binary made every later check report it
+    # stale (10), so each ensure and daily refresh rebuilt it (1.22.52).
+    if [[ -f $INFO ]]; then cp -pf "$INFO" "$INFO.prev"; else rm -f "$INFO.prev"; fi
     mv -f "$ROOT/staged.info" "$INFO"
     restart=1
   fi
@@ -290,6 +297,7 @@ do_ensure() {
     if [[ -n ${prev:-} && -x $prev && $prev != "$(readlink -f "$CURRENT")" ]]; then
       say "Anubis: the new binary does not answer; back to ${prev##*/}"
       ln -sfn "${prev#"$ROOT"/}" "$CURRENT.new"; mv -Tf "$CURRENT.new" "$CURRENT"
+      if [[ -f $INFO.prev ]]; then mv -f "$INFO.prev" "$INFO"; fi
       systemctl restart "$UNIT.service" || true
     fi
     die "Anubis: no answer on $SOCK (journalctl -u $UNIT); nginx serves without the check meanwhile"

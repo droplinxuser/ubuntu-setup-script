@@ -134,6 +134,9 @@ centrifugo_conns() {
   # step from 2000 to 10000 at the small-host gate booked ~800 MB of
   # Centrifugo on a 4 GB host.
   [[ $mb =~ ^[0-9]+$ ]] || mb=4096
+  # Whole 256 MB steps (1.22.52): a few MB of MemTotal drift otherwise
+  # resized nginx's connection table (a reload) and the memory booking.
+  mb=$(( mb / 256 * 256 ))
   (( mb < 2000 )) && mb=2000
   (( mb > 10000 )) && mb=10000
   printf '%s' "$mb"

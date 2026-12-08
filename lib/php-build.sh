@@ -1162,7 +1162,9 @@ php_build_opcache_ini_text() { # X.Y
 # Keys of a managed www.conf that the tuner or the operator owns: kept when
 # the file is rewritten from a newer template (listen also carries the
 # operator's TCP listener, R24).
-PHP_BUILD_POOL_KEEP_RE='^(user|group|listen(\..*)?|pm(\..*)?|slowlog|access\..*)$'
+# Bracket expressions, not backslashes: awk -v expands escapes ("\." warned
+# on every --optimize and matched any character; 1.22.52).
+PHP_BUILD_POOL_KEEP_RE='^(user|group|listen([.].*)?|pm([.].*)?|slowlog|access[.].*)$'
 
 # The [www] pool from TEMPLATE, keeping the KEEP keys of CURRENT and every
 # directive CURRENT has that the template does not (the session and

@@ -690,6 +690,16 @@ parse_args() {
         AUTO_UPDATES_CLI=${1#*=}; AUTO_UPDATES_CLI=${AUTO_UPDATES_CLI:-(empty)}
         AUTO_UPDATES_LOOSE=1
         shift ;;
+      # 1.22.52: the same for anubis= and ext= (`--optimize --dry-run
+      # anubis=on` died with "Unknown argument"); validate_all checks the flag.
+      anubis=*)
+        ANUBIS_CLI=${1#*=}; ANUBIS_CLI=${ANUBIS_CLI:-(empty)}
+        ANUBIS_LOOSE=1
+        shift ;;
+      ext=*)
+        OPT[php.ext]=${1#*=}
+        EXT_LOOSE=1
+        shift ;;
       --version) printf '%s %s\n' "$SCRIPT_NAME" "$SCRIPT_VERSION"; exit 0 ;;
       --help|-h) usage; exit 0 ;;
       *) die "Unknown argument: '$1' (use --help)" ;;

@@ -125,6 +125,13 @@ probe "xf styles PHP is not executed"     "$XF" /styles/audit.php 403 404
 # The upgrader is intentionally reachable (a site upgrade needs it); its
 # login POST is throttled by limit_req_login, see http.d/limit_req.conf.
 probe "xf upgrader redirects to its login" "$XF" /install/ 303 403 404
+# 1.22.52 (nginx tree 1.7.11): another letter case of .php was sent as source
+probe "xf .PHP (upper case) is denied"     "$XF" /audit.PHP 403
+probe "xf .Php in data/ is not served"     "$XF" /data/audit.Php 403 404
+# ... and an SVG opened directly runs no script on the site's origin
+probe "xf SVG asset is served"             "$XF" /styles/default/xenforo/xenforo-logo.svg 200
+if grep -qiE '^content-security-policy:.*sandbox' "$T/hdr"; then ok "xf SVG carries the sandbox Content-Security-Policy"
+else bad "xf SVG carries the sandbox Content-Security-Policy" "$(grep -i '^content-security-policy' "$T/hdr" | tr -d '\r')"; fi
 probe "xf .git/config is hidden"          "$XF" /.git/config 403 404
 probe "xf PATH_INFO is not executed"      "$XF" /index.php/foo 404
 probe "xf dot segments are rejected"      "$XF" "/%2e%2e/%2e%2e/etc/passwd" 400 404

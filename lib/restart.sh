@@ -301,6 +301,9 @@ run_optimize() {
   OPT_REPORT_STARTED=1
   OPT_START_TS=$(date -Is)
   OPT_START_EPOCH=$(date +%s)
+  # Where each service log ends now: the verification reports only what
+  # this run added (opt_log_mark, 1.22.52).
+  opt_log_mark
   OPT_BACKUP_DIR=""
   # The directory is created lazily by opt_backup() so a host with no
   # supported services (OS tuning only) does not leave an empty backup tree.
@@ -541,6 +544,11 @@ on_exit() {
 run_post_domain_optimize() {
   [[ ${SETUP_DOMAIN_OPTIMIZE:-1} != 0 ]] || return 0
   local svc keep=0 cf_stale=0
+  # No OS package upgrade in this pass (1.22.52): an install with --basic
+  # upgraded the packages minutes ago, and a --domain- or --centrifugo-only
+  # run did not ask for one (dist-upgrade and autoremove --purge on a live
+  # host).  Dynamic scope: run_optimize below sees it.
+  local OPT_CLOSING_PASS=1
   for svc in basic nginx php mariadb valkey elastic; do
     [[ ${ENABLED[$svc]:-0} -eq 1 ]] && keep=1
   done

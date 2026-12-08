@@ -71,6 +71,7 @@ run_step() (
   apt_mirror_failover() { echo "apt_mirror_failover" >> "$LOG"; }
   configure_needrestart_ignore() { echo "configure_needrestart_ignore" >> "$LOG"; }
   restart_outdated_services() { echo "restart_outdated_services" >> "$LOG"; }
+  host_serves_traffic() { [[ $MODES == *" live "* ]]; }
   die() { echo "DIE $*" >> "$LOG"; exit 1; }
   apt-get() {
     echo "apt-get NRS=${NEEDRESTART_SUSPEND:-} $*" >> "$LOG"
@@ -172,6 +173,19 @@ check "install: a persistent upgrade failure warns and the install goes on" \
 out=$(SETUP_OPTIMIZE_APT=0 MODE_ARG=install run_step)
 check "install: SETUP_OPTIMIZE_APT=0 does not skip an install" grep -q "^apt-get NRS=1 dist-upgrade " "$LOG"
 check "--basic calls the install mode" has "$(declare -f install_basic)" "system_packages_update install"
+# 1.22.52: a --basic re-run on a host that already serves (nginx, PHP-FPM,
+# MariaDB... active) lists the outdated services like --optimize and restarts
+# none of them.
+out=$(MODE_ARG=install run_step live outdated)
+check "install on a live host: no automatic restart of outdated services" \
+  bash -c '! grep -q "^restart_outdated_services$" "$1"' _ "$LOG"
+check "install on a live host: needrestart only lists (-b -r l)" grep -q '^needrestart NRS=unset -b -r l$' "$LOG"
+check "install on a live host: the outdated services are reported" has "$out" "not restarted by this run): nginx.service ssh.service"
+# The closing --optimize pass of --domain / --centrifugo upgrades nothing.
+out=$(OPT_CLOSING_PASS=1 run_step)
+check "closing pass: the OS upgrade is skipped and says so" \
+  bash -c '[[ $1 == *rc=0* && $1 == *"Skipped in the closing pass"* ]] && ! grep -q "dist-upgrade -" "$2"' _ "$out" "$LOG"
+check "closing pass: run_post_domain_optimize sets OPT_CLOSING_PASS" has "$(declare -f run_post_domain_optimize)" "OPT_CLOSING_PASS=1"
 
 # ---------------------------------------------------------------------------
 # apt mirror failover (the real code on temp copies of both source formats)

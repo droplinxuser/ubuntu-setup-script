@@ -382,6 +382,22 @@ check "cron strip keeps /etc/nginx/scripts/cloudflare.sh" has "$STRIP_OUT" "/etc
 check "cron strip drops a find chown outside the block" lacks "$STRIP_OUT" "/usr/bin/find /var/www"
 check "cron strip drops a mariadb-check line outside the block" lacks "$STRIP_OUT" "mariadb-check"
 check "cron strip keeps an operator job" has "$STRIP_OUT" "/usr/local/bin/operator-job.sh"
+STRIP_IN=$(cat <<'EOF'
+0 0 * * * /usr/bin/find /var/www -mindepth 1 -exec chown www-data:www-data {} \;
+3 3 * * * /usr/local/bin/mysqlbkup.sh 1>> /var/www/logs/mariadb/backup.log 2>&1
+3 4 * * * /usr/local/bin/mysqlbkup.sh && rsync -a /srv/dump backup-a.example:
+4 4 4 * * /usr/bin/mariadb-check -Aas | mail root
+# 4 4 4 * * /usr/bin/mariadb-check -Aas
+15 2 * * * /usr/local/bin/operator-job.sh; /usr/bin/find /var/www -exec chown a {} \;
+EOF
+)
+STRIP_OUT=$(printf '%s\n' "$STRIP_IN" | cron_strip_legacy_jobs)
+check "cron strip drops a bare find -exec ... \\; chown" lacks "$STRIP_OUT" "www-data:www-data {} \\;"
+check "cron strip drops a bare mysqlbkup.sh with redirects" lacks "$STRIP_OUT" "backup.log"
+check "cron strip keeps an operator's chained mysqlbkup.sh" has "$STRIP_OUT" "mysqlbkup.sh && rsync"
+check "cron strip keeps a piped mariadb-check" has "$STRIP_OUT" "-Aas | mail root"
+check "cron strip keeps a commented line" has "$STRIP_OUT" "# 4 4 4 * * /usr/bin/mariadb-check"
+check "cron strip keeps an operator job that chains a find" has "$STRIP_OUT" "operator-job.sh; /usr/bin/find"
 
 cpc() ( # CLI(empty = none) CMD
   CLI=$1

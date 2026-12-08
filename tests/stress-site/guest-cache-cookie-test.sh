@@ -148,6 +148,15 @@ req x404 "$X/does-not-exist.php"
 chk "XF unknown .php is 404" "$ST" 404
 req xcss "$X/css.php?css=public%3Anormalize.css&s=1&l=1&d=1&k=x"
 chk "XF css.php carries no Set-Cookie" "$(ncook xcss)" 0
+# proxy.php (1.22.52): a guest's cookies reach PHP only as the guest-cache
+# key cookies, so no xf_csrf is minted into a cached response; an unlisted
+# cookie or a session bypasses the cache like a page.
+pu="$X/proxy.php?image=$(printf %s "$X/styles/default/xenforo/xenforo-logo.svg" | sed 's/:/%3A/g;s#/#%2F#g')&hash=probe"
+req xprx1 -H 'Cookie: xf_csrf=probe-token' "$pu"; req xprx2 "$pu"
+chk "XF proxy.php answers a guest without Set-Cookie" "$(ncook xprx2)" 0
+chk "XF proxy.php never returns a guest's xf_csrf" "$(grep -ci 'probe-token' "$T/xprx2.h" "$T/xprx2.body" | awk -F: '{s+=$NF} END {print s+0}')" 0
+req xprx3 -H 'Cookie: probe_unlisted=1' "$pu"
+chk "XF proxy.php with an unlisted cookie bypasses the cache" "$(hdr xprx3 x-cache-status)" BYPASS
 # Logout clears cookies -> Set-Cookie must pass.  XenForo 2.3's log out
 # control is a GET link carrying a user-bound token (?t=...), rendered by the
 # visitor-menu endpoint (not data-csrf, which is the page token: posting that

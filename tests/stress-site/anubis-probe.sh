@@ -37,6 +37,7 @@ cleanup() {
   if [[ -f $NGINX_DIR/h5bp/anubis/seo-bots-probe.geo ]]; then
     rm -f "$NGINX_DIR/h5bp/anubis/seo-bots-probe.geo"; "$NGINX" -s reload 2>/dev/null || true
   fi
+  [[ -n ${ANUBIS_STOPPED:-} ]] && systemctl start "$ANUBIS_STOPPED"
   rm -rf "$T"
 }
 trap cleanup EXIT
@@ -168,6 +169,30 @@ rm -f "$NGINX_DIR/h5bp/anubis/seo-bots-probe.geo"; "$NGINX" -s reload
 # 11. Loopback is exempt (local health checks).
 c=$(for i in $(seq 8); do curl -sk -o /dev/null -w '%{http_code} ' --resolve "$XF:443:127.0.0.1" -H 'Cookie: xf_session=probe' "https://$XF/"; done)
 [[ $c != *429* ]] && ok "loopback is never challenged" || bad "loopback limited" "$c"
+
+# 12. The check location serves only the auth_request (1.22.52: internal).
+s=$(src 13); c=$(req "$s" /.within.website/x/cmd/anubis/api/check -H "Cookie: uss_pass-auth=$PASS")
+[[ $c == 404 ]] && ok "the check URL is not reachable from outside (404)" || bad "external check URL" "got $c"
+
+# 13. Anubis's own pages are limited (5/s after a burst of 20; 1.22.52).
+s=$(src 14); c=$(codes "$s" 40 "/.within.website/?redir=%2F")
+[[ $c == *429* ]] && ok "a /.within.website flood meets the limiter (429)" || bad "/.within.website flood" "$c"
+
+# 14. With Anubis down the gate fails open, but no longer without a limit:
+# 2/s after a burst of 30 per address (1.22.52).  A junk cookie routes every
+# request to the gate.
+ANUBIS_UNIT=${ANUBIS_UNIT:-anubis}
+if systemctl is-active --quiet "$ANUBIS_UNIT"; then
+  systemctl stop "$ANUBIS_UNIT"; ANUBIS_STOPPED=$ANUBIS_UNIT
+  s=$(src 15)
+  c=$(codes "$s" 3 / -H 'Cookie: xf_session=probe; uss_pass-auth=junk')
+  [[ $c == "200 200 200" ]] && ok "Anubis down: the gate fails open (200)" || bad "fail-open with Anubis down" "$c"
+  c=$(codes "$s" 40 / -H 'Cookie: xf_session=probe; uss_pass-auth=junk')
+  [[ $c == *429* ]] && ok "Anubis down: a flood meets the fail-open limiter (429)" || bad "fail-open flood unlimited" "$c"
+  systemctl start "$ANUBIS_UNIT"; ANUBIS_STOPPED=""; sleep 1
+else
+  bad "Anubis fail-open scenario" "unit $ANUBIS_UNIT is not active"
+fi
 
 echo "---------------- $P passed, $F failed"
 (( F == 0 ))

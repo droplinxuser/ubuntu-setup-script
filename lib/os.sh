@@ -15,6 +15,12 @@ configure_dns() {
   # routing domain (the observed default route kept the provider resolver).
   local dns_src="${SCRIPT_DIR}/configs/system/dns_servers.conf"
   [[ -f $dns_src ]] || die "The DNS drop-in ${dns_src} is missing from this checkout"
+  # Unchanged on a re-run: no resolver restart (it drops the cache and, for
+  # a moment, name resolution on a live host; 1.22.52).
+  if cmp -s "$dns_src" /etc/systemd/resolved.conf.d/dns_servers.conf; then
+    info "DNS: drop-in unchanged"
+    return 0
+  fi
   install -m 644 "$dns_src" /etc/systemd/resolved.conf.d/dns_servers.conf
   chmod 644 /etc/systemd/resolved.conf.d/dns_servers.conf
   retry 3 3 systemctl restart systemd-resolved || warn "systemd-resolved restart failed"
@@ -223,6 +229,12 @@ apt_mirror_failover() {
 system_packages_update() { # install|optimize
   local mode=${1:-optimize} rc=0 n=0 ksta="" line
   local -a outdated=()
+  # Daemons on upgraded libraries are restarted automatically only on a host
+  # that serves nothing yet.  A re-run of --basic (needed with every service
+  # flag) on a live host used to restart MariaDB, nginx, PHP-FPM and Valkey
+  # mid-day; there they are reported like --optimize does (1.22.52).
+  local auto_restart=0
+  [[ $mode == install ]] && ! host_serves_traffic && auto_restart=1
   step "OS packages (apt)"
   opt_report "## OS packages"
   # Before anything is fetched: this run and the build tools' package installs
@@ -232,6 +244,11 @@ system_packages_update() { # install|optimize
   if [[ $mode == optimize && ${SETUP_OPTIMIZE_APT:-1} == 0 ]]; then
     info "OS packages: skipped (SETUP_OPTIMIZE_APT=0)"
     opt_report "- Skipped for this run (SETUP_OPTIMIZE_APT=0)"
+    return 0
+  fi
+  if [[ $mode == optimize && ${OPT_CLOSING_PASS:-0} == 1 ]]; then
+    info "OS packages: skipped in the closing pass of --domain / --centrifugo"
+    opt_report "- Skipped in the closing pass of --domain / --centrifugo (setup.sh --optimize upgrades them)"
     return 0
   fi
   if ! apt_update; then
@@ -254,7 +271,7 @@ system_packages_update() { # install|optimize
   apt-get -o DPkg::Lock::Timeout=300 clean || rc=1
   wait_for_systemd || warn "systemd did not answer after the upgrade"
   systemctl daemon-reload || rc=1
-  if [[ $mode == install ]]; then
+  if (( auto_restart )); then
     restart_outdated_services
   elif command -v needrestart >/dev/null 2>&1; then
     while IFS= read -r line; do
@@ -1382,9 +1399,14 @@ configure_sysctl() {
   # The kernel or the provider may already keep a higher value (KVM memory
   # ballooning raises min_free_kbytes on small guests).  Never lower it: the
   # kernel would raise it again and the report would show drift every run.
-  local live_min_free
+  # A live value our own profile wrote is not such a value (1.22.52): kept,
+  # it made min_free only ever rise, so a VM shrunk from 64 to 8 GB kept a
+  # 256 MB reserve.
+  local live_min_free ours_min_free
   live_min_free=$(sysctl -n vm.min_free_kbytes 2>/dev/null || echo 0)
-  if [[ $live_min_free =~ ^[0-9]+$ ]] && (( live_min_free > min_free && live_min_free <= 262144 )); then
+  ours_min_free=$(tuning_ours_value vm.min_free_kbytes 2>/dev/null || true)
+  if [[ $live_min_free =~ ^[0-9]+$ && $live_min_free != "$ours_min_free" ]] \
+     && (( live_min_free > min_free && live_min_free <= 262144 )); then
     min_free=$live_min_free
   fi
   shmall=$(( 1073741824 / 4096 ))
@@ -1940,3 +1962,13 @@ install_basic() {
   ok "Basic server setup complete"
 }
 
+
+# True when a service setup.sh manages is running: the host serves traffic
+# and an apt run must not restart it behind the operator's back (1.22.52).
+host_serves_traffic() {
+  local n
+  n=$(systemctl list-units --type=service --state=active --no-legend --plain \
+        nginx.service mariadb.service valkey-server.service elasticsearch.service \
+        'php*-fpm.service' centrifugo.service anubis.service 2>/dev/null | grep -c . || true)
+  (( ${n:-0} > 0 ))
+}

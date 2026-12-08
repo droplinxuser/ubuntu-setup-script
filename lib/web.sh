@@ -2991,6 +2991,10 @@ persist_php_jit() {
 php_ini_profile() {
   local ram_mb=${1:-1024}
   [[ $ram_mb =~ ^[0-9]+$ ]] && (( ram_mb > 0 )) || ram_mb=1024
+  # Whole 256 MB steps, rounded down (1.22.52): MemTotal drifts by a few MB
+  # with a kernel update, and each drift rewrote php.ini on 2-8 GB hosts and
+  # reloaded PHP-FPM, which empties OPcache and the JIT buffer.
+  (( ram_mb >= 512 )) && ram_mb=$(( ram_mb / 256 * 256 ))
   PHP_PROFILE_OPCACHE_MB=$(( ram_mb / 16 ))
   (( PHP_PROFILE_OPCACHE_MB < 128 )) && PHP_PROFILE_OPCACHE_MB=128
   (( PHP_PROFILE_OPCACHE_MB > 512 )) && PHP_PROFILE_OPCACHE_MB=512
@@ -3702,6 +3706,9 @@ deploy_nginx_tree() {
   # Re-add any operator-referenced upstream the new tree dropped (rsync
   # overwrites the file that used to define it; a custom vhost survives).
   nginx_restore_upstreams "$target" "$upstream_snapshot"
+
+  # An enabled Anubis gate takes the new tree's copies before nginx -t.
+  anubis_includes_refresh "$target"
 
   # A custom http.d file may carry a directive the canonical tree also sets;
   # nginx rejects duplicates in the http context before the tuner can run.

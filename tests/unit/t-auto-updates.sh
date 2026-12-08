@@ -104,6 +104,18 @@ rc=0; out=$( ( parse_args --optimize auto_updates=; auto_updates_cli_apply ) 2>&
 check "cli: an empty --optimize auto_updates= is refused" eq "$rc:$(has "$out" "accepts on or off" && echo y)" "1:y"
 rc=0; out=$( ( parse_args --dry-run auto_updates=on; validate_all ) 2>&1 ) || rc=$?
 check "cli: auto_updates= without --basic or --optimize is refused" eq "$rc:$(has "$out" "only valid with --basic or --optimize" && echo y)" "1:y"
+# 1.22.52: anubis= and ext= after --dry-run too; --purge refuses install options.
+loose() { ( parse_args "$@" >/dev/null 2>&1 || exit 9; printf '%s|%s' "${ANUBIS_CLI:--}" "${OPT[php.ext]:--}" ); }
+check "cli: --optimize --dry-run anubis=on is accepted" eq "$(loose --optimize --dry-run anubis=on)" "on|-"
+check "cli: --optimize --dry-run ext=imagick is accepted" eq "$(loose --optimize --dry-run ext=imagick)" "-|imagick"
+rc=0; out=$( ( parse_args --dry-run anubis=on; validate_all ) 2>&1 ) || rc=$?
+check "cli: anubis= without --nginx or --optimize is refused" eq "$rc:$(has "$out" "anubis= is only valid with --nginx or --optimize" && echo y)" "1:y"
+rc=0; out=$( ( parse_args --dry-run ext=imagick; validate_all ) 2>&1 ) || rc=$?
+check "cli: ext= without --php or --optimize is refused" eq "$rc:$(has "$out" "ext= is only valid with --php or --optimize" && echo y)" "1:y"
+rc=0; out=$( ( parse_args --dry-run --purge --mariadb user=demo pass=x; validate_all ) 2>&1 ) || rc=$?
+check "purge: an install option is refused" eq "$rc:$(has "$out" "--purge --mariadb " && has "$out" "= is not a purge option" && echo y)" "1:y"
+rc=0; out=$( ( parse_args --dry-run --purge --valkey ram=1g; validate_all ) 2>&1 ) || rc=$?
+check "purge: --valkey ram= is refused" eq "$rc:$(has "$out" "is not a purge option" && echo y)" "1:y"
 vbody=$(declare -f validate_all)
 check "cli: validate_all applies the option" has "$vbody" "auto_updates_cli_apply"
 

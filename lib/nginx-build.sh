@@ -600,7 +600,12 @@ nginx_build_fit() { # out [bin [conf]]
   fi
   [[ -n ${why:-} ]] && rc=1
   _nginx_build_report_notes "$out"
-  (( rc == 0 )) || "$out" "- **nginx: the configuration needs a module the lean build leaves out** (${why:-nginx -t failed}); nginx keeps its current configuration"
+  # Only an unknown directive or variable means a module the build left out
+  # (1.22.52: a "zero size shared memory zone" was reported as one).
+  local what="the configuration fails nginx -t"
+  [[ ${why:-} =~ unknown\ directive|unknown\ \"[^\"]*\"\ variable ]] \
+    && what="the configuration needs a module the lean build leaves out"
+  (( rc == 0 )) || "$out" "- **nginx: ${what}** (${why:-nginx -t failed}); nginx keeps its current configuration"
   # The caller reported these; the next ensure must not repeat them.
   _nginx_build_disabled_seen
   return "$rc"

@@ -67,6 +67,11 @@ source "$ROOT/setup.sh"
 # deliberately exercise failure paths, so drop the trap; set -e still catches
 # genuinely unexpected errors.
 trap - ERR
+# The redo-log floor (1.22.52) reads the data directory's free space: fixed
+# below the 4 GB threshold so the planner cases do not follow the test
+# machine's disk; the floor checks set DATADIR_FREE_MB themselves.
+DATADIR_FREE_MB=1024
+mariadb_datadir_free_mb() { printf "%s" "$DATADIR_FREE_MB"; }
 # The memory plan reads two live facts (1.22.50): the host's Node.js
 # services and the InnoDB full-text tables of a running MariaDB.  The
 # planner cases below are fixed host classes, so neither may leak in from
@@ -3375,10 +3380,52 @@ check "64 GB host: the 64 MB log buffer does not follow a 4 GB -> 128 MB shrink"
   test "$lb_4g:$MARIADB_PROFILE_LOG_BUFFER" = 64M:64M
 check "64 GB host: a 128 MB pool's redo log is lifted to the 64 MB buffer" \
   test "$MARIADB_PROFILE_LOG_SIZE" = 64M
+mariadb_compute_profile 47104
+check "64 GB host: a 46 GB pool's redo log is capped at 4 GB (1.22.52)" \
+  test "$MARIADB_PROFILE_LOG_SIZE" = 4G
+mariadb_compute_profile 8192
+check "64 GB host: an 8 GB pool keeps its 25% (2 GB) redo log" \
+  test "$MARIADB_PROFILE_LOG_SIZE" = 2G
 mem_total_mb() { printf '1024'; }
 mariadb_compute_profile 128
-check "1 GB host: a 128 MB pool keeps its 25% (32 MB) redo log" \
+check "1 GB host: a 128 MB pool keeps its 25% (32 MB) redo log (under 4 GB free)" \
   test "$MARIADB_PROFILE_LOG_SIZE" = 32M
+# The 256 MB floor (1.22.52) with 4 GB or more free in the data directory.
+DATADIR_FREE_MB=4096; mariadb_compute_profile 128
+check "redo floor: a 128 MB pool gets 256 MB with 4 GB free" test "$MARIADB_PROFILE_LOG_SIZE" = 256M
+DATADIR_FREE_MB=4095; mariadb_compute_profile 128
+check "redo floor: skipped with under 4 GB free" test "$MARIADB_PROFILE_LOG_SIZE" = 32M
+DATADIR_FREE_MB=""; mariadb_compute_profile 128
+check "redo floor: skipped when the free space is unknown" test "$MARIADB_PROFILE_LOG_SIZE" = 32M
+DATADIR_FREE_MB=100000; mariadb_compute_profile 8192
+check "redo floor: a 2 GB redo log is not lowered" test "$MARIADB_PROFILE_LOG_SIZE" = 2G
+mem_total_mb() { printf '65536'; }; mariadb_compute_profile 128
+check "redo floor: lifts the 64 GB host's 64 MB redo log to 256 MB" test "$MARIADB_PROFILE_LOG_SIZE" = 256M
+mem_total_mb() { printf '1024'; }
+DATADIR_FREE_MB=1024
+mariadb_compute_profile 128
+# The redo log resizes online from MariaDB 10.9 (1.22.52): 22.04's 10.6
+# defers it to the next restart instead of restarting with the web paused.
+redo_online_for() { ( RV=$1; mariadb_server_version() { printf "%s" "$RV"; }; mariadb_redo_resize_online && echo y || echo n ); }
+check "redo log online: 10.6 no, 10.9 / 10.11 / 11.8 yes, unknown yes" \
+  test "$(redo_online_for 10.6.21)$(redo_online_for 10.9.1)$(redo_online_for 10.11.13)$(redo_online_for 11.8.6)$(redo_online_for '')" = nyyyy
+redo_apply_calls() {
+  (
+    RV=$1
+    mariadb_server_version() { printf "%s" "$RV"; }
+    stub_set_keys=""
+    mariadb_set_global_verified() { stub_set_keys+="$1 "; return 0; }
+    opt_report() { :; }
+    mariadb_apply_online_keys "$TMP/cnf-online-a" "$TMP/cnf-online-b" >/dev/null 2>&1
+    printf '%s' "$stub_set_keys"
+  )
+}
+printf '[mysqld]\ninnodb_buffer_pool_size = 1G\ninnodb_log_file_size = 256M\ninnodb_io_capacity = 2000\n' > "$TMP/cnf-online-a"
+printf '[mysqld]\ninnodb_buffer_pool_size = 2G\ninnodb_log_file_size = 512M\ninnodb_io_capacity = 2000\n' > "$TMP/cnf-online-b"
+check "MariaDB 10.6: a redo-log change is not SET online (deferred, no restart)" \
+  test "$(redo_apply_calls 10.6.21)" = ""
+check "MariaDB 11.8: a redo-log change is SET online" \
+  test "$(redo_apply_calls 11.8.6)" = "innodb_log_file_size "
 # The online ceiling: 80% of RAM, written as loose- (older 10.11 lacks it),
 # and ignored when deciding whether a restart is needed.
 check "innodb_buffer_pool_size_max is 80% of RAM, never below the pool" \
@@ -3436,6 +3483,32 @@ app_persistent_db_configs() { printf '0'; }
 mariadb_compute_profile 2048
 check "max_connections keeps the 2000 cap without persistent applications" \
   test "$MARIADB_PROFILE_MAX_CONN" -eq 2000
+# 1.22.52: the floor is the observed peak (Max_used_connections) plus a
+# quarter, at most the live ceiling; a live ceiling an earlier run wrote is
+# no longer kept by itself (max_connections only ever rose).
+mc_live() { # live-max max-used -> MARIADB_PROFILE_MAX_CONN
+  (
+    php_pool_max_children() { printf '144'; }
+    app_persistent_db_configs() { printf '0'; }
+    systemctl() { [[ $* == *is-active* ]]; }
+    stub_live=$1 stub_used=$2
+    mariadb() {
+      case "$*" in
+        *'@@max_connections'*) printf '%s\n' "$stub_live" ;;
+        *Max_used_connections*) printf 'Max_used_connections\t%s\n' "$stub_used" ;;
+        *) return 1 ;;
+      esac
+    }
+    mariadb_compute_profile 2048
+    printf '%s' "$MARIADB_PROFILE_MAX_CONN"
+  )
+}
+check "max_connections: a stale larger live ceiling (3000, peak 40) falls back to the formula (230)" \
+  test "$(mc_live 3000 40)" -eq 230
+check "max_connections: a real peak (400) keeps peak*1.25 (500) above the formula" \
+  test "$(mc_live 3000 400)" -eq 500
+check "max_connections: the peak floor never exceeds the live ceiling (peak 900, live 1000)" \
+  test "$(mc_live 1000 900)" -eq 1000
 php_pool_max_children() { printf '144'; }
 app_persistent_db_configs() { printf '1'; }
 unset -f mariadb
@@ -3666,9 +3739,9 @@ valkey_live_used_mb() { return 0; }
 # An existing server may already allow more than the computed thread*32
 # ceiling.  A tune must preserve it instead of rewriting it to 2000.
 systemctl() { return 0; }
-mariadb() { printf '5000\n'; }
+mariadb() { case "$*" in *Max_used*) printf "Max_used_connections\t4800\n" ;; *) printf "5000\n" ;; esac; }
 mariadb_compute_profile 4096
-check "existing max_connections above 2000 is preserved" \
+check "existing max_connections above 2000 that traffic used is preserved" \
   test "$MARIADB_PROFILE_MAX_CONN" -eq 5000
 unset -f mariadb systemctl
 
@@ -4071,12 +4144,12 @@ mariadb_io_capacity() { printf '10000 20000'; }
 mariadb_compute_profile 32768
 check "table_open_cache follows max_connections (1000 workers -> 1300 -> 20800)" \
   test "$MARIADB_PROFILE_OPEN_CACHE" -eq 20800
-check "redo log is 8 GB for a 32 GB pool on NVMe (25%)" \
-  test "$(size_to_mb "$MARIADB_PROFILE_LOG_SIZE")" -eq 8192
+check "redo log is capped at 4 GB for a 32 GB pool on NVMe" \
+  test "$(size_to_mb "$MARIADB_PROFILE_LOG_SIZE")" -eq 4096
 mariadb_storage_class() { printf ssd; }
 mariadb_compute_profile 32768
-check "redo log stays at 25% on SSD (8 GB, no disk-class cap)" \
-  test "$(size_to_mb "$MARIADB_PROFILE_LOG_SIZE")" -eq 8192
+check "redo log is capped at 4 GB on SSD too (no disk-class cap)" \
+  test "$(size_to_mb "$MARIADB_PROFILE_LOG_SIZE")" -eq 4096
 php_pool_max_children() { printf 0; }
 effective_cpus() { printf 4; }
 mariadb_compute_profile 2048
@@ -4119,6 +4192,8 @@ check "PHP memory_limit drops to 128M under 2 GB" \
 sysctl_body=$(sed -n '/^configure_sysctl()/,/^}/p' "$ALL_SRC")
 check "min_free_kbytes floor scales below 4 GB" \
   grep -q 'min_free < 16384' <<<"$sysctl_body"
+check "min_free_kbytes: a live value our own profile wrote is not kept (1.22.52)" \
+  grep -qF '$live_min_free != "$ours_min_free"' <<<"$sysctl_body"
 
 # ---------------------------------------------------------------------------
 # App-aware worker cap and asset precompression (1.11.0)
@@ -4314,7 +4389,12 @@ check "restore_snapshot_dir fails on a missing snapshot" snap_missing_fails
 # php_ini_profile: OPcache RAM/16 (128..512), memory_limit RAM/8 (256..512,
 # 128 under 2 GB), realpath cache RAM*2 KB (4096..16384).
 php_ini_profile 7935
-check "php_ini_profile 7935 MB (an 8 GB VM): OPcache rounded to whole 2 MB (494, not 495)" test "$PHP_PROFILE_OPCACHE_MB" -eq 494
+check "php_ini_profile 7935 MB (an 8 GB VM): 256 MB steps, OPcache 480 (whole 2 MB)" test "$PHP_PROFILE_OPCACHE_MB" -eq 480
+php_ini_profile 3797; pip_a="$PHP_PROFILE_OPCACHE_MB:$PHP_PROFILE_MEMORY_MB:$PHP_PROFILE_REALPATH_KB"
+php_ini_profile 3800; pip_b="$PHP_PROFILE_OPCACHE_MB:$PHP_PROFILE_MEMORY_MB:$PHP_PROFILE_REALPATH_KB"
+check "php_ini_profile: a few MB of MemTotal drift (3797 vs 3800) writes the same php.ini values" test "$pip_a" = "$pip_b"
+php_ini_profile 1980
+check "php_ini_profile: a 2 GB VM (1980 MB) keeps the 128M memory_limit" test "$PHP_PROFILE_MEMORY_MB" -eq 128
 php_ini_profile 1024
 check "php_ini_profile 1 GB: 128M OPcache, 128M memory_limit, 4096K realpath" \
   test "$PHP_PROFILE_OPCACHE_MB" -eq 128 -a "$PHP_PROFILE_MEMORY_MB" -eq 128 -a "$PHP_PROFILE_REALPATH_KB" -eq 4096
@@ -7736,6 +7816,18 @@ check "nginx-build pre: a build made on another CPU stays down and starts setup-
   test "$(af_case cpumoved)" = "rc=1 1"
 check "nginx_build_fit runs the tool's fit and reports each commented directive" \
   bash -c 'sed -n "/^nginx_build_fit()/,/^}/p" "$1" | grep -qE "nginx_build_run_tool [^#]*fit"' _ "$ALL_SRC"
+# 1.22.52: only an unknown directive or variable is called a missing module.
+fit_msg() ( # nginx -t line -> the report line
+  NGINX_BIN=$TMP/fit-nginx; printf '#!/bin/sh\n' > "$NGINX_BIN"; chmod +x "$NGINX_BIN"
+  NGINX_BUILD_TOOL=$NGINX_BIN
+  nginx_build_run_tool() { NGINX_BUILD_LAST_OUT=$FIT_OUT; return 1; }
+  _nginx_build_report_notes() { :; }; _nginx_build_disabled_seen() { :; }
+  FIT_OUT=$1 nginx_build_fit echo 2>/dev/null
+)
+check "fit: a zero-size zone is reported as a failed test, not a missing module" \
+  grep -qF "nginx: the configuration fails nginx -t" <<<"$(fit_msg 'nginx: [emerg] zero size shared memory zone "anubis_api"')"
+check "fit: an unknown directive is reported as a missing module" \
+  grep -qF "needs a module the lean build leaves out" <<<"$(fit_msg 'nginx: [emerg] unknown directive "auth_request" in /etc/nginx/x.conf:3')"
 
 # ---- Valkey compiled from source (lib/valkey-build.sh, tools/valkey-build.sh)
 check "install_valkey and optimize_valkey run valkey_build_ensure; --purge valkey runs valkey_build_purge" \

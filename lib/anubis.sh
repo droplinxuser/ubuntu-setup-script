@@ -17,12 +17,19 @@
 # Precedence like AUTO_UPDATES: the option, then SETUP_ANUBIS, then the host
 # file; an option or SETUP_ANUBIS is recorded in the host file.
 
-ANUBIS_BUILD_ROOT=${ANUBIS_BUILD_ROOT:-/usr/local/lib/setup-anubis}
-ANUBIS_BUILD_TOOL=$ANUBIS_BUILD_ROOT/anubis-build.sh
-ANUBIS_NGINX_DIR=${ANUBIS_NGINX_DIR:-/etc/nginx}
+ANUBIS_BUILD_ROOT=/usr/local/lib/setup-anubis
+ANUBIS_NGINX_DIR=/etc/nginx
 # The verdict cache of the nginx tree (proxy_cache_path in
 # h5bp/anubis/available/http.conf); nginx creates it, off removes it.
-ANUBIS_CACHE_DIR=${ANUBIS_CACHE_DIR:-/home/anubis_cache}
+ANUBIS_CACHE_DIR=/home/anubis_cache
+# Only the unit tests may point these elsewhere: a stray export in an
+# operator shell must never steer the rm -rf of the off path (1.22.52).
+if [[ ${SETUP_TEST_SOURCE_ONLY:-0} == 1 ]]; then
+  ANUBIS_BUILD_ROOT=${SETUP_TEST_ANUBIS_BUILD_ROOT:-$ANUBIS_BUILD_ROOT}
+  ANUBIS_NGINX_DIR=${SETUP_TEST_ANUBIS_NGINX_DIR:-$ANUBIS_NGINX_DIR}
+  ANUBIS_CACHE_DIR=${SETUP_TEST_ANUBIS_CACHE_DIR:-$ANUBIS_CACHE_DIR}
+fi
+ANUBIS_BUILD_TOOL=$ANUBIS_BUILD_ROOT/anubis-build.sh
 ANUBIS_CLI=""
 ANUBIS_PERSIST=0
 ANUBIS_INVALID=""
@@ -81,6 +88,26 @@ anubis_install_support() {
     || install -m 644 "${SCRIPT_DIR}/anubis-build.conf" "$ANUBIS_BUILD_ROOT/anubis-build.conf"
   cmp -s "${SCRIPT_DIR}/tools/anubis-build.sh" "$ANUBIS_BUILD_TOOL" \
     || install -m 755 "${SCRIPT_DIR}/tools/anubis-build.sh" "$ANUBIS_BUILD_TOOL"
+}
+
+# An enabled gate follows the tree it was just synced with (1.22.52): the
+# rsync of the nginx tree leaves enabled/ alone, so a host kept the old
+# copies while the tree's own files (h5bp/anubis/locations.conf) already
+# used the new ones' zones, and `nginx -t` refused the whole new tree
+# ("zero size shared memory zone").  Runs before that test; a gate that is
+# off (no enabled/ files) stays off, and anubis_apply converges later.
+anubis_includes_refresh() { # NGINX_DIR
+  local d=$1/h5bp/anubis f
+  [[ -d $d/available ]] || return 0
+  compgen -G "$d/enabled/*.conf" >/dev/null || return 0
+  for f in "$d"/available/*.conf; do
+    [[ -f $f ]] || continue
+    cmp -s "$f" "$d/enabled/${f##*/}" || install -m 644 "$f" "$d/enabled/${f##*/}"
+  done
+  for f in "$d"/enabled/*.conf; do
+    [[ -f $d/available/${f##*/} ]] || rm -f "$f"
+  done
+  return 0
 }
 
 # 0 when enabled/ changed: every available/*.conf copied, nothing else kept.

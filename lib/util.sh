@@ -658,10 +658,19 @@ cron_compact_managed() {
 # /etc/nginx/scripts/cloudflare.sh line is kept too: it is the live web
 # tree (R43, R75).
 cron_strip_legacy_jobs() {
+  # Only a bare job: the command (field 6, after the schedule) is the tool
+  # itself and the line chains nothing (&&, ||, ;, |).  An operator's
+  # "mysqlbkup.sh && rsync ..." or "... | mail" is theirs and stays (1.22.52;
+  # these were deleted on every install and --optimize).
   awk '
-    /\/usr\/bin\/find[[:space:]]+\/var\/www([[:space:]]|\/|$)/ && /chown/ { next }
-    /\/usr\/bin\/mariadb-check/ { next }
-    /\/usr\/local\/bin\/mysqlbkup\.sh/ { next }
+    # find'"'"'s own "-exec ... \;" is not a chain.
+    function chained(s,  t) { t = s; gsub(/\\;/, "", t); return t ~ /&&|\|\||;|\|/ }
+    /^[[:space:]]*#/ || NF < 6 { print; next }
+    { cmd = $0; for (i = 1; i <= 5; i++) sub(/^[[:space:]]*[^[:space:]]+/, "", cmd) }
+    chained(cmd) { print; next }
+    $6 == "/usr/bin/find" && $7 ~ /^\/var\/www\/?$/ && cmd ~ /chown/ { next }
+    $6 == "/usr/bin/mariadb-check" { next }
+    $6 == "/usr/local/bin/mysqlbkup.sh" { next }
     { print }
   '
 }
@@ -887,3 +896,14 @@ cron_remove_line() {
   return 0
 }
 
+
+# One checksum over every regular file under the given paths (missing paths
+# count as empty): unchanged before and after an install step means the
+# service needs no restart (1.22.52, install_mariadb / install_elastic).
+service_conf_state() {
+  local p
+  for p in "$@"; do
+    [[ -e $p ]] || continue
+    find "$p" -type f -print0 2>/dev/null
+  done | LC_ALL=C sort -z | xargs -0r md5sum 2>/dev/null | md5sum | cut -d' ' -f1
+}

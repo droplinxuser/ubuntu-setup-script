@@ -544,13 +544,16 @@ which nginx's user joins) and has no network access at all
 (`RestrictAddressFamilies=AF_UNIX`; `systemd-analyze security` 1.1).  The
 daily `setup-build-refresh.timer` refreshes the crawler list and rebuilds
 when the pinned commit or the CPU level changed.  If Anubis is down, nginx
-serves every page without the check (fail open, 2 s timeouts).  nginx
+serves pages without the check (fail open, 2 s timeouts), limited to 2 a
+second after a burst of 30 per address since 1.22.52; Anubis's own pages
+(`/.within.website/`) are limited to 5 a second after 20, and its check
+URL answers only nginx's subrequest.  nginx
 keeps Anubis's "valid" verdict 5 minutes per cookie and address
 (`/home/anubis_cache`, a 4 MB zone), so a pass holder's pages skip the
 signature check; a refusal is never stored.  `anubis=off` removes the
 gate, the unit, the binary, the key, the crawler list and the verdict
 cache; `--purge nginx` does too.  The gate needs nginx with `auth_request` (build recipe 9,
-1.22.51) and the nginx tree 1.7.10.
+1.22.51) and the nginx tree 1.7.10 (1.7.11 for the limits above).
 
 ### PHP (`--php`)
 
@@ -836,7 +839,7 @@ stack.
 |---|---|---|
 | `user=U` | required | admin user, created for `localhost`, `127.0.0.1` and `::1` (needed with `skip_name_resolve`) |
 | `pass=P` | required | its password; also written to `/etc/mysqlbkup.cnf` (mode 600) |
-| `size=auto\|4gb` | `auto` | InnoDB buffer pool: `auto` = live data+index plus 5% (128 MB minimum; the whole database fits whenever RAM allows: the ceiling is the shared 80%-of-RAM budget after the PHP, Valkey, Elasticsearch and HugePages reservations, trimmed only when they do not all fit; 1.22.22, before it a host with other services capped the pool at half of RAM). A live pool more than one 5% step plus one InnoDB chunk (128 MB, or the live `innodb_buffer_pool_chunk_size` when larger) above the target is shrunk to it online (no restart on MariaDB 10.9+, where the redo log resizes online too; the first 1.21.49 run restarts once where a small pool had capped the redo log buffer), so the pool never holds RAM the data does not use; an empty database gets 128 MB on a fresh install and on `--optimize` alike (1.22.50; a fresh install used to book `clamp(RAM/16, 256 MB, 4 GB)`, which the next `--optimize` shrank), and an import re-plans from its data. The redo log is 25% of the pool (at least the log buffer, so a shrink stays online). `loose-innodb_buffer_pool_size_max` = 80% of RAM lets a pool grow online after a restart (address space only; ignored by releases without it, and never itself a reason to restart). An explicit size is reserved verbatim |
+| `size=auto\|4gb` | `auto` | InnoDB buffer pool: `auto` = live data+index plus 5% (128 MB minimum; the whole database fits whenever RAM allows: the ceiling is the shared 80%-of-RAM budget after the PHP, Valkey, Elasticsearch and HugePages reservations, trimmed only when they do not all fit; 1.22.22, before it a host with other services capped the pool at half of RAM). A live pool more than one 5% step plus one InnoDB chunk (128 MB, or the live `innodb_buffer_pool_chunk_size` when larger) above the target is shrunk to it online (no restart on MariaDB 10.9+, where the redo log resizes online too; the first 1.21.49 run restarts once where a small pool had capped the redo log buffer), so the pool never holds RAM the data does not use; an empty database gets 128 MB on a fresh install and on `--optimize` alike (1.22.50; a fresh install used to book `clamp(RAM/16, 256 MB, 4 GB)`, which the next `--optimize` shrank), and an import re-plans from its data. The redo log is 25% of the pool, at least 256 MB when the data directory has 4 GB free (1.22.52: 2-4 % more write and update throughput than the 64 MB a small pool gave) and at most 4 GB (at least the log buffer, so a shrink stays online; on MariaDB 10.6 a change waits for the next restart instead of restarting the server). `loose-innodb_buffer_pool_size_max` = 80% of RAM lets a pool grow online after a restart (address space only; ignored by releases without it, and never itself a reason to restart). An explicit size is reserved verbatim |
 | `bind=ADDR[,ADDR...]` | `127.0.0.1` | comma-separated IPv4 addresses and/or `::1`; `IPV4` resolves the public address and falls back to the local outbound IPv4 behind NAT. TCP 3306 is never opened in the firewall |
 
 MariaDB stays the apt package (`mariadb-server`, `mariadb-client`) and needs
@@ -920,7 +923,7 @@ Hardware profile (`99-setup-optimize.cnf`):
 | `innodb_io_capacity` / `_max` | NVMe 10000/20000 (VPS 3000/6000); SSD 4000/8000 (VPS 1000/2000); HDD 400/800 with `flush_neighbors=1` |
 | I/O threads | `clamp(threads/2, 4, 16)` |
 | `thread_handling` | `pool-of-threads`, sized to the CPUs |
-| `max_connections` | PHP workers x 1.25 + 50 (threads x 32 without PHP), 200..2000, never below a live larger value |
+| `max_connections` | PHP workers x 1.25 + 50 (threads x 32 without PHP), 200..2000, never below the peak since the server started (`Max_used_connections`) plus a quarter, at most the live value (1.22.52; earlier releases kept any larger live value, so it only ever rose) |
 | Table caches | `clamp(max_connections x 16, 4000, 32768)` |
 | Temp tables | `clamp(RAM/256, 32, 256) MB`, capped at pool/8 |
 | Query cache | `query_cache_type = 1`, `query_cache_size` = RAM/1024 rounded down to 8 MB, clamped to 16-64 MB, `query_cache_limit = 1M` (1.22.36; off with `SETUP_MARIADB_QUERY_CACHE=0`) |
@@ -1408,7 +1411,7 @@ the run exits non-zero; a tuner must therefore check its own writes, because
    fit are trimmed Elasticsearch first, then Valkey, then MariaDB. A MariaDB
    pool or Valkey maxmemory well above data+5% / data+20% is shrunk online,
    so no service holds RAM its data does not use, and the redo log is 25% of
-   the pool. The plan also books memory no setting names:
+   the pool (256 MB..4 GB). The plan also books memory no setting names:
    the Elasticsearch direct (off-heap) ceiling -- heap/2 by JVM ergonomics,
    or an operator `-XX:MaxDirectMemorySize` from `jvm.options` or
    `jvm.options.d` (below the 4 GB class part of it may sit in the OS
@@ -1819,7 +1822,7 @@ The nginx configuration, the MariaDB backup utility (`mysqlbackup`, since
   exempt), so a remote load generator needs no exemption unless it requests
   missing or denied URLs. Results and
   findings: `tests/stress-site/RESULTS.md` (one section per audit cycle) and
-  the current cycle report `tests/stress-site/AUDIT-20261208-1.22.50.md`.
+  the current cycle report `tests/stress-site/AUDIT-20261208-1.22.52.md`.
 - `tests/deploy-audit/`: `host-manifest.sh` and `state-snapshot.sh` capture a
   host or the managed configuration for diffing (install/`--optimize`
   parity), `restore-baseline.sh` returns a disposable test host to a

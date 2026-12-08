@@ -655,6 +655,17 @@ mariadb_storage_class() {
   printf '%s' "$class"
 }
 
+# Free MB on the filesystem of the MariaDB data directory (the redo floor in
+# mariadb_compute_profile); empty when it cannot be read.  Before the first
+# install the directory does not exist yet: /var/lib holds it.
+mariadb_datadir_free_mb() {
+  local dir
+  for dir in /var/lib/mysql /var/lib/mariadb /var/lib; do
+    [[ -d $dir ]] && break
+  done
+  df -Pm "$dir" 2>/dev/null | awk 'NR == 2 { print $4 }'
+}
+
 # innodb_io_capacity / innodb_io_capacity_max by disk class and host type.
 # A VPS keeps lower background-flush targets: provider IOPS caps make the
 # dedicated-host values unreachable and InnoDB then flushes too aggressively.
@@ -1001,13 +1012,26 @@ mariadb_compute_profile() {
   local size_mb=$1 logsize open_cache aria_mb threads max_conn current_max="" kept_max=0
   local disk_class io_read io_write io_threads lru_depth flush_neighbors tmp_mb thread_cache ram_mb
   disk_class=$(mariadb_storage_class)
-  # Redo log: 25% of the total buffer pool, as mysqltuner recommends.  The
-  # ratio is what bounds the checkpoint window: too small and every commit
-  # forces a flush, too large and recovery after a crash gets long.  No upper
-  # cap: the pool follows the live data (--optimize), so a large ratio
-  # stays proportional instead of silently dropping below 25%.
+  # Redo log: 25% of the total buffer pool, as mysqltuner recommends, at
+  # most 4 GB (1.22.52).  The ratio bounds the checkpoint window: too small
+  # and every commit forces a flush, too large and recovery after a crash
+  # gets long.  Without the cap a 47 GB pool wrote an 11.7 GB redo log;
+  # 4 GB holds many minutes of a busy forum's writes, and MariaDB 10.11+
+  # shrinks it online.
   logsize=$(( size_mb / 4 ))
   (( logsize < 16 )) && logsize=16
+  (( logsize > 4096 )) && logsize=4096
+  # At least 256 MB (1.22.52): a small database's pool gave 32-64 MB, and
+  # the checkpoint flushing that forced cost 2-4 % of write and update
+  # throughput (mariadb-slap, 64 clients, Xeon E-2236 test host; 256 MB and
+  # 1 GB measured alike).  Disk only (the log is written with O_DIRECT, no
+  # RAM), so the floor is skipped when the data directory has under 4 GB
+  # free.
+  if (( logsize < 256 )); then
+    local free_mb
+    free_mb=$(mariadb_datadir_free_mb)
+    [[ $free_mb =~ ^[0-9]+$ ]] && (( free_mb >= 4096 )) && logsize=256
+  fi
   ram_mb=$(mem_total_mb)
   # innodb_log_buffer_size is not dynamic.  Sized from RAM (RAM/256,
   # 16..64 MB) it stays put when --optimize grows the pool online; it used to
@@ -1075,16 +1099,26 @@ mariadb_compute_profile() {
   # the RAM/256 figure that could exceed the whole pool on a tiny host).
   # The memory plan may cap it further (OPT_MARIADB_TMP_CAP_MB).
   tmp_mb=$(mariadb_tmp_table_mb "$ram_mb" "$size_mb" "${OPT_MARIADB_TMP_CAP_MB:-0}")
-  # Never lower an existing, larger ceiling: a busy application may already
-  # allow more than threads*32 connections, and a tune must not turn into
-  # "Too many connections" during a traffic peak.
+  # Never below what the server has really needed: the peak since its start
+  # (Max_used_connections) plus a quarter, at most the live ceiling, so a
+  # tune never turns into "Too many connections" during a traffic peak.
+  # Until 1.22.52 the live ceiling itself was kept, which is mostly an
+  # earlier run's own value: max_connections (and the table caches that
+  # follow it) only ever rose, long after the pool or the persistent
+  # applications that needed it were gone.
+  local max_used=""
   if command -v mariadb >/dev/null 2>&1 \
      && systemctl is-active --quiet mariadb 2>/dev/null; then
     current_max=$(mariadb -N -B -e 'SELECT @@max_connections' 2>/dev/null || true)
+    max_used=$(mariadb -N -B -e "SHOW GLOBAL STATUS LIKE 'Max_used_connections'" 2>/dev/null | awk '{print $2}' || true)
   fi
-  if [[ $current_max =~ ^[0-9]+$ ]] && (( current_max > max_conn )); then
-    max_conn=$current_max
-    kept_max=1
+  if [[ $max_used =~ ^[0-9]+$ ]]; then
+    max_used=$(( (max_used * 5 + 3) / 4 ))
+    [[ $current_max =~ ^[0-9]+$ ]] && (( max_used > current_max )) && max_used=$current_max
+    if (( max_used > max_conn )); then
+      max_conn=$max_used
+      kept_max=1
+    fi
   fi
   # The 2000 cap applies only to our computed value.  Capping a kept live
   # ceiling would lower a genuinely busy server (and reintroduce "Too many
@@ -1255,8 +1289,13 @@ write_mariadb_tuning_dropin() {
   local size_mb=$1
   local max_conn=${2:-}
   local cnf=${3:-/etc/mysql/mariadb.conf.d/99-setup-optimize.cnf}
-  mkdir -p "$(dirname "$cnf")"
-  {
+  # Written beside the file and moved over it only when complete (1.22.52):
+  # a write cut short on a full disk left a truncated drop-in that still
+  # parsed, so MariaDB restarted on its defaults and the run reported OK.
+  # The temporary name does not end in .cnf, so !includedir never reads it.
+  local new="${cnf}.setup-new"
+  mkdir -p "$(dirname "$cnf")" || return 1
+  if ! {
     cat <<'EOF'
 # BEGIN setup.sh optimize
 # Hardware-aware MariaDB tuning; generated by setup.sh --optimize.
@@ -1266,8 +1305,12 @@ EOF
     mariadb_performance_settings "$size_mb" "$max_conn"
     mariadb_logging_settings
     printf '%s\n' '# END setup.sh optimize'
-  } > "$cnf"
-  chmod 644 "$cnf"
+  } > "$new" || [[ $(tail -n 1 "$new" 2>/dev/null) != "# END setup.sh optimize" ]] \
+     || ! chmod 644 "$new" || ! mv -f "$new" "$cnf"; then
+    rm -f "$new"
+    warn "Could not write ${cnf} (disk full?); the previous MariaDB tuning is kept"
+    return 1
+  fi
 }
 
 # Base (non-performance) settings in 50-server.cnf: charset, name resolution,
@@ -1545,6 +1588,12 @@ install_mariadb() {
     fi
   done
 
+  # A re-run on a live host restarts MariaDB only when its configuration
+  # changed (1.22.52): an unchanged one used to restart it anyway.
+  local mdb_state_before=""
+  if systemctl is-active --quiet mariadb 2>/dev/null; then
+    mdb_state_before=$(service_conf_state /etc/mysql /etc/systemd/system/mariadb.service.d)
+  fi
   configure_mariadb_apparmor
   # The package starts mariadb.service from its postinst.  Without the
   # drop-in that first start logs "Referenced but unset environment variable
@@ -1586,7 +1635,10 @@ install_mariadb() {
     fi
     return 1
   fi
-  if ! systemctl restart mariadb; then
+  if [[ -n $mdb_state_before && $(service_conf_state /etc/mysql /etc/systemd/system/mariadb.service.d) == "$mdb_state_before" ]] \
+     && systemctl is-active --quiet mariadb; then
+    info "MariaDB: configuration unchanged; not restarted"
+  elif ! systemctl restart mariadb; then
     journalctl -u mariadb -n 80 --no-pager || true
     # A file can parse and still fail at start (a buffer pool or redo log
     # the host cannot allocate, a socket path that does not exist).  Put the
@@ -2299,6 +2351,11 @@ install_elastic() {
       ;;
   esac
 
+  # Restarted on a re-run only when its configuration changed (1.22.52).
+  local es_state_before=""
+  if systemctl is-active --quiet elasticsearch 2>/dev/null; then
+    es_state_before=$(service_conf_state /etc/elasticsearch /etc/systemd/system/elasticsearch.service.d)
+  fi
   apt_install elasticsearch
   ensure_log_dirs
 
@@ -2320,7 +2377,12 @@ install_elastic() {
   # uses Painless inline scripts.)
   systemctl daemon-reload
   systemctl enable elasticsearch.service
-  systemctl restart elasticsearch.service
+  if [[ -n $es_state_before && $(service_conf_state /etc/elasticsearch /etc/systemd/system/elasticsearch.service.d) == "$es_state_before" ]] \
+     && systemctl is-active --quiet elasticsearch; then
+    info "Elasticsearch: configuration unchanged; not restarted"
+  else
+    systemctl restart elasticsearch.service
+  fi
 
   if ! wait_for_cmd 180 curl -fsS "$es_url"; then
     journalctl -u elasticsearch -n 80 --no-pager || true

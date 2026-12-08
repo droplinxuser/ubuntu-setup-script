@@ -562,6 +562,17 @@ mariadb_server_version() {
   printf '%s' "${v%%-*}"
 }
 
+# True when the running MariaDB resizes innodb_log_file_size online (10.9+).
+# An unreadable version keeps the old behaviour: try the SET, which is read
+# back and falls back to the restart path when refused.
+mariadb_redo_resize_online() {
+  local v major minor
+  v=$(mariadb_server_version)
+  [[ $v =~ ^([0-9]+)\.([0-9]+) ]] || return 0
+  major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]}
+  (( major > 10 || (major == 10 && minor >= 9) ))
+}
+
 # True when two generated MariaDB configs differ only in the buffer-pool size,
 # so the value can be applied online without a restart.
 # Keys of the tuning drop-in that a running server accepts through SET
@@ -664,6 +675,14 @@ mariadb_apply_online_keys() {
     # SET while 10.11/11.4 still resize in the background is rejected and
     # would turn an online resize into a restart.
     [[ $key == innodb_buffer_pool_size ]] && continue
+    # The redo log is resizable online from MariaDB 10.9 only.  Ubuntu
+    # 22.04's 10.6 refuses the SET, which used to turn every pool re-plan
+    # into a restart with the web tier paused; there it waits for the next
+    # restart like the deferred keys (1.22.52).
+    if [[ $key == innodb_log_file_size ]] && ! mariadb_redo_resize_online; then
+      opt_report "- ${key}=${after} applies at the next MariaDB restart (MariaDB $(mariadb_server_version) resizes the redo log only at startup; no restart now)"
+      continue
+    fi
     if [[ $key == query_cache_* ]]; then
       (( qc_skip )) && continue
       if ! mariadb_set_global_verified "$key" "$after"; then
@@ -1028,7 +1047,13 @@ optimize_mariadb() {
     cp -a "$cnf" "$cnf_old"
   fi
 
-  write_mariadb_tuning_dropin "$size_mb" "$max_conn" "$cnf"
+  if ! write_mariadb_tuning_dropin "$size_mb" "$max_conn" "$cnf"; then
+    # The previous drop-in is untouched (the new one is moved over it only
+    # when complete): nothing to apply, nothing to restart.
+    opt_report "- FAILED: could not write \`${cnf}\` (disk full?); the previous tuning stays in effect"
+    [[ -n $cnf_old ]] && rm -f "$cnf_old"
+    return 1
+  fi
   mariadb_query_cache_persist
   cnf_after=$(file_md5 "$cnf")
   opt_report "- Wrote \`${cnf}\` (buffer=${buffer}, max_connections=${max_conn}, back_log=${backlog})"
@@ -3130,13 +3155,65 @@ opt_log_errors() {
   fi
 }
 
+# The service logs that do not go to the journal (1.22.52): MariaDB writes
+# log_error, nginx and PHP-FPM their own error_log.  opt_log_mark records
+# where each ends when --optimize starts; opt_log_warnings reports the
+# warning- and error-level lines written after that, so a deprecated key or
+# an nginx "[warn]" that leaves the service running is no longer silent.
+OPT_LOG_FILES=("${LOG_ROOT}/nginx/error.log" "${LOG_ROOT}/php/php-fpm.log" "${LOG_ROOT}/mariadb/error.log")
+declare -gA OPT_LOG_OFFSET=()
+opt_log_mark() {
+  local f
+  OPT_LOG_OFFSET=()
+  for f in "${OPT_LOG_FILES[@]}"; do
+    OPT_LOG_OFFSET[$f]=$(stat -c %s "$f" 2>/dev/null || printf 0)
+  done
+}
+# Lines FILE gained since opt_log_mark (all of it when it was rotated or
+# truncated meanwhile).
+opt_log_new_lines() {
+  local f=$1 size start
+  [[ -r $f ]] || return 0
+  size=$(stat -c %s "$f" 2>/dev/null || printf 0)
+  start=${OPT_LOG_OFFSET[$f]:-0}
+  (( size < start )) && start=0
+  (( size > start )) || return 0
+  tail -c +"$(( start + 1 ))" "$f" 2>/dev/null || true
+}
+# Report LABEL's new warning/error lines in FILE matching ERE (at most 3,
+# with the count).
+opt_log_warnings() {
+  local f=$1 label=$2 ere=$3 hits n line
+  hits=$(opt_log_new_lines "$f" | grep -E -- "$ere" || true)
+  [[ -n $hits ]] || return 0
+  n=$(grep -c . <<<"$hits")
+  opt_report "- ${label}: ${n} warning/error line(s) in \`${f}\` since start (review):"
+  while IFS= read -r line; do
+    line=$(printf '%s' "$line" | tr '`' "'" | cut -c1-300)
+    opt_report "  \`${line}\`"
+  done < <(tail -n 3 <<<"$hits")
+}
+# Warning lines of a config test that passed (nginx -t, php-fpm -t): a
+# passing test exits 0 with its warnings on stderr, which were discarded.
+opt_test_warnings() {
+  local label=$1 out=$2 line hits
+  hits=$(grep -iE '\[warn\]|warning|deprecated|notice' <<<"$out" || true)
+  [[ -n $hits ]] || return 0
+  opt_report "- ${label}: the configuration test passed with warnings (review):"
+  while IFS= read -r line; do
+    line=$(printf '%s' "$line" | tr '`' "'" | cut -c1-300)
+    opt_report "  \`${line}\`"
+  done < <(head -n 3 <<<"$hits")
+}
+
 verify_optimized_services() {
   local rc=0 ver sock es_url code nginx_bin out
   nginx_bin=$(opt_nginx_bin)
   opt_report "## Verification"
 
   if [[ -x $nginx_bin ]] && systemctl is-active --quiet nginx; then
-    if "$nginx_bin" -t >/dev/null 2>&1; then
+    if out=$("$nginx_bin" -t 2>&1); then
+      opt_test_warnings nginx "$out"
       local ports
       ports=$(opt_listen_ports nginx)
       if [[ -n $ports ]]; then
@@ -3150,6 +3227,9 @@ verify_optimized_services() {
       rc=1
     fi
     opt_log_errors nginx nginx
+    # Runtime warnings only: an upstream timeout or a client error is a
+    # request's problem, not the configuration's.
+    opt_log_warnings "${LOG_ROOT}/nginx/error.log" nginx '\[(emerg|alert|crit|warn)\]'
   fi
   if [[ " ${OPT_DETECTED[*]} " == *" php:"* ]]; then
     (( ${OPT_PHP_OK:-0} )) || opt_report "- PHP: no primary pool was optimized; nginx upstream left unchanged"
@@ -3166,9 +3246,11 @@ verify_optimized_services() {
         rc=1
       else
         opt_report "- PHP ${ver}: active, listener \`${sock:-unknown}\`"
+        opt_test_warnings "PHP ${ver}" "$out"
       fi
       opt_log_errors "php${ver}-fpm" "PHP ${ver}"
     done < <(php_fpm_versions)
+    opt_log_warnings "${LOG_ROOT}/php/php-fpm.log" "PHP-FPM" '(WARNING|ERROR|ALERT|EMERGENCY): '
   fi
   if [[ " ${OPT_DETECTED[*]} " == *" mariadb "* ]] && systemctl is-active --quiet mariadb; then
     if mariadb -e 'SELECT 1' >/dev/null 2>&1; then
@@ -3178,6 +3260,7 @@ verify_optimized_services() {
       rc=1
     fi
     opt_log_errors mariadb MariaDB
+    opt_log_warnings "${LOG_ROOT}/mariadb/error.log" MariaDB '\[(Warning|ERROR)\]'
   fi
   if [[ " ${OPT_DETECTED[*]} " == *" valkey "* ]] && systemctl is-active --quiet valkey-server; then
     if valkey_endpoint_pong "$(opt_valkey_cli)" "$(valkey_conf_get /etc/valkey/valkey.conf unixsocket)"; then

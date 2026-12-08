@@ -1128,8 +1128,9 @@ out=$(NOFILE_UNIT_DIRS=$TMP/nf-marked NOFILE_FILE_MAX=10485760 NOFILE_CPUS=12 NO
 check "nofile: the report names the unit value, connection_limit and expected sockets" \
   has "$out" "LimitNOFILE centrifugo: unit 65536 / connection_limit 61440 (10000 expected sockets)"
 mb_case() { CENTRIFUGO_CONNS=auto CF_TEST_MEM_MB=$1; printf '%s:%s' "$(centrifugo_conns)" "$(centrifugo_mem_mb)"; }
-check "memory: auto sockets one per MB of RAM, 2000..10000 (1, 2, 3.9, 8, 64 GB)" eq "$(mb_case 1024),$(mb_case 2048),$(mb_case 3900),$(mb_case 8192),$(mb_case 65536)" "2000:237,2048:240,3900:371,8192:672,10000:800"
+check "memory: auto sockets one per MB of RAM in 256 MB steps, 2000..10000 (1, 2, 3.9, 8, 64 GB)" eq "$(mb_case 1024),$(mb_case 2048),$(mb_case 3900),$(mb_case 8192),$(mb_case 65536)" "2000:237,2048:240,3840:366,8192:672,10000:800"
 check "memory: no cliff at the 4 GB class (3499 vs 3501 MB within 1 MB of booking)" bash -c '(( $2 - $1 <= 1 ))' _ "$(CENTRIFUGO_CONNS=auto CF_TEST_MEM_MB=3499; centrifugo_mem_mb)" "$(CENTRIFUGO_CONNS=auto CF_TEST_MEM_MB=3501; centrifugo_mem_mb)"
+check "memory: a few MB of MemTotal drift (3797 vs 3800) plans the same sockets" eq "$(mb_case 3797)" "$(mb_case 3800)"
 check "memory: the booking is capped at 2048 MB" eq "$(CENTRIFUGO_CONNS=200000; centrifugo_mem_mb)" 2048
 CENTRIFUGO_CONNS=10000; CF_TEST_MEM_MB=8192
 check "memory: booked off the services' share and counted as booked" \
