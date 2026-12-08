@@ -8,6 +8,37 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.55 (2026-12-08)
+
+Security:
+
+- **One request rate for credentials, 403, 404 and the USS token route**
+  (operator request; nginx tree 1.7.13).  Every per-address limit outside
+  the Anubis gate is now 20 a minute after a burst of 10, each in its own
+  bucket so a scanner's misses never spend a visitor's login attempts:
+  - `limit_req_403`: was 30 a minute after 20;
+  - `limit_req_404`: was 2 a second after 120;
+  - `uss_acc_rt_token` (per session): was 6 a minute after 10;
+  - `uss_acc_rt_addr` (per address): was 60 a minute after 60;
+  - `limit_req_login` already had this rate.
+  A page that references more than about 10 missing images or avatars
+  now gets 429 for the rest (PHP's own 404 pages are still not counted).
+  No template includes the token route limit
+  (`h5bp/location/xf_uss_token.conf`), so only a board that added it by
+  hand changes there; members behind one office or CGNAT address share
+  its 20 a minute.  Hosts pick the limits up at the next `--optimize`.
+- Tested on the Xeon E-2236 test host with the tree's own limiter files
+  in a scratch nginx, three rounds: from the host's network address the
+  first 429 came at request 11-12 for both 403 and 404, 3 more requests
+  passed after 9 s (20 a minute), spending the 404 bucket left the 403
+  bucket's burst whole, and loopback was never limited (30/30).  On the
+  token route: a new session cookie on every request still met 429 at
+  request 11 (the address bucket), one session from loopback met it at
+  request 11 (the session bucket).  The nginx tree's CI guards and the
+  tuning suite passed (4919 pass, 0 fail).
+  `tests/stress-site/security-probe.sh` expects the first 429 at attempt
+  9-20 and waits 3.2 s (one token) before re-asking a limited probe.
+
 ## 1.22.54 (2026-12-08)
 
 Security:

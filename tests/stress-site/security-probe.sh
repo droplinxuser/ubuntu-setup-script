@@ -28,8 +28,8 @@ bad() { F=$((F+1)); printf 'FAIL  %s   [%s]\n' "$1" "$2"; }
 # PROBE_IP can override the address that is connected to, which changes the
 # source address nginx sees (used for the loopback-only wp-cron rule).
 # A 429 is the 403/404 limiter of nginx 1.7.9 (h5bp/errors/limit_req_errors.conf,
-# 30 denials a minute per address after 20): the probe waits for the next
-# token and asks again, so the code checked is the rule's, not the limiter's.
+# 20 denials a minute per address after 10 since 1.7.13): the probe waits for
+# the next token and asks again, so the code checked is the rule's, not the limiter's.
 LIMITED=0
 probe() {
   local name=$1 host=$2 path=$3; shift 3
@@ -38,7 +38,7 @@ probe() {
     code=$(curl -sk --max-time 20 --path-as-is --resolve "$host:443:$ip" \
              -o "$T/body" -D "$T/hdr" -w '%{http_code}' "https://$host$path")
     [[ $code == 429 ]] || break
-    LIMITED=$((LIMITED + 1)); sleep 2.2
+    LIMITED=$((LIMITED + 1)); sleep 3.2
   done
   local c
   for c in "$@"; do
@@ -305,8 +305,8 @@ fi
 
 # 403 / 404 limiter (nginx tree 1.7.9): from the host's network address a
 # run of denied or missing paths turns into 429 once the burst is spent
-# (403: 20, 404: 120); loopback is exempt.  A missing .php file is the 404
-# nginx itself answers (try_files $uri =404) on WordPress and XenForo alike;
+# (10 each since nginx tree 1.7.13); loopback is exempt.  A missing .php file
+# is the 404 nginx itself answers (try_files $uri =404) on WordPress and XenForo alike;
 # a pretty URL would reach PHP, whose own 404 page is not limited.
 burst_first429() { # ip host path count -> attempt of the first 429 (0: none)
   local i code
@@ -320,11 +320,11 @@ LGEN=$GEN
 # The probes above spent this address's buckets: 60 s refills both.
 sleep 61
 n=$(burst_first429 "$EXT_IP" "$LGEN" /.git/config 60)
-if (( n > 15 && n <= 40 )); then ok "403 answers are rate-limited per address (429 at attempt $n)"
-else bad "403 answers are rate-limited per address" "first 429 at attempt $n of 60 (want 16-40)"; fi
-n=$(burst_first429 "$EXT_IP" "$LGEN" /audit-missing.php 220)
-if (( n > 100 && n <= 200 )); then ok "404 answers are rate-limited per address (429 at attempt $n)"
-else bad "404 answers are rate-limited per address" "first 429 at attempt $n of 220 (want 101-200)"; fi
+if (( n > 8 && n <= 20 )); then ok "403 answers are rate-limited per address (429 at attempt $n)"
+else bad "403 answers are rate-limited per address" "first 429 at attempt $n of 60 (want 9-20)"; fi
+n=$(burst_first429 "$EXT_IP" "$LGEN" /audit-missing.php 60)
+if (( n > 8 && n <= 20 )); then ok "404 answers are rate-limited per address (429 at attempt $n)"
+else bad "404 answers are rate-limited per address" "first 429 at attempt $n of 60 (want 9-20)"; fi
 n=$(burst_first429 127.0.0.1 "$LGEN" /.git/config 60)
 if (( n == 0 )); then ok "loopback is exempt from the 403/404 limiter (60 denials, no 429)"
 else bad "loopback is exempt from the 403/404 limiter" "429 at attempt $n"; fi

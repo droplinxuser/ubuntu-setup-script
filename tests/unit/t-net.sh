@@ -364,7 +364,7 @@ if [[ -f $SCN/http.d/limit_req.conf ]]; then
   check "limit_req raw map: /search/member is not limited" not_m "$re_raw" 'POST:/search/member?user_id=1'
   check "limit_req raw map: /misc/contact-us is not a match" not_m "$re_raw" 'POST:/misc/contact-us'
   check "limit_req: the credential zone at 20r/m plus the 403/404 zones (1.7.9)" \
-    bash -c '[[ $(grep -cE "^[[:space:]]*limit_req_zone" "$1") -eq 3 ]] && grep -q "zone=limit_req_login:16m rate=20r/m;" "$1" && grep -q "zone=limit_req_403:10m rate=30r/m;" "$1" && grep -q "zone=limit_req_404:10m rate=2r/s;" "$1"' _ "$LR"
+    bash -c '[[ $(grep -cE "^[[:space:]]*limit_req_zone" "$1") -eq 3 ]] && grep -q "zone=limit_req_login:16m rate=20r/m;" "$1" && grep -q "zone=limit_req_403:10m rate=20r/m;" "$1" && grep -q "zone=limit_req_404:10m rate=20r/m;" "$1"' _ "$LR"
   check "limit_req: the uss fixture mirrors server-configs-nginx" cmp -s "$LR" "$ROOT/tests/fixtures/nginx/http.d/limit_req.conf"
 
   D=$SCN/conf.d/1.https.default.conf
