@@ -8,6 +8,64 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.56 (2026-12-08)
+
+Security:
+
+- **The Anubis gate covers WordPress, Chevereto and generic PHP sites**
+  (operator request; nginx tree 1.7.14).  `anubis=on` counted only
+  XenForo's uncached PHP pages; WordPress, Chevereto (with or without the
+  guest cache) and the generic `h5bp/php.conf` vhosts (`app=php`,
+  `lychee`, `polr`, `shlink`, `sfs`) now count 4 a minute per address too,
+  and the 5th gets the challenge.  Flarum is not gated.  As on XenForo,
+  guest-cache hits, static files, missing `.php` files (the 404 limiter
+  only), loopback and the search engines' crawler ranges never count, and
+  a solved challenge's `uss_pass-auth` cookie lets the visitor through.
+  `wp-cron.php` stays loopback-only and is never sent to the gate.
+- setup.sh enables the new gates only where nginx can hold them: when a
+  vhost includes a WordPress, Chevereto or generic PHP file without
+  `h5bp/basic.conf` or `basic_headers.conf` (which carry the shared gate;
+  an XenForo vhost with a nested `h5bp/php.conf` is one), or `nginx -t`
+  rejects them, it keeps the XenForo gate alone and says why
+  (`Anubis: on (XenForo only: ...)`); the next `--optimize` tries all
+  again.  The nginx tree sync adds no new file of the other applications
+  by itself (only `anubis_apply` does, after those checks), so an upgrade
+  never puts an untested gate in front of `nginx -t`.
+- Tested on the Xeon E-2236 test host with one stub vhost per
+  application (WordPress, Chevereto with the guest cache, XenForo,
+  generic PHP) behind the new tree:
+  - `tests/stress-site/anubis-probe-apps.sh` (new): 42 pass, 0 fail
+    (4 pages pass and the 5th meets the challenge on each application;
+    static files, missing `.php` files, guest-cache hits, loopback and a
+    valid pass cookie never count; a forged cookie does; `wp-cron.php`
+    stays 403 from outside; with Anubis stopped the gate fails open into
+    its own limiter);
+  - fallback: a vhost with a nested `h5bp/php.conf` and, separately, one
+    that made `nginx -t` reject the shared gate each gave
+    `on (XenForo only: ...)` with every site answering 200; the next run
+    without them went back to all four; `anubis=off` removed every file;
+  - the nginx tree's CI guards and config test (all templates with the
+    gate on) passed; the tuning suite: 4948 pass, 1 timing flake in the
+    BOLT heartbeat check (passed 3 of 3 alone);
+  - loopback `wrk`, 3 rounds with the arm order rotated, cache cleared,
+    clock pinned, median req/s (old tree, gate off = 100 %):
+
+    | Tier                 | new, gate off | new, gate on |
+    |----------------------|--------------:|-------------:|
+    | WordPress cached     |        +0.4 % |       -2.2 % |
+    | WordPress uncached   |        -1.1 % |       -1.6 % |
+    | Chevereto cached     |        -0.1 % |       -2.8 % |
+    | Chevereto uncached   |        -0.3 % |       -1.5 % |
+    | PHP uncached         |        -0.9 % |       -2.4 % |
+    | XenForo uncached     |        -1.2 % |       -2.3 % |
+
+    With the gate off the XenForo path is unchanged byte for byte and
+    moved as much as the others, so the off column is noise (ranges
+    overlap).  The gate is opt-in; its cost when on is the extra
+    lookups that every request (loopback included, which `wrk` uses and
+    the gate exempts) now passes through.
+
+
 ## 1.22.55 (2026-12-08)
 
 Security:

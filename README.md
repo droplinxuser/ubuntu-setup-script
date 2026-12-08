@@ -513,11 +513,23 @@ Notes:
 `--nginx anubis=on` (install) or `--optimize anubis=on` (later) puts a
 proof-of-work challenge in front of the PHP pages nginx cannot serve from
 its cache (1.22.51; off by default, recorded as `ANUBIS` in
-`/etc/default/setup-tuning`, `SETUP_ANUBIS` for one run).
+`/etc/default/setup-tuning`, `SETUP_ANUBIS` for one run).  It covers
+XenForo, WordPress (1.22.56), Chevereto (1.22.56) and generic PHP sites
+(`h5bp/php.conf`: `app=php`, `lychee`, `polr`, `shlink`, `sfs`; 1.22.56);
+Flarum is not gated.  `wp-cron.php` stays loopback-only and is never sent
+to the gate.
+
+The WordPress, Chevereto and generic PHP gates are server-level locations
+in `h5bp/basic.conf` and `h5bp/basic_headers.conf`, which every template
+includes once.  When a vhost includes one of their PHP files without one
+of those two (an XenForo vhost with a nested `h5bp/php.conf`, a
+hand-written vhost), or nginx rejects the gate, setup.sh enables the
+XenForo gate alone and says why in its report line (`Anubis: on (XenForo
+only: ...)`); the next `--optimize` tries all four again.
 
 | Request | Counted | Challenged |
 |---|---|---|
-| static files, guest-cache hits, WebSockets, `/job.php`, `/.within.website/` | never | never |
+| static files, guest-cache hits (XenForo, WordPress, Chevereto), WebSockets, `/job.php`, `/.within.website/` | never | never |
 | loopback, the search engines' crawler ranges (Google, Bing, Apple, DuckDuckGo: their published lists, refreshed daily; a User-Agent alone is never trusted) | never | never |
 | any other uncached PHP request (guest cache miss, member page, POST, XHR) | 4 a minute per address (IPv6 per /64) | the 5th within the minute |
 | a request with a valid pass cookie | no | no (its login/search POSTs still meet the credential limit) |

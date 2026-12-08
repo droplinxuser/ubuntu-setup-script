@@ -177,6 +177,43 @@ check "refresh: an enabled gate takes the tree's new copy and drops a retired on
 mkdir -p "$TMP/rf2/h5bp/anubis/available"; printf 'x\n' > "$TMP/rf2/h5bp/anubis/available/http.conf"
 anubis_includes_refresh "$TMP/rf2"
 check "refresh: a gate that is off stays off" test "$(ls "$TMP/rf2/h5bp/anubis/enabled" 2>/dev/null | wc -l | tr -d ' ')" = 0
+# 1.22.56: WordPress, Chevereto and generic PHP gates beside XenForo's
+ANUBIS_NGINX_DIR=$TMP/sc
+mkdir -p "$TMP/sc/h5bp/anubis/available"
+for f in http.conf xf_server.conf xf_page_limit.conf server.conf wp_page_limit.conf php_page_limit.conf; do
+  printf '%s\n' "$f" > "$TMP/sc/h5bp/anubis/available/$f"
+done
+anubis_includes_sync on xf; r1=$?
+check "sync on xf: only the http file and XenForo's gate" \
+  test "$r1,$(ls "$TMP/sc/h5bp/anubis/enabled" | tr '\n' ' ')" = "0,http.conf xf_page_limit.conf xf_server.conf "
+anubis_includes_sync on all; r2=$?
+check "sync on all: every available file" \
+  test "$r2,$(ls "$TMP/sc/h5bp/anubis/enabled" | wc -l | tr -d ' ')" = "0,6"
+anubis_includes_sync on; r3=$?
+check "sync on: all is the default (nothing to do)" test "$r3" = 1
+anubis_includes_sync on xf; r4=$?
+check "sync on xf: the other applications' files go again" \
+  test "$r4,$(ls "$TMP/sc/h5bp/anubis/enabled" | tr '\n' ' ')" = "0,http.conf xf_page_limit.conf xf_server.conf "
+printf 'new\n' > "$TMP/sc/h5bp/anubis/available/xf_extra.conf"
+printf 'v2\n' > "$TMP/sc/h5bp/anubis/available/xf_server.conf"
+anubis_includes_refresh "$TMP/sc"
+check "refresh: a new XenForo file and an update follow the tree, the others are not added" \
+  test "$(cat "$TMP/sc/h5bp/anubis/enabled/xf_server.conf"),$(ls "$TMP/sc/h5bp/anubis/enabled" | tr '\n' ' ')" = "v2,http.conf xf_extra.conf xf_page_limit.conf xf_server.conf "
+anubis_includes_sync on all >/dev/null; printf 'wp v2\n' > "$TMP/sc/h5bp/anubis/available/wp_page_limit.conf"
+anubis_includes_refresh "$TMP/sc"
+check "refresh: an enabled file of the other applications follows the tree" \
+  test "$(cat "$TMP/sc/h5bp/anubis/enabled/wp_page_limit.conf")" = "wp v2"
+mkdir -p "$TMP/sc/conf.d"
+printf 'server {\n  include h5bp/php_wp.conf;\n  include h5bp/basic_headers.conf;\n}\n' > "$TMP/sc/conf.d/wp.conf"
+printf 'server {\n  include h5bp/php_xf.conf;\n  include h5bp/basic_xf_headers.conf;\n}\n' > "$TMP/sc/conf.d/xf.conf"
+printf 'server {\n  include h5bp/proxy_pass.conf;\n}\n' > "$TMP/sc/conf.d/proxy.conf"
+check "vhosts: templates with a basic*.conf are hooked" test -z "$(anubis_vhosts_unhooked)"
+printf 'server {\n  include h5bp/php_xf.conf;\n  location /legacy/ { include h5bp/php.conf; }\n  include h5bp/basic_xf_headers.conf;\n}\n' > "$TMP/sc/conf.d/xf2.conf"
+printf 'server {\n  include h5bp/php.conf;\n  # include h5bp/basic.conf;\n}\n' > "$TMP/sc/conf.d/bare.conf"
+check "vhosts: a nested php.conf beside XenForo's gate, or a PHP vhost without basic*.conf, is reported" \
+  test "$(anubis_vhosts_unhooked | tr '\n' ' ')" = "bare.conf xf2.conf "
+ANUBIS_NGINX_DIR=$TMP/ng
+
 check "refresh: deploy_nginx_tree refreshes after the rsync and before nginx -t" \
   bash -c 'b=$(sed -n "/^deploy_nginx_tree()/,/^}/p" "$1"); r=$(grep -n "^  rsync -a" <<<"$b" | cut -d: -f1); a=$(grep -n "anubis_includes_refresh \"\$target\"" <<<"$b" | cut -d: -f1); t=$(grep -n "if ! nginx_test_tree" <<<"$b" | cut -d: -f1); [[ -n $r && -n $a && -n $t ]] && (( r < a && a < t ))' _ "$ROOT/lib/web.sh"
 

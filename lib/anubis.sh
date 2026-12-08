@@ -4,8 +4,9 @@
 #   --nginx anubis=on|off   with an install, --optimize anubis=on|off later;
 #   ANUBIS=1 in /etc/default/setup-tuning (SETUP_ANUBIS for one run).
 #
-# Off by default.  On, every uncached PHP page counts 4 a minute per address
-# and the 5th gets Anubis's proof-of-work page in its place (429); solving it
+# Off by default.  On, every uncached PHP page of a XenForo, WordPress,
+# Chevereto or generic PHP site (h5bp/php.conf; 1.22.56) counts 4 a minute
+# per address and the 5th gets Anubis's proof-of-work page in its place (429); solving it
 # sets a signed pass cookie (7 days, bound to the address) that skips the
 # counter.  Guest-cache hits, static files, WebSockets, loopback and the
 # search engines' published crawler ranges never count.  The nginx side is
@@ -102,6 +103,9 @@ anubis_includes_refresh() { # NGINX_DIR
   compgen -G "$d/enabled/*.conf" >/dev/null || return 0
   for f in "$d"/available/*.conf; do
     [[ -f $f ]] || continue
+    # A file of the other applications is added by anubis_apply, after its
+    # checks (1.22.56); here only the copies already enabled follow the tree.
+    [[ -f $d/enabled/${f##*/} ]] || anubis_xf_file "${f##*/}" || continue
     cmp -s "$f" "$d/enabled/${f##*/}" || install -m 644 "$f" "$d/enabled/${f##*/}"
   done
   for f in "$d"/enabled/*.conf; do
@@ -110,9 +114,31 @@ anubis_includes_refresh() { # NGINX_DIR
   return 0
 }
 
-# 0 when enabled/ changed: every available/*.conf copied, nothing else kept.
-anubis_includes_sync() { # on|off
-  local d=${ANUBIS_NGINX_DIR}/h5bp/anubis f changed=1 base
+# The XenForo-only set (1.22.56): the http-level file and XenForo's gate.
+# Every other available file belongs to the WordPress, Chevereto and generic
+# PHP gate (server.conf and the *_page_limit.conf counters).
+anubis_xf_file() { [[ $1 == http*.conf || $1 == xf_*.conf ]]; }
+
+# The vhosts (conf.d/*.conf) that include a WordPress, Chevereto or generic
+# PHP file but no h5bp/basic.conf or basic_headers.conf, which carry the
+# shared gate (server.conf): their counter would raise a status no location
+# maps.  An XenForo vhost that nests h5bp/php.conf is one.
+anubis_vhosts_unhooked() {
+  local f body
+  for f in "${ANUBIS_NGINX_DIR}"/conf.d/*.conf; do
+    [[ -f $f ]] || continue
+    body=$(sed -e 's/#.*//' "$f")
+    grep -qE 'include[[:space:]]+h5bp/php(_wp|_chev|_chev_cache)?\.conf[[:space:]]*;' <<<"$body" || continue
+    grep -qE 'include[[:space:]]+h5bp/basic(_headers)?\.conf[[:space:]]*;' <<<"$body" && continue
+    printf '%s\n' "${f##*/}"
+  done
+  return 0
+}
+
+# 0 when enabled/ changed.  all: every available/*.conf copied; xf: only the
+# XenForo set.  Nothing else is kept.
+anubis_includes_sync() { # on|off [all|xf]
+  local d=${ANUBIS_NGINX_DIR}/h5bp/anubis f changed=1 base scope=${2:-all}
   if [[ $1 == off ]]; then
     anubis_enabled_files || return 1
     rm -f "$d"/enabled/*.conf; return 0
@@ -121,10 +147,14 @@ anubis_includes_sync() { # on|off
   for f in "$d"/available/*.conf; do
     [[ -f $f ]] || continue
     base=${f##*/}
+    [[ $scope == all ]] || anubis_xf_file "$base" || continue
     if ! cmp -s "$f" "$d/enabled/$base"; then install -m 644 "$f" "$d/enabled/$base"; changed=0; fi
   done
   for f in "$d"/enabled/*.conf; do
-    [[ -f $f && ! -f $d/available/${f##*/} ]] || continue
+    [[ -f $f ]] || continue
+    if [[ -f $d/available/${f##*/} ]]; then
+      [[ $scope == all ]] || anubis_xf_file "${f##*/}" && continue
+    fi
     rm -f "$f"; changed=0
   done
   return "$changed"
@@ -175,14 +205,29 @@ anubis_apply() { # report-fn
   g0=$(cksum 2>/dev/null < "$geo" || true)
   ANUBIS_SEO_NO_RELOAD=1 bash "$ANUBIS_BUILD_TOOL" seo || true
   g1=$(cksum 2>/dev/null < "$geo" || true)
-  if anubis_includes_sync on || [[ $g0 != "$g1" ]]; then
+  # WordPress, Chevereto and generic PHP sites are gated too (1.22.56),
+  # unless a vhost would raise a gate status without the shared gate, or
+  # nginx rejects it (a basic*.conf next to XenForo's own gate repeats its
+  # locations): then XenForo alone, as before.
+  local scope=all why="" unhooked
+  unhooked=$(anubis_vhosts_unhooked | tr '\n' ' ')
+  if [[ -n $unhooked ]]; then
+    scope=xf why="${unhooked% } include a PHP file without h5bp/basic*.conf"
+  fi
+  if anubis_includes_sync on "$scope" || [[ $g0 != "$g1" ]]; then
     if ! anubis_reload_nginx "$out"; then
-      anubis_includes_sync off && anubis_reload_nginx "$out" || true
-      ANUBIS_SUMMARY="**FAILED**: nginx rejected the gate; it stays off"
-      "$out" "Anubis: ${ANUBIS_SUMMARY}"; return 1
+      if [[ $scope == all ]] && anubis_includes_sync on xf && anubis_reload_nginx "$out"; then
+        scope=xf why="nginx rejected the gate for the other sites"
+      else
+        anubis_includes_sync off && anubis_reload_nginx "$out" || true
+        ANUBIS_SUMMARY="**FAILED**: nginx rejected the gate; it stays off"
+        "$out" "Anubis: ${ANUBIS_SUMMARY}"; return 1
+      fi
     fi
   fi
-  ANUBIS_SUMMARY="on: $(bash "$ANUBIS_BUILD_TOOL" status 2>/dev/null)"
+  local apps="XenForo, WordPress, Chevereto and PHP sites"
+  [[ $scope == all ]] || apps="XenForo only: $why"
+  ANUBIS_SUMMARY="on ($apps): $(bash "$ANUBIS_BUILD_TOOL" status 2>/dev/null)"
   "$out" "Anubis: ${ANUBIS_SUMMARY}"
   return 0
 }
@@ -196,7 +241,7 @@ anubis_purge() {
 # The dry-run plan line.
 anubis_plan_text() {
   if [[ ${ANUBIS:-0} == 1 ]]; then
-    printf 'Anubis challenge on (uncached PHP pages, 4 a minute per address; compiled on this host with a temporary Go toolchain)'
+    printf 'Anubis challenge on (uncached PHP pages of XenForo, WordPress, Chevereto and generic PHP sites, 4 a minute per address; compiled on this host with a temporary Go toolchain)'
   elif anubis_present; then
     printf 'Anubis challenge off (gate, unit and binary removed)'
   else
