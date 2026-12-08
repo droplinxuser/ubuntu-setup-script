@@ -8,6 +8,38 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.54 (2026-12-08)
+
+Security:
+
+- **Centrifugo pin 6.10.4 -> 6.10.5** (`centrifugo-build.conf`).  6.10.5
+  fixes GHSA-3r6c-vgv7-h9mr: `client.allowed_origins` was only a CORS
+  decision on the HTTP-based transports (HTTP-streaming, SSE, the
+  emulation and init endpoints), so a page of a disallowed origin could
+  connect a user with their cookies and run commands.  setup.sh's
+  configuration does not enable those transports (off by default in v6),
+  Centrifugo listens on loopback only and the nginx include passes only
+  `/connection/websocket`, which was already origin-checked; the pin moves
+  anyway so no host runs a release with a published advisory.  The
+  release's behaviour change (cross-origin HTTP transports get 403 with
+  an empty `allowed_origins`) does not apply: setup.sh lists the forum
+  origins and uses WebSocket only.  6.10.5 also adds an opt-in
+  per-connection command rate limit (`client.rate_limit`, off) and
+  fixes JWKS URLs ending in `/` (not used here).  Hosts on `version=pin`
+  move at the next `--optimize` or `--centrifugo` run, through the usual checked switch (checkconfig and
+  `/health`, the previous binary back on failure); a host pinned to an
+  exact version or to `latest` is unaffected by the new pin.
+
+Tested (Xeon E-2236 test host, fresh `--basic --centrifugo nginx=off
+version=6.10.4`, then `--centrifugo version=pin`, then `--optimize`):
+6.10.4 -> 6.10.5 verified by checksums.txt and GitHub's digest, one
+restart (0 sockets dropped), the previous binary kept for rollback, the
+next `--optimize` changed nothing.  `tests/bench-centrifugo/ws-load.sh
+--probe --direct` (the add-on's client protocol: token connect with the
+personal channel, thread subscribe, delivery, wrong/missing/expired token,
+foreign Origin, API key) passed 7/7 on 6.10.4, after the upgrade and after
+the `--optimize`.
+
 ## 1.22.53 (2026-12-08)
 
 Security:

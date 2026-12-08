@@ -153,7 +153,7 @@ or with --basic on a fresh 26.04 install):
       conns     expected peak member sockets (auto: one per MB of RAM,
                 2000..10000; N plans more); sizes LimitNOFILE, the memory
                 booking and nginx's connection table
-      version   pin (centrifugo-build.conf, 6.10.4) | 6.X.Y | latest (newest
+      version   pin (centrifugo-build.conf, 6.10.5) | 6.X.Y | latest (newest
                 6.x; never v7)
       xf        auto writes $config['ussAccelerator']['realtime'] into each
                 add-on board's src/config.php (managed block); off prints
