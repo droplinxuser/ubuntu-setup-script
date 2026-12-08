@@ -381,7 +381,7 @@ fetch_server_configs() {
     fetched=1
   fi
   if (( fetched )); then
-    if ! tar -xzf "$archive" -C "$CONFIG_TEMP_DIR"; then
+    if ! tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$CONFIG_TEMP_DIR"; then
       warn "Could not extract server configs from ${url}"
       CONFIG_TEMP_DIR=""
       return 1
@@ -437,7 +437,7 @@ fetch_mysqlbackup() {
       fetched=1
     fi
     if (( fetched )); then
-      if ! tar -xzf "$archive" -C "$tmp"; then
+      if ! tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$tmp"; then
         warn "Could not extract the MariaDB backup utility from ${url}"
         return 1
       fi

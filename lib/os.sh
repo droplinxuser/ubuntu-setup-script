@@ -1372,8 +1372,13 @@ configure_sysctl() {
 
   local sysctl_src="${SCRIPT_DIR}/configs/system/sysctl.conf"
   [[ -f $sysctl_src ]] || die "The sysctl profile ${sysctl_src} is missing from this checkout"
-  install -m 644 "$sysctl_src" /etc/sysctl.conf
-  sysctl_drop_host_overrides /etc/sysctl.conf
+  # Built in a scratch copy and swapped in whole (1.22.53): the live file was
+  # truncated, then appended to, so a full disk or an interrupted run left a
+  # cut-off profile that the next boot applied.
+  local sc crc=0
+  sc=$(tmp_file) || die "Could not stage /etc/sysctl.conf"
+  cat -- "$sysctl_src" > "$sc" || die "Could not stage /etc/sysctl.conf"
+  sysctl_drop_host_overrides "$sc"
 
   # Layered, hardware-aware overrides on top of the base profile.  These
   # matter on busy web/database hosts: larger socket buffers, more orphan
@@ -1480,7 +1485,7 @@ configure_sysctl() {
   fi
   # The base profile also sets the net.nf_conntrack_max alias, which the
   # de-duplication cannot match against net.netfilter.nf_conntrack_max.
-  sed_in_place -E '/^[[:space:]]*net\.nf_conntrack_max[[:space:]]*=/d' /etc/sysctl.conf
+  sed_in_place -E '/^[[:space:]]*net\.nf_conntrack_max[[:space:]]*=/d' "$sc"
   # Fragment reassembly memory: never below the kernel default (4 MB high /
   # 3 MB low since 4.17, when the CVE-2018-5391 rb-tree fix made larger
   # queues safe).  The old 256 KB-4 MB range (RAM x 32) put every host under
@@ -1498,7 +1503,7 @@ configure_sysctl() {
   hugepages=$(sysctl_hugepages_target "$ram_mb" "$has_php")
   arp_thresh3=$(( cpu * 1024 ));        (( arp_thresh3 < 2048 )) && arp_thresh3=2048;          (( arp_thresh3 > 262144 )) && arp_thresh3=262144
   arp_thresh2=$(( arp_thresh3 / 2 ))
-  cat >> /etc/sysctl.conf <<EOF
+  cat >> "$sc" <<EOF || { write_failed /etc/sysctl.conf "could not stage the tuning block"; return 0; }
 
 # BEGIN setup.sh tuning
 # Larger socket buffers and connection headroom for high-request-rate sites.
@@ -1552,15 +1557,19 @@ net.ipv6.conf.default.accept_redirects = 0
 net.ipv4.tcp_challenge_ack_limit = 1000
 # END setup.sh tuning
 EOF
-  chmod 644 /etc/sysctl.conf
 
   # The base profile above and the hardware-aware block both define some of
   # the same keys (somaxconn, tcp_max_syn_backlog, file-max, ...).  Whichever
   # line comes last wins, so the file works, but it is ambiguous to audit and
   # one edit can silently undo the other.  Keep only the final definition of
   # each key; order and comments for distinct keys are preserved.
-  sysctl_dedupe_keys /etc/sysctl.conf
-  sysctl_fd_ceiling_apply /etc/sysctl.conf "$file_max" "$nr_open" "$ours_file_max" "$ours_nr_open"
+  sysctl_dedupe_keys "$sc"
+  sysctl_fd_ceiling_apply "$sc" "$file_max" "$nr_open" "$ours_file_max" "$ours_nr_open"
+  # The previous file stays live when the swap fails (write_failed reports it
+  # and the run ends FAILED); nothing below may apply a half-written profile.
+  commit_if_changed /etc/sysctl.conf "$sc" || crc=$?
+  (( crc == 2 )) && return 0
+  chmod 644 /etc/sysctl.conf
   if [[ -d /etc/sysctl.d ]] && [[ ! -e /etc/sysctl.d/99-sysctl.conf && ! -L /etc/sysctl.d/99-sysctl.conf ]]; then
     ln -s ../sysctl.conf /etc/sysctl.d/99-sysctl.conf
   fi

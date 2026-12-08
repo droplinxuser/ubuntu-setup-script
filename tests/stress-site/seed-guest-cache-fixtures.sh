@@ -115,6 +115,21 @@ PHP
   rm -f "$XF/audit-fixture-user.php"
 fi
 
+# ---- XenForo: what PHP believes about the client address (security-probe.sh,
+# nginx tree 1.7.12).  One line per header, so the probe compares text.
+if [[ -d $XF ]]; then
+  cat > "$XF/audit-client-ip.php" <<'PHP'
+<?php
+header('Content-Type: text/plain');
+header('Cache-Control: no-store');
+foreach (['REMOTE_ADDR', 'HTTP_CF_CONNECTING_IP', 'HTTP_TRUE_CLIENT_IP', 'HTTP_CLIENT_IP', 'HTTP_X_CLUSTER_CLIENT_IP', 'HTTP_X_REAL_IP'] as $k) {
+    echo $k, '=', $_SERVER[$k] ?? '', "\n";
+}
+PHP
+  chown www-data:www-data "$XF/audit-client-ip.php"
+  chmod 644 "$XF/audit-client-ip.php"
+fi
+
 # ---- Chevereto admin password (the installer generates a random one)
 if [[ -f $CH/app/bin/legacy ]]; then
   ( cd "$CH" && runuser -u www-data -- php app/bin/legacy -C password-reset -u admin -x "$CHEV_PASSWORD" >/dev/null )

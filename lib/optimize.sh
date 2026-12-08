@@ -883,7 +883,7 @@ plan_memory_budget() {
   # they are fixed non-pool memory (mariadb_fixed_nonpool_mb, 1.22.50).
   MARIADB_FTS_TABLES=0 MARIADB_FTS_MAX_INDEX_MB=0
   if (( has_maria )); then
-    mariadb_fts_plan
+    mariadb_fts_plan "${OPTIMIZE:-0}"
     explicit=$(plan_explicit_option mariadb_size_mb 2>/dev/null || true)
     if [[ $explicit =~ ^[0-9]+$ ]] && (( explicit >= 128 )); then
       maria_target=$explicit
@@ -1089,9 +1089,17 @@ plan_memory_budget() {
     es_target=$(( (es_target + 511) / 512 * 512 ))
     (( es_target > 31744 )) && es_target=31744
     current_heap=$(elasticsearch_current_heap_mb)
+    # 1.22.53: a live heap on the 512 MB grid at the target or
+    # one step above the target is kept too.  An index store that hovers
+    # around a 2 GB boundary (merges shrink it, new posts grow it) moved the
+    # target 512 MB back and forth, and every --optimize restarted
+    # Elasticsearch for it.  Only a heap at or above the target: one the
+    # fit trimmed below it is planned from the target again.
     if [[ $current_heap =~ ^[0-9]+$ ]] && (( current_heap > 0 )); then
       if (( current_heap * 100 <= es_target * 102 \
-            && current_heap * 100 >= es_target * 98 )); then
+            && current_heap * 100 >= es_target * 98 )) \
+         || (( current_heap % 512 == 0 && current_heap >= es_target \
+            && current_heap <= es_target + 512 && current_heap <= 31744 )); then
         es_target=$current_heap
         es_kept=$current_heap
       fi

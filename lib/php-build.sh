@@ -1688,7 +1688,7 @@ php_build_purge() { # [X.Y]
     _pb_unlink_ours "${PHP_BUILD_LINK_BIN}/php${v}"
     _pb_unlink_ours "${PHP_BUILD_LINK_SBIN}/php-fpm${v}"
     _pb_unlink_ours "${PHP_BUILD_USR_BIN}/php${v}"
-    rm -rf "${PHP_BUILD_ROOT:?}/${v}"
+    owned_rm_tree "${PHP_BUILD_ROOT:?}/${v}" || true
   done
   left=$(php_build_installed_versions | tail -n 1)
   if [[ -n $left ]]; then
@@ -1703,7 +1703,7 @@ php_build_purge() { # [X.Y]
     rm -f "$PHP_ACTIVE_FILE"
     rm -f "$PHP_BUILD_REBUILD_UNIT" "$PHP_BUILD_TOOL" "$PHP_BUILD_CONF_FILE" "$PHP_BUILD_COMMON_FILE" "$PHP_BUILD_LIB_FILE" \
       "$PHP_BUILD_PGO_FILE" "$PHP_BUILD_TMPFILES" "$PHP_BUILD_TMPFILES_POOLS"
-    rm -rf "$PHP_BUILD_TEMPLATES" "${PHP_BUILD_CACHE:?}"
+    owned_rm_tree "$PHP_BUILD_TEMPLATES" "${PHP_BUILD_CACHE:?}" || true
     setup_build_llvm_release php
     # Last-consumer rule (R81): the CPU chain, the refresh timer and the
     # build lock go with the last remaining build of any kind.  Their

@@ -799,7 +799,7 @@ centrifugo_xf_operator_block() { # file-without-our-block
 # a round trip gives the file back byte for byte.  php -l before every
 # write; owner and mode are kept (the inode is rewritten, never replaced).
 centrifugo_xf_apply() { # write|remove
-  local mode=$1 conf root tmp blk php_bin m roots=0 kept=0 changed=0 nowners
+  local mode=$1 conf orig="" root tmp blk php_bin m roots=0 kept=0 changed=0 nowners
   local -a confs=() owners=()
   CENTRIFUGO_XF_BLOCKS=0
   php_bin=$(php_cli_path || true)
@@ -818,7 +818,15 @@ centrifugo_xf_apply() { # write|remove
   ( umask 077; centrifugo_xf_block_text > "$blk" )
   for conf in "${confs[@]}"; do
     [[ -f $conf ]] || continue
-    if [[ $(grep -cF "$CENTRIFUGO_XF_BEGIN" "$conf") != "$(grep -cF "$CENTRIFUGO_XF_END" "$conf")" ]]; then
+    # A snapshot read as the file's owner, written back by app_conf_replace
+    # (1.22.53): src/ is the web user's, so a symlink swapped in is neither
+    # read as root nor handed the API key and secret.
+    rm -f "${orig:-}"
+    orig=$(tmp_file) || { rm -f "$blk"; return 1; }
+    if ! app_conf_read "$conf" > "$orig"; then
+      cf_warn "${conf} is a symlink or unreadable as its owner; left as it is"; continue
+    fi
+    if [[ $(grep -cF "$CENTRIFUGO_XF_BEGIN" "$orig") != "$(grep -cF "$CENTRIFUGO_XF_END" "$orig")" ]]; then
       cf_warn "${conf} has unbalanced setup.sh centrifugo markers; left as it is"; continue
     fi
     tmp=$(tmp_file) || { rm -f "$blk"; return 1; }
@@ -827,13 +835,13 @@ centrifugo_xf_apply() { # write|remove
       index($0, b) == 1 { if (held && prev == "") held = 0; if (held) print prev; held = 0; skip = 1; next }
       skip { if (index($0, e) == 1) skip = 0; next }
       { if (held) print prev; prev = $0; held = 1 }
-      END { if (held) print prev }' "$conf" > "$tmp"
+      END { if (held) print prev }' "$orig" > "$tmp"
     local wanted=0
     [[ $mode == write && " ${confs[*]:0:roots} " == *" ${conf} "* ]] && wanted=1
     if (( wanted )) && centrifugo_xf_operator_block "$tmp"; then
       local miss=""
       local body
-      body=$(<"$conf")
+      body=$(<"$orig")
       [[ $body == *"$CF_API_KEY"* ]] || miss+="apiKey "
       [[ $body == *"$CF_HMAC_SECRET"* ]] || miss+="secret "
       [[ $body == *"$CENTRIFUGO_API_URL"* ]] || miss+="apiUrl "
@@ -843,13 +851,13 @@ centrifugo_xf_apply() { # write|remove
       rm -f "$tmp"; continue
     fi
     if (( wanted )); then
-      if grep -qF "$CENTRIFUGO_XF_BEGIN" "$conf"; then
+      if grep -qF "$CENTRIFUGO_XF_BEGIN" "$orig"; then
         # In place: the block keeps its position (the enableGzip block of
         # tune_xenforo_gzip moves to the end on its own pass; both settle).
         awk -v b="$CENTRIFUGO_XF_BEGIN" -v e="$CENTRIFUGO_XF_END" -v bf="$blk" '
           index($0, b) == 1 { while ((getline l < bf) > 0) print l; close(bf); skip = 1; next }
           skip { if (index($0, e) == 1) skip = 0; next }
-          { print }' "$conf" > "$tmp"
+          { print }' "$orig" > "$tmp"
       else
         if [[ $(tail -n1 "$tmp") =~ ^[[:space:]]*\?\>[[:space:]]*$ ]]; then sed -i '$d' "$tmp"
         elif [[ $(tail -n1 "$tmp") =~ \?\>[[:space:]]*$ ]]; then sed -i '$ s/?>[[:space:]]*$//' "$tmp"
@@ -857,12 +865,13 @@ centrifugo_xf_apply() { # write|remove
         { printf '\n'; cat -- "$blk"; } >> "$tmp"
       fi
     fi
-    if cmp -s "$tmp" "$conf"; then
+    if cmp -s "$tmp" "$orig"; then
       kept=$(( kept + 1 )); rm -f "$tmp"
     elif [[ -n $php_bin ]] && ! "$php_bin" -l "$tmp" >/dev/null 2>&1; then
       cf_warn "${conf} would not parse after the change; left as it is"; rm -f "$tmp"; continue
     else
-      cat -- "$tmp" > "$conf" || { cf_warn "could not write ${conf}"; rm -f "$tmp"; continue; }
+      app_conf_replace "$conf" "$tmp" \
+        || { cf_warn "could not replace ${conf} (symlinked path or write error); left as it is"; rm -f "$tmp" "$orig"; continue; }
       rm -f "$tmp"
       changed=$(( changed + 1 ))
     fi
@@ -873,7 +882,7 @@ centrifugo_xf_apply() { # write|remove
       owners+=("$(stat -c '%U' "$conf" 2>/dev/null || echo '?')")
     fi
   done
-  rm -f "$blk"
+  rm -f "$blk" "${orig:-}"
   for conf in "${confs[@]}"; do grep -qF "$CENTRIFUGO_XF_BEGIN" "$conf" 2>/dev/null && CENTRIFUGO_XF_BLOCKS=$(( CENTRIFUGO_XF_BLOCKS + 1 )); done
   (( changed )) && cf_note "XenForo: ${changed} config.php $( [[ $mode == write ]] && echo updated || echo restored) (OPcache picks it up within 60 s; no PHP reload)"
   (( kept && ! changed )) && [[ $mode == write ]] && cf_note "XenForo: ${kept} config.php already current"

@@ -6,9 +6,10 @@
 run_service() {
   local name=$1
   shift
-  local start end rc
+  local start end rc wfail_before
   step "Installing ${name}"
   start=$(date +%s)
+  wfail_before=$(write_fail_count)
   # An ignored HUP is inherited, never replaced: --upgrade-php ignores it
   # between purging the old PHP and the new FPM serving, and apt/dpkg run
   # from install_php here must keep ignoring it (a handler would be reset to
@@ -30,6 +31,9 @@ run_service() {
     "$@" )
   rc=$?
   set -e
+  # A configuration write that failed inside the installer kept the old file
+  # (write_failed, 1.22.53): the step is FAILED even when it returned 0.
+  if (( rc == 0 )) && (( $(write_fail_count) > wfail_before )); then rc=1; fi
   end=$(date +%s)
   SVC_SECONDS[$name]=$(( end - start ))
   if [[ $name == php && -s "${STATE_DIR}/php-selected-version" ]]; then

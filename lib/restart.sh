@@ -216,6 +216,29 @@ run_os_tuning() {
   configure_io_tuning
   configure_who_apparmor
   repair_cloud_init_hostname
+  optimize_converge_dns_ufw
+}
+
+# DNS and UFW converge on --optimize (1.22.53), on a host where --basic set
+# them up only: its resolver drop-in drifted (a provider image or an
+# operator edit), or a rule --basic wrote went missing (the SSH limit, TCP
+# 80/443) and nothing put it back until the next --basic.  A host adopted by
+# --optimize alone (no recorded basic state) keeps its resolver and its
+# firewall as they are: imposing a deny-incoming firewall there could cut
+# a remote database or search client off.
+optimize_converge_dns_ufw() { # [resolver-drop-in]
+  local dropin=${1:-/etc/systemd/resolved.conf.d/dns_servers.conf}
+  if [[ -f $dropin ]] \
+     || [[ -f ${BACKUP_DIR}/dns_servers.conf.recorded ]]; then
+    configure_dns
+  else
+    info "DNS: not set up by --basic on this host; left as it is"
+  fi
+  if [[ -f ${STATE_DIR}/ufw-active-before ]] && command -v ufw >/dev/null 2>&1; then
+    configure_ufw
+  else
+    info "UFW: not set up by --basic on this host; left as it is"
+  fi
 }
 
 # The managed cron block for --optimize.  write_cron owns it and regenerates
@@ -455,6 +478,14 @@ run_optimize() {
   fi
 
   verify_optimized_services || rc=1
+  # A configuration write that failed (disk full, read-only /etc) kept the
+  # previous file; the run must not end OK (write_failed, 1.22.53).
+  local wfail
+  wfail=$(write_fail_count)
+  if (( wfail > 0 )); then
+    opt_report "- Writes: **FAILED** for ${wfail} file(s), each kept as it was: \`$(paste -sd' ' - < "$WRITE_FAIL_LOG")\`"
+    rc=1
+  fi
   # Detect WordPress/XenForo configs under /var/www and report the exact
   # persistent MariaDB/Valkey settings the admin still needs to apply.
   audit_app_persistent_connections

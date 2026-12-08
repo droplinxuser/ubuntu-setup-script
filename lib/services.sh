@@ -666,6 +666,19 @@ mariadb_datadir_free_mb() {
   df -Pm "$dir" 2>/dev/null | awk 'NR == 2 { print $4 }'
 }
 
+# Size of the current redo log file in MB (0 when there is none).
+mariadb_redo_file_mb() {
+  local dir f
+  for dir in /var/lib/mysql /var/lib/mariadb; do
+    f="${dir}/ib_logfile0"
+    if [[ -f $f ]]; then
+      stat -c %s -- "$f" 2>/dev/null | awk '{ printf "%d", $1 / 1048576 }'
+      return 0
+    fi
+  done
+  printf '0'
+}
+
 # innodb_io_capacity / innodb_io_capacity_max by disk class and host type.
 # A VPS keeps lower background-flush targets: provider IOPS caps make the
 # dedicated-host values unreachable and InnoDB then flushes too aggressively.
@@ -920,14 +933,24 @@ mariadb_xf_search_tables() {
 # the InnoDB FULLTEXT xf_search_index tables XenForo queries.  Nothing to
 # measure (no server, a fresh install) leaves both at 0: no keys are written
 # but the result limit.
-mariadb_fts_plan() {
-  local s e mb ft es n=0 max=0
+# PREDICT=1 (the memory plan of an --optimize run, 1.22.53): a MyISAM or
+# Aria search table that mariadb_innodb_convert will move this run (within
+# SETUP_MARIADB_INNODB_SEARCH_MAX_MB) is counted already, so the pool is
+# planned beside its cache; optimize_mariadb measures again after the
+# conversion, and the drop-in follows what actually moved.
+mariadb_fts_plan() { # [predict]
+  local predict=${1:-0} s e mb ft es n=0 max=0 smax=${SETUP_MARIADB_INNODB_SEARCH_MAX_MB:-512}
+  [[ $smax =~ ^[0-9]+$ ]] || smax=512
   MARIADB_FTS_TABLES=0 MARIADB_FTS_MAX_INDEX_MB=0
   command -v mariadb >/dev/null 2>&1 || return 0
   systemctl is-active --quiet mariadb 2>/dev/null || return 0
   while IFS=$'\t' read -r s e mb ft es; do
-    [[ $e == InnoDB && $ft == 1 && $es == 0 ]] || continue
+    [[ $ft == 1 && $es == 0 ]] || continue
     [[ $mb =~ ^[0-9]+$ ]] || mb=0
+    if [[ $e != InnoDB ]]; then
+      [[ $predict == 1 && ${SETUP_MARIADB_INNODB:-1} == 1 && $e =~ ^(MyISAM|Aria)$ ]] || continue
+      (( mb <= smax )) || continue
+    fi
     n=$(( n + 1 ))
     (( mb > max )) && max=$mb
   done < <(mariadb_xf_search_tables)
@@ -976,7 +999,7 @@ mariadb_fts_summary() {
   c=$(mariadb_fts_cache_mb "${MARIADB_FTS_MAX_INDEX_MB:-0}" "${MARIADB_FTS_TABLES:-0}")
   if (( c > 0 )); then
     t=$(mariadb_fts_total_mb "$c" "${MARIADB_FTS_TABLES:-0}")
-    printf 'InnoDB full-text: %s XenForo search table(s) on MySQL search, largest %s MB: innodb_ft_cache_size=%sM%s (applies at the next MariaDB restart when changed), result limit %sM' \
+    printf 'InnoDB full-text: %s XenForo search table(s) on MySQL search, largest %s MB: innodb_ft_cache_size=%sM%s, result limit %sM' \
       "$MARIADB_FTS_TABLES" "$MARIADB_FTS_MAX_INDEX_MB" "$c" "$( (( t > 0 )) && printf ', innodb_ft_total_cache_size=%sM' "$t")" "$(mariadb_fts_result_limit_mb "$(mem_total_mb)")"
   else
     printf 'InnoDB full-text: no XenForo search table on MySQL search (none, or XFES): default caches, result limit %sM' "$(mariadb_fts_result_limit_mb "$(mem_total_mb)")"
@@ -1026,11 +1049,17 @@ mariadb_compute_profile() {
   # throughput (mariadb-slap, 64 clients, Xeon E-2236 test host; 256 MB and
   # 1 GB measured alike).  Disk only (the log is written with O_DIRECT, no
   # RAM), so the floor is skipped when the data directory has under 4 GB
-  # free.
+  # free.  1.22.53: the current redo file counts as free (it is replaced,
+  # not added to), and a log that already has the floor keeps it down to
+  # 3 GB free: at the 4 GB line the floor came and went with every few
+  # hundred MB written, and each swing rewrote the drop-in.
   if (( logsize < 256 )); then
-    local free_mb
+    local free_mb redo_mb need=4096
     free_mb=$(mariadb_datadir_free_mb)
-    [[ $free_mb =~ ^[0-9]+$ ]] && (( free_mb >= 4096 )) && logsize=256
+    redo_mb=$(mariadb_redo_file_mb)
+    [[ $redo_mb =~ ^[0-9]+$ ]] || redo_mb=0
+    (( redo_mb >= 256 )) && need=3072
+    [[ $free_mb =~ ^[0-9]+$ ]] && (( free_mb + redo_mb >= need )) && logsize=256
   fi
   ram_mb=$(mem_total_mb)
   # innodb_log_buffer_size is not dynamic.  Sized from RAM (RAM/256,
@@ -1338,16 +1367,18 @@ mariadb_write_base_block() {
     sed_in_place -E "s|^[[:space:]]*bind-address[[:space:]]*=.*|bind-address = ${bind}|" "$cnf"
   fi
 
-  # Drop a previous managed block, then append a fresh one.
-  tmp=$(tmp_file)
+  # Drop a previous managed block and append a fresh one, in a scratch copy
+  # that replaces the file whole (1.22.53: the live file was truncated and
+  # appended to, so a full disk left MariaDB a cut-off server section).
+  local crc=0
+  tmp=$(tmp_file) || return 1
   awk -v b="$MARIADB_BEGIN" -v e="$MARIADB_END" '
     $0 == b { skip = 1; next }
     $0 == e { skip = 0; next }
     !skip { print }
-  ' "$cnf" > "$tmp"
-  cat "$tmp" > "$cnf"
+  ' "$cnf" > "$tmp" || return 1
 
-  cat >> "$cnf" <<EOF
+  cat >> "$tmp" <<EOF
 ${MARIADB_BEGIN}
 [mariadbd]
 collation-server = utf8mb4_general_ci
@@ -1369,12 +1400,14 @@ EOF
   # bind-address line is commented out listens on every interface on
   # purpose, and --optimize must not pin it back to loopback.
   if [[ -n $bind ]]; then
-    cat >> "$cnf" <<EOF
+    cat >> "$tmp" <<EOF
 
 bind-address = ${bind}
 EOF
   fi
-  printf '%s\n' "$MARIADB_END" >> "$cnf"
+  printf '%s\n' "$MARIADB_END" >> "$tmp" || return 1
+  commit_if_changed "$cnf" "$tmp" || crc=$?
+  (( crc != 2 ))
 }
 
 # Wait up to N seconds for the server to answer SELECT 1 (install restart,
@@ -1429,7 +1462,7 @@ install_mysqlbackup() {
   rm -rf /root/tools/mysqlbackup-master
   mkdir -p /root/tools/mysqlbackup-master /var/www
   tar -C "$MYSQLBACKUP_SOURCE_DIR" --exclude=.git -cf - . \
-    | tar -xf - -C /root/tools/mysqlbackup-master \
+    | tar --no-same-owner -xf - -C /root/tools/mysqlbackup-master \
     || die "Could not copy the MariaDB backup utility to /root/tools/mysqlbackup-master"
   chmod +x /root/tools/mysqlbackup-master/install /root/tools/mysqlbackup-master/mysqlbkup.sh
   chmod +x /root/tools/mysqlbackup-master/install /root/tools/mysqlbackup-master/mysqlbkup.sh
@@ -1547,6 +1580,42 @@ optimize_mysqlbackup() {
   info "Updated ${bin} from ${MYSQLBACKUP_REPO_URL} (${MYSQLBACKUP_REPO_REF})"
 }
 
+# A --mariadb re-run on a running server (1.22.53): when the regenerated
+# configuration differs from OLD_DIR (the previous mariadb.conf.d) only in
+# keys --optimize applies online or defers (cnf_only_pool_changed), apply
+# them with SET GLOBAL like optimize_mariadb does and do not restart.  A
+# re-run used to restart for a pool resize --optimize does online, with the
+# web tier still serving.  Returns 1 when a restart is still needed.
+mariadb_install_online_apply() { # old-dir size-mb [new-dir]
+  local old_dir=$1 size_mb=$2 new_dir=${3:-/etc/mysql/mariadb.conf.d} name f live_mb
+  local cnf old_cnf line
+  cnf="${new_dir}/99-setup-optimize.cnf"
+  old_cnf="${old_dir}/99-setup-optimize.cnf"
+  [[ -d $old_dir && -f $old_cnf && -f $cnf ]] || return 1
+  # Every other file must be the same, both ways.
+  for f in "$old_dir"/* "$new_dir"/*; do
+    [[ -e $f ]] || continue
+    name=${f##*/}
+    [[ $name == 99-setup-optimize.cnf ]] && continue
+    cmp -s -- "${old_dir}/${name}" "${new_dir}/${name}" || return 1
+  done
+  cnf_only_pool_changed "$old_cnf" "$cnf" || return 1
+  local -a OPT_REPORT=()
+  MARIADB_QC_ONLINE_TRIED=0 MARIADB_REDO_REPORTED=0 OPT_MARIADB_QC_LINE=""
+  if [[ "$(cnf_key_bytes "$old_cnf" innodb_buffer_pool_size)" != "$(cnf_key_bytes "$cnf" innodb_buffer_pool_size)" ]]; then
+    mariadb -e "SET GLOBAL innodb_buffer_pool_size = $(( size_mb * 1024 * 1024 ))" 2>/dev/null || return 1
+    live_mb=$(mariadb -N -B -e 'SELECT @@innodb_buffer_pool_size' 2>/dev/null \
+      | awk '{printf "%d", $1 / 1024 / 1024}' || true)
+    mariadb_pool_resize_short "$live_mb" "$size_mb" && return 1
+    opt_report "- Applied buffer pool online: ${live_mb:-$size_mb}MB (no restart)"
+  fi
+  mariadb_apply_online_keys "$old_cnf" "$cnf" || return 1
+  mariadb_query_cache_live_check "$cnf"
+  mariadb_deferred_live_check "$cnf"
+  for line in "${OPT_REPORT[@]}"; do info "MariaDB: ${line#- }"; done
+  return 0
+}
+
 install_mariadb() {
   local user=${OPT[mariadb.user]}
   local pass=${OPT[mariadb.pass]}
@@ -1590,9 +1659,10 @@ install_mariadb() {
 
   # A re-run on a live host restarts MariaDB only when its configuration
   # changed (1.22.52): an unchanged one used to restart it anyway.
-  local mdb_state_before=""
+  local mdb_state_before="" mdb_sd_before="" mdb_paused=0
   if systemctl is-active --quiet mariadb 2>/dev/null; then
     mdb_state_before=$(service_conf_state /etc/mysql /etc/systemd/system/mariadb.service.d)
+    mdb_sd_before=$(service_conf_state /etc/systemd/system/mariadb.service.d)
   fi
   configure_mariadb_apparmor
   # The package starts mariadb.service from its postinst.  Without the
@@ -1638,7 +1708,18 @@ install_mariadb() {
   if [[ -n $mdb_state_before && $(service_conf_state /etc/mysql /etc/systemd/system/mariadb.service.d) == "$mdb_state_before" ]] \
      && systemctl is-active --quiet mariadb; then
     info "MariaDB: configuration unchanged; not restarted"
-  elif ! systemctl restart mariadb; then
+  elif [[ -n $mdb_state_before && -n $mdb_bk \
+          && $(service_conf_state /etc/systemd/system/mariadb.service.d) == "$mdb_sd_before" ]] \
+       && systemctl is-active --quiet mariadb \
+       && mariadb_install_online_apply "${mdb_bk}/mariadb.conf.d" "$size_mb"; then
+    info "MariaDB: changes applied online; not restarted"
+  elif {
+         # A live server restarts with the request tiers stopped, like
+         # --optimize: PHP reconnecting while InnoDB preloads overwhelmed a
+         # freshly started database.
+         if [[ -n $mdb_state_before ]]; then opt_pause_web_frontends; mdb_paused=1; fi
+         ! systemctl restart mariadb
+       }; then
     journalctl -u mariadb -n 80 --no-pager || true
     # A file can parse and still fail at start (a buffer pool or redo log
     # the host cannot allocate, a socket path that does not exist).  Put the
@@ -1651,11 +1732,15 @@ install_mariadb() {
       systemctl restart mariadb \
         || warn "MariaDB does not start on the restored configuration either"
     fi
+    if (( mdb_paused )); then mariadb_wait_ready 30 || true; opt_resume_web_frontends || true; fi
     return 1
   fi
   # Same wait as mariadb_restart_probe: a large buffer pool on a slow disk
   # needs minutes, and the grants below fail on a server that is not up yet.
   mariadb_wait_ready 300 || true
+  if (( mdb_paused )); then
+    opt_resume_web_frontends || warn "Web frontends did not all resume after the MariaDB restart; check nginx/PHP-FPM"
+  fi
 
   local eu ep sql host
   eu=$(sql_escape "$user")

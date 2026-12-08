@@ -107,5 +107,58 @@ serve https://mirror/php/libx-1.tar.gz 'libx original'
 out=$(run "$TMP/c5" "fetch_first 'https://lib.example/libx-1.tar.gz|$TMP/c5/libx-1.tar.gz|' 'https://github.example/libx-1-snap.tar.gz|$TMP/c5/libx-1-snap.tar.gz|'")
 check "the mirror's copy that matches the first-use pin is accepted" grep -qx 'rc=0' <<<"$out"
 
+# 1.22.53: the source cache keeps only what a build record names; LLVM
+# majors no record names go (finding 8).
+P=$TMP/prune; mkdir -p "$P/root/8.5" "$P/root/8.4/staging" "$P/cache/src" "$P/cache/sums"
+printf 'php=8.5.1\nllvm=21\ncurl=8.17.0\nngx-brotli=a71f931\nlog=/var/log/x\n' > "$P/root/8.5/build.info"
+printf 'php=8.4.16\nllvm=21\n' > "$P/root/8.4/staging/build.info"
+for f in php-8.5.1.tar.xz php-src-php-8.5.1.tar.gz php-8.5.0.tar.xz php-8.4.16.tar.xz curl-8.17.0.tar.xz curl-8.16.0.tar.xz ngx_brotli-a71f931.tar.gz LLVM-20.1.8-Linux-X64.tar.xz; do
+  : > "$P/cache/src/$f"; : > "$P/cache/sums/$f"
+done
+run "$P/cache" "src_cache_prune '$P/root'" > "$P/out"
+left=$(cd "$P/cache/src" && ls | sort | tr '\n' ' ')
+check "prune: recorded archives stay (active and staged, every spelling)" \
+  test "$left" = "curl-8.17.0.tar.xz ngx_brotli-a71f931.tar.gz php-8.4.16.tar.xz php-8.5.1.tar.xz php-src-php-8.5.1.tar.gz "
+check "prune: the sums record of a removed archive goes with it" test ! -e "$P/cache/sums/php-8.5.0.tar.xz"
+check "prune: the sums record of a kept archive stays" test -e "$P/cache/sums/php-8.5.1.tar.xz"
+check "prune: the removal is reported" grep -q 'removed 3 archive' "$P/out"
+mkdir -p "$P/empty" "$P/c2/src"; : > "$P/c2/src/php-8.5.0.tar.xz"
+run "$P/c2" "src_cache_prune '$P/empty'" >/dev/null
+check "prune: no record -> nothing removed" test -e "$P/c2/src/php-8.5.0.tar.xz"
+# LLVM: only majors no record names; a record without llvm= keeps all.
+mkdir -p "$P/n/build" "$P/v" "$P/opt/20" "$P/opt/21"
+printf 'nginx=1.29.4\nllvm=21\n' > "$P/n/build/build.info"
+printf 'valkey=9.0.1\nllvm=21\n' > "$P/v/build.info"
+llvm_run() { SRC_CACHE=$P/cache NGINX_BUILD_ROOT=$P/n PHP_BUILD_ROOT=$P/root VALKEY_BUILD_ROOT=$P/v SETUP_BUILD_LLVM_OPT=$P/opt LOG_TAG=t \
+  bash -c '. "$1/tools/build-common.sh"; set +eE; trap - ERR; logger() { :; }; dpkg-query() { return 1; }; llvm_prune_unused' _ "$ROOT" 2>&1; }
+llvm_run >/dev/null
+check "llvm prune: an unrecorded major's GitHub toolchain goes" test ! -d "$P/opt/20"
+check "llvm prune: the recorded major stays" test -d "$P/opt/21"
+mkdir -p "$P/opt/19"; printf 'valkey=9.0.1\n' > "$P/v/build.info"
+llvm_run >/dev/null
+check "llvm prune: a record without llvm= keeps every major" test -d "$P/opt/19"
+check "prune: each tool prunes after a staged build" \
+  test "$(grep -l 'build_cache_prune "\$ROOT"' "$ROOT"/tools/nginx-build.sh "$ROOT"/tools/php-build.sh "$ROOT"/tools/valkey-build.sh | wc -l | tr -d ' ')" = 3
+
+# 1.22.53: a refresh rebuild that failed waits 1, 2, 4, then 7 days for the
+# same target; another target or a success starts again at once.
+B=$TMP/backoff; mkdir -p "$B"
+bo() { SRC_CACHE=$B SETUP_BUILD_NOW=$1 LOG_TAG=t bash -c '. "$1/tools/build-common.sh"; set +eE; trap - ERR; logger() { :; }; eval "$2"' _ "$ROOT" "$2" 2>&1; }
+check "backoff: nothing recorded -> due" test "$(bo 1000000 'refresh_backoff_wait "nginx 1.29.4 -> 1.29.5"')" = 0
+bo 1000000 'refresh_attempt "nginx 1.29.4 -> 1.29.5"'
+check "backoff: one failure -> the next daily run is due" test "$(bo $(( 1000000 + 86400 - 3600 )) 'refresh_backoff_wait "nginx 1.29.4 -> 1.29.5"')" = 0
+bo 1086400 'refresh_attempt "nginx 1.29.4 -> 1.29.5"'
+check "backoff: two failures -> waits two days" test "$(bo $(( 1086400 + 86400 )) 'refresh_backoff_wait "nginx 1.29.4 -> 1.29.5"')" = $(( 86400 - 3600 ))
+check "backoff: ... and says so" grep -q 'next attempt in 23 h' <<<"$(bo $(( 1086400 + 86400 )) 'refresh_backoff_ok nginx "nginx 1.29.4 -> 1.29.5"')"
+check "backoff: another target is due at once" test "$(bo $(( 1086400 + 86400 )) 'refresh_backoff_wait "nginx 1.29.4 -> 1.29.6"')" = 0
+for _ in 3 4 5 6; do bo 2000000 'refresh_attempt "nginx 1.29.4 -> 1.29.5"'; done
+check "backoff: capped at seven days" test "$(bo 2000000 'refresh_backoff_wait "nginx 1.29.4 -> 1.29.5"')" = $(( 7 * 86400 - 3600 ))
+bo 2000000 'refresh_succeeded'
+check "backoff: a success clears it" test ! -e "$B/refresh-attempts"
+check "backoff: wired into the nginx, PHP and Valkey refresh" \
+  test "$(grep -l 'refresh_backoff_ok' "$ROOT"/tools/nginx-build.sh "$ROOT"/tools/php-build.sh "$ROOT"/tools/valkey-build.sh | wc -l | tr -d ' ')" = 3
+check "tar: every extraction keeps root's ownership out (--no-same-owner)" \
+  test -z "$(grep -nE 'tar [^|]*-x' "$ROOT"/tools/*.sh "$ROOT"/lib/*.sh | grep -v -- '--no-same-owner' || true)"
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

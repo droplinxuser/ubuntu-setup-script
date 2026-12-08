@@ -1187,6 +1187,7 @@ cmd_build() { # [normal|cpu]
   # same process; R66: free the disk as soon as a component is done).
   [[ ${NGINX_BUILD_KEEP_WORK:-0} == 1 ]] || { rm -rf "$work"; WORK_DIR=""; }
   say "nginx ${VERS[nginx]} built and verified: $STAGING/sbin/nginx"
+  build_cache_prune "$ROOT"
 }
 
 # The candidate reports its version, links none of the compiled-in libraries
@@ -1573,11 +1574,13 @@ cmd_refresh() {
   cache_ensure
   out=$(cmd_check 2>/dev/null) || rc=$?
   if (( rc == 10 )); then
+    refresh_backoff_ok nginx "$out" || return 0
     say "nginx: $out; rebuilding in the background"
     rc=0; self build >/dev/null || rc=$?
     if (( rc == 3 )); then return 0; fi
-    (( rc == 0 )) || { say "nginx: refresh build failed; the running nginx keeps serving"; return 1; }
-    self activate || return 1
+    (( rc == 0 )) || { refresh_attempt "$out"; say "nginx: refresh build failed; the running nginx keeps serving"; return 1; }
+    self activate || { refresh_attempt "$out"; return 1; }
+    refresh_succeeded
     if ! master_pid >/dev/null && [[ $(systemctl is-enabled nginx.service 2>/dev/null) == enabled ]]; then
       systemctl reset-failed nginx.service >/dev/null 2>&1 || true
       systemctl start nginx.service || true

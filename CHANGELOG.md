@@ -8,6 +8,117 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.53 (2026-12-08)
+
+Security:
+
+- **Client-address headers reach PHP and backends as nginx's verdict**
+  (nginx tree 1.7.12).  `CF-Connecting-IP`, `True-Client-IP`, `Client-IP`
+  and `X-Cluster-Client-IP` were passed as the client sent them, so a
+  request that reached the origin directly could choose the address that
+  login limiters, security plugins and XenForo bans saw.
+  `CF-Connecting-IP` now carries a trusted forwarder's value or
+  `$remote_addr`; the other three are blanked.  CI guard;
+  `security-probe.sh` checks that PHP sees the peer for a forged header
+  and a trusted forwarder's value from loopback.
+- **Install and delete paths are never read from the operator's shell.**
+  An exported `NGINX_ROOT=/etc/nginx` made `--purge nginx` delete
+  `/etc/nginx`, and `SETUP_WATCHDOG_SRC` chose the script a root timer
+  runs.  `setup.sh` unsets every such path (nginx, PHP, Valkey,
+  Centrifugo, watchdog, APT and lock files) unless the unit tests set
+  `SETUP_TEST_SOURCE_ONLY=1`, and the build trees are removed only under
+  `/usr/local/lib/setup-*`, `/var/cache/setup-*` or `/run/setup-*`
+  (`owned_rm_tree`).
+- **XenForo `src/config.php` is no longer written through a symlink.**
+  The managed blocks (cache, Centrifugo API key) were appended in place as
+  root, following a link to wherever it pointed, and a full disk cut the
+  file short.  A symlinked file or directory is refused; the new file is
+  written beside it with the old owner and mode, checked and renamed.
+
+Fixed:
+
+- **Every managed file is written atomically.**  `commit_if_changed` (32
+  callers), `sysctl.conf`, `50-server.cnf`, the APT periodic file and the
+  watchdog units were written over the live file without a check.  They
+  are now written beside it, compared, given the old owner and mode and
+  renamed; a failed write keeps the old file and the step reports FAILED.
+  The profile reset writes the kept pins (`ANUBIS`, `PHP_EXT_EXTRA`,
+  `PHP_PGO`) before the old file is moved away.
+- **Pending MariaDB values are reported.**  `innodb_log_buffer_size`, the
+  Aria page cache, the InnoDB full-text caches and (before 10.9) the redo
+  log are read at startup only, and a host that never restarts MariaDB
+  kept the old value with no sign of it.  `--optimize` now compares them
+  with the running server: "MariaDB: pending restart (read at startup
+  only; no restart forced): key live -> planned".  The run that converts
+  a MyISAM search table to InnoDB plans the full-text cache in the same
+  run (it was one run late).
+- **Fewer restarts from values that flip between runs.**  A live
+  Elasticsearch heap at the 512 MB step above the target is kept (an
+  index hovering at a 2 GB boundary restarted Elasticsearch on every
+  `--optimize`); the redo log's 256 MB floor counts the current log as
+  free space (the log used up the 4 GB it needed); a re-run of
+  `--mariadb` applies a pool or online-settable change without a restart,
+  and a needed restart pauses the web tier as `--optimize` does.
+- **Build caches are pruned.**  After a verified nginx, PHP or Valkey
+  build, source archives and LLVM toolchains that no `build.info` names
+  are removed (`SETUP_BUILD_PRUNE=0` keeps them); an apt.llvm.org package
+  is purged only when an apt dry run removes nothing else.
+- **Failed rebuilds back off** (1, 2, 4, then 7 days) instead of retrying
+  every day; a success clears the count, `SETUP_BUILD_NOW=1` overrides.
+- **A PHP activation is tested before the swap.**  The staged binary runs
+  `php-fpm -t` and `php -m` against the staged OPcache; a failure stops
+  before any file is replaced.
+- **Watchdog:** a PHP-FPM pool whose workers all wait on the database
+  (near-zero CPU, but switching context) is busy, not hung, and is no
+  longer restarted (which dropped OPcache and the JIT); `anubis.service`
+  is watched with a probe of its check API; the run lock waits 5 s for a
+  watchdog probe instead of refusing to start.
+- **`--optimize` converges DNS and UFW** on hosts set up by `--basic`
+  (the resolver drop-in or the recorded DNS servers, and a firewall that
+  was active); other hosts are left alone and say so.
+- **The planned FastCGI buffers skipped the Anubis gate's files.**  The planned
+  `fastcgi_buffer_size` and `fastcgi_buffers` did not reach
+  `h5bp/anubis/available` and `enabled`.
+- **Small fixes:** tar extraction uses `--no-same-owner
+  --no-same-permissions`; nginx tree 1.7.12: the Pingvin template uses
+  `location = /5xx.html`, and the XenForo proxy cache never stores a 403;
+  `README.md` names the `main` branch of the nginx tree.
+
+Anubis:
+
+- **Upstream 1.29.0-pre1** (fork commit `8ac7d06c`, a pre-release).  It
+  relaxes the challenge policy binding (upstream #2165: a pass is no
+  longer refused when the rule, algorithm or difficulty changed since it
+  was issued; the gate has one rule) and makes translation failures soft.
+  `anubis-probe.sh` 29 pass; gate on/off: pass holders 410 vs 406 req/s,
+  within noise.
+
+Performance:
+
+- **Measured, left unchanged** (Xeon E-2236 test host, clock 3.6 GHz, 3
+  rounds with the arm order rotated; `tests/stress-site/RESULTS.md`):
+  - **`innodb_log_file_write_through=ON`**: 18-19 % faster writes and
+    updates on the Xeon's NVMe (`mariadb-slap`, 64 clients, 1M queries:
+    write 14.79 -> 12.07 s, update 20.18 -> 16.32 s, mixed -1.8 %), but
+    7-9 % slower on the AMD EPYC host with the same class of drive (write
+    22.92 -> 24.89 s, mixed 18.48 -> 19.82 s).  Not a default (the
+    no-regression rule).  Data-file write-through and
+    `innodb_doublewrite=fast` measured within 1 %.
+  - **`output_buffers`**: `2 128k` is +5.4 % on a 1 MB file but -7.8 % on
+    a 256 KB compressed one; `2 32k` -5 % on 1 MB; `4 256k` -12.9 % on
+    256 KB.  `2 512k` stays.
+  - **nginx maps, regex and `if`**: a CPU profile of the cached HIT tier
+    (140,719 req/s) puts every map lookup, regex match and variable
+    evaluation together at about 10 % of nginx's worker CPU (5 % of the
+    host's); the rest is TLS, TCP and the kernel.  With 1.22.52's
+    per-step ablation (no step beyond the spread) there is no slow route
+    to remove.
+- **Release A/B** (nginx tree 1.7.11 vs 1.7.12, gate off and on, 1.22.53
+  PHP, MariaDB and Anubis): the new tree is no tier slower than -0.3 %
+  against the old one in the same gate state, inside the spread; the
+  client-address headers cost nothing measurable.
+
+
 ## 1.22.52 (2026-12-08)
 
 Performance:

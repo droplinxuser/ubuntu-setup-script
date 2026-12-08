@@ -418,7 +418,7 @@ valkey_build_purge() {
   systemctl stop "${VALKEY_BUILD_UNIT##*/}" >/dev/null 2>&1 || true
   rm -f "$VALKEY_BUILD_UNIT"
   if [[ -d $VALKEY_BUILD_ROOT || -d $VALKEY_BUILD_CACHE ]]; then
-    rm -rf "${VALKEY_BUILD_ROOT:?}" "${VALKEY_BUILD_CACHE:?}"
+    owned_rm_tree "${VALKEY_BUILD_ROOT:?}" "${VALKEY_BUILD_CACHE:?}" || true
     info "Valkey: build removed (${VALKEY_BUILD_ROOT})"
   fi
   setup_build_llvm_release valkey || true

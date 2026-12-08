@@ -971,7 +971,7 @@ CF_API_KEY=$k2
 centrifugo_xf_block >/dev/null 2>&1
 check "xf: a changed value replaces the block where it is (later lines kept)" \
   bash -c '[[ $(grep -c "// BEGIN setup.sh centrifugo" "$1") == 1 && $(tail -n1 "$1") == "\$config['"'"'after'"'"'] = 1;" ]] && grep -qF "$2" "$1"' _ "$CONF_A" "$k2"
-check "xf: the inode, owner and mode are kept" eq "$(stat -c '%i %a' "$CONF_A")" "$ino"
+check "xf: owner and mode are kept (a new inode: the file is replaced, never written through a link, 1.22.53)" eq "$(stat -c '%a' "$CONF_A")" "${ino#* }"
 m=$(md5 "$CONF_A"); : > "$CF_STUB/php-l-fails"; CF_API_KEY=$k1
 out=$(centrifugo_xf_block 2>&1)
 check "xf: php -l failing leaves the file untouched" bash -c '[[ $1 == "$2" && $3 == *"would not parse"* ]]' _ "$m" "$(md5 "$CONF_A")" "$out"

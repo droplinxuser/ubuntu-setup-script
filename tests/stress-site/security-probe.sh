@@ -165,6 +165,31 @@ code=$(curl -sk --max-time 20 -o /dev/null -w '%{http_code}' --resolve "$GEN:443
          "https://$GEN/" -H 'X-Forwarded-Host: evil.example' -H 'X-Real-IP: 127.0.0.1')
 if [[ $code == 200 ]]; then ok "X-Forwarded-Host does not change the vhost ($code)"
 else bad "X-Forwarded-Host does not change the vhost" "got $code"; fi
+# Client-address headers (nginx tree 1.7.12): a visitor that reaches the origin
+# directly must not choose the CF-Connecting-IP PHP sees, nor send
+# True-Client-IP, Client-IP or X-Cluster-Client-IP.  The fixture comes from
+# seed-guest-cache-fixtures.sh; the request leaves from the host's own
+# address, which is not a trusted forwarder (loopback is).
+if has xf; then
+  body=$(curl -sk --max-time 20 --resolve "$XF:443:$EXT_IP" "https://$XF/audit-client-ip.php" \
+           -H 'CF-Connecting-IP: 203.0.113.66' -H 'True-Client-IP: 203.0.113.67' \
+           -H 'Client-IP: 203.0.113.68' -H 'X-Cluster-Client-IP: 203.0.113.69' | tr -d '\r')
+  if [[ $body != *REMOTE_ADDR=* ]]; then
+    bad "client-address headers (fixture)" "audit-client-ip.php missing: run seed-guest-cache-fixtures.sh"
+  else
+    ra=$(sed -n 's/^REMOTE_ADDR=//p' <<<"$body")
+    cf=$(sed -n 's/^HTTP_CF_CONNECTING_IP=//p' <<<"$body")
+    if [[ -n $ra && $cf == "$ra" ]]; then ok "forged CF-Connecting-IP is replaced by the peer ($cf)"
+    else bad "forged CF-Connecting-IP is replaced by the peer" "REMOTE_ADDR=$ra CF=$cf"; fi
+    if [[ $body == *203.0.113.* ]]; then bad "True-Client-IP/Client-IP/X-Cluster-Client-IP are blanked" "$(grep 203.0.113 <<<"$body" | tr '\n' ' ')"
+    else ok "True-Client-IP/Client-IP/X-Cluster-Client-IP are blanked"; fi
+  fi
+  # A trusted forwarder (loopback) keeps its header: the proxy-to-origin hop.
+  body=$(curl -sk --max-time 20 --resolve "$XF:443:127.0.0.1" "https://$XF/audit-client-ip.php" \
+           -H 'CF-Connecting-IP: 203.0.113.70' | tr -d '\r')
+  if [[ $body == *HTTP_CF_CONNECTING_IP=203.0.113.70* ]]; then ok "a trusted forwarder's CF-Connecting-IP passes"
+  else bad "a trusted forwarder's CF-Connecting-IP passes" "$(grep CF_CONNECTING <<<"$body")"; fi
+fi
 # Methods that must not be answered by a cache or a static handler.
 code=$(curl -sk --max-time 20 -o /dev/null -w '%{http_code}' --resolve "$GEN:443:$IP" -X PUT "https://$GEN/")
 case $code in 405|403|400|501) ok "PUT is rejected ($code)";; *) bad "PUT is rejected" "got $code";; esac

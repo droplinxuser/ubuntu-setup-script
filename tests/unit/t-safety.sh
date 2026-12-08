@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# Unit tests for the 1.22.53 write and delete safety: atomic configuration
+# writes (atomic_replace, commit_if_changed, sed_in_place, the sysctl and
+# MariaDB base-block writers, the profile reset), failed writes that end a
+# run FAILED (write_failed), deletes confined to setup.sh's own paths
+# (owned_rm_tree and the environment the driver ignores), and the XenForo
+# config.php writers that read as the file's owner and never follow a
+# symlink (app_conf_read, app_conf_replace).
+# No root and no services: every file is a fixture under /tmp.
+# Usage: bash tests/unit/t-safety.sh
+# shellcheck disable=SC2034,SC2317,SC2329
+set -Eeuo pipefail
+
+if [[ -n ${SCRIPT_VERSION:-} ]]; then
+  exec bash "${BASH_SOURCE[0]}"
+fi
+
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+PASS=0
+FAIL=0
+SKIP=0
+TMP=$(mktemp -d /tmp/setup-test-safety.XXXXXX)
+trap 'chmod -R u+w "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT
+
+export SETUP_TEST_SOURCE_ONLY=1
+export SETUP_STATE_DIR="$TMP/state"
+# shellcheck disable=SC1090,SC1091
+source "$ROOT/setup.sh"
+trap - ERR
+WRITE_FAIL_LOG="$TMP/write-failures"
+
+t_pass() { PASS=$((PASS + 1)); printf 'PASS  %s\n' "$*"; }
+t_skip() { SKIP=$((SKIP + 1)); printf 'SKIP  %s\n' "$*"; }
+t_fail() {
+  FAIL=$((FAIL + 1))
+  printf 'FAIL  %s\n' "$*"
+  printf '::error file=tests/unit/t-safety.sh,title=Safety test failed::%s\n' "$*"
+}
+check() {
+  local desc=$1
+  shift
+  if "$@"; then t_pass "$desc"; else t_fail "$desc"; fi
+}
+has() { [[ $1 == *"$2"* ]]; }
+lacks() { [[ $1 != *"$2"* ]]; }
+inode() { stat -c %i -- "$1"; }
+ROOT_USER=0
+(( EUID == 0 )) && ROOT_USER=1
+
+# ---------------------------------------------------------------------------
+# commit_if_changed / atomic_replace
+# ---------------------------------------------------------------------------
+D=$TMP/etc; mkdir -p "$D"
+st=$TMP/staged; printf 'a = 1\n' > "$st"
+rc=0; commit_if_changed "$D/new.conf" "$st" || rc=$?
+check "commit: a new file is written (0)" test "$rc" = 0
+check "commit: the new file has the staged bytes" cmp -s "$D/new.conf" "$st"
+rc=0; commit_if_changed "$D/new.conf" "$st" || rc=$?
+check "commit: identical content returns 1" test "$rc" = 1
+chmod 640 "$D/new.conf"
+before=$(inode "$D/new.conf")
+printf 'a = 2\n' > "$st"
+rc=0; commit_if_changed "$D/new.conf" "$st" || rc=$?
+check "commit: changed content returns 0" test "$rc" = 0
+check "commit: the file is replaced by rename (new inode)" test "$(inode "$D/new.conf")" != "$before"
+check "commit: the mode of the old file is kept" test "$(stat -c %a "$D/new.conf")" = 640
+check "commit: no scratch file is left beside it" bash -c '! compgen -G "$1/.*.setup-new.*" >/dev/null' _ "$D"
+
+# A symlinked live file: the target changes, the link stays.
+printf 'x\n' > "$D/real.conf"; ln -s real.conf "$D/link.conf"
+printf 'y\n' > "$st"
+commit_if_changed "$D/link.conf" "$st" || true
+check "commit: a symlink is kept" test -L "$D/link.conf"
+check "commit: its target gets the content" grep -qx y "$D/real.conf"
+
+# A failed write keeps the live file, returns 2 and is recorded.
+if (( ROOT_USER )); then
+  t_skip "commit: write failure (root ignores directory permissions)"
+else
+  RO=$TMP/ro; mkdir -p "$RO"; printf 'keep\n' > "$RO/live.conf"; chmod 555 "$RO"
+  printf 'new\n' > "$st"
+  rm -f "$WRITE_FAIL_LOG"
+  rc=0; commit_if_changed "$RO/live.conf" "$st" 2>/dev/null || rc=$?
+  check "commit: an unwritable directory returns 2" test "$rc" = 2
+  check "commit: the live file is unchanged after a failed write" grep -qx keep "$RO/live.conf"
+  check "commit: the failure is recorded (write_fail_count 1)" test "$(write_fail_count)" = 1
+  rc=0; sed_in_place 's/keep/gone/' "$RO/live.conf" 2>/dev/null || rc=$?
+  check "sed_in_place: a failed swap returns non-zero" test "$rc" != 0
+  check "sed_in_place: the live file is unchanged after a failed swap" grep -qx keep "$RO/live.conf"
+  check "sed_in_place: the failure is recorded" test "$(write_fail_count)" = 2
+  chmod 755 "$RO"
+fi
+rm -f "$WRITE_FAIL_LOG"
+check "write_fail_count: 0 without failures" test "$(write_fail_count)" = 0
+
+printf 'k = 1\n' > "$D/sed.conf"; chmod 600 "$D/sed.conf"
+sed_in_place 's/1/2/' "$D/sed.conf"
+check "sed_in_place: content changed" grep -qx 'k = 2' "$D/sed.conf"
+check "sed_in_place: mode kept" test "$(stat -c %a "$D/sed.conf")" = 600
+
+# run_service turns a recorded write failure into FAILED.
+SERVICE_ORDER=(probe)
+writes_badly() { write_failed /etc/example.conf "test" 2>/dev/null; return 0; }
+run_service probe writes_badly >/dev/null 2>&1 || true
+check "run_service: a recorded write failure marks the step FAILED" test "${SVC_STATUS[probe]:-}" = FAILED
+rm -f "$WRITE_FAIL_LOG"
+writes_well() { return 0; }
+run_service probe writes_well >/dev/null 2>&1 || true
+check "run_service: a clean step stays OK" test "${SVC_STATUS[probe]:-}" = OK
+check "run_optimize: write failures make the run FAILED" has "$(declare -f run_optimize)" 'wfail=$(write_fail_count)'
+
+# ---------------------------------------------------------------------------
+# Writers that used to truncate and append
+# ---------------------------------------------------------------------------
+check "configure_sysctl: built in a scratch copy, swapped with commit_if_changed" \
+  has "$(declare -f configure_sysctl)" 'commit_if_changed /etc/sysctl.conf "$sc"'
+check "configure_sysctl: never appends to the live file" lacks "$(declare -f configure_sysctl)" '>> /etc/sysctl.conf'
+cnf=$TMP/50-server.cnf
+printf '[mysqld]\nuser = mysql\n' > "$cnf"
+nofile_internal() { printf '524288\n'; }
+rc=0; mariadb_write_base_block "$cnf" 127.0.0.1 || rc=$?
+check "mariadb base block: written (0)" test "$rc" = 0
+check "mariadb base block: one managed block" test "$(grep -cxF "$MARIADB_BEGIN" "$cnf")" = 1
+check "mariadb base block: bind address inside the block" grep -qx 'bind-address = 127.0.0.1' "$cnf"
+before=$(inode "$cnf")
+rc=0; mariadb_write_base_block "$cnf" 127.0.0.1 || rc=$?
+check "mariadb base block: a second identical write returns 0" test "$rc" = 0
+check "mariadb base block: an unchanged file is not rewritten" test "$(inode "$cnf")" = "$before"
+check "reset: the original pins are copied, not moved" lacks "$(declare -f reset_operator_overrides)" 'preserve_to_tmp "$f"'
+check "reset: the kept pins are swapped in atomically" has "$(declare -f reset_operator_overrides)" 'atomic_replace "$f" "$staged"'
+
+# ---------------------------------------------------------------------------
+# owned_rm_tree and the environment the driver ignores
+# ---------------------------------------------------------------------------
+V=$TMP/victim; mkdir -p "$V"; : > "$V/keep"
+out=$( SETUP_TEST_SOURCE_ONLY=0; owned_rm_tree "$V" 2>&1 ) || true
+check "owned_rm_tree: a path outside setup.sh's prefixes is refused" test -f "$V/keep"
+check "owned_rm_tree: the refusal is reported" has "$out" "Refusing to remove"
+out=$( SETUP_TEST_SOURCE_ONLY=0; owned_rm_tree /usr/local/lib/setup-nginx/../../../etc 2>&1 ) || true
+check "owned_rm_tree: a dot-dot path is refused" has "$out" "not a canonical path"
+out=$( SETUP_TEST_SOURCE_ONLY=0; owned_rm_tree /etc/nginx 2>&1 ) || true
+check "owned_rm_tree: /etc/nginx is refused" has "$out" "Refusing to remove /etc/nginx"
+owned_rm_tree "$V"
+check "owned_rm_tree: the unit tests may remove a fixture" test ! -e "$V"
+for fn in nginx_build_purge valkey_build_purge centrifugo_build_purge php_build_purge watchdog_remove; do
+  if declare -F "$fn" >/dev/null; then
+    check "$fn: deletes through owned_rm_tree" has "$(declare -f "$fn")" "owned_rm_tree"
+  else
+    t_fail "$fn: function not found"
+  fi
+done
+# Every path variable a library takes from the environment is unset by the
+# driver outside the unit tests.
+unset_cmd=$(sed -n '/^  unset NGINX_ROOT /,/NEEDRESTART_SETUP_CONF$/p' "$ROOT/setup.sh")
+unset_list=$(tr -s ' \\\n' '\n' <<<"$unset_cmd")
+missing=""
+while IFS= read -r v; do
+  [[ -n $v ]] || continue
+  grep -qxF -- "$v" <<<"$unset_list" || missing+="$v "
+done < <(grep -hoE '^[A-Z_]+=\$\{[A-Z_]+:-/' "$ROOT"/lib/*.sh | sed -E 's/^[A-Z_]+=\$\{([A-Z_]+):-\//\1/' | sort -u)
+check "setup.sh unsets every environment path a library reads (missing: ${missing:-none})" test -z "$missing"
+out=$(env NGINX_ROOT=/etc/nginx SETUP_WATCHDOG_SRC=/tmp/evil bash -c "$unset_cmd"'; printf "%s|%s" "${NGINX_ROOT:-}" "${SETUP_WATCHDOG_SRC:-}"' 2>/dev/null || true)
+check "setup.sh: exported NGINX_ROOT and SETUP_WATCHDOG_SRC are dropped (got '${out}')" test "$out" = "|"
+check "setup.sh: the unset runs only outside the unit tests" \
+  bash -c '[[ $(grep -B1 "^  unset NGINX_ROOT " "$1" | head -n1) == "if [[ \${SETUP_TEST_SOURCE_ONLY:-0} != 1 ]]; then" ]]' _ "$ROOT/setup.sh"
+
+# ---------------------------------------------------------------------------
+# XenForo config.php: read as the owner, never follow a symlink
+# ---------------------------------------------------------------------------
+X=$TMP/xf; mkdir -p "$X/src"
+printf '<?php\n$config = [];\n' > "$X/src/config.php"; chmod 640 "$X/src/config.php"
+printf 'root-only secret\n' > "$TMP/secret"; chmod 600 "$TMP/secret"
+check "app_conf_read: a regular file is read" has "$(app_conf_read "$X/src/config.php")" '$config'
+ln -s "$TMP/secret" "$X/src/link.php"
+check "app_conf_read: a symlink is refused" bash -c '! "$@"' _ app_conf_read "$X/src/link.php"
+printf '<?php\n$config = ["x" => 1];\n' > "$st"
+before=$(inode "$X/src/config.php")
+check "app_conf_replace: replaces a regular file" app_conf_replace "$X/src/config.php" "$st"
+check "app_conf_replace: new inode (rename)" test "$(inode "$X/src/config.php")" != "$before"
+check "app_conf_replace: mode kept" test "$(stat -c %a "$X/src/config.php")" = 640
+check "app_conf_replace: no scratch file left" bash -c '! compgen -G "$1/src/.config.php.setup-*" >/dev/null' _ "$X"
+check "app_conf_replace: a symlinked file is refused" bash -c '! "$@"' _ app_conf_replace "$X/src/link.php" "$st"
+check "app_conf_replace: the symlink target is untouched" grep -qx 'root-only secret' "$TMP/secret"
+mkdir -p "$TMP/elsewhere"; printf '<?php\n' > "$TMP/elsewhere/config.php"
+mkdir -p "$TMP/xf2"; ln -s "$TMP/elsewhere" "$TMP/xf2/src"
+check "app_conf_replace: a symlinked src/ is refused" bash -c '! "$@"' _ app_conf_replace "$TMP/xf2/src/config.php" "$st"
+
+# tune_xenforo_gzip end to end: a regular config gets the block, a symlink
+# swapped in is left alone and its target is never read into the forum.
+XF_MEMBER_GZIP=nginx
+persist_xf_member_gzip() { :; }
+php_cli_path() { return 1; }
+HW=()
+harden_warn() { HW+=("$*"); }
+harden_note() { :; }
+printf '<?php\n$config = [];\n' > "$X/src/config.php"
+app_find_xenforo_configs() { printf '%s\n' "$X/src/config.php" "$X/src/link.php"; }
+tune_xenforo_gzip >/dev/null 2>&1 || true
+check "tune_xenforo_gzip: the block is written to the regular config" grep -qF "$XF_GZIP_BEGIN" "$X/src/config.php"
+check "tune_xenforo_gzip: the symlinked config is reported" has "${HW[*]}" "link.php is a symlink"
+check "tune_xenforo_gzip: the symlink target is unchanged" bash -c '[[ $(cat "$1") == "root-only secret" ]]' _ "$TMP/secret"
+check "centrifugo_xf_apply: reads a snapshot and writes with app_conf_replace" \
+  bash -c 'f=$(declare -f centrifugo_xf_apply 2>/dev/null || true); [[ -z $f ]] && f=$(cat "$1"); [[ $f == *app_conf_read* && $f == *app_conf_replace* ]]' _ "$ROOT/lib/centrifugo.sh"
+
+# --optimize converges DNS and UFW only where --basic set them up (1.22.53).
+conv() { # dns-recorded ufw-state -> which configurers ran
+  ( D=$TMP/conv; mkdir -p "$D" "$BACKUP_DIR"
+    rm -f "$BACKUP_DIR/dns_servers.conf.recorded" "$STATE_DIR/ufw-active-before"
+    if [[ $1 == 1 ]]; then printf 'absent\n' > "$BACKUP_DIR/dns_servers.conf.recorded"; fi
+    if [[ $2 == 1 ]]; then printf 'inactive\n' > "$STATE_DIR/ufw-active-before"; fi
+    configure_dns() { printf 'dns '; }; configure_ufw() { printf 'ufw '; }; info() { :; }
+    ufw() { :; }
+    optimize_converge_dns_ufw "$D/no-dropin" )
+}
+check "converge: a --basic host gets DNS and UFW" bash -c '[[ $1 == "dns ufw " ]]' _ "$(conv 1 1)"
+check "converge: an adopted host keeps both" bash -c '[[ -z $1 ]]' _ "$(conv 0 0)"
+rm -f "$BACKUP_DIR/dns_servers.conf.recorded" "$STATE_DIR/ufw-active-before"
+check "converge: run_os_tuning calls it" has "$(declare -f run_os_tuning)" "optimize_converge_dns_ufw"
+
+printf '\nTOTAL pass=%d fail=%d skip=%d\n' "$PASS" "$FAIL" "$SKIP"
+[[ $FAIL -eq 0 ]]

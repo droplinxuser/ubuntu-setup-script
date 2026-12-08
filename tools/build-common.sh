@@ -989,10 +989,149 @@ fetch_component() { # name version -> path of the source archive
   esac
 }
 
+# ------------------------------------------------- cache housekeeping
+# After a build is staged (1.22.53).  The source cache kept every archive
+# ever fetched, and each LLVM major the tools moved to stayed installed
+# beside the new one (about 1.5 GB a major).  The records are every
+# build.info under the build roots: active, previous (rollback) and staged.
+# ------------------------------------------------ refresh backoff (1.22.53)
+# A daily refresh whose rebuild failed retried the same versions every day
+# (a release that does not build here cost an hour of CPU a day, forever).
+# Each failed refresh rebuild is counted against its target (the check's
+# output) in SRC_CACHE/refresh-attempts (PHP, whose rebuild runs in its own
+# unit, counts each one it starts), and a successful build clears it: after
+# N failed attempts at the same target the next one waits
+# 2^(N-1) days (1, 2, 4, then every 7).  A new target (another release)
+# starts again at once.
+REFRESH_ATTEMPTS_FILE=refresh-attempts
+refresh_key() { printf '%s' "$1" | sha256sum | cut -c1-16; } # check-output
+refresh_backoff_wait() { # check-output -> prints the seconds left (0: due)
+  local f=$SRC_CACHE/$REFRESH_ATTEMPTS_FILE k="" n="" t="" days now left
+  [[ -f $f ]] || { printf '0'; return 0; }
+  read -r k n t < "$f" 2>/dev/null || true
+  if [[ $k != "$(refresh_key "$1")" || ! $n =~ ^[0-9]+$ || ! $t =~ ^[0-9]+$ ]] || (( n < 1 )); then
+    printf '0'; return 0
+  fi
+  days=$(( 1 << (n > 4 ? 3 : n - 1) )); (( days > 7 )) && days=7
+  now=${SETUP_BUILD_NOW:-$(date +%s)}
+  # An hour of slack: the daily timer is randomised.
+  left=$(( t + days * 86400 - 3600 - now ))
+  (( left > 0 )) || left=0
+  printf '%s' "$left"
+}
+refresh_attempt() { # check-output: counts this attempt
+  local f=$SRC_CACHE/$REFRESH_ATTEMPTS_FILE k="" n="" t="" key
+  key=$(refresh_key "$1")
+  [[ -f $f ]] && read -r k n t < "$f" 2>/dev/null
+  [[ $k == "$key" && $n =~ ^[0-9]+$ ]] || n=0
+  mkdir -p "$SRC_CACHE"
+  printf '%s %s %s\n' "$key" $(( n + 1 )) "${SETUP_BUILD_NOW:-$(date +%s)}" > "$f.new" && mv -f "$f.new" "$f"
+  return 0
+}
+refresh_succeeded() { rm -f -- "$SRC_CACHE/$REFRESH_ATTEMPTS_FILE"; }
+# 0 when the refresh may rebuild for CHECK-OUTPUT now; else says why not.
+refresh_backoff_ok() { # label check-output
+  local left
+  left=$(refresh_backoff_wait "$2")
+  (( left == 0 )) && return 0
+  say "$1: the last rebuild for this release failed; next attempt in $(( (left + 3599) / 3600 )) h (backoff; setup.sh --optimize builds at once)"
+  return 1
+}
+
+# Every build.info under ROOTS (the cache housekeeping above and below).
+build_records() { # roots...
+  local r
+  for r in "$@"; do
+    [[ -d $r ]] || continue
+    find "$r" -maxdepth 3 -type f \( -name build.info -o -name 'build.info.*' \) 2>/dev/null
+  done
+}
+
+# Archives in SRC_CACHE/src (with their sums/ record and signature) that no
+# record of this tool names.  An archive is named when a recorded value is
+# its file name, or a version in it (-V. _V. vV.).  No record: nothing goes.
+src_cache_prune() { # tool-root
+  local f k v base keep n=0
+  local -a vals=() infos=()
+  mapfile -t infos < <(build_records "$1")
+  (( ${#infos[@]} )) || return 0
+  for f in "${infos[@]}"; do
+    while IFS='=' read -r k v; do
+      [[ -n $k && $v =~ ^[0-9A-Za-z][0-9A-Za-z._+-]*$ ]] && vals+=("$v")
+    done < "$f"
+  done
+  (( ${#vals[@]} )) || return 0
+  for f in "$SRC_CACHE"/src/*; do
+    [[ -f $f ]] || continue
+    base=${f##*/}; keep=0
+    for v in "${vals[@]}"; do
+      if [[ $base == "$v" || $base == "$v".* || $base == *[-_v]"$v".* || $base == *[-_v]"${v//./_}".* ]]; then keep=1; break; fi
+    done
+    (( keep )) && continue
+    rm -f -- "$f" "$SRC_CACHE/sums/$base" && n=$(( n + 1 ))
+  done
+  (( n == 0 )) || say "source cache: removed ${n} archive(s) no build records"
+  return 0
+}
+
+# LLVM majors (apt.llvm.org packages, $LLVM_OPT/N) that no compiled build
+# records.  Only when every record names its major (a record without one,
+# CI's nginx for one, keeps them all), only apt.llvm.org builds ("~++"; an
+# operator's Ubuntu clang stays) and only when apt's dry run removes nothing
+# else.  Best effort.
+llvm_prune_unused() {
+  local f n d p v sim keep=" "
+  local -a infos=() pkgs=() collateral=()
+  mapfile -t infos < <(build_records "${NGINX_BUILD_ROOT:-/usr/local/lib/setup-nginx}" \
+    "${PHP_BUILD_ROOT:-/usr/local/lib/setup-php}" "${VALKEY_BUILD_ROOT:-/usr/local/lib/setup-valkey}")
+  (( ${#infos[@]} )) || return 0
+  for f in "${infos[@]}"; do
+    n=$(sed -n 's/^llvm=\([0-9][0-9]*\)$/\1/p' "$f" | tail -n 1)
+    [[ -n $n ]] || return 0
+    keep+="$n "
+  done
+  for d in "${LLVM_OPT:?}"/[0-9]*; do
+    [[ -d $d ]] || continue
+    n=${d##*/}
+    [[ $n =~ ^[0-9]+$ && $keep != *" $n "* ]] || continue
+    rm -rf -- "$d" && say "LLVM ${n}: no build uses it; removed ${d}"
+  done
+  command -v dpkg-query >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1 || return 0
+  for d in /usr/lib/llvm-[0-9]*; do
+    [[ -d $d ]] || continue
+    n=${d##*/llvm-}
+    [[ $n =~ ^[0-9]+$ && $keep != *" $n "* ]] || continue
+    for p in "clang-$n" "lld-$n" "llvm-$n" "bolt-$n" "libclang-rt-$n-dev"; do
+      v=$(dpkg-query -W -f='${Status} ${Version}' "$p" 2>/dev/null || true)
+      [[ $v == "install ok installed "* && $v == *'~++'* ]] && pkgs+=("$p")
+    done
+  done
+  (( ${#pkgs[@]} )) || return 0
+  sim=$(apt-get -s purge "${pkgs[@]}" 2>&1) || { say "LLVM: apt cannot purge ${pkgs[*]}; left installed"; return 0; }
+  mapfile -t collateral < <(printf '%s\n' "$sim" | awk '/^(Remv|Purg) / { sub(/:.*/, "", $2); print $2 }' \
+    | grep -vxF -f <(printf '%s\n' "${pkgs[@]}") | sort -u || true)
+  if (( ${#collateral[@]} )); then
+    say "LLVM: purging ${pkgs[*]} would also remove ${collateral[*]}; left installed"
+    return 0
+  fi
+  if NEEDRESTART_SUSPEND=1 apt-get -o DPkg::Lock::Timeout=900 purge -y "${pkgs[@]}" >/dev/null 2>&1; then
+    say "LLVM: removed ${pkgs[*]} (no build uses that major)"
+  else
+    say "LLVM: apt-get purge ${pkgs[*]} failed; left installed"
+  fi
+  return 0
+}
+
+build_cache_prune() { # tool-root
+  [[ ${SETUP_BUILD_PRUNE:-1} == 1 ]] || return 0
+  src_cache_prune "$1" || true
+  llvm_prune_unused || true
+}
+
 unpack() { # archive dir
   [[ -s $1 ]] || die "no source archive to unpack into $2"
   mkdir -p "$2"
-  tar -xf "$1" -C "$2" --strip-components=1
+  tar --no-same-owner --no-same-permissions -xf "$1" -C "$2" --strip-components=1
 }
 
 # Download (or reuse) a component and unpack it; a failed download stops the
@@ -1156,7 +1295,7 @@ llvm_github_install() { # major
   mkdir -p "$SRC_CACHE/src"
   arc=$(fetch_first "https://github.com/llvm/llvm-project/releases/download/llvmorg-$full/$asset|$SRC_CACHE/src/$asset|$sum")
   rm -rf "${dest:?}.new"; mkdir -p "$dest.new"
-  tar -xf "$arc" -C "$dest.new" --strip-components=1
+  tar --no-same-owner --no-same-permissions -xf "$arc" -C "$dest.new" --strip-components=1
   rm -rf "${dest:?}"; mv "$dest.new" "$dest"
 }
 

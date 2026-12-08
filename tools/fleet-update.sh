@@ -132,7 +132,7 @@ else
   wget -q --https-only --tries=3 --timeout=30 -O "$ARCHIVE" "$ARCHIVE_URL"
 fi
 tar -tzf "$ARCHIVE" >/dev/null || { echo "downloaded archive is not a valid tar.gz: $ARCHIVE" >&2; exit 1; }
-tar -xzf "$ARCHIVE" --strip-components=1 -C "$STAGE"
+tar --no-same-owner --no-same-permissions -xzf "$ARCHIVE" --strip-components=1 -C "$STAGE"
 [[ -f ${STAGE}/setup.sh && -f ${STAGE}/lib/common.sh ]] \
   || { echo "archive did not contain setup.sh and lib/ (staged at $STAGE)" >&2; exit 1; }
 if [[ -e $WORKDIR ]]; then

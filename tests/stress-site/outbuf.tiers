@@ -1,0 +1,6 @@
+# Static file tiers for the output_buffers A/B (1.22.53): over TLS nginx
+# reads the file into output_buffers and encrypts from there (no sendfile).
+# The files are written by the A/B run (bench-files/ in the XenForo root).
+static 1 MB (binary)|https://xf.test.local/bench-files/one-mb.bin|||
+static 256 KB js (compressed on the fly)|https://xf.test.local/bench-files/quarter.js||function|
+static 64 KB css (compressed on the fly)|https://xf.test.local/bench-files/small.css||color|

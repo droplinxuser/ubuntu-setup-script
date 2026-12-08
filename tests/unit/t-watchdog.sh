@@ -829,5 +829,51 @@ wdu_rc=0; ( set -Eeuo pipefail; WD_UNIT_DIRS=$TMP/wdu; wd_units >/dev/null ) || 
 check "wd_units returns 0 when elasticsearch.service (the last name) is absent" test "$wdu_rc" = 0
 check "wd_units still lists the units that exist" test "$(WD_UNIT_DIRS=$TMP/wdu wd_units)" = "nginx.service"
 
+# 1.22.53 (finding 10): a saturated PHP pool whose workers wait on the
+# database is busy, not hung; the Anubis gate is watched; failed unit
+# writes are reported; the run lock waits a few seconds.
+reset_fake
+live php8.5-fpm.service
+probe php 5 "no reply in 10 s"
+cgroup php8.5-fpm.service 1000
+mkdir -p "$TMP/proc/4242"
+export SETUP_WATCHDOG_PROC_ROOT="$TMP/proc"
+printf '4242\n' > "$TMP/cg/system.slice/php8.5-fpm.service/cgroup.procs"
+ctx_run() { # now ctx
+  printf 'voluntary_ctxt_switches:\t%s\nnonvoluntary_ctxt_switches:\t0\n' "$2" > "$TMP/proc/4242/status"
+  run_wd "$1"
+}
+ctx_run 1000 100; ctx_run 1030 3100; ctx_run 1060 6100; ctx_run 1090 9100
+check "php: a pool that keeps switching (100/s) is busy, not hung" not restarted php8.5-fpm.service
+check "... logged as waiting, not hung" has "$(cat "$FAKE/log")" "context switches/s (workers waiting, not hung)"
+reset_fake
+live php8.5-fpm.service
+probe php 5 "no reply in 10 s"
+cgroup php8.5-fpm.service 1000
+printf '4242\n' > "$TMP/cg/system.slice/php8.5-fpm.service/cgroup.procs"
+ctx_run 1000 100; ctx_run 1030 130; ctx_run 1060 160
+unset SETUP_WATCHDOG_PROC_ROOT
+check "php: a pool near the master's own wake-ups (1/s) is still hung -> restart" restarted php8.5-fpm.service
+check "wd_busy: context switches count only when sampled" test -z "$(WD_BUSY_CTX_PER_S=20 wd_busy '1000 0 0 -' 1030 0 0 9999)"
+mkdir -p "$TMP/wdu2"
+printf '%s\n[Service]\n' '# setup-anubis-unit 1.22' > "$TMP/wdu2/anubis.service"
+check "wd_units lists setup.sh's anubis.service" test "$(WD_UNIT_DIRS=$TMP/wdu2 wd_units)" = "anubis.service"
+printf '[Service]\n' > "$TMP/wdu2/anubis.service"
+check "... but not an Anubis unit setup.sh did not write" test -z "$(WD_UNIT_DIRS=$TMP/wdu2 wd_units)"
+check "anubis.service has a probe" bash -c '[[ $1 == *"anubis.service)"*wd_probe_anubis* ]]' _ "$(declare -f wd_probe)"
+check "the Anubis probe and marker match tools/anubis-build.sh" \
+  bash -c 'grep -qF "UNIT_MARKER='"'"'# setup-anubis-unit 1.22'"'"'" "$1/tools/anubis-build.sh" && grep -qF "SOCK=\$RUN_DIR/anubis.sock" "$1/tools/anubis-build.sh" && grep -qF "/run/anubis/anubis.sock" "$1/lib/watchdog.sh"' _ "$ROOT"
+check "anubis: a missing socket is a failed probe" has "$(SETUP_WATCHDOG_ANUBIS_SOCK=$TMP/none.sock; WD_ANUBIS_SOCK=$TMP/none.sock wd_probe_anubis)" "fail socket"
+mkdir -p "$TMP/ro"
+if (( EUID != 0 )); then
+  chmod 555 "$TMP/ro"
+  wrc=0; _watchdog_write "$TMP/ro/x.service" 0644 "x" 2>/dev/null || wrc=$?
+  check "_watchdog_write: a failed write returns 2" test "$wrc" = 2
+  check "... and leaves no scratch file" test -z "$(ls -A "$TMP/ro")"
+  chmod 755 "$TMP/ro"
+fi
+check "the run lock waits a few seconds for the watchdog's probe" grep -qF 'flock -w 5 9' "$ROOT/lib/common.sh"
+check "watchdog_ensure reports a failed unit write" has "$(declare -f watchdog_ensure)" "WD_PUT_FAILED"
+
 printf '\nTOTAL pass=%d fail=%d\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]

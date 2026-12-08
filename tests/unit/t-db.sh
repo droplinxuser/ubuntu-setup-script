@@ -783,6 +783,74 @@ check "fts: the plan measures the search tables" has "$(declare -f plan_memory_b
 check "fts: XFES detection needs the add-on active and xfesEnabled" \
   bash -c '[[ $1 == *XFES* && $1 == *active* && $1 == *xfesEnabled* ]]' _ "$(declare -f mariadb_xf_uses_es)"
 check "fts: InnoDB conversion skips a search index Elasticsearch serves" has "$(declare -f mariadb_innodb_convert)" "mariadb_xf_uses_es"
+# 1.22.53: the --optimize plan counts the search tables the conversion will
+# move; the drop-in is measured again after it.
+fts_plan_rows() { # predict rows -> tables:max
+  ( FTS_ROWS=$2
+    command() { [[ $1 == -v && $2 == mariadb ]] && return 0; builtin command "$@"; }
+    systemctl() { return 0; }
+    mariadb_xf_search_tables() { printf '%b' "$FTS_ROWS"; }
+    mariadb_fts_plan "$1"; printf '%s:%s' "$MARIADB_FTS_TABLES" "$MARIADB_FTS_MAX_INDEX_MB" )
+}
+rows='a\tInnoDB\t100\t1\t0\nb\tMyISAM\t300\t1\t0\nc\tMyISAM\t900\t1\t0\nd\tMyISAM\t50\t1\t1\n'
+check "fts plan: measured, only InnoDB tables count" eq "$(fts_plan_rows 0 "$rows")" "1:100"
+check "fts plan: predicted, a MyISAM table within the cap counts" eq "$(fts_plan_rows 1 "$rows")" "2:300"
+check "fts plan: predicted, nothing when the conversion is off" \
+  eq "$(SETUP_MARIADB_INNODB=0 fts_plan_rows 1 "$rows")" "1:100"
+check "fts plan: the memory plan predicts under --optimize" has "$(declare -f plan_memory_budget)" 'mariadb_fts_plan "${OPTIMIZE:-0}"'
+check "fts plan: optimize_mariadb measures again after the conversion" \
+  bash -c '[[ $1 == *"mariadb_innodb_convert;"*"mariadb_fts_plan 0"*"mariadb_compute_profile"* ]]' _ "$(declare -f optimize_mariadb)"
+check "fts summary: no unverified restart claim" lacks "$(MARIADB_FTS_TABLES=1 MARIADB_FTS_MAX_INDEX_MB=512 mariadb_fts_summary)" "applies at the next"
+# Deferred (read-only) keys that differ from the running server are named.
+deferred_live() { # live-vars cnf-body [ver] -> report
+  ( printf '%b' "$2" > "$TMP/def.cnf"; DEF_VARS=$1 DEF_VER=${3:-11.8.3}
+    OPT_REPORT=()
+    mariadb_server_version() { printf '%s' "$DEF_VER"; }
+    mariadb() { local q=${*: -1} k; k=${q#SELECT @@}; printf '%b' "$DEF_VARS" | sed -n "s/^${k}=//p"; }
+    mariadb_deferred_live_check "$TMP/def.cnf"; printf '%s\n' "${OPT_REPORT[@]}" )
+}
+cnf='[mysqld]\ninnodb_log_buffer_size = 32M\naria_pagecache_buffer_size = 64M\ninnodb_ft_cache_size = 16M\ninnodb_log_file_size = 1024M\n'
+out=$(deferred_live 'innodb_log_buffer_size=16777216\naria_pagecache_buffer_size=67108864\ninnodb_ft_cache_size=8000000\ninnodb_ft_total_cache_size=640000000\ninnodb_log_file_size=536870912\n' "$cnf")
+check "deferred: differing keys are named live -> drop-in" has "$out" "pending restart (read at startup only; no restart forced): innodb_log_buffer_size 16M -> 32M; innodb_ft_cache_size 7M -> 16M"
+check "deferred: a matching key is not named" lacks "$out" "aria_pagecache_buffer_size"
+check "deferred: the redo log is resized online on 11.8, not named" lacks "$out" "innodb_log_file_size"
+out=$(deferred_live 'innodb_log_buffer_size=33554432\naria_pagecache_buffer_size=67108864\ninnodb_ft_cache_size=16777216\ninnodb_ft_total_cache_size=640000000\ninnodb_log_file_size=536870912\n' "$cnf" 10.6.22)
+check "deferred: 10.6 names a redo log that waits for the restart" has "$out" "innodb_log_file_size 512M -> 1024M"
+out=$(MARIADB_REDO_REPORTED=1 deferred_live 'innodb_log_buffer_size=33554432\naria_pagecache_buffer_size=67108864\ninnodb_ft_cache_size=16777216\ninnodb_ft_total_cache_size=640000000\ninnodb_log_file_size=536870912\n' "$cnf" 10.6.22)
+check "deferred: ... once (not again after the online-apply line)" eq "$out" ""
+out=$(deferred_live 'innodb_ft_cache_size=16777216\ninnodb_ft_total_cache_size=640000000\n' '[mysqld]\n')
+check "deferred: a removed full-text key means the default" has "$out" "innodb_ft_cache_size 16M -> 7M"
+out=$(deferred_live '' "$cnf")
+check "deferred: an unreadable server is left alone" eq "$out" ""
+check "deferred: every no-restart exit of optimize_mariadb reports them" \
+  test "$(grep -c 'mariadb_deferred_live_check' <<<"$(declare -f optimize_mariadb)")" -ge 4
+# 1.22.53: a --mariadb re-run on a running server applies online what
+# --optimize applies online, and restarts with the web tier paused.
+iota() { # old-pool new-pool [other-file-differs] -> rc:SETs
+  ( rm -rf "$TMP/iota"; mkdir -p "$TMP/iota/old" "$TMP/iota/new"
+    printf '[mysqld]\ninnodb_buffer_pool_size = %s\ntable_open_cache = 4000\n' "$1" > "$TMP/iota/old/99-setup-optimize.cnf"
+    printf '[mysqld]\ninnodb_buffer_pool_size = %s\ntable_open_cache = 8000\n' "$2" > "$TMP/iota/new/99-setup-optimize.cnf"
+    printf 'base\n' > "$TMP/iota/old/50-server.cnf"
+    printf 'base%s\n' "${3:-}" > "$TMP/iota/new/50-server.cnf"
+    : > "$TMP/iota/sets"
+    mariadb() {
+      local q=${*: -1}
+      case $q in
+        "SET GLOBAL "*) printf '%s\n' "${q#SET GLOBAL }" >> "$TMP/iota/sets" ;;
+        "SELECT @@innodb_buffer_pool_size") printf '2147483648\n' ;;
+        "SELECT @@table_open_cache") printf '8000\n' ;;
+        *) printf '\n' ;;
+      esac
+    }
+    info() { :; }
+    mariadb_install_online_apply "$TMP/iota/old" 2048 "$TMP/iota/new"; rc=$?
+    printf '%s:%s' "$rc" "$(paste -sd' ' - < "$TMP/iota/sets")" )
+}
+check "install re-run: a pool and capacity change is applied online" \
+  eq "$(iota 1G 2G)" "0:innodb_buffer_pool_size = 2147483648 table_open_cache = 8000"
+check "install re-run: another file changed -> restart" eq "$(iota 1G 2G x)" "1:"
+check "install re-run: the online path and the web pause are wired in" \
+  bash -c '[[ $1 == *mariadb_install_online_apply*opt_pause_web_frontends*opt_resume_web_frontends* ]]' _ "$(declare -f install_mariadb)"
 # 1.22.50: the per-file knobs exist from 11.0; innodb_flush_method is deprecated there.
 out=$(fts_dropin 0 0 11.4.5)
 check "flush: 11.4 gets the per-file knobs" has "$out" "innodb_data_file_buffering = OFF"

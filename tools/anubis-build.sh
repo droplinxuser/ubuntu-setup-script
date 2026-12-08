@@ -207,8 +207,8 @@ do_build() {
   say "Anubis: fetching Go $gov ($a) and the fork at ${commit:0:12}"
   ( fetch_to "https://go.dev/dl/go${gov}.linux-${a}.tar.gz https://dl.google.com/go/go${gov}.linux-${a}.tar.gz" "$go_tgz" "$gosha" )
   ( fetch_to "https://codeload.github.com/$(cfg ANUBIS_REPO)/tar.gz/${commit}" "$src_tgz" "$sha" )
-  tar -xzf "$go_tgz" -C "$work"; rm -f "$go_tgz"
-  mkdir "$work/src"; tar -xzf "$src_tgz" -C "$work/src" --strip-components=1; rm -f "$src_tgz"
+  tar --no-same-owner --no-same-permissions -xzf "$go_tgz" -C "$work"; rm -f "$go_tgz"
+  mkdir "$work/src"; tar --no-same-owner --no-same-permissions -xzf "$src_tgz" -C "$work/src" --strip-components=1; rm -f "$src_tgz"
   out=$work/anubis
   say "Anubis: compiling (GOAMD64=${lvl}, CGO off, static)"
   (

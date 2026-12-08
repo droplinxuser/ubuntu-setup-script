@@ -280,9 +280,9 @@ tmp_file() { _tmp_mktemp "$@"; }
 tmp_dir()  { _tmp_mktemp -d "$@"; }
 
 # GNU sed -i creates its scratch file next to the target, which is outside
-# /tmp.  Stage the rewrite under /tmp and copy it over the original inode so
-# permissions, ownership and hard links are preserved.  The staging file is
-# deliberately left for /tmp to expire.
+# /tmp.  Stage the rewrite under /tmp, then swap it in with atomic_replace
+# (1.22.53; owner and mode kept, a failed write keeps the old file and is
+# reported).  The staging file is deliberately left for /tmp to expire.
 sed_in_place() {
   local file tmp
   (( $# >= 2 )) || return 2
@@ -290,21 +290,86 @@ sed_in_place() {
   tmp=$(tmp_file) || return 1
   sed "$@" > "$tmp" || return 1
   cmp -s -- "$file" "$tmp" && return 0
-  cat -- "$tmp" > "$file"
+  atomic_replace "$file" "$tmp" || return 1
 }
 
-# Copy a staged file over its live path only when the bytes differ, keeping
-# the live inode (ownership, mode and hard links survive, unlike mv/install).
-# Every config writer used to repeat this compare/cat/note block; one helper
-# keeps them from drifting (some used `cat --`, some `cat`, some wrote
-# unconditionally and reloaded a service for an unchanged file).
-# Returns 0 when the live file changed, 1 when it was already identical.
+# Writes that failed in this run (1.22.53).  write_failed() lists the target
+# here; run_service and run_optimize turn any entry into FAILED, so a full
+# disk can no longer end in "OK" with a cut-off configuration.  $$ is the
+# driver's PID in every subshell, so installers in run_service share it.
+WRITE_FAIL_LOG="${TMP_ROOT}/setup-write-failures.$$"
+write_failed() { # path [reason]
+  warn "FAILED to write ${1} (${2:-write error}); the previous file was kept"
+  printf '%s\n' "$1" >> "$WRITE_FAIL_LOG" 2>/dev/null || true
+}
+write_fail_count() {
+  local n=0
+  [[ -s $WRITE_FAIL_LOG ]] && n=$(wc -l < "$WRITE_FAIL_LOG")
+  printf '%s\n' "${n// /}"
+}
+
+# Replace LIVE with the bytes of STAGED atomically: a copy beside LIVE (same
+# filesystem), checked against STAGED, given LIVE's owner and mode, then
+# renamed over it.  A symlinked LIVE is resolved, so the link stays.  The
+# scratch name (.NAME.setup-new.PID) matches no include glob (*.conf,
+# *.service) if a crash leaves it.  0 on success; on failure LIVE is
+# untouched, the failure is recorded (write_failed) and 2 is returned.
+atomic_replace() { # live staged
+  local live=$1 staged=$2 target new
+  target=$live
+  [[ -L $live ]] && target=$(readlink -f -- "$live")
+  # A file that is itself a mount point (a container's bind-mounted
+  # /etc/hosts or resolv.conf) cannot be renamed over: it is written in
+  # place, and the copy is still checked.
+  if awk -v t="$target" '$5 == t { f = 1 } END { exit !f }' /proc/self/mountinfo 2>/dev/null; then
+    if cat -- "$staged" > "$target" 2>/dev/null && cmp -s -- "$staged" "$target"; then return 0; fi
+    write_failed "$target" "in-place write of a mounted file"
+    return 2
+  fi
+  new="${target%/*}/.${target##*/}.setup-new.$$"
+  if cat -- "$staged" > "$new" 2>/dev/null && cmp -s -- "$staged" "$new"; then
+    if [[ -e $target ]]; then
+      chown --reference="$target" -- "$new" 2>/dev/null || true
+      chmod --reference="$target" -- "$new" 2>/dev/null || true
+    fi
+    mv -f -- "$new" "$target" 2>/dev/null && return 0
+  fi
+  rm -f -- "$new" 2>/dev/null || true
+  write_failed "$target"
+  return 2
+}
+
+# Put a staged file in place only when the bytes differ.  Every config
+# writer used to repeat this compare/cat/note block; one helper keeps them
+# from drifting.  Since 1.22.53 the swap is atomic (atomic_replace): it used
+# to truncate the live file and copy into it, so a full disk left a cut-off
+# unit, profile or vhost and the run still said OK.
+# Returns 0 when the live file changed, 1 when it was already identical,
+# 2 when it could not be written (the live file is unchanged).
 commit_if_changed() {
   local live=$1 staged=$2
-  [[ -e $live ]] || { cat -- "$staged" > "$live"; return 0; }
-  cmp -s -- "$live" "$staged" && return 1
-  cat -- "$staged" > "$live"
-  return 0
+  if [[ -e $live ]] && cmp -s -- "$live" "$staged"; then return 1; fi
+  atomic_replace "$live" "$staged"
+}
+
+# rm -rf of a tree setup.sh owns (1.22.53).  Outside the unit tests every
+# path must sit below one of setup.sh's own prefixes, so no variable (an
+# exported NGINX_ROOT=/etc/nginx, a typo) can turn a purge into a delete of
+# configuration or data.  A refused path is reported and kept.
+owned_rm_tree() {
+  local p rc=0
+  for p in "$@"; do
+    [[ -n $p ]] || continue
+    if [[ ${SETUP_TEST_SOURCE_ONLY:-0} != 1 ]]; then
+      case $p in
+        */../*|*/..|*/./*) warn "Refusing to remove ${p}: not a canonical path"; rc=1; continue ;;
+        /usr/local/lib/setup-?*|/var/cache/setup-?*|/run/setup-?*) ;;
+        *) warn "Refusing to remove ${p}: not a setup.sh build, cache or state path"; rc=1; continue ;;
+      esac
+    fi
+    rm -rf -- "$p"
+  done
+  return "$rc"
 }
 
 # Move a path that must leave its live location into a fresh /tmp directory.
@@ -464,7 +529,10 @@ acquire_run_lock() {
   ( umask 077; : >> "$LOCK_FILE" ) 2>/dev/null \
     || die "Could not create the run lock ${LOCK_FILE}"
   exec 9>"$LOCK_FILE" || die "Could not open the run lock ${LOCK_FILE}"
-  if ! flock -n 9; then
+  # A few seconds' wait (1.22.53): the service watchdog probes this lock with
+  # a shared lock it drops at once, and a run starting in that instant
+  # refused to start ("already in progress") with nothing else running.
+  if ! flock -w 5 9; then
     exec 9>&-
     die "Another setup.sh run is already in progress (lock: ${LOCK_FILE})"
   fi

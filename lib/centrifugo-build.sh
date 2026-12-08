@@ -177,7 +177,7 @@ centrifugo_build_purge() {
   fi
   [[ -L $l && $(readlink "$l") == "${CENTRIFUGO_BUILD_ROOT}/"* ]] && rm -f "$l"
   if [[ -d $CENTRIFUGO_BUILD_ROOT ]]; then
-    rm -rf "${CENTRIFUGO_BUILD_ROOT:?}"
+    owned_rm_tree "${CENTRIFUGO_BUILD_ROOT:?}" || true
     info "Centrifugo: binaries removed (${CENTRIFUGO_BUILD_ROOT}; the download cache ${CENTRIFUGO_BUILD_CACHE} stays)"
   fi
   setup_build_remove_shared_units_if_last centrifugo || true

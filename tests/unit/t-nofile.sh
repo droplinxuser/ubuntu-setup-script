@@ -247,8 +247,8 @@ check "fd apply: the live value is raised to the system's" has "$(cat "$sysctl_l
 rm -f "$SETUP_STATE_DIR/sysctl-orig-fs.nr_open"
 check "configure_sysctl writes the fd lines only through the ceiling helper" \
   lacks "$(declare -f configure_sysctl)" 'fs.nr_open = ${file_max}'
-check "configure_sysctl finishes the fd ceilings after the dedupe" \
-  has "$(declare -f configure_sysctl)" 'sysctl_fd_ceiling_apply /etc/sysctl.conf'
+check "configure_sysctl finishes the fd ceilings after the dedupe (on the staged copy, 1.22.53)" \
+  bash -c '[[ $1 == *"sysctl_dedupe_keys \"\$sc\""*"sysctl_fd_ceiling_apply \"\$sc\""*"commit_if_changed /etc/sysctl.conf"* ]]' _ "$(declare -f configure_sysctl)"
 
 # ---------------------------------------------------------------------------
 # Present services

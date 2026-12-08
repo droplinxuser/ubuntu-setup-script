@@ -345,18 +345,31 @@ reset_operator_overrides() {
       if (( dry )); then
         RESET_ACTIONS+=("would clear /etc/default/setup-tuning: ${removed[*]}")
       else
-        moved=$(preserve_to_tmp "$f" 2>/dev/null || true)
-        if [[ -n $moved ]]; then
-          if (( ${#kept[@]} > 0 )); then
-            {
-              printf '# Managed by setup.sh: host facts kept by the managed profile reset\n'
-              printf '%s\n' "${kept[@]}"
-            } > "$f"
-            chmod 644 "$f"
+        # 1.22.53: the original is copied (not moved) to /tmp and the kept
+        # pins replace the file atomically.  The file used to be moved away
+        # first and rewritten unchecked, so a full disk or a signal in
+        # between lost ANUBIS, PHP_EXT_EXTRA, PHP_PGO and the other kept
+        # host facts: the next run removed the gate and the extensions.
+        local copy_dir="" staged=""
+        copy_dir=$(tmp_dir 2>/dev/null) && cp -p -- "$f" "${copy_dir}/setup-tuning" 2>/dev/null \
+          && moved="${copy_dir}/setup-tuning"
+        if [[ -z ${moved:-} ]]; then
+          warn "Could not copy ${f} to /tmp; pins left in place for this run"
+        elif (( ${#kept[@]} > 0 )); then
+          if staged=$(tmp_file 2>/dev/null) \
+             && { printf '# Managed by setup.sh: host facts kept by the managed profile reset\n'
+                  printf '%s\n' "${kept[@]}"; } > "$staged" 2>/dev/null \
+             && atomic_replace "$f" "$staged"; then
+            chmod 644 "$f" 2>/dev/null || true
+            RESET_ACTIONS+=("cleared pins ${removed[*]} (original: ${moved})")
+          else
+            write_failed "$f" "profile reset"
+            RESET_ACTIONS+=("could not rewrite ${f}: pins left in place (FAILED)")
           fi
+        elif rm -f -- "$f"; then
           RESET_ACTIONS+=("cleared pins ${removed[*]} (original: ${moved})")
         else
-          warn "Could not move ${f} out of the way; pins may still apply"
+          RESET_ACTIONS+=("could not remove ${f}: pins left in place (FAILED)")
         fi
       fi
     fi

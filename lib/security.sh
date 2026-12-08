@@ -154,10 +154,17 @@ auto_updates_file_sync() {
   [[ ${SETUP_TEST_SOURCE_ONLY:-0} == 1 && -z ${SETUP_TUNING_FILE:-} ]] && return 0
   [[ ${EUID} -eq 0 || -n ${SETUP_TUNING_FILE:-} ]] || return 0
   [[ $(auto_updates_file_value "$f") == "$want" ]] && return 0
+  # Staged and moved in one step (1.22.53): the line used to be deleted in
+  # place and appended after, so a full disk left the file without it.
+  local tmp crc=0
+  tmp=$(tmp_file) || return 0
   if [[ -f $f ]]; then
-    sed_in_place -E '/^[[:blank:]]*(export[[:blank:]]+)?AUTO_UPDATES=/d' "$f" || return 0
+    sed -E '/^[[:blank:]]*(export[[:blank:]]+)?AUTO_UPDATES=/d' "$f" > "$tmp" \
+      || { write_failed "$f" "AUTO_UPDATES"; return 0; }
   fi
-  printf 'AUTO_UPDATES=%s\n' "$want" >> "$f" || return 0
+  printf 'AUTO_UPDATES=%s\n' "$want" >> "$tmp" || { write_failed "$f" "AUTO_UPDATES"; return 0; }
+  commit_if_changed "$f" "$tmp" || crc=$?
+  (( crc == 2 )) && return 0
   chmod 644 "$f" 2>/dev/null || true
   harden_note "  - AUTO_UPDATES=${want} recorded in /etc/default/setup-tuning (the daily build refresh reads it there)"
   return 0
@@ -204,7 +211,14 @@ auto_updates_apply_apt() {
   text=$(auto_updates_apt_text "$on")
   if [[ ! -f $f || $(cat "$f" 2>/dev/null) != "$text" ]]; then
     install -d -m 755 "$(dirname "$f")"
-    printf '%s\n' "$text" > "$f.new" && chmod 644 "$f.new" && mv -f "$f.new" "$f"
+    # Checked (1.22.53): a failed write left f.new behind and reported nothing.
+    local staged crc=0
+    if staged=$(tmp_file) && printf '%s\n' "$text" > "$staged"; then
+      commit_if_changed "$f" "$staged" || crc=$?
+      (( crc == 2 )) || chmod 644 "$f" 2>/dev/null || true
+    else
+      write_failed "$f" "APT periodic settings"
+    fi
   fi
   if (( pkg )); then
     if (( on )); then
@@ -617,15 +631,57 @@ $config['enableGzip'] = !isset($_COOKIE[($config['cookie']['prefix'] ?? 'xf_') .
 EOF
 }
 
+# Application configs that live in a tree the web user can write (XenForo
+# src/config.php), 1.22.53.  app_conf_read prints the file as its owner, so
+# a config.php swapped for a symlink to a root-only file reads nothing.
+# app_conf_replace renames the new content over it from a fresh O_EXCL file
+# in the same directory: a symlink is replaced, never followed, the owner
+# and mode of the old file are kept, and a failed write leaves it as it was.
+# Both refuse a symlinked file or src/ directory.  0 on success.
+app_conf_read() { # conf
+  local conf=$1 owner
+  [[ -f $conf && ! -L $conf && ! -L ${conf%/*} ]] || return 1
+  owner=$(stat -c %U -- "$conf" 2>/dev/null) || return 1
+  if [[ $owner == root || $owner == "$(id -un)" ]]; then
+    cat -- "$conf"
+  else
+    getent passwd "$owner" >/dev/null 2>&1 || return 1
+    runuser -u "$owner" -- cat -- "$conf"
+  fi
+}
+app_conf_replace() { # conf staged
+  local conf=$1 staged=$2 dir own mode new
+  dir=${conf%/*}
+  [[ -f $conf && ! -L $conf && -d $dir && ! -L $dir && ! -L ${dir%/*} ]] || return 1
+  own=$(stat -c '%u:%g' -- "$conf" 2>/dev/null) || return 1
+  mode=$(stat -c '%a' -- "$conf" 2>/dev/null) || return 1
+  new=$(mktemp "${dir}/.${conf##*/}.setup-XXXXXX" 2>/dev/null) || return 1
+  if cat -- "$staged" > "$new" 2>/dev/null && cmp -s -- "$staged" "$new" \
+     && chown -- "$own" "$new" 2>/dev/null && chmod -- "$mode" "$new" 2>/dev/null \
+     && mv -f -- "$new" "$conf" 2>/dev/null; then
+    return 0
+  fi
+  rm -f -- "$new" 2>/dev/null || true
+  return 1
+}
+
 tune_xenforo_gzip() {
-  local conf tmp tmp2 changed=0 kept=0 php_bin delta superseded=0 restored=0
+  local conf orig tmp tmp2 changed=0 kept=0 php_bin delta superseded=0 restored=0
   php_bin=$(php_cli_path || true)
   persist_xf_member_gzip
   while IFS= read -r conf; do
     [[ -n $conf && -f $conf ]] || continue
+    # Read as the file's owner from a snapshot (1.22.53): src/ belongs to the
+    # web user, and a config.php swapped for a symlink must not make root
+    # read (and copy into the forum) a file only root may see.
+    orig=$(tmp_file) || return 1
+    if ! app_conf_read "$conf" > "$orig"; then
+      harden_warn "- XenForo gzip: ${conf} is a symlink or unreadable as its owner; left as it is"
+      continue
+    fi
     # An edited block without its END marker would make the filter below
     # drop every line after BEGIN: leave such a file alone.
-    if [[ $(grep -cF "$XF_GZIP_BEGIN" "$conf") != "$(grep -cF "$XF_GZIP_END" "$conf")" ]]; then
+    if [[ $(grep -cF "$XF_GZIP_BEGIN" "$orig") != "$(grep -cF "$XF_GZIP_END" "$orig")" ]]; then
       harden_warn "- XenForo gzip: ${conf} has an incomplete setup.sh enableGzip block (BEGIN/END markers); left as it is"
       continue
     fi
@@ -635,11 +691,11 @@ tune_xenforo_gzip() {
       index($0, b) == 1 { skip = 1; next }
       skip && index($0, e) == 1 { skip = 0; next }
       !skip { print }
-    ' "$conf" > "$tmp"
+    ' "$orig" > "$tmp"
     # The block is appended after one blank line; removing it (or writing
     # it again) first drops the trailing blank lines, so a round trip
     # restores the original file byte for byte.
-    if [[ $XF_MEMBER_GZIP == nginx ]] || grep -qF "$XF_GZIP_BEGIN" "$conf"; then
+    if [[ $XF_MEMBER_GZIP == nginx ]] || grep -qF "$XF_GZIP_BEGIN" "$orig"; then
       sed -i -e ':a' -e '/^[[:space:]]*$/{$d;N;ba' -e '}' "$tmp"
     fi
     # Earlier enableGzip lines: commented out while the block manages the
@@ -653,7 +709,7 @@ tune_xenforo_gzip() {
         'index($0, p) == 1 { print substr($0, length(p) + 1); next } { print }' "$tmp" > "$tmp2"
     fi
     cat "$tmp2" > "$tmp"
-    delta=$(( $(grep -cF "$XF_GZIP_SUPERSEDED" "$tmp" || true) - $(grep -cF "$XF_GZIP_SUPERSEDED" "$conf" || true) ))
+    delta=$(( $(grep -cF "$XF_GZIP_SUPERSEDED" "$tmp" || true) - $(grep -cF "$XF_GZIP_SUPERSEDED" "$orig" || true) ))
     # A closing "?>" would print the block as text, so a final "?>" goes
     # and the appended PHP stays inside the file's opening tag.
     if [[ $XF_MEMBER_GZIP == nginx ]]; then
@@ -665,7 +721,7 @@ tune_xenforo_gzip() {
       fi
       { printf '\n'; xf_gzip_block; } >> "$tmp"
     fi
-    if cmp -s "$tmp" "$conf"; then
+    if cmp -s "$tmp" "$orig"; then
       kept=$(( kept + 1 ))
       continue
     fi
@@ -673,7 +729,7 @@ tune_xenforo_gzip() {
       harden_warn "- XenForo gzip: ${conf} would not parse after the change; left as it is"
       continue
     fi
-    cat "$tmp" > "$conf" || { harden_warn "- XenForo gzip: could not write ${conf}"; continue; }
+    app_conf_replace "$conf" "$tmp" || { harden_warn "- XenForo gzip: could not replace ${conf} (symlinked path or write error); left as it is"; continue; }
     changed=$(( changed + 1 ))
     if (( delta > 0 )); then superseded=$(( superseded + delta )); fi
     if (( delta < 0 )); then restored=$(( restored - delta )); fi

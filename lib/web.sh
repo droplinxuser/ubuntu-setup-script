@@ -2437,8 +2437,11 @@ tune_nginx_configs() {
     'open_log_file_cache max=[0-9]+' "open_log_file_cache max=$(( open_files / 4 ))" \
     "h5bp/web_performance/cache-file-descriptors.conf: log max=$(( open_files / 4 ))"
 
+  # The Anubis gate copies (h5bp/anubis, 1.22.53) carry the same FastCGI
+  # handlers as php_xf.conf and kept the tree defaults: a gated page used
+  # other buffers than the same page ungated.
   local php_conf
-  for php_conf in "$target"/h5bp/php*.conf; do
+  for php_conf in "$target"/h5bp/php*.conf "$target"/h5bp/anubis/available/*.conf "$target"/h5bp/anubis/enabled/*.conf; do
     [[ -f $php_conf ]] || continue
     # Only an include that actually hands a request to FastCGI needs these
     # buffers.  A file that only carries locations (and includes the handler

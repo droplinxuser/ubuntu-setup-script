@@ -471,6 +471,7 @@ cmd_build() { # [--cpu-only]
     printf 'log=%s\nbuilt=%s\nbolt=0\n' "$BUILD_LOG" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   } > "$STAGE/build.info"
   say "Valkey ${VERS[valkey]} built with clang $n and verified (staged; source check: $SRC_CHECK)"
+  build_cache_prune "$ROOT"
 }
 
 # The candidate reports a version, links none of Ubuntu's libraries but
@@ -1126,7 +1127,10 @@ cmd_refresh() {
   export VALKEY_BUILD_AUTO=1
   out=$(cmd_check 2>/dev/null) || rc=$?
   case $rc in
-    10) say "Valkey refresh: $out"; "$BASH" "$SELF" rebuild || say "Valkey refresh: rebuild failed; the running build keeps serving" ;;
+    10) say "Valkey refresh: $out"
+        if refresh_backoff_ok Valkey "$out"; then
+          if "$BASH" "$SELF" rebuild; then refresh_succeeded; else refresh_attempt "$out"; say "Valkey refresh: rebuild failed; the running build keeps serving"; fi
+        fi ;;
     11) say "Valkey refresh: $out"; "$BASH" "$SELF" fetch || say "Valkey refresh: fetch failed" ;;
     0)  [[ $(info_get "$INFO" bolt) == 0 ]] && { "$BASH" "$SELF" bolt-tolerant || true; } ;;
     *)  say "Valkey refresh: version lookup failed; the running build stays" ;;

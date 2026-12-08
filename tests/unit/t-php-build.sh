@@ -1778,6 +1778,28 @@ check "pool merge: listen and listen.backlog are kept" \
 check "pool merge: the keep pattern has no backslash (awk -v)" \
   bash -c '[[ $1 != *\\* ]]' _ "$PHP_BUILD_POOL_KEEP_RE"
 
+# 1.22.53: activate tests the staged php-fpm against the live configuration
+# before anything is swapped; the staged opcache.so stands in for the live one.
+S=$TMP/sft; mkdir -p "$S/etc/8.4/fpm/conf.d" "$S/stage/sbin" "$S/stage/lib"
+printf '[global]\n' > "$S/etc/8.4/fpm/php-fpm.conf"; : > "$S/etc/8.4/fpm/php.ini"
+printf 'zend_extension=/live/lib/opcache.so\n' > "$S/etc/8.4/fpm/conf.d/10-opcache.ini"
+: > "$S/stage/lib/opcache.so"
+cat > "$S/stage/sbin/php-fpm" <<'FPM'
+#!/bin/bash
+cat "$PHP_INI_SCAN_DIR"/*.ini >> "${FAKE_SFT_LOG:?}"
+[[ ${FAKE_SFT_FAIL:-} == t && " $* " == *" -t "* ]] && { echo "ERROR: bad pool"; exit 78; }
+[[ ${FAKE_SFT_FAIL:-} == m && " $* " == *" -m "* ]] && echo "PHP Warning:  Module redis already loaded"
+exit 0
+FPM
+chmod 755 "$S/stage/sbin/php-fpm"
+sft() { FAKE_SFT_LOG=$S/log FAKE_SFT_FAIL=${1:-} tool_run "PHP_ETC=$S/etc; staged_fpm_test 8.4 $S/stage && echo RC=0 || echo RC=1"; }
+: > "$S/log"
+check "activate test: a clean staged php-fpm passes" bash -c '[[ $1 == *RC=0* ]]' _ "$(sft)"
+check "activate test: the staged opcache.so stands in for the live one" grep -qxF "zend_extension=$S/stage/lib/opcache.so" "$S/log"
+check "activate test: -t failing refuses the activation" bash -c '[[ $1 == *RC=1* && $1 == *"bad pool"* ]]' _ "$(sft t)"
+check "activate test: a load warning refuses the activation" bash -c '[[ $1 == *RC=1* && $1 == *"already loaded"* ]]' _ "$(sft m)"
+check "activate test: runs before the first swap" \
+  bash -c '[[ $1 == *staged_fpm_test*swap_in* ]]' _ "$(tool_run 'declare -f cmd_activate')"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

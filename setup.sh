@@ -42,7 +42,7 @@ umask 022
 export LC_ALL=C.UTF-8
 
 readonly SCRIPT_NAME="${0##*/}"
-readonly SCRIPT_VERSION="1.22.52"
+readonly SCRIPT_VERSION="1.22.53"
 # Congestion control and qdisc for the OS profile.  BBR is a good default on
 # lossy long-haul links, but it can regress a busy reverse proxy badly (a
 # 40% throughput drop was measured on one host).  Operators can pin a host
@@ -54,6 +54,29 @@ QDISC=fq
 # A bare ANUBIS exported in the operator's shell is not an option: only the
 # host file and SETUP_ANUBIS (one run, recorded) decide the gate (1.22.52).
 [[ ${SETUP_TEST_SOURCE_ONLY:-0} == 1 ]] || unset ANUBIS
+# Where setup.sh installs, deletes and runs things is never taken from the
+# operator's shell (1.22.53): an exported NGINX_ROOT=/etc/nginx made
+# `--purge nginx` remove /etc/nginx, and SETUP_WATCHDOG_SRC chose the script
+# a root timer runs every 30 s.  Only the unit tests (SETUP_TEST_SOURCE_ONLY=1)
+# point these elsewhere; the build tools set their own when they source a
+# library, without going through this driver.
+if [[ ${SETUP_TEST_SOURCE_ONLY:-0} != 1 ]]; then
+  unset NGINX_ROOT NGINX_BUILD_ROOT NGINX_BIN NGINX_LINK NGINX_BUILD_CACHE NGINX_SYSTEMD_DIR NGINX_TMPFILES \
+        PHP_BUILD_ROOT PHP_BUILD_CACHE PHP_BUILD_UNIT_DIR PHP_BUILD_ETC PHP_ACTIVE_FILE PHP_BUILD_TMPFILES \
+        PHP_BUILD_TMPFILES_POOLS PHP_BUILD_LINK_BIN PHP_BUILD_LINK_SBIN PHP_BUILD_USR_BIN PHP_BUILD_BACKUP_DIR \
+        PHP_BUILD_ALT_LINK PHP_BUILD_SCAN_CACHE PHP_BUILD_LIB \
+        VALKEY_BUILD_ROOT VALKEY_BUILD_CACHE VALKEY_BUILD_LINK_DIR VALKEY_BUILD_SYSTEMD_DIR VALKEY_SOCKET_BACKUP_ROOT \
+        CENTRIFUGO_BUILD_ROOT CENTRIFUGO_BUILD_CACHE CENTRIFUGO_BUILD_LINK_DIR CENTRIFUGO_BUILD_SYSTEMD_DIR \
+        CENTRIFUGO_ETC CENTRIFUGO_DEFAULTS CENTRIFUGO_CREDENTIALS CENTRIFUGO_NGINX_ETC \
+        SETUP_WATCHDOG_STATE_DIR SETUP_WATCHDOG_BIN SETUP_WATCHDOG_SRC SETUP_WATCHDOG_SYSTEMD_DIR \
+        SETUP_WATCHDOG_UNIT_DIRS SETUP_WATCHDOG_PHP_ETC SETUP_WATCHDOG_PHP_ROOT SETUP_WATCHDOG_VALKEY_CONF \
+        SETUP_WATCHDOG_VALKEY_ROOT SETUP_WATCHDOG_ES_YML SETUP_WATCHDOG_CGROUP_ROOT SETUP_WATCHDOG_CENTRIFUGO_HEALTH \
+        SETUP_WATCHDOG_ANUBIS_SOCK SETUP_WATCHDOG_PROC_ROOT \
+        SETUP_PURGE_REDIS_TMPFILES SETUP_PURGE_REDIS_CLI_LINK SETUP_PHP_SESSIONCLEAN_DIR SETUP_PHP_SESSIONCLEAN_LIST \
+        SETUP_CLOUD_HOSTNAME_CFG SETUP_BUILD_LOCK SETUP_RUN_LOCK SETUP_TUNING_FILE SETUP_BUILD_CPU_ATTEMPTS \
+        APP_CACHE_CONFS APT_AUTO_UPGRADES_FILE APT_MIRROR_ARCHIVE_LIST APT_MIRROR_SECURITY_LIST APT_MIRROR_SOURCES \
+        APT_SOURCES_ROOT NEEDRESTART_SETUP_CONF
+fi
 # Unit tests (SETUP_TEST_SOURCE_ONLY=1) never read the host's pins: a
 # provisioned test host with STORAGE_CLASS=, TCP_CC= ... recorded made the
 # stubbed classification checks report the pin instead of the stub.

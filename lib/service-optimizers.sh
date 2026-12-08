@@ -681,6 +681,7 @@ mariadb_apply_online_keys() {
     # restart like the deferred keys (1.22.52).
     if [[ $key == innodb_log_file_size ]] && ! mariadb_redo_resize_online; then
       opt_report "- ${key}=${after} applies at the next MariaDB restart (MariaDB $(mariadb_server_version) resizes the redo log only at startup; no restart now)"
+      MARIADB_REDO_REPORTED=1
       continue
     fi
     if [[ $key == query_cache_* ]]; then
@@ -921,6 +922,42 @@ mariadb_innodb_convert() { # [dry]  dry=1 prints the plan
 # be read is left alone.
 MARIADB_QC_ONLINE_TRIED=0
 OPT_MARIADB_QC_LINE=""
+MARIADB_REDO_REPORTED=0
+
+# Read-only keys against the running server (1.22.53).  The deferred keys
+# (MARIADB_DEFERRED_KEYS) and, before 10.9, the redo log wait for the next
+# restart; a run that changed them without one said nothing, and every
+# later run read "already optimized" while the server still ran the old
+# values.  One line lists each that differs, live -> drop-in; nothing is
+# SET and nothing restarts.  A full-text key absent from the drop-in means
+# MariaDB's default.  A key the server cannot report is skipped.
+mariadb_deferred_live_check() { # cnf
+  local cnf=$1 key want live joined
+  local -a out=()
+  [[ -f $cnf ]] || return 0
+  for key in innodb_log_buffer_size aria_pagecache_buffer_size innodb_ft_cache_size innodb_ft_total_cache_size innodb_log_file_size; do
+    want=$(cnf_key_bytes "$cnf" "$key")
+    if [[ -z $want ]]; then
+      case $key in
+        innodb_ft_cache_size) want=8000000 ;;
+        innodb_ft_total_cache_size) want=640000000 ;;
+        *) continue ;;
+      esac
+    fi
+    if [[ $key == innodb_log_file_size ]]; then
+      (( ${MARIADB_REDO_REPORTED:-0} )) && continue
+      mariadb_redo_resize_online && continue
+    fi
+    live=$(mariadb -N -B -e "SELECT @@${key}" 2>/dev/null || true)
+    [[ $live =~ ^[0-9]+$ ]] || continue
+    (( live == want )) && continue
+    out+=("${key} $(( live / 1048576 ))M -> $(( want / 1048576 ))M")
+  done
+  (( ${#out[@]} )) || return 0
+  joined=$(printf '%s; ' "${out[@]}")
+  opt_report "- MariaDB: pending restart (read at startup only; no restart forced): ${joined%; }"
+}
+
 mariadb_query_cache_live_differs() {
   local cnf=$1 key want live
   for key in query_cache_size query_cache_type; do
@@ -969,6 +1006,7 @@ optimize_mariadb() {
   local threads max_conn io_read io_write cnf_dir cnf backlog cnf_before cnf_after
   local unit_changed=0 limit_before="" i live_slow="" live_err=""
   MARIADB_QC_ONLINE_TRIED=0
+  MARIADB_REDO_REPORTED=0
   OPT_MARIADB_QC_LINE=""
   systemctl is-active --quiet mariadb 2>/dev/null && active=1
   ver=$(mariadb_server_version)
@@ -1011,7 +1049,10 @@ optimize_mariadb() {
     fi
   fi
   # Table-locking engines move to InnoDB first (1.22.14; online, per table).
-  if (( active )); then mariadb_innodb_convert; fi
+  # Measured again after the move (1.22.53): the plan counted the search
+  # tables the conversion was expected to move; the drop-in sizes the
+  # full-text cache for the ones that did.
+  if (( active )); then mariadb_innodb_convert; mariadb_fts_plan 0; fi
   mariadb_compute_profile "$size_mb"
   buffer=$MARIADB_PROFILE_BUFFER
   open_cache=$MARIADB_PROFILE_OPEN_CACHE
@@ -1122,12 +1163,12 @@ optimize_mariadb() {
           opt_report "- Applied buffer pool online: ${online_mb:-$size_mb}MB (no restart)"
         fi
         if (( unit_changed == 0 )); then
-          mariadb_query_cache_live_check "$cnf"
+          mariadb_query_cache_live_check "$cnf"; mariadb_deferred_live_check "$cnf"
           return 0
         fi
         if [[ $limit_before =~ ^[0-9]+$ ]] && (( limit_before >= 65536 )); then
           opt_report "- Restart: deferred (LimitNOFILE=${limit_before} is already sufficient; the drop-in applies on the next restart)"
-          mariadb_query_cache_live_check "$cnf"
+          mariadb_query_cache_live_check "$cnf"; mariadb_deferred_live_check "$cnf"
           return 0
         fi
         # The fd drop-in still needs a restart; fall through to apply it.
@@ -1139,7 +1180,7 @@ optimize_mariadb() {
   if [[ -n $cnf_before && $cnf_before == "$cnf_after" ]] && (( base_changed == 0 )); then
     if (( unit_changed == 0 )); then
       opt_report "- Restart: skipped (configuration already optimized)"
-      if (( active )); then mariadb_query_cache_live_check "$cnf"; fi
+      if (( active )); then mariadb_query_cache_live_check "$cnf"; mariadb_deferred_live_check "$cnf"; fi
       return 0
     fi
     # Only the systemd fd drop-in changed.  Restarting a live database cuts
@@ -1148,7 +1189,7 @@ optimize_mariadb() {
     # let the drop-in apply on the next planned restart.
     if [[ $limit_before =~ ^[0-9]+$ ]] && (( limit_before >= 65536 )); then
       opt_report "- Restart: deferred (LimitNOFILE=${limit_before} is already sufficient; the drop-in applies on the next restart)"
-      if (( active )); then mariadb_query_cache_live_check "$cnf"; fi
+      if (( active )); then mariadb_query_cache_live_check "$cnf"; mariadb_deferred_live_check "$cnf"; fi
       return 0
     fi
   fi

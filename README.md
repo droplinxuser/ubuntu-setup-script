@@ -12,7 +12,7 @@ Elasticsearch, Node.js and helper tools, plus per-domain vhosts.
   applications use.  MariaDB and Elasticsearch stay apt packages.  See
   [Source builds](#source-builds).
 - **Single source of truth for nginx:** the configuration tree is downloaded at
-  run time from the `nginx` branch of
+  run time from the `main` branch of
   [`droplinxuser/server-configs-nginx`](https://github.com/droplinxuser/server-configs-nginx)
   (`CONFIG_SOURCE_DIR=/path` uses a local checkout). PHP-FPM templates live
   here under `configs/php/`, so run installs from a repository checkout.
@@ -532,7 +532,7 @@ without JavaScript cannot pass.
 
 Anubis is compiled on each host from the project's fork
 ([`droplinxuser/anubis-compiled`](https://github.com/droplinxuser/anubis-compiled),
-branch `uss`: upstream 1.28.2 without the branding, the WebAssembly
+branch `uss`: upstream 1.29.0-pre1 (1.22.53; a pre-release) without the branding, the WebAssembly
 challenges, the unused store backends, gRPC and the Kubernetes YAML code;
 the gate's settings compiled in) with a temporary Go toolchain; both
 archives are pinned by SHA-256 in `anubis-build.conf`, and only the binary
@@ -1301,9 +1301,11 @@ secrets.
 | `--optimize --dry-run` | print the planned OS and service values and the build plan; runs as a normal user |
 
 Tunes the OS and every installed service in place. It never installs a new
-service, never starts or purges a managed service, and never touches swap,
-the resolver (DNS) or the firewall (UFW), which stay as `--basic` or the
-operator left them.  Its first step (1.22.44) upgrades the OS packages
+service, never starts or purges a managed service, and never touches swap.
+The resolver (DNS) and the firewall (UFW) converge (1.22.53) only on a host
+where `--basic` set them up: a drifted resolver drop-in is put back and a
+missing `--basic` rule (the SSH limit, TCP 80/443) is added again; a host
+adopted by `--optimize` alone keeps both as the operator left them.  Its first step (1.22.44) upgrades the OS packages
 (see step 0 below); beyond that, the only packages it adds are the build
 prerequisites (compilers and autotools, cmake, ninja, nasm, git, gpgv, perf
 from `linux-tools` for the running kernel, the apt.llvm.org toolchain), and

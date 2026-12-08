@@ -72,6 +72,9 @@ trap - ERR
 # machine's disk; the floor checks set DATADIR_FREE_MB themselves.
 DATADIR_FREE_MB=1024
 mariadb_datadir_free_mb() { printf "%s" "$DATADIR_FREE_MB"; }
+# The current redo file counts as free (1.22.53); fixed too.
+REDO_FILE_MB=0
+mariadb_redo_file_mb() { printf "%s" "$REDO_FILE_MB"; }
 # The memory plan reads two live facts (1.22.50): the host's Node.js
 # services and the InnoDB full-text tables of a running MariaDB.  The
 # planner cases below are fixed host classes, so neither may leak in from
@@ -1750,6 +1753,18 @@ check "an include without fastcgi_pass is not a missed buffer tune" \
   test -z "$(printf '%s\n' "${TUNE_MISSES[@]}" | grep 'php_wp.conf' || true)"
 check "the shared PHP handler fragment is still tuned" \
   not grep -q 'fastcgi_buffer_size 1k;' "$TMP/nginx-include/h5bp/php_wp_handler.conf"
+# 1.22.53: the Anubis gate copies get the same buffers as php_xf.conf.
+mkdir -p "$TMP/nginx-include/h5bp/anubis/available" "$TMP/nginx-include/h5bp/anubis/enabled"
+for d in available enabled; do
+  printf 'location @a {\n    fastcgi_pass local_php;\n    fastcgi_buffer_size 1k;\n    fastcgi_buffers 8 8k;\n    fastcgi_busy_buffers_size 16k;\n}\n' \
+    > "$TMP/nginx-include/h5bp/anubis/$d/xf_server.conf"
+done
+tune_reset_changes
+tune_nginx_configs "$TMP/nginx-include"
+check "the Anubis gate copies get the tuned FastCGI buffers (available and enabled)" \
+  test "$(cat "$TMP/nginx-include/h5bp/anubis/available/xf_server.conf")" = "$(cat "$TMP/nginx-include/h5bp/anubis/enabled/xf_server.conf")"
+check "... and they match php_xf.conf's tuned value" \
+  not grep -qE 'fastcgi_buffer(_size 1k|s 8 8k);' "$TMP/nginx-include/h5bp/anubis/enabled/xf_server.conf"
 
 # A pool that stays on TCP must leave nginx's TCP upstream alone.
 mkdir -p "$TMP/nginx-tcp"
@@ -2414,6 +2429,21 @@ elasticsearch_current_heap_mb() { printf '3600'; }
 plan_memory_budget
 check "Elasticsearch statistics drift keeps the live heap" \
   test "$OPT_ES_BUDGET_MB" -eq 3600
+# 1.22.53: a store hovering at a 2 GB boundary moved the target one 512 MB
+# step back and forth; a live heap on the grid one step above is kept, one
+# step below (or two above) is not.
+elasticsearch_current_heap_mb() { printf '4096'; }
+plan_memory_budget
+check "Elasticsearch heap one 512 MB step above the target is kept" \
+  test "$OPT_ES_BUDGET_MB:$OPT_ES_KEPT_MB" = 4096:4096
+elasticsearch_current_heap_mb() { printf '3072'; }
+plan_memory_budget
+check "Elasticsearch heap one step below the target grows to it" \
+  test "$OPT_ES_BUDGET_MB:$OPT_ES_KEPT_MB" = 3584:0
+elasticsearch_current_heap_mb() { printf '4608'; }
+plan_memory_budget
+check "Elasticsearch heap two steps above the target is reduced" \
+  test "$OPT_ES_BUDGET_MB:$OPT_ES_KEPT_MB" = 3584:0
 
 # A heap that would exceed the shared budget is capped.
 mem_total_mb() { printf '65536'; }
@@ -3401,6 +3431,17 @@ DATADIR_FREE_MB=100000; mariadb_compute_profile 8192
 check "redo floor: a 2 GB redo log is not lowered" test "$MARIADB_PROFILE_LOG_SIZE" = 2G
 mem_total_mb() { printf '65536'; }; mariadb_compute_profile 128
 check "redo floor: lifts the 64 GB host's 64 MB redo log to 256 MB" test "$MARIADB_PROFILE_LOG_SIZE" = 256M
+# 1.22.53: the redo file being replaced counts as free, and a log that has
+# the floor keeps it down to 3 GB free (no swing at the 4 GB line).
+DATADIR_FREE_MB=3900; REDO_FILE_MB=200; mariadb_compute_profile 128
+check "redo floor: the current redo file counts as free space" test "$MARIADB_PROFILE_LOG_SIZE" = 256M
+DATADIR_FREE_MB=3000; REDO_FILE_MB=256; mariadb_compute_profile 128
+check "redo floor: a log that has the floor keeps it down to 3 GB free" test "$MARIADB_PROFILE_LOG_SIZE" = 256M
+DATADIR_FREE_MB=2500; REDO_FILE_MB=256; mariadb_compute_profile 128
+check "redo floor: ... and drops it below 3 GB free" test "$MARIADB_PROFILE_LOG_SIZE" = 64M
+DATADIR_FREE_MB=3500; REDO_FILE_MB=32; mariadb_compute_profile 128
+check "redo floor: a log without the floor still needs 4 GB" test "$MARIADB_PROFILE_LOG_SIZE" = 64M
+REDO_FILE_MB=0
 mem_total_mb() { printf '1024'; }
 DATADIR_FREE_MB=1024
 mariadb_compute_profile 128
@@ -5287,7 +5328,7 @@ eval "$saved_wl_fns"
 # left stopped with them live; the install now restores the copy it took.
 mariadb_install_body=$(sed -n '/^install_mariadb()/,/^}/p' "$ALL_SRC")
 check "a MariaDB install that cannot restart restores the previous config" \
-  bash -c 'awk "/if ! systemctl restart mariadb; then/{f=1} f && /mdb_bk\/mariadb.conf.d\" \/etc\/mysql\/mariadb.conf.d/{ok=1} f && /^  fi/{exit} END{exit !ok}" <<<"$1"' _ "$mariadb_install_body"
+  bash -c 'awk "/! systemctl restart mariadb$/{f=1} f && /mdb_bk\/mariadb.conf.d\" \/etc\/mysql\/mariadb.conf.d/{ok=1} f && /^  fi/{exit} END{exit !ok}" <<<"$1"' _ "$mariadb_install_body"
 check "a MariaDB install waits as long as the optimizer before the grants" \
   grep -q 'mariadb_wait_ready 300' <<<"$mariadb_install_body"
 # 1.21.66: the install health check pinged the default 127.0.0.1:6379 even

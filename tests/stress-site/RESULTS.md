@@ -1,11 +1,44 @@
 # Full-stack stress test reports
 
 One section per audit cycle, newest first, from 1.22.0 on.  The current
-cycle report is `AUDIT-20261208-1.22.52.md`.  Older cycle reports and the
+cycle report is `AUDIT-20261208-1.22.53.md`.  Older cycle reports and the
 1.21.x sections of this file were removed from the tree;
 every one is still in git history, for example
 `git show b066be9:tests/stress-site/RESULTS.md` (sections back to 1.19.1)
 or `git show b066be9:tests/stress-site/AUDIT-20261130-1.22.36.md`.
+
+## 1.22.53 sweeps, Anubis 1.29.0-pre1 and release A/B — Xeon E-2236 (2026-12-08)
+
+Same forum and method as 1.22.52 (seeded XenForo 2.3.14, PHP 8.5 with
+PGO, clock 3.6 GHz, `mitigations=off`, wrk -t4 -c100 over loopback HTTPS,
+3 rounds with the order rotated, bodies confirmed).  Full method in
+`AUDIT-20261208-1.22.53.md`.
+
+| Sweep | Result | Decision |
+|---|---|---|
+| `innodb_log_file_write_through` OFF/ON (`mariadb-slap`, 64 clients, 1M queries) | Xeon: write -18 %, update -19 %, mixed -1.8 % s; AMD EPYC (same drive class, private instance): write +8.6 %, update +1.5 %, mixed +7.2 % s | unchanged (AMD slower) |
+| `innodb_data_file_write_through=ON`, `innodb_doublewrite=fast` | within 1 % on every load | unchanged |
+| `output_buffers` 2 512k / 2 32k / 2 128k / 4 256k (1 MB, 256 KB js, 64 KB css) | 2 128k +5.4 % on 1 MB, -7.8 % on 256 KB; 2 32k -5.0 % on 1 MB; 4 256k -12.9 % on 256 KB | unchanged (2 512k) |
+| nginx CPU profile, cached HIT tier | maps, regex and variables about 10 % of worker CPU; the rest TLS, TCP, kernel | no route to remove |
+| Anubis 1.29.0-pre1 gate off/on (`bench-anubis.sh`) | cached 36,630/38,107; guest uncached 408/408; pass holder 406/410 req/s | within noise |
+
+1.22.52 baseline (full stack, after its PGO retrain) and release A/B, req/s
+median (change against the 1.7.11 tree, gate off):
+
+| Tier | 1.22.52 off | 1.22.52 on | 1.7.11 off | 1.7.12 off | 1.7.11 on | 1.7.12 on |
+|---|---:|---:|---:|---:|---:|---:|
+| guest home (cached) | 141,574 | 141,323 | 140,050 | +0.7 % | +0.2 % | +0.3 % |
+| guest thread (cached) | 106,696 | 108,005 | 106,280 | +0.8 % | -0.7 % | -1.0 % |
+| guest home (uncached) | 384 | 383 | 398 | +0.3 % | -2.3 % | +0.0 % |
+| guest thread (uncached) | 383 | 383 | 391 | +0.5 % | +0.5 % | +1.3 % |
+| member home | 345 | 344 | 352 | -0.3 % | +0.9 % | +0.6 % |
+| member thread | 293 | 295 | 300 | +0.3 % | +0.3 % | +1.0 % |
+
+The tree arms run on 1.22.53's PHP, MariaDB and Anubis; the 1.22.52
+columns are the whole previous release, measured earlier the same day.
+Both ran the same PGO php-fpm build; the uncached tiers stand 2-4 %
+higher on 1.22.53, but the two runs were not interleaved, so that
+difference is not attributed to a change.
 
 ## 1.22.52 tuning sweeps and release A/B — Xeon E-2236 (2026-12-08)
 

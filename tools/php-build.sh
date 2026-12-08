@@ -1282,6 +1282,7 @@ cmd_build() { # X.Y [exact]
   # Keep only the library cache this build used.
   find "$SRC_CACHE" -maxdepth 1 -name 'deps-*' ! -name "deps-$key" -exec rm -rf {} + 2>/dev/null || true
   say "PHP $ver: ${VERS[php]} built from source with clang $n and verified; staged in $stage (activate swaps it in)"
+  build_cache_prune "$ROOT"
 }
 
 # Module names in `-m` output, lower case, "zend opcache" as "opcache".
@@ -1420,6 +1421,36 @@ restart_checked() {
 
 # Swap SRC over DST atomically (rename in one directory tree), keeping the
 # previous file as DST.prev (a hard link to the old inode) for a rollback.
+# The staged php-fpm against the live /etc/php/X.Y/fpm, before anything is
+# swapped (1.22.53): `-t`, and `-m` for load warnings, the same checks the
+# unit's `pre` runs.  activate used to swap first and find out from the
+# restart, and a unit that was stopped then would only fail at its next
+# start.  The staged opcache.so stands in for the live one (a scratch copy
+# of conf.d).  No live configuration yet (a first build): nothing to test.
+staged_fpm_test() { # X.Y STAGE
+  local ver=$1 st=$2 e scan f out
+  e=$PHP_ETC/$ver/fpm
+  [[ -f $e/php-fpm.conf && -f $e/php.ini ]] || return 0
+  scan=$(mktemp -d "${TMPDIR:-/tmp}/php-activate-test.XXXXXX") || return 1
+  for f in "$e"/conf.d/*.ini; do
+    [[ -f $f ]] || continue
+    if [[ -f $st/lib/opcache.so ]]; then
+      sed -E "s#^([[:space:]]*zend_extension[[:space:]]*=[[:space:]]*).*opcache\\.so[[:space:]]*\$#\\1${st}/lib/opcache.so#" "$f" > "$scan/${f##*/}"
+    else
+      cp -- "$f" "$scan/${f##*/}"
+    fi
+  done
+  out=$(PHP_INI_SCAN_DIR=$scan "$st/sbin/php-fpm" -t -y "$e/php-fpm.conf" -c "$e/php.ini" 2>&1) \
+    || { rm -rf -- "$scan"; say "PHP $ver: $(printf '%s' "$out" | grep -iE 'error|warning|unable' | sed -n 1p)"; return 1; }
+  out+=$'\n'$(PHP_INI_SCAN_DIR=$scan "$st/sbin/php-fpm" -c "$e/php.ini" -m 2>&1 || true)
+  rm -rf -- "$scan"
+  if grep -qiE 'unable to load|already loaded|cannot load|PHP (Warning|Fatal)' <<<"$out"; then
+    say "PHP $ver: $(grep -iE 'unable to load|already loaded|cannot load|PHP (Warning|Fatal)' <<<"$out" | sed -n 1p)"
+    return 1
+  fi
+  return 0
+}
+
 swap_in() { # src dst
   [[ -e $2 ]] && ln -f "$2" "$2.prev"
   mv -f "$1" "$2"
@@ -1444,6 +1475,7 @@ cmd_activate() {
   # An instrumented php-fpm never serves (1.22.48: its stage is elsewhere;
   # this guards a hand-copied one).
   ! elf_has_prf "$stage/sbin/php-fpm" || die "the staged php-fpm of PHP $ver is an instrumented (PGO training) binary; not activated"
+  staged_fpm_test "$ver" "$stage" || die "PHP $ver: the staged php-fpm rejects the live configuration; not activated (the running build keeps serving)"
   install -d -m 755 "$dir/sbin" "$dir/bin" "$dir/lib" "$dir/share"
   if [[ -f $stage/lib/opcache.so ]]; then swap_in "$stage/lib/opcache.so" "$dir/lib/opcache.so"; fi
   swap_in "$stage/bin/php" "$dir/bin/php"
@@ -1767,6 +1799,7 @@ cmd_bolt() {
 cmd_build_activate() {
   cmd_build "$1"
   cmd_activate "$1"
+  refresh_succeeded
   start_if_due "$1"
 }
 
@@ -1966,6 +1999,8 @@ cmd_refresh() {
   fi
   rc=0; out=$(cmd_check "$ver") || rc=$?
   if (( rc == 10 )); then
+    refresh_backoff_ok "PHP $ver" "$out" || return 0
+    refresh_attempt "$out"
     say "PHP $ver: $out; rebuilding in the background (setup-php-build@$ver.service); the running build keeps serving"
     systemctl start --no-block "setup-php-build@$ver.service" 2>/dev/null || true
   elif (( rc == 0 )); then

@@ -135,6 +135,22 @@ WD_ES_YML=${SETUP_WATCHDOG_ES_YML:-/etc/elasticsearch/elasticsearch.yml}
 # a packaged or hand-made Centrifugo is not ours to restart.
 WD_CENTRIFUGO_MARK='# setup-centrifugo-unit 1.22'
 WD_CENTRIFUGO_HEALTH=${SETUP_WATCHDOG_CENTRIFUGO_HEALTH:-http://127.0.0.1:8001/health}
+# setup.sh's anubis.service (tools/anubis-build.sh UNIT_MARKER, 1.22.53) and the
+# socket it listens on.
+WD_ANUBIS_MARK='# setup-anubis-unit 1.22'
+WD_ANUBIS_SOCK=${SETUP_WATCHDOG_ANUBIS_SOCK:-/run/anubis/anubis.sock}
+# A PHP pool whose workers wait on the database burns almost no CPU but
+# still wakes up for every reply: context switches per second of its
+# processes at or above this count as busy (1.22.53).  A hung pool (workers
+# blocked, SIGSTOP) stays near the master's own ~1/s.
+WD_BUSY_CTX_PER_S=${SETUP_WATCHDOG_BUSY_CTX:-20}
+WD_PROC_ROOT=${SETUP_WATCHDOG_PROC_ROOT:-/proc}
+# A PHP pool whose workers wait on the database burns almost no CPU but
+# still wakes up for every reply: context switches per second of its
+# processes above this count as busy (1.22.53).  A hung pool (workers
+# blocked, SIGSTOP) stays near the master's own ~1/s.
+WD_BUSY_CTX_PER_S=${SETUP_WATCHDOG_BUSY_CTX:-20}
+WD_PROC_ROOT=${SETUP_WATCHDOG_PROC_ROOT:-/proc}
 WD_FPM_PING_PATH=/setup-fpm-ping
 
 # ------------------------------------------------------- the timer script
@@ -162,6 +178,8 @@ wd_units() {
     done
     f="$d/centrifugo.service"
     if [[ -f $f ]] && grep -qxF -- "$WD_CENTRIFUGO_MARK" "$f" 2>/dev/null; then printf '%s\n' "${f##*/}"; fi
+    f="$d/anubis.service"
+    if [[ -f $f ]] && grep -qxF -- "$WD_ANUBIS_MARK" "$f" 2>/dev/null; then printf '%s\n' "${f##*/}"; fi
   done | sort -u
   return 0
 }
@@ -357,6 +375,27 @@ wd_probe_nginx() {
 # Centrifugo's /health on the loopback internal port (never proxied, no
 # key).  Any HTTP status is alive, like the other curl probes.
 wd_probe_centrifugo() { wd_curl_probe "$WD_CENTRIFUGO_HEALTH"; }
+
+# Anubis's check endpoint over its socket (1.22.53: the gate was not
+# watched, and a hung Anubis returns 502 for every gated page).  Any HTTP
+# status is alive; a refused or silent socket fails.
+wd_probe_anubis() {
+  local out rc
+  command -v curl >/dev/null 2>&1 || { printf 'skip no curl\n'; return 0; }
+  [[ -S $WD_ANUBIS_SOCK ]] || { printf 'fail socket %s is missing\n' "$WD_ANUBIS_SOCK"; return 0; }
+  out=$(wd_to $(( WD_PROBE_SECS + 2 )) curl -s --noproxy '*' -o /dev/null -w '%{http_code}' \
+          --max-time "$WD_PROBE_SECS" --unix-socket "$WD_ANUBIS_SOCK" -H 'X-Real-IP: 192.0.2.1' \
+          http://anubis/.within.website/x/cmd/anubis/api/check 2>/dev/null)
+  rc=$?
+  out=$(printf '%s' "$out" | wd_oneline)
+  case $rc in
+    0) printf 'alive %s answered HTTP %s\n' "$WD_ANUBIS_SOCK" "$out" ;;
+    52|56) printf 'alive %s answered (curl exit %s)\n' "$WD_ANUBIS_SOCK" "$rc" ;;
+    7) printf 'fail %s refused the connection\n' "$WD_ANUBIS_SOCK" ;;
+    28|124|137) printf 'fail no answer from %s in %s s\n' "$WD_ANUBIS_SOCK" "$WD_PROBE_SECS" ;;
+    *) printf 'skip curl exit %s for %s\n' "$rc" "$WD_ANUBIS_SOCK" ;;
+  esac
+}
 
 # The node's HTTP port and scheme from elasticsearch.yml; / is answered
 # by the node itself (no master needed), so a cluster without an elected
@@ -576,6 +615,7 @@ wd_probe() { # unit
     mariadb.service) wd_probe_mariadb ;;
     elasticsearch.service) wd_probe_es ;;
     centrifugo.service) wd_probe_centrifugo ;;
+    anubis.service) wd_probe_anubis ;;
     *) printf 'skip no probe for %s\n' "$1" ;;
   esac
 }
@@ -598,9 +638,11 @@ wd_in_grace() { # unit active-enter-usec mono-now-secs
   (( $3 - $2 / 1000000 < g ))
 }
 
-# cgroup v2 counters of a unit: "<cpu usage_usec> <io bytes>", - when unknown.
-wd_cg_sample() { # control-group
-  local d=$WD_CGROUP_ROOT$1 cpu="" io=""
+# cgroup v2 counters of a unit: "<cpu usage_usec> <io bytes> <context
+# switches>", - when unknown.  The context switches (voluntary and not, of
+# every process in the group) are read only with CTX=1 (PHP-FPM, 1.22.53).
+wd_cg_sample() { # control-group [ctx]
+  local d=$WD_CGROUP_ROOT$1 cpu="" io="" ctx="" pid
   if [[ -n $1 && -r $d/cpu.stat ]]; then
     cpu=$(awk '$1 == "usage_usec" { print $2; exit }' "$d/cpu.stat" 2>/dev/null || true)
   fi
@@ -608,17 +650,27 @@ wd_cg_sample() { # control-group
     io=$(awk '{ for (i = 2; i <= NF; i++) if ($i ~ /^[rw]bytes=/) { sub(/^[rw]bytes=/, "", $i); s += $i } }
               END { printf "%.0f", s }' "$d/io.stat" 2>/dev/null || true)
   fi
+  if [[ ${2:-0} == 1 && -n $1 && -r $d/cgroup.procs ]]; then
+    ctx=0
+    while read -r pid; do
+      [[ $pid =~ ^[0-9]+$ && -r $WD_PROC_ROOT/$pid/status ]] || continue
+      ctx=$(( ctx + $(awk '/^(non)?voluntary_ctxt_switches:/ { s += $2 } END { printf "%d", s }' "$WD_PROC_ROOT/$pid/status" 2>/dev/null || echo 0) ))
+    done < "$d/cgroup.procs"
+  fi
   [[ $cpu =~ ^[0-9]+$ ]] || cpu=-
   [[ $io =~ ^[0-9]+$ ]] || io=-
-  printf '%s %s' "$cpu" "$io"
+  [[ $ctx =~ ^[0-9]+$ ]] || ctx=-
+  printf '%s %s %s' "$cpu" "$io" "$ctx"
 }
 
 # Prints what the unit was doing since the previous sample when that is
 # enough to call it busy (CPU >= WD_BUSY_CPU_PERMILLE of one core, or disk
 # I/O >= WD_BUSY_IO_KBS), else nothing.
-wd_busy() { # previous-sample("time cpu io") now cpu io
-  local pt="" pc="" pi="" dt rate out=""
-  read -r pt pc pi <<< "$1"
+# 1.22.53: for PHP-FPM also context switches >= WD_BUSY_CTX_PER_S (a
+# saturated pool whose workers wait on the database).
+wd_busy() { # previous-sample("time cpu io [ctx]") now cpu io [ctx]
+  local pt="" pc="" pi="" px="" dt rate out=""
+  read -r pt pc pi px <<< "$1"
   [[ $pt =~ ^[0-9]+$ ]] && (( $2 > pt )) || return 0
   dt=$(( $2 - pt ))
   if [[ $pc =~ ^[0-9]+$ && $3 =~ ^[0-9]+$ ]] && (( $3 >= pc )); then
@@ -628,6 +680,10 @@ wd_busy() { # previous-sample("time cpu io") now cpu io
   if [[ $pi =~ ^[0-9]+$ && $4 =~ ^[0-9]+$ ]] && (( $4 >= pi )); then
     rate=$(( ($4 - pi) / 1024 / dt ))
     (( rate >= WD_BUSY_IO_KBS )) && out="${out:+${out}, }disk I/O ${rate} KB/s"
+  fi
+  if [[ $px =~ ^[0-9]+$ && ${5:-} =~ ^[0-9]+$ ]] && (( $5 >= px )); then
+    rate=$(( ($5 - px) / dt ))
+    (( rate >= WD_BUSY_CTX_PER_S )) && out="${out:+${out}, }${rate} context switches/s (workers waiting, not hung)"
   fi
   printf '%s' "$out"
 }
@@ -648,7 +704,9 @@ wd_hang_check() { # unit now control-group result
   wd_slow_unit "$unit" && limit=$WD_HANG_SLOW
   [[ -f $pf ]] && prev=$(head -n1 "$pf" 2>/dev/null || true)
   [[ -f $sf ]] && last=$(head -n1 "$sf" 2>/dev/null || true)
-  sample=$(wd_cg_sample "$3")
+  local ctx=0 s_cpu s_io s_ctx
+  [[ $unit == php*-fpm.service ]] && ctx=1
+  sample=$(wd_cg_sample "$3" "$ctx")
   printf '%s %s\n' "$now" "$sample" > "$sf"
   case $verdict in
     alive)
@@ -668,7 +726,8 @@ wd_hang_check() { # unit now control-group result
     printf 'never\n' > "$pf"
     return 0
   fi
-  busy=$(wd_busy "$last" "$now" "${sample% *}" "${sample#* }")
+  read -r s_cpu s_io s_ctx <<< "$sample"
+  busy=$(wd_busy "$last" "$now" "$s_cpu" "$s_io" "$s_ctx")
   if [[ -n $busy ]]; then
     rm -f -- "$hf"
     if [[ $prev != busy ]]; then
@@ -857,12 +916,29 @@ watchdog_wants_dropin() { # unit
   (( found ))
 }
 
-# Write CONTENT to PATH when it differs.  Status 0: written, 1: unchanged.
+# Write CONTENT to PATH when it differs.  Status 0: written, 1: unchanged,
+# 2: the write failed (1.22.53: a full disk used to report "written", leave
+# the scratch file and keep the old unit; now the scratch file goes and the
+# run records the failure).
 _watchdog_write() { # path mode content
   local path=$1 mode=$2 content=$3
   if [[ -f $path ]] && [[ $(cat -- "$path") == "$content" ]]; then return 1; fi
-  mkdir -p -- "${path%/*}"
-  printf '%s\n' "$content" > "$path.tmp.$$" && chmod "$mode" "$path.tmp.$$" && mv -f -- "$path.tmp.$$" "$path"
+  if mkdir -p -- "${path%/*}" \
+     && printf '%s\n' "$content" > "$path.tmp.$$" && chmod "$mode" "$path.tmp.$$" \
+     && mv -f -- "$path.tmp.$$" "$path"; then
+    return 0
+  fi
+  rm -f -- "$path.tmp.$$"
+  if declare -F write_failed >/dev/null; then write_failed "$path" "service watchdog"; fi
+  return 2
+}
+
+# _watchdog_write for watchdog_ensure: sets WD_PUT_CHANGED or WD_PUT_FAILED.
+WD_PUT_CHANGED=0 WD_PUT_FAILED=0
+_wd_put() { # path mode content
+  local rc=0
+  _watchdog_write "$@" || rc=$?
+  if (( rc == 0 )); then WD_PUT_CHANGED=1; elif (( rc == 2 )); then WD_PUT_FAILED=1; fi
   return 0
 }
 
@@ -939,11 +1015,12 @@ watchdog_ensure() { # [out] [prefix]
     mkdir -p -- "${WATCHDOG_BIN%/*}"
     install -m 0755 -- "$WATCHDOG_SRC" "$WATCHDOG_BIN" || { "$out" "${pre}Service watchdog: **FAILED** to install ${WATCHDOG_BIN}"; return 1; }
   fi
-  _watchdog_write "$WATCHDOG_SYSTEMD_DIR/$WATCHDOG_SERVICE" 0644 "$(watchdog_service_text)" && changed=1
-  _watchdog_write "$WATCHDOG_SYSTEMD_DIR/$WATCHDOG_TIMER" 0644 "$(watchdog_timer_text)" && changed=1
+  WD_PUT_CHANGED=0 WD_PUT_FAILED=0
+  _wd_put "$WATCHDOG_SYSTEMD_DIR/$WATCHDOG_SERVICE" 0644 "$(watchdog_service_text)"
+  _wd_put "$WATCHDOG_SYSTEMD_DIR/$WATCHDOG_TIMER" 0644 "$(watchdog_timer_text)"
   for u in "${units[@]}"; do
     if watchdog_wants_dropin "$u"; then
-      if _watchdog_write "$WATCHDOG_SYSTEMD_DIR/$u.d/$WATCHDOG_DROPIN" 0644 "$(watchdog_dropin_text)"; then changed=1; fi
+      _wd_put "$WATCHDOG_SYSTEMD_DIR/$u.d/$WATCHDOG_DROPIN" 0644 "$(watchdog_dropin_text)"
       dropins+=("$u")
     elif _watchdog_rm_dropin "$u"; then
       changed=1
@@ -956,7 +1033,12 @@ watchdog_ensure() { # [out] [prefix]
     [[ " ${units[*]} " == *" $u "* ]] && continue
     if _watchdog_rm_dropin "$u"; then changed=1; fi
   done
+  (( WD_PUT_CHANGED )) && changed=1
   if (( changed )); then systemctl daemon-reload >/dev/null 2>&1 || true; fi
+  if (( WD_PUT_FAILED )); then
+    "$out" "${pre}Service watchdog: **FAILED** to write its unit files (disk full?); the previous ones stay in effect"
+    return 1
+  fi
   if [[ $(systemctl is-enabled "$WATCHDOG_TIMER" 2>/dev/null) != enabled ]] \
      || ! systemctl is-active -q "$WATCHDOG_TIMER" 2>/dev/null; then
     systemctl enable --now "$WATCHDOG_TIMER" >/dev/null 2>&1 \
@@ -983,7 +1065,9 @@ watchdog_remove() {
     _watchdog_rm_dropin "$u" || true
   done
   [[ -f $WATCHDOG_BIN ]] && grep -q 'wd_run' "$WATCHDOG_BIN" 2>/dev/null && rm -f -- "$WATCHDOG_BIN"
-  rm -rf -- "${WD_STATE_DIR:?}"
+  # Only a setup.sh state path (1.22.53; owned_rm_tree): never a directory an
+  # exported variable named.
+  owned_rm_tree "${WD_STATE_DIR:?}" || true
   if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl reset-failed "$WATCHDOG_SERVICE" >/dev/null 2>&1 || true

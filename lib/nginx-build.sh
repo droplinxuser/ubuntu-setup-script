@@ -646,7 +646,7 @@ nginx_build_purge() {
   rm -f "$NGINX_UNIT_FILE" "$NGINX_BUILD_UNIT"
   if [[ -L $NGINX_LINK && $(readlink "$NGINX_LINK") == "${NGINX_ROOT}"/* ]]; then rm -f "$NGINX_LINK"; fi
   if [[ -x $NGINX_BUILD_TOOL ]]; then "$NGINX_BUILD_TOOL" restore >/dev/null 2>&1 || true; fi
-  rm -rf "${NGINX_ROOT:?}" "${NGINX_BUILD_CACHE:?}"
+  owned_rm_tree "${NGINX_ROOT:?}" "${NGINX_BUILD_CACHE:?}" || true
   rm -f "$NGINX_TMPFILES"
   # Only the build's own *_temp directories: a proxy_cache_path or
   # fastcgi_cache_path a vhost keeps under /var/cache/nginx is cache data,
