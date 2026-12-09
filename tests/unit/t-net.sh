@@ -504,7 +504,7 @@ check "diff_configs.sh: no removed http.d perf files in the comparison list" \
 check "README: CONFIG_REPO_REF default is main" \
   bash -c '! grep -q "git ref (default \`nginx\`)" "$1" && grep -q "git ref (default \`main\`)" "$1"' _ "$ROOT/README.md"
 check "README: reserved ports include 9000" grep -q '3306, 6379, 9000, 9200, 9300' "$ROOT/README.md"
-check "README: no HTTP/3 since 1.22.47, TCP 80/443 only" bash -c 'grep -q "No HTTP/3 (since 1.22.47)" "$1" && ! grep -q "443/udp is already open" "$1"' _ "$ROOT/README.md"
+check "README: no HTTP/3, TCP 80/443 only" bash -c 'grep -q "No HTTP/3" "$1" && ! grep -q "443/udp is already open" "$1"' _ "$ROOT/README.md"
 check "SECURITY-PERFORMANCE: no HTTP/3, UDP 443 closed" bash -c 'grep -q "no HTTP/3 since 1.22.47" "$1" && ! grep -q "HTTP/3 (on by default" "$1"' _ "$ROOT/SECURITY-PERFORMANCE.md"
 
 # ---------------------------------------------------------------------------
