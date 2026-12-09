@@ -128,6 +128,11 @@ probe "xf upgrader redirects to its login" "$XF" /install/ 303 403 404
 # 1.22.52 (nginx tree 1.7.11): another letter case of .php was sent as source
 probe "xf .PHP (upper case) is denied"     "$XF" /audit.PHP 403
 probe "xf .Php in data/ is not served"     "$XF" /data/audit.Php 403 404
+# 1.22.57 (nginx tree 1.7.15): XenForo installed below the document root
+# (/forum/) had its src/ and internal_data/ trees served as static files.
+probe "xf src/ below the root is denied"            "$XF" /forum/src/vendor/composer/installed.json 403
+probe "xf internal_data/ below the root is denied"  "$XF" /forum/internal_data/attachments/1.data 403
+probe "xf a route named src is still a page"        "$XF" /forums/src/ 200 301 303 404
 # ... and an SVG opened directly runs no script on the site's origin
 probe "xf SVG asset is served"             "$XF" /styles/default/xenforo/xenforo-logo.svg 200
 if grep -qiE '^content-security-policy:.*sandbox' "$T/hdr"; then ok "xf SVG carries the sandbox Content-Security-Policy"
@@ -248,8 +253,12 @@ echo "################ Guest-cache guards after --optimize"
 # stored (XenForo routes "index.php?utm_x=1&threads/..." to the home page);
 # a percent-encoded route is never cached at all.  Before 1.21.58 every
 # --optimize rewrote the XenForo bypass lines and dropped both guards.
+# From loopback (1.22.57): these probes test the guest cache, not the client
+# address, and loopback is exempt from the opt-in Anubis gate, whose
+# challenge (no X-Cache-Status) let the "never stored" checks pass vacuously
+# and failed the BYPASS ones once a probe run had spent the 4-a-minute budget.
 cache_status() { # HOST PATH -> X-Cache-Status of one request
-  curl -sk --max-time 20 --path-as-is --resolve "$1:443:$IP" -o /dev/null -D - "https://$1$2" \
+  curl -sk --max-time 20 --path-as-is --resolve "$1:443:127.0.0.1" -o /dev/null -D - "https://$1$2" \
     | tr -d '\r' | sed -n 's/^[Xx]-[Cc]ache-[Ss]tatus: *//p'
 }
 trk="/index.php?utm_source=probe$RANDOM&threads/x.1/"
@@ -269,7 +278,7 @@ if [[ "$s1$s2$s3" != *HIT* && "$s1$s2$s3" != *MISS* ]]; then ok "xf query-string
 else bad "xf query-string encoded route is never cached" "$s1/$s2/$s3"; fi
 # ... and an encoded request is rendered on the uncached path, which keeps
 # XenForo's Set-Cookie (the guest-cache location hides it).
-sc=$(curl -sk --max-time 20 --path-as-is --resolve "$XF:443:$IP" -o /dev/null -D - "https://$XF/%77hats-new/?probe=$RANDOM" | tr -d '\r' | grep -ci '^set-cookie: [^=]*csrf=')
+sc=$(curl -sk --max-time 20 --path-as-is --resolve "$XF:443:127.0.0.1" -o /dev/null -D - "https://$XF/%77hats-new/?probe=$RANDOM" | tr -d '\r' | grep -ci '^set-cookie: [^=]*csrf=')
 if (( sc >= 1 )); then ok "xf percent-encoded route keeps XenForo's CSRF cookie (uncached path)"
 else bad "xf percent-encoded route keeps XenForo's CSRF cookie (uncached path)" "no csrf Set-Cookie"; fi
 
@@ -328,6 +337,17 @@ else bad "404 answers are rate-limited per address" "first 429 at attempt $n of 
 n=$(burst_first429 127.0.0.1 "$LGEN" /.git/config 60)
 if (( n == 0 )); then ok "loopback is exempt from the 403/404 limiter (60 denials, no 429)"
 else bad "loopback is exempt from the 403/404 limiter" "429 at attempt $n"; fi
+if has xf; then
+  # 1.22.57 (nginx tree 1.7.15): XenForo searches sent as a GET
+  # (/search/search?keywords=...) are limited like the POST form, 20 a
+  # minute per address after a burst of 10; loopback is exempt.
+  n=$(burst_first429 "$EXT_IP" "$XF" "/search/search?keywords=probe&t=post" 40)
+  if (( n > 8 && n <= 20 )); then ok "xf GET searches are rate-limited per address (429 at attempt $n)"
+  else bad "xf GET searches are rate-limited per address" "first 429 at attempt $n of 40 (want 9-20)"; fi
+  n=$(burst_first429 127.0.0.1 "$XF" "/search/search?keywords=probe&t=post" 30)
+  if (( n == 0 )); then ok "loopback is exempt from the search limiter (30 searches, no 429)"
+  else bad "loopback is exempt from the search limiter" "429 at attempt $n"; fi
+fi
 printf 'INFO  probes that waited for the 403/404 limiter: %s\n' "$LIMITED"
 
 echo

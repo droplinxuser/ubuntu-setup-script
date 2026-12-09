@@ -963,8 +963,16 @@ build_deps() { # work jobs cflags: Brotli's static libraries for the static ngx_
     -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBROTLI_DISABLE_TESTS=ON \
     -DCMAKE_C_COMPILER="$CC" -DCMAKE_AR="$AR" -DCMAKE_RANLIB="$RANLIB" \
     -DCMAKE_EXE_LINKER_FLAGS="${CMAKE_LD:-}" -DCMAKE_SHARED_LINKER_FLAGS="${CMAKE_LD:-}" -DCMAKE_MODULE_LINKER_FLAGS="${CMAKE_LD:-}" \
-    -DCMAKE_C_FLAGS="$f" >> "$LOG_FILE" 2>&1
-  cmake --build "$nb/deps/brotli/out" -j "$j" --target brotlienc brotlicommon >> "$LOG_FILE" 2>&1
+    -DCMAKE_C_FLAGS="$f" >> "$LOG_FILE" 2>&1 || { echo "brotli: cmake configure failed" >&2; return 1; }
+  # 1.22.57: each step is checked; build_deps runs on the left of "|| die",
+  # where set -e is suspended, so a failed build used to surface later as a
+  # misleading nginx link or ngx_brotli verify error.
+  cmake --build "$nb/deps/brotli/out" -j "$j" --target brotlienc brotlicommon >> "$LOG_FILE" 2>&1 \
+    || { echo "brotli: cmake build failed" >&2; return 1; }
+  local a
+  for a in libbrotlienc.a libbrotlicommon.a; do
+    [[ -s $nb/deps/brotli/out/$a ]] || { echo "brotli: $a was not built" >&2; return 1; }
+  done
   # Only the filter is built (--add-module=.../ngx_brotli/filter, 1.22.1).
   # filter/config looks for the library under its own addon directory
   # (filter/deps/brotli); the root config, which also builds the static
@@ -1626,8 +1634,11 @@ cmd_build_arm() { # dir
   [[ ${1:-} == /* ]] && dir=$(realpath -m -- "$1") || dir=""
   [[ $dir == /?* && $dir != "$ROOT" && $dir != "$ROOT"/* && $ROOT != "$dir"/* ]] \
     || die "build-arm DIR: an absolute directory outside and not above $ROOT"
+  # SETUP_BUILD_PRUNE=0 (1.22.57): the arm shares the live build's source
+  # cache, and a prune keyed on the arm's own records deleted the live
+  # build's archives (another AWS-LC version, say) and their pins.
   NGINX_BUILD_ROOT=$dir NGINX_BUILD_CONF=$CONF NGINX_BUILD_LIVE_TEST=0 \
-    NGINX_BUILD_CONTEXT=install bash "$SELF" build >/dev/null
+    NGINX_BUILD_CONTEXT=install SETUP_BUILD_PRUNE=0 bash "$SELF" build >/dev/null
   install -d -m 755 "$dir/sbin"
   for f in nginx nginx.lto; do
     [[ -f $dir/staging/sbin/$f ]] && mv -f "$dir/staging/sbin/$f" "$dir/sbin/$f"

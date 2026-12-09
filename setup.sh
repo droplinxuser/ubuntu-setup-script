@@ -42,13 +42,11 @@ umask 022
 export LC_ALL=C.UTF-8
 
 readonly SCRIPT_NAME="${0##*/}"
-readonly SCRIPT_VERSION="1.22.56"
-# Congestion control and qdisc for the OS profile.  BBR is a good default on
-# lossy long-haul links, but it can regress a busy reverse proxy badly (a
-# 40% throughput drop was measured on one host).  Operators can pin a host
-# with SETUP_TCP_CC / SETUP_QDISC or /etc/default/setup-tuning:
-#   TCP_CC="cubic"
-#   QDISC="fq_codel"
+readonly SCRIPT_VERSION="1.22.57"
+# Congestion control and qdisc for the OS profile.  The profile is
+# hardware-derived on a fresh install and on --optimize alike (1.22.57,
+# tuning_env_reset): a TCP_CC/QDISC line in /etc/default/setup-tuning or
+# SETUP_TCP_CC/SETUP_QDISC in the environment is reported and ignored.
 TCP_CC=bbr
 QDISC=fq
 # A bare ANUBIS exported in the operator's shell is not an option: only the

@@ -8,6 +8,120 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.57 (2026-12-09)
+
+Security (nginx tree 1.7.15):
+
+- **XenForo searches sent as a GET are rate-limited.**  `/search/search`,
+  `/search/member` and `/search/N/older` ran a search on every request
+  with no limit (only the POST form was throttled).  They now share the
+  new `limit_req_search` zone: 20 a minute per address after a burst of
+  10, keyed like the login limiter (loopback exempt, IPv6 per /64).
+  Regression tests: `t-net.sh` (zone and the three locations),
+  `security-probe.sh` (429 at attempt 12 from the host's address, none
+  from loopback), CI guards in the tree.
+- **XenForo installed below the document root keeps `src/` and
+  `internal_data/` private.**  The deny rules matched those trees at the
+  root only, so `/forum/src/vendor/composer/installed.json` or
+  `/forum/internal_data/...` were served as static files.  `src/` is
+  matched by its `XF/`, `addons/` and `vendor/` directories, so an
+  add-on's `js/.../src/x.js` is still served.  Regression tests:
+  `t-net.sh`, `security-probe.sh`.
+
+Fixes:
+
+- **apt mirror failover rewrites only Ubuntu's archive** (C1).  The
+  `mirror+file:` rewrite also took PPAs, vendor repositories and deb822
+  stanzas that listed an Ubuntu URI beside another, and the scan read the
+  pristine copy instead of the live file, so an operator's later edit
+  (an added component or `deb-src` stanza) was lost.  Now: a host under
+  `*.ubuntu.com`, or any other `/ubuntu` mirror signed by the Ubuntu
+  archive keyring (or unsigned), and only stanzas whose every URI
+  qualifies; the live file is saved before the rewrite and restored if
+  apt rejects the result.  Tests: `t-optimize-apt.sh`.
+- **A fresh install starts from the same tuning profile as `--optimize`**
+  (C2).  The tuning variables `--optimize` ignores (`SETUP_PHP_WORKERS_PER_CPU`,
+  `TCP_CC`, `QDISC`, `STORAGE_CLASS`...) still sized the first install, so
+  the next `--optimize` changed it back.  `tuning_env_reset` runs before
+  the install's sizing and says which values it ignored.  Tests:
+  `t-safety.sh`.
+- **`--upgrade-php` rollback restores nginx** (C3).  A switch that moved
+  the pool from TCP to the socket aligned nginx with it; the rollback
+  restored `/etc/php` only, so every PHP site answered 502 after
+  "PHP OLD is active again".  `/etc/nginx` is copied before nginx is
+  touched and put back on rollback if `nginx -t` accepts it (the switched
+  tree is kept beside the upgrade manifest).  Tests: `t-php-upgrade.sh`.
+- **The source-cache prune keeps ICU's and SQLite's archives** (C4): their
+  file names carry the version as `77_1` (`icu4c-77_1-src.tgz`) and
+  `3490100` (`sqlite-autoconf-3490100.tar.gz`), which the keep list did not
+  recognise, so a verified build deleted the sources the
+  next offline rebuild needed.  `nginx-build.sh build-arm` (A/B arms) no
+  longer prunes.  Tests: `t-build-fetch.sh`.
+- **The UFW ledger records only what this run added** (C5): it took every
+  rule present after the run, operator rules included, so `--purge`
+  removed them.  Rules already present before the run are left out; of
+  the old ledger only 80/443 and the SSH ports are kept.  Tests: `t-net.sh`.
+- **Removing a cron line keeps the operator's chained lines** (C6):
+  `cron_remove_line` dropped any line containing the needle, e.g.
+  `mysqlbkup.sh && rsync ...`.  Inside the managed block every match goes;
+  outside it only a bare entry.  Tests: `t-db.sh`.
+- **A library that fails to build stops the PHP build** (C9).  Each
+  library built in a subshell on the left of `|| die`, where `set -e` is
+  suspended: an OOM-killed `sqlite3.c` compile was followed by `ar`, the
+  library counted as built and the cached `deps-<key>` was reused by every
+  later build.  Each library now builds in a waited background subshell
+  with `set -e`, and its archives must exist and be non-empty
+  (`lib_artifacts_ok`) before the cache is marked done.  nginx's Brotli
+  dependency checks each step too.  Tests: `t-php-build.sh`.
+
+Tests:
+
+- `security-probe.sh` sends its guest-cache probes from loopback: with the
+  opt-in Anubis gate on, the challenge (no `X-Cache-Status`) made the
+  "never stored" checks pass vacuously and the BYPASS checks fail once the
+  run had spent the 4-a-minute budget.  New probes for the GET-search
+  limiter and the private trees below the root.
+- `test-tuning.sh` and `t-net.sh` expect the fourth zone (`limit_req_search`).
+- Suites on the test host: `test-tuning.sh` 4,973 pass, 0 fail (2 skips:
+  HUP ignored, root); `security-probe.sh` 58/0; `guest-cache-cookie-test.sh`
+  69/0; `anubis-probe.sh` all pass; ShellCheck 0.11 clean.
+
+Release A/B on the Xeon E-2236 test host: nginx tree 1.7.14 against 1.7.15
+on the same PHP (PGO + BOLT), MariaDB and nginx build, 3 rounds with the
+arm order rotated, loopback `wrk` (100 connections, 10 s), clock pinned at
+3.6 GHz; median req/s [min-max], p99, and php-fpm / nginx CPU per request:
+
+| Tier | 1.7.14 | 1.7.15 | CPU ms/request (old / new) |
+|---|---:|---:|---|
+| guest home (cached) | 144,921 [143,963-147,032] 0.99 ms | 143,893 (-0.7 %) [143,583-147,992] 0.82 ms | nginx 0.052 / 0.052 |
+| guest thread (cached) | 103,495 [103,423-109,249] 1.38 ms | 106,555 (+3.0 %) [104,632-107,688] 1.15 ms | nginx 0.066 / 0.068 |
+| guest home (uncached) | 412 [408-413] 306 ms | 413 (+0.2 %) [409-413] 311 ms | php-fpm 25.5 / 26.0 |
+| guest thread (uncached) | 316 [312-319] 388 ms | 316 (0.0 %) [315-316] 398 ms | php-fpm 34.1 / 34.3 |
+| member home | 360 [349-362] 356 ms | 359 (-0.3 %) [359-361] 360 ms | php-fpm 29.0 / 29.2 |
+| member thread | 241 [241-243] 609 ms | 242 (+0.4 %) [239-243] 592 ms | php-fpm 45.1 / 44.8 |
+
+No tier is slower beyond the spread (no-regression gate passed).
+
+Measured, not changed (Xeon E-2236 test host, clock pinned at 3.6 GHz,
+3 rounds with the arm order rotated unless noted):
+
+| Change | Result | Decision |
+|---|---|---|
+| InnoDB adaptive hash index on (`mariadb-slap`, 64 clients, 1M queries) | key and mixed equal; update +12 % slower (22.8 s vs 20.2 s) | stays off |
+| `innodb_buffer_pool_dump_pct` 25 -> 100 (member thread, first 10 s after a MariaDB restart, 4 rounds) | 256 vs 256 req/s, p99 equal (the pool reloads from NVMe in under a second) | stays 25 |
+| Query cache off (re-check) | uncached tiers 7.9-9.1 % slower | stays on |
+| `kernel.sched_autogroup_enabled=0`; php-fpm `CPUWeight=1000` | no tier faster (-2.2 to +1.8 %) | unchanged |
+| BOLT sampled after 180 s of warm workers instead of right after the restart | every tier within -1.1 to +0.9 % | not adopted |
+| Centrifugo `GOGC` 200 / 400 (4,000 and 10,000 sockets) | p50/p99 equal (10k: 8.0 / 17.1 ms every arm) | unchanged |
+| Anubis gate on, cached pages (5 rounds) | +1.6 % (ranges overlap) | the gate costs nothing |
+
+PHP 8.1-8.4 built with clang run the CALL VM: clang has no global
+register variables, so PHP's HYBRID VM needs gcc.  `Zend/bench.php`
+(PHP 8.4.28, `-O3 -march=native`): clang 0.473 s vs gcc 0.338 s without
+OPcache; with the tracing JIT 0.084 vs 0.082 s.  PHP 8.5 on clang uses
+the TAILCALL VM: 0.326 vs gcc 0.332 s (no JIT), equal with the JIT.
+Page-level impact on 8.1-8.4 is the next cycle's item.
+
 ## 1.22.56 (2026-12-08)
 
 Security:

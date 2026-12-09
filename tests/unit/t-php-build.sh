@@ -1801,5 +1801,19 @@ check "activate test: a load warning refuses the activation" bash -c '[[ $1 == *
 check "activate test: runs before the first swap" \
   bash -c '[[ $1 == *staged_fpm_test*swap_in* ]]' _ "$(tool_run 'declare -f cmd_activate')"
 
+# 1.22.57: a library build that fails mid-way stops the build (C9).
+LA=$TMP/libart; mkdir -p "$LA/lib"
+o=$(tool_run "if lib_artifacts_ok sqlite '$LA'; then echo rc=0; else echo rc=1; fi") || true
+check "lib_artifacts_ok: a missing or empty sqlite archive fails" \
+  bash -c '[[ $1 == *"libsqlite3.a is missing or empty"*rc=1* ]]' _ "$o"
+printf x > "$LA/lib/libsqlite3.a"; printf x > "$LA/lib/libpng16.a"
+o=$(tool_run "if lib_artifacts_ok sqlite '$LA' && lib_artifacts_ok libpng '$LA' && lib_artifacts_ok unknown-lib '$LA'; then echo rc=0; else echo rc=1; fi") || true
+check "lib_artifacts_ok: present archives (and a libpng*.a) pass" bash -c '[[ $1 == *rc=0* ]]' _ "$o"
+b=$(tool_run 'declare -f build_libs')
+check "build_libs: each library runs in a waited background subshell with set -e and is checked" \
+  bash -c 'grep -qF "( set -e;" <<<"$1" && grep -qF "wait \"\$!\" || ! lib_artifacts_ok \"\$name\" \"\$deps\"" <<<"$1" && ! grep -qF "|| { log_excerpt" <<<"$1"' _ "$b"
+
+
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

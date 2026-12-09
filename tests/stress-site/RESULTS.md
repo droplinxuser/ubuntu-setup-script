@@ -1,11 +1,51 @@
 # Full-stack stress test reports
 
 One section per audit cycle, newest first, from 1.22.0 on.  The current
-cycle report is `AUDIT-20261208-1.22.53.md`.  Older cycle reports and the
+cycle report is `AUDIT-20261209-1.22.57.md`.  Older cycle reports and the
 1.21.x sections of this file were removed from the tree;
 every one is still in git history, for example
 `git show b066be9:tests/stress-site/RESULTS.md` (sections back to 1.19.1)
 or `git show b066be9:tests/stress-site/AUDIT-20261130-1.22.36.md`.
+
+## 1.22.57 sweeps, Centrifugo and release A/B — Xeon E-2236 (2026-12-09)
+
+Same forum and method as 1.22.53 (seeded XenForo 2.3.14, PHP 8.5 with
+PGO + BOLT, clock 3.6 GHz, `mitigations=off`, wrk -t4 -c100 over loopback
+HTTPS, 3 rounds with the order rotated, bodies confirmed).  This seed's
+thread page is 19.8 KB compressed (16.4 KB before), so thread tiers sit
+about 20 % lower than earlier sections.  Full method in
+`AUDIT-20261209-1.22.57.md`.
+
+| Sweep | Result | Decision |
+|---|---|---|
+| `innodb_adaptive_hash_index=ON` (`mariadb-slap`, 64 clients, 1M queries) | key and mixed equal; update +12.9 % s | unchanged (off) |
+| `innodb_buffer_pool_dump_pct` 25 / 100, first 10 s after a restart | 256 / 256 req/s, p99 equal | unchanged (25) |
+| Query cache off (re-check) | uncached tiers -7.9 to -9.1 % | unchanged (on) |
+| `kernel.sched_autogroup_enabled=0`; php-fpm `CPUWeight=1000` | -2.2 to +1.8 % | unchanged |
+| BOLT after 180 s of warm workers vs right after a restart | -1.1 to +0.9 % | not adopted |
+| Centrifugo `GOGC` 100 / 200 / 400 (4k and 10k sockets) | 10k p50 8.0 ms, p99 17.1-17.2 ms in every arm | unchanged |
+| Anubis gate off/on, 5 rounds | cached 37,674 / 38,282; uncached 430 / 429; pass holder 429 / 428 req/s | within noise |
+| nginx CPU profile, cached HIT tier | nginx HTTP code about 3 % of worker samples; `kernel_init_pages` (init_on_alloc) 3.5 % | no route to remove |
+| PHP VM kind, `Zend/bench.php` (8.4.28 / 8.5.13, gcc 15.2 vs clang 23) | 8.4 clang (CALL) +40 % without OPcache, +2.4 % with the JIT; 8.5 clang (TAILCALL) -1.8 % / equal | 8.5 unchanged; 8.1-8.4 open |
+
+Centrifugo through nginx (100 thread + 20 personal publishes/s, 60 s,
+`ws-load.sh --workers 4`): 4,000 sockets p50 3.3 / p99 6.2 ms, 10,000
+sockets 7.9 / 16.8 ms, every message delivered, no drops.  The tool's
+automatic single worker saturates one core at 10,000 sockets on Node 22
+(p50 1.9 s, close 3012): pass `--workers` for large ladders.
+
+Release A/B (nginx tree 1.7.14 vs 1.7.15, same binaries), req/s median
+and change:
+
+| Tier | 1.7.14 | 1.7.15 |
+|---|---:|---:|
+| guest home (cached) | 144,921 | 143,893 (-0.7 %) |
+| guest thread (cached) | 103,495 | 106,555 (+3.0 %) |
+| guest home (uncached) | 412 | 413 (+0.2 %) |
+| guest thread (uncached) | 316 | 316 (0.0 %) |
+| member home | 360 | 359 (-0.3 %) |
+| member thread | 241 | 242 (+0.4 %) |
+
 
 ## 1.22.53 sweeps, Anubis 1.29.0-pre1 and release A/B — Xeon E-2236 (2026-12-08)
 

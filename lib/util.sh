@@ -883,12 +883,28 @@ write_cron() {
 # 1 when the last write_cron installed a new crontab, 0 when it was unchanged.
 CRON_UPDATED=0
 
+# Remove the managed job that contains NEEDLE (--purge).  Inside the managed
+# block every matching line goes; outside it only a bare job does (the
+# command is not chained with &&, ||, ; or |), the same rule as
+# cron_strip_legacy_jobs.  Before 1.22.57 every crontab line containing the
+# needle was removed, so `--purge mariadb` deleted an operator's
+# "mysqlbkup.sh && rsync ..." off-site copy that write_cron keeps on purpose.
 cron_remove_line() {
   local needle=$1 cur tmp
   cur=$(crontab -l 2>/dev/null || true)
   [[ -n $cur ]] || return 0
   tmp=$(tmp_file)
-  printf '%s\n' "$cur" | grep -vF -- "$needle" | cron_compact_managed > "$tmp" || true
+  printf '%s\n' "$cur" | awk -v b="$CRON_BEGIN" -v e="$CRON_END" -v n="$needle" '
+    function chained(s,  t) { t = s; gsub(/\\;/, "", t); return t ~ /&&|\|\||;|\|/ }
+    $0 == b { inblock = 1; print; next }
+    $0 == e { inblock = 0; print; next }
+    index($0, n) == 0 { print; next }
+    inblock { next }
+    /^[[:space:]]*#/ || NF < 6 { print; next }
+    { cmd = $0; for (i = 1; i <= 5; i++) sub(/^[[:space:]]*[^[:space:]]+/, "", cmd) }
+    chained(cmd) { print; next }
+    { next }
+  ' | cron_compact_managed > "$tmp" || true
   if ! crontab "$tmp"; then
     warn "Could not update crontab after removing ${needle}"
     return 1

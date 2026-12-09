@@ -82,54 +82,91 @@ APT_MIRROR_ARCHIVE_LIST=${APT_MIRROR_ARCHIVE_LIST:-/etc/apt/setup-mirrors-archiv
 APT_MIRROR_SECURITY_LIST=${APT_MIRROR_SECURITY_LIST:-/etc/apt/setup-mirrors-security.list}
 APT_MIRROR_SOURCES=${APT_MIRROR_SOURCES:-/etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list}
 
+# Which http(s) URIs are Ubuntu archive mirrors (1.22.57).  The two
+# distribution files may also carry third-party lines (an operator appends a
+# PPA, MariaDB or Elastic line to sources.list); those are left alone, or a
+# PPA line became a second copy of the archive entry ("configured multiple
+# times") and Ubuntu index fetches tried the third-party host first.  An
+# Ubuntu mirror is a URI whose path ends in /ubuntu and that is not a
+# Launchpad PPA, ESM or ports host; outside *.ubuntu.com it must not be
+# signed by any key but Ubuntu's archive keyring (a deb822 Signed-By or a
+# one-line [signed-by=...]): a vendor repository such as .../linux/ubuntu is
+# signed by the vendor's own key.
+APT_MIRROR_AWK_LIB='
+  function apt_ubuntu(u, sb,   h) {
+    if (u !~ /^https?:\/\/[^\/]+\/(.*\/)?ubuntu\/?$/) return 0
+    h = tolower(u); sub(/^https?:\/\//, "", h); sub(/[\/:].*/, "", h)
+    if (h ~ /(^|\.)launchpad(content)?\.net$/ || h ~ /^(esm|ports|ppa)\./) return 0
+    if (h ~ /(^|\.)ubuntu\.com$/) return 1
+    if (sb != "" && sb !~ /ubuntu-archive-keyring/) return 0
+    return 1
+  }
+  function apt_opts_signedby(line,   o) {
+    if (!match(line, /\[[^]]*\]/)) return ""
+    o = substr(line, RSTART, RLENGTH)
+    if (!match(o, /signed-by=[^] ]*/)) return ""
+    return substr(o, RSTART + 10, RLENGTH - 10)
+  }
+'
+
 # "archive URI" / "security URI" for each http(s) Ubuntu entry of a sources
 # file (deb822 or one-line).  An entry whose suites are all -security is a
 # security entry.
 apt_mirror_scan() { # file
-  awk '
+  awk "$APT_MIRROR_AWK_LIB"'
     function flush(   i, n, u, sec) {
       if (uris == "") return
       sec = 1; n = split(suites, s, " ")
       for (i = 1; i <= n; i++) if (s[i] !~ /-security$/) sec = 0
       if (n == 0) sec = 0
       n = split(uris, u, " ")
-      for (i = 1; i <= n; i++) if (u[i] ~ /^https?:\/\//) print (sec ? "security" : "archive"), u[i]
-      uris = ""; suites = ""
+      for (i = 1; i <= n; i++) if (apt_ubuntu(u[i], sb)) print (sec ? "security" : "archive"), u[i]
+      uris = ""; suites = ""; sb = ""
     }
     /^[[:space:]]*#/ { next }
     /^(deb|deb-src)[[:space:]]/ {
       i = 2; if ($2 ~ /^\[/) { while (i <= NF && $i !~ /\]$/) i++; i++ }
-      if ($i ~ /^https?:\/\//) print (($(i+1) ~ /-security$/) ? "security" : "archive"), $i
+      if (apt_ubuntu($i, apt_opts_signedby($0))) print (($(i+1) ~ /-security$/) ? "security" : "archive"), $i
       next }
     /^[[:space:]]*$/ { flush(); next }
     tolower($1) == "uris:" { uris = ""; for (j = 2; j <= NF; j++) uris = uris " " $j }
     tolower($1) == "suites:" { suites = ""; for (j = 2; j <= NF; j++) suites = suites " " $j }
+    tolower($1) == "signed-by:" { sb = (NF > 1 ? $2 : "inline-key") }
     END { flush() }
   ' "$1"
 }
 
-# The sources file with every http(s) Ubuntu entry pointed at its list.
+# The sources file with every http(s) Ubuntu entry pointed at its list.  A
+# deb822 stanza is converted only when every URI on its URIs: line is an
+# Ubuntu mirror; entries already pointing at the lists and third-party
+# entries are copied unchanged.
 apt_mirror_rewrite() { # file archive-list security-list
-  awk -v al="mirror+file:$2" -v sl="mirror+file:$3" '
-    function flush(   i, n, sec) {
+  awk -v al="mirror+file:$2" -v sl="mirror+file:$3" "$APT_MIRROR_AWK_LIB"'
+    function flush(   i, n, sec, u, ok) {
       if (!nb) return
       sec = 1; n = split(suites, s, " ")
       for (i = 1; i <= n; i++) if (s[i] !~ /-security$/) sec = 0
       if (n == 0) sec = 0
-      for (i = 1; i <= nb; i++) {
-        if (i == uline && http) print "URIs: " (sec ? sl : al); else print buf[i]
+      ok = 0
+      if (uline) {
+        n = split(buf[uline], u, " "); ok = (n > 1)
+        for (i = 2; i <= n; i++) if (!apt_ubuntu(u[i], sb)) ok = 0
       }
-      nb = 0; uline = 0; http = 0; suites = ""
+      for (i = 1; i <= nb; i++) {
+        if (i == uline && ok) print "URIs: " (sec ? sl : al); else print buf[i]
+      }
+      nb = 0; uline = 0; suites = ""; sb = ""
     }
     /^(deb|deb-src)[[:space:]]/ {
       flush()
       i = 2; if ($2 ~ /^\[/) { while (i <= NF && $i !~ /\]$/) i++; i++ }
-      if ($i ~ /^https?:\/\//) { $i = (($(i+1) ~ /-security$/) ? sl : al) }
+      if (apt_ubuntu($i, apt_opts_signedby($0))) { $i = (($(i+1) ~ /-security$/) ? sl : al) }
       print; next }
     /^[[:space:]]*$/ { flush(); print; next }
     { buf[++nb] = $0
-      if (tolower($1) == "uris:") { uline = nb; http = ($2 ~ /^https?:\/\//) }
-      if (tolower($1) == "suites:") { suites = ""; for (j = 2; j <= NF; j++) suites = suites " " $j } }
+      if (tolower($1) == "uris:") uline = nb
+      if (tolower($1) == "suites:") { suites = ""; for (j = 2; j <= NF; j++) suites = suites " " $j }
+      if (tolower($1) == "signed-by:") sb = (NF > 1 ? $2 : "inline-key") }
     END { flush() }
   ' "$1"
 }
@@ -155,11 +192,14 @@ apt_mirror_failover() {
   local -a arch=() sec=()
   [[ $(uname -m) == x86_64 ]] || return 0
   ensure_state
+  local -A before=()
   for f in $APT_MIRROR_SOURCES; do
     [[ -f $f ]] || continue
     name=apt-${f##*/}
     if { grep -qF "mirror+file:$APT_MIRROR_ARCHIVE_LIST" "$f" || grep -qF "mirror+file:$APT_MIRROR_SECURITY_LIST" "$f"; } \
        && [[ -f ${BACKUP_DIR}/${name} ]]; then
+      # Converted before: the configured mirrors come from the recorded
+      # original (the live file only names the lists now).
       src=${BACKUP_DIR}/${name}
     else
       # First conversion, or the operator replaced the file since: this file
@@ -170,7 +210,10 @@ apt_mirror_failover() {
     fi
     while read -r kind uri; do
       [[ $kind == security ]] && sec+=("$uri") || arch+=("$uri")
-    done < <(apt_mirror_scan "$src")
+    done < <(apt_mirror_scan "$src"; [[ $src == "$f" ]] || apt_mirror_scan "$f")
+    # The live file as this run found it, for the rollback below.
+    before[$f]=$(tmp_file) || return 1
+    cp -a "$f" "${before[$f]}"
   done
   (( ${#arch[@]} + ${#sec[@]} )) || return 0
   (( ${#sec[@]} )) || sec=(http://security.ubuntu.com/ubuntu/)
@@ -187,15 +230,19 @@ apt_mirror_failover() {
   for f in $APT_MIRROR_SOURCES; do
     [[ -f $f ]] || continue
     tmp=$(tmp_file) || return 1
-    apt_mirror_rewrite "${BACKUP_DIR}/apt-${f##*/}" "$APT_MIRROR_ARCHIVE_LIST" "$APT_MIRROR_SECURITY_LIST" > "$tmp"
+    # 1.22.57: the live file is rewritten, not the recorded original, so an
+    # operator's later edit (add-apt-repository multiverse, a deb-src line,
+    # another stanza) survives every run; a new Ubuntu entry is converted.
+    apt_mirror_rewrite "$f" "$APT_MIRROR_ARCHIVE_LIST" "$APT_MIRROR_SECURITY_LIST" > "$tmp"
     commit_if_changed "$f" "$tmp" && changed=1
   done
-  # A rewrite apt cannot parse is put back at once.
+  # A rewrite apt cannot parse is put back at once (the file as this run
+  # found it, not the first original: later operator edits stay).
   err=$(tmp_file) || err=/dev/null
   if ! apt-cache policy >/dev/null 2>"$err" || grep -q '^E:' "$err" 2>/dev/null; then
-    warn "apt mirror failover: apt rejected the rewritten sources ($(grep -m1 '^E:' "$err" 2>/dev/null)); the original sources are back"
-    for f in $APT_MIRROR_SOURCES; do
-      [[ -f ${BACKUP_DIR}/apt-${f##*/} ]] && cp -a "${BACKUP_DIR}/apt-${f##*/}" "$f"
+    warn "apt mirror failover: apt rejected the rewritten sources ($(grep -m1 '^E:' "$err" 2>/dev/null)); the previous sources are back"
+    for f in "${!before[@]}"; do
+      cp -a "${before[$f]}" "$f"
     done
     opt_report "- **WARNING** apt mirror failover not applied: apt rejected the rewritten sources"
     return 0
@@ -1815,6 +1862,10 @@ configure_ufw() {
   if [[ ! -f "${STATE_DIR}/ufw-added-before" ]]; then
     ufw show added 2>/dev/null | sort -u > "${STATE_DIR}/ufw-added-before" || true
   fi
+  # This run's starting point: only what this run adds joins the ledger.
+  local run_before
+  run_before=$(tmp_file) || return 1
+  ufw show added 2>/dev/null | sort -u > "$run_before" || true
   if [[ ! -f "${STATE_DIR}/ufw-defaults-before" ]]; then
     ufw status verbose 2>/dev/null | awk '/^Default:/{print}' \
       > "${STATE_DIR}/ufw-defaults-before" || true
@@ -1916,8 +1967,29 @@ configure_ufw() {
   ufw status verbose || true
 
   ufw show added 2>/dev/null | sort -u > "${STATE_DIR}/ufw-added-after" || true
-  comm -13 "${STATE_DIR}/ufw-added-before" "${STATE_DIR}/ufw-added-after" \
-    > "${STATE_DIR}/ufw-added" 2>/dev/null || true
+  # shellcheck disable=SC2046 # one argument per SSH port
+  ufw_ledger_update "$run_before" "${STATE_DIR}/ufw-added-after" "${STATE_DIR}/ufw-added" \
+    $(sshd_listen_ports 2>/dev/null) || true
+}
+
+# The rules --purge basic removes (STATE_DIR/ufw-added), 1.22.57.  It used to
+# be "every rule now present minus the rules before the first run", and since
+# 1.22.53 --optimize runs configure_ufw too: a rule the operator added between
+# runs (ufw allow from <replica> to any port 3306) was recorded as setup.sh's
+# and --purge basic deleted it.  The ledger is now this run's own additions
+# plus the earlier entries that are still present and have a shape setup.sh
+# writes (80/tcp, 443/tcp, the SSH ports' limit/allow), which also drops an
+# operator rule an older release recorded.
+ufw_ledger_update() { # run-before after ledger [ssh-port...]
+  local run_before=$1 after=$2 ledger=$3 tmp p re='^ufw allow (80|443)/tcp$'
+  shift 3
+  for p in "$@"; do [[ $p =~ ^[0-9]+$ ]] && re+="|^ufw (allow|limit) ${p}/tcp$"; done
+  tmp=$(tmp_file) || return 1
+  {
+    comm -13 "$run_before" "$after" 2>/dev/null
+    [[ -f $ledger ]] && comm -12 <(sort -u "$ledger") "$after" 2>/dev/null | grep -E "$re" || true
+  } | sort -u > "$tmp"
+  cat -- "$tmp" > "$ledger"
 }
 
 install_basic() {

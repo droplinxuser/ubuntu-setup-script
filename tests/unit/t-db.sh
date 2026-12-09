@@ -272,6 +272,24 @@ check "purge removes the mariadb-check line by path" has "$(declare -f purge_mar
 printf '4 4 4 * * /usr/bin/mariadb-check -Aos --auto-repair > /dev/null 2>&1\n' >> "$CRONF"
 write_cron
 check "cron: a bare legacy line outside the block is dropped" eq "$(grep -c mariadb-check "$CRONF")" 1
+# 1.22.57: --purge removes the managed job and a bare stray copy, never an
+# operator's chained line that names the same tool.
+cat > "$CRONF" <<EOF
+MAILTO=""
+3 3 * * * /usr/local/bin/mysqlbkup.sh && rsync -a /var/backups/db/ backup@203.0.113.5:db/
+4 3 * * * /usr/local/bin/mysqlbkup.sh
+${CRON_BEGIN}
+5 4 1 * * /usr/bin/mariadb-check -Aos > /dev/null 2>&1
+0 2 * * * /usr/local/bin/mysqlbkup.sh > /dev/null 2>&1
+${CRON_END}
+EOF
+cron_remove_line '/usr/local/bin/mysqlbkup.sh'
+c=$(cat "$CRONF")
+check "cron purge: the operator's chained backup line stays" has "$c" "mysqlbkup.sh && rsync -a"
+check "cron purge: the managed and the bare copies go" eq "$(grep -c mysqlbkup.sh "$CRONF")" 1
+check "cron purge: other managed lines and MAILTO stay" bash -c '[[ $1 == *mariadb-check* && $1 == *MAILTO* && $1 == *"$2"* ]]' _ "$c" "$CRON_BEGIN"
+cron_remove_line '/usr/bin/mariadb-check'
+check "cron purge: an emptied managed block is dropped" lacks "$(cat "$CRONF")" "$CRON_BEGIN"
 
 # ---------------------------------------------------------------------------
 # DB3: xpack.ml.enabled: false

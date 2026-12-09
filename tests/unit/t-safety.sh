@@ -217,5 +217,14 @@ check "converge: an adopted host keeps both" bash -c '[[ -z $1 ]]' _ "$(conv 0 0
 rm -f "$BACKUP_DIR/dns_servers.conf.recorded" "$STATE_DIR/ufw-active-before"
 check "converge: run_os_tuning calls it" has "$(declare -f run_os_tuning)" "optimize_converge_dns_ufw"
 
+# 1.22.57: a fresh install starts from the same profile as --optimize.
+out=$( export TCP_CC=cubic QDISC=fq_codel STORAGE_CLASS=hdd SETUP_PHP_WORKERS_PER_CPU=2 SETUP_BROTLI_LEVEL=9
+  warn() { echo "WARN $*"; }; tuning_env_reset
+  printf "%s/%s/%s/%s/%s\n" "$TCP_CC" "$QDISC" "${STORAGE_CLASS-unset}" "${SETUP_PHP_WORKERS_PER_CPU-unset}" "${SETUP_BROTLI_LEVEL-unset}" 2>&1 ) || true
+check "parity: tuning_env_reset drops the file pins and the tuning environment" has "$out" "bbr/fq/unset/unset/unset"
+check "parity: ... and says which were ignored" has "$out" "SETUP_PHP_WORKERS_PER_CPU=2"
+check "parity: the install path calls it before the explicit sizes and the plan" \
+  bash -c 'b=$1; r=$(grep -n "tuning_env_reset" <<<"$b" | head -1 | cut -d: -f1); e=$(grep -n "record_explicit_options" <<<"$b" | head -1 | cut -d: -f1); p=$(grep -n "plan_install_budget" <<<"$b" | head -1 | cut -d: -f1); [[ -n $r && -n $e && -n $p ]] && (( r < e && e < p ))' _ "$(declare -f main)"
+
 printf '\nTOTAL pass=%d fail=%d skip=%d\n' "$PASS" "$FAIL" "$SKIP"
 [[ $FAIL -eq 0 ]]

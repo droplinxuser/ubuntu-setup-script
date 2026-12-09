@@ -341,6 +341,29 @@ check "the HTTP/3 default and the QUIC listen-option migration are gone" \
   bash -c '! grep -qE "tune_vhost_http3_default|tune_vhost_quic_listen_options|nginx_quic_listen_conflicts|_nginx_http3_include_awk" "$1"/lib/*.sh' _ "$ROOT"
 check "--basic opens TCP 80/443 only and replaces the any-protocol rules" \
   bash -c 'b=$(sed -n "/^configure_ufw()/,/^}/p" "$1"); grep -q "ufw allow \"\${web_port}/tcp\"" <<<"$b" && grep -q "ufw delete allow \"\$web_port\"" <<<"$b" && ! grep -qE "ufw allow (80|443)( |\$)" <<<"$b"' _ "$ROOT/lib/os.sh"
+# 1.22.57: --purge basic removes only the rules setup.sh added.
+UL=$TMP/ufw-ledger; mkdir -p "$UL"
+printf '' > "$UL/b1"
+printf 'ufw allow 443/tcp\nufw allow 80/tcp\nufw limit 22/tcp\n' > "$UL/a1"
+ufw_ledger_update "$UL/b1" "$UL/a1" "$UL/ledger" 22
+check "ufw ledger: the first run records its own rules" \
+  test "$(tr '\n' , < "$UL/ledger")" = "ufw allow 443/tcp,ufw allow 80/tcp,ufw limit 22/tcp,"
+# The operator adds a database client rule; the next --optimize runs.
+printf 'ufw allow 443/tcp\nufw allow 80/tcp\nufw allow from 203.0.113.7 to any port 3306\nufw limit 22/tcp\n' > "$UL/a2"
+ufw_ledger_update "$UL/a2" "$UL/a2" "$UL/ledger" 22
+check "ufw ledger: a rule the operator added between runs is never recorded" \
+  bash -c '! grep -q 3306 "$1" && [[ $(wc -l < "$1") -eq 3 ]]' _ "$UL/ledger"
+# An older release recorded the operator rule; the next run drops it.
+printf 'ufw allow 443/tcp\nufw allow 80/tcp\nufw allow from 203.0.113.7 to any port 3306\nufw limit 22/tcp\n' > "$UL/ledger"
+ufw_ledger_update "$UL/a2" "$UL/a2" "$UL/ledger" 22
+check "ufw ledger: an operator rule an older release recorded is dropped" \
+  bash -c '! grep -q 3306 "$1" && grep -qx "ufw allow 80/tcp" "$1"' _ "$UL/ledger"
+# A rule setup.sh removed (the any-protocol 80) leaves the ledger.
+printf 'ufw allow 80\nufw allow 80/tcp\n' > "$UL/ledger"
+ufw_ledger_update "$UL/a2" "$UL/a2" "$UL/ledger" 22
+check "ufw ledger: an entry no longer present is dropped" bash -c '! grep -qx "ufw allow 80" "$1"' _ "$UL/ledger"
+check "configure_ufw snapshots each run's start and updates the ledger" \
+  bash -c 'b=$(sed -n "/^configure_ufw()/,/^}/p" "$1"); grep -q "run_before" <<<"$b" && grep -q "ufw_ledger_update \"\$run_before\"" <<<"$b" && ! grep -q "comm -13 \"\${STATE_DIR}/ufw-added-before\"" <<<"$b"' _ "$ROOT/lib/os.sh"
 
 # ---------------------------------------------------------------------------
 # server-configs-nginx
@@ -363,8 +386,8 @@ if [[ -f $SCN/http.d/limit_req.conf ]]; then
   check "limit_req raw map: search result page POST /search/123/ is not limited" not_m "$re_raw" 'POST:/search/123/'
   check "limit_req raw map: /search/member is not limited" not_m "$re_raw" 'POST:/search/member?user_id=1'
   check "limit_req raw map: /misc/contact-us is not a match" not_m "$re_raw" 'POST:/misc/contact-us'
-  check "limit_req: the credential zone at 20r/m plus the 403/404 zones (1.7.9)" \
-    bash -c '[[ $(grep -cE "^[[:space:]]*limit_req_zone" "$1") -eq 3 ]] && grep -q "zone=limit_req_login:16m rate=20r/m;" "$1" && grep -q "zone=limit_req_403:10m rate=20r/m;" "$1" && grep -q "zone=limit_req_404:10m rate=20r/m;" "$1"' _ "$LR"
+  check "limit_req: the credential zone at 20r/m plus the 403/404 (1.7.9) and GET search (1.7.15) zones" \
+    bash -c '[[ $(grep -cE "^[[:space:]]*limit_req_zone" "$1") -eq 4 ]] && grep -q "zone=limit_req_search:10m rate=20r/m;" "$1" && grep -q "zone=limit_req_login:16m rate=20r/m;" "$1" && grep -q "zone=limit_req_403:10m rate=20r/m;" "$1" && grep -q "zone=limit_req_404:10m rate=20r/m;" "$1"' _ "$LR"
   check "limit_req: the uss fixture mirrors server-configs-nginx" cmp -s "$LR" "$ROOT/tests/fixtures/nginx/http.d/limit_req.conf"
 
   D=$SCN/conf.d/1.https.default.conf
@@ -394,6 +417,17 @@ if [[ -f $SCN/http.d/limit_req.conf ]]; then
   X=$SCN/h5bp/xf2.conf
   check "xf2.conf: private trees keep a trailing slash plus exact matches" \
     bash -c 'for l in "location ^~ /internal_data/ { internal; }" "location = /internal_data { internal; }" "location ^~ /src/ { internal; }" "location = /src { internal; }"; do grep -qF "$l" "$1" || exit 1; done; ! grep -qE "location \^~ /(src|internal_data) \{" "$1"' _ "$X"
+  # 1.7.15: XenForo's private trees at any depth, GET searches limited.
+  XD=$(sed -n 's/^location ~\* "\(.*\)" {$/\1/p' "$SCN/h5bp/location/security_xf.conf")
+  xd() { perl -e 'my ($r, $u) = @ARGV; exit(($u =~ /$r/i) ? 0 : 1)' "$XD" "$1"; }
+  check "security_xf: a board in /forum/ refuses src/ and internal_data/ files" \
+    bash -c "$(declare -f xd); XD=\$1; xd /forum/src/vendor/composer/installed.json && xd /forum/src/addons/SV/RedisCache/addon.json && xd /forum/src/XF/Template/x.tpl && xd /forum/internal_data/attachments/0/1-abc.data" _ "$XD"
+  check "security_xf: routes and add-on assets that only contain src/ stay served" \
+    bash -c "$(declare -f xd); XD=\$1; ! xd /tags/src/ && ! xd /js/vendor/lib/src/x.js && ! xd /styles/x/src/y.css && ! xd /threads/src.1/ && ! xd /forum/" _ "$XD"
+  check "security_xf: tier 1 and 3 still answer (data/x.php, x.php/y) and tier 2 still denies .git" \
+    bash -c "$(declare -f xd); XD=\$1; xd /data/x.php && xd /x.php/y && xd /.git/config" _ "$XD"
+  check "xf2.conf: /search/search, /search/member and /search/N/older use limit_req_search; nothing else does" \
+    bash -c '[[ $(grep -c "limit_req zone=limit_req_search burst=10 nodelay;" "$1") -eq 3 ]] && grep -q "^    location /search/ {" "$1" && grep -q "^        location ~ \^/search/\[0-9\]+/older {" "$1" && [[ $(grep -rl limit_req_search "$2/h5bp" "$2/conf.d" | wc -l) -eq 1 ]]' _ "$X" "$SCN"
   check "ssl_engine.conf: keepalive_timeout stays 60s with a matching comment" \
     bash -c 'grep -qx "keepalive_timeout 60s;" "$1" && grep -q "60 s for TLS servers" "$1"' _ "$SCN/h5bp/tls/ssl_engine.conf"
   # 1.22.5: the TLS 1.3 0-RTT opt-in and its always-on plumbing are removed

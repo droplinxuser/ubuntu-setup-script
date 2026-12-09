@@ -1049,9 +1049,15 @@ build_records() { # roots...
 
 # Archives in SRC_CACHE/src (with their sums/ record and signature) that no
 # record of this tool names.  An archive is named when a recorded value is
-# its file name, or a version in it (-V. _V. vV.).  No record: nothing goes.
+# its file name, or a version in it followed by "." or "-" (-V. _V. vV.,
+# -V-; dots may be written "_": icu4c-76_1-src.tgz, icu4c-78.1-sources.tgz).
+# SQLite's archive carries the number form (3.47.2 -> sqlite-autoconf-
+# 3470200.tar.gz).  1.22.57: the ICU and SQLite archives used to match
+# nothing and were deleted after every PHP build, so an offline rebuild
+# after a CPU change (BUILD_OFFLINE=1) failed for want of them.  No record:
+# nothing goes.
 src_cache_prune() { # tool-root
-  local f k v base keep n=0
+  local f k v u base keep n=0
   local -a vals=() infos=()
   mapfile -t infos < <(build_records "$1")
   (( ${#infos[@]} )) || return 0
@@ -1065,7 +1071,11 @@ src_cache_prune() { # tool-root
     [[ -f $f ]] || continue
     base=${f##*/}; keep=0
     for v in "${vals[@]}"; do
-      if [[ $base == "$v" || $base == "$v".* || $base == *[-_v]"$v".* || $base == *[-_v]"${v//./_}".* ]]; then keep=1; break; fi
+      u=${v//./_}
+      if [[ $base == "$v" || $base == "$v".* || $base == *[-_v]"$v".* || $base == *[-_v]"$u".* \
+            || $base == *[-_v]"$v"-* || $base == *[-_v]"$u"-* ]]; then keep=1; break; fi
+      if [[ $v =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] && (( ${#BASH_REMATCH[2]} <= 2 && ${#BASH_REMATCH[3]} <= 2 )) \
+         && [[ $base == *-"$(printf '%d%02d%02d00' "$((10#${BASH_REMATCH[1]}))" "$((10#${BASH_REMATCH[2]}))" "$((10#${BASH_REMATCH[3]}))")".* ]]; then keep=1; break; fi
     done
     (( keep )) && continue
     rm -f -- "$f" "$SRC_CACHE/sums/$base" && n=$(( n + 1 ))

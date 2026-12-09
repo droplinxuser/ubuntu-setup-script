@@ -799,7 +799,14 @@ build_libs() { # deps work jobs log libs...
     src=$work/src-$name
     rm -rf "$src"; fetch_unpack "$name" "$v" "$src"
     say "building $name $v"
+    # Run in the background and wait (1.22.57): a subshell on the left of
+    # "|| die" runs with errexit suspended, so a failed step (an OOM-killed
+    # sqlite3.c compile, a failed cmake build) was followed by the next one
+    # and the library counted as built; the poisoned deps-<key> cache was
+    # then reused by every later build.  An asynchronous subshell keeps
+    # set -e, and lib_artifacts_ok checks the expected output.
     (
+      set -e
       cd "$src"
       cmake_lib() {
         cmake -S . -B _b -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release \
@@ -938,9 +945,41 @@ build_libs() { # deps work jobs log libs...
           # global and whole).
           mimalloc_build "$src" "$deps/lib/mimalloc.o" "$cold" "$j" "$log" ;;
       esac
-    ) >> "$log" 2>&1 || { log_excerpt "$log" 40; die "$name $v failed to build (log: $log)"; }
+    ) >> "$log" 2>&1 &
+    if ! wait "$!" || ! lib_artifacts_ok "$name" "$deps" 2>> "$log"; then
+      log_excerpt "$log" 40; die "$name $v failed to build (log: $log)"
+    fi
     rm -rf "$src"
   done
+}
+
+# The files a library build must leave in DEPS (1.22.57; .done is written
+# only after every library passed).  An unknown name passes.
+lib_artifacts_ok() { # name deps
+  local d=$2/lib f
+  local -a want=()
+  case $1 in
+    zlib|zlib-ng) want=(libz.a) ;;
+    libiconv) want=(libiconv.a) ;;
+    openssl) want=(libssl.a libcrypto.a) ;;
+    pcre2) want=(libpcre2-8.a) ;;
+    libxml2) want=(libxml2.a) ;;
+    libsodium) want=(libsodium.a) ;;
+    gmp) want=(libgmp.a) ;;
+    curl) want=(libcurl.a) ;;
+    libjpeg-turbo) want=(libjpeg.a) ;;
+    libwebp) want=(libwebp.a) ;;
+    libzip) want=(libzip.a) ;;
+    sqlite) want=(libsqlite3.a) ;;
+    icu) want=(libicuuc.a libicudata.a) ;;
+    mimalloc) want=(mimalloc.o) ;;
+    libpng) compgen -G "$d/libpng*.a" >/dev/null || { echo "libpng: no libpng*.a in $d" >&2; return 1; } ;;
+    imagemagick) compgen -G "$d/libMagickCore*.a" >/dev/null || { echo "imagemagick: no libMagickCore*.a in $d" >&2; return 1; } ;;
+  esac
+  for f in "${want[@]}"; do
+    [[ -s $d/$f ]] || { echo "$1: $d/$f is missing or empty" >&2; return 1; }
+  done
+  return 0
 }
 
 # PHP 8.6 removed compatibility aliases PECL sources still use (UPGRADING.

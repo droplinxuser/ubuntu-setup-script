@@ -122,6 +122,20 @@ check "prune: recorded archives stay (active and staged, every spelling)" \
 check "prune: the sums record of a removed archive goes with it" test ! -e "$P/cache/sums/php-8.5.0.tar.xz"
 check "prune: the sums record of a kept archive stays" test -e "$P/cache/sums/php-8.5.1.tar.xz"
 check "prune: the removal is reported" grep -q 'removed 3 archive' "$P/out"
+# 1.22.57: ICU (both spellings) and SQLite (number form) archives stay.
+mkdir -p "$P/r2/8.5" "$P/c3/src" "$P/c3/sums"
+printf 'php=8.5.1\nicu=76.1\nsqlite=3.47.2\n' > "$P/r2/8.5/build.info"
+printf 'php=8.4.16\nicu=78.1\nsqlite=3.50.10\n' > "$P/r2/8.5/build.info.prev"
+for f in icu4c-76_1-src.tgz icu4c-78.1-sources.tgz icu4c-75_1-src.tgz sqlite-autoconf-3470200.tar.gz \
+         sqlite-autoconf-3501000.tar.gz sqlite-autoconf-3460100.tar.gz; do
+  : > "$P/c3/src/$f"; : > "$P/c3/sums/$f"
+done
+run "$P/c3" "src_cache_prune '$P/r2'" >/dev/null
+left=$(cd "$P/c3/src" && ls | sort | tr '\n' ' ')
+check "prune: recorded ICU (76_1-src, 78.1-sources) and SQLite (number form) archives stay; unrecorded ones go" \
+  test "$left" = "icu4c-76_1-src.tgz icu4c-78.1-sources.tgz sqlite-autoconf-3470200.tar.gz sqlite-autoconf-3501000.tar.gz "
+check "prune: build-arm never prunes the shared cache" \
+  bash -c 'sed -n "/^cmd_build_arm()/,/^}/p" "$1" | grep -q "SETUP_BUILD_PRUNE=0 bash \"\$SELF\" build"' _ "$ROOT/tools/nginx-build.sh"
 mkdir -p "$P/empty" "$P/c2/src"; : > "$P/c2/src/php-8.5.0.tar.xz"
 run "$P/c2" "src_cache_prune '$P/empty'" >/dev/null
 check "prune: no record -> nothing removed" test -e "$P/c2/src/php-8.5.0.tar.xz"

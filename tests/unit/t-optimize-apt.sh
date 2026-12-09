@@ -246,6 +246,42 @@ sed -i 's#^URIs: mirror+file:.*setup-mirrors-security.list$#URIs: http://securit
 mf_run >/dev/null
 check "failover: a file the operator replaced becomes the new original" \
   bash -c 'grep -q "^http://de.archive.ubuntu.com/ubuntu/	priority:1$" "$1/setup-mirrors-archive.list" && grep -q "^URIs: http://de.archive.ubuntu.com/ubuntu/$" "$2/apt-ubuntu.sources"' _ "$MF" "$BACKUP_DIR"
+# 1.22.57: an operator's edit after the conversion survives the next run.
+mf_reset; mf_run >/dev/null
+sed -i 's/^Components: main universe restricted multiverse$/Components: main universe restricted multiverse partner/' "$MF/ubuntu.sources"
+printf '\nTypes: deb-src\nURIs: http://cloud-mirror.example.org/ubuntu/\nSuites: resolute\nComponents: main\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' >> "$MF/ubuntu.sources"
+mf_run >/dev/null
+check "failover: a component added after the conversion is kept (the live file is rewritten, not the original)" \
+  bash -c '(( $(grep -c " partner$" "$1") == 2 ))' _ "$MF/ubuntu.sources"
+check "failover: a stanza added after the conversion is converted too" \
+  bash -c '[[ $(grep -A1 "^Types: deb-src$" "$1" | tail -n 1) == "URIs: mirror+file:$2/setup-mirrors-archive.list" ]]' _ "$MF/ubuntu.sources" "$MF"
+check "failover: ... and no http URI is left in it" bash -c '! grep -q "^URIs: http" "$1"' _ "$MF/ubuntu.sources"
+cp "$MF/ubuntu.sources" "$MF/u2"; mf_run >/dev/null
+check "failover: the run after an edit changes nothing more" cmp -s "$MF/u2" "$MF/ubuntu.sources"
+# Third-party lines in the distribution files are not Ubuntu mirrors.
+mf_reset
+cat >> "$MF/sources.list" <<'SRC'
+deb http://ppa.launchpadcontent.net/ondrej/php/ubuntu jammy main
+deb [signed-by=/etc/apt/keyrings/vendor.gpg] https://download.vendor.example/linux/ubuntu jammy stable
+deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://mirror2.example.net/ubuntu jammy-updates main
+SRC
+cat >> "$MF/ubuntu.sources" <<'SRC'
+
+Types: deb
+URIs: https://repo.vendor.example/apt/ubuntu
+Suites: resolute
+Components: main
+Signed-By: /etc/apt/keyrings/vendor.gpg
+SRC
+mf_run >/dev/null
+check "failover: a PPA line in sources.list is left as it is and not listed" \
+  bash -c 'grep -qx "deb http://ppa.launchpadcontent.net/ondrej/php/ubuntu jammy main" "$1/sources.list" && ! grep -q launchpad "$1/setup-mirrors-archive.list"' _ "$MF"
+check "failover: a vendor line signed by its own key is left as it is and not listed" \
+  bash -c 'grep -q "^deb \[signed-by=/etc/apt/keyrings/vendor.gpg\] https://download.vendor.example/linux/ubuntu jammy stable$" "$1/sources.list" && ! grep -q vendor "$1/setup-mirrors-archive.list"' _ "$MF"
+check "failover: a deb822 vendor stanza is left as it is" \
+  bash -c 'grep -qx "URIs: https://repo.vendor.example/apt/ubuntu" "$1/ubuntu.sources"' _ "$MF"
+check "failover: a one-line mirror signed by the Ubuntu keyring is converted and listed" \
+  bash -c 'grep -q "^deb \[arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg\] mirror+file:.*archive.list jammy-updates main$" "$1/sources.list" && grep -q "^http://mirror2.example.net/ubuntu/	priority:1$" "$1/setup-mirrors-archive.list"' _ "$MF"
 mf_reset; out=$(mf_run x86_64 reject)
 check "failover: sources apt rejects are put back at once" \
   bash -c 'grep -q "^URIs: http://cloud-mirror.example.org/ubuntu/$" "$1/ubuntu.sources" && grep -q "jammy main$" "$1/sources.list" && ! grep -q mirror+file "$1/sources.list"' _ "$MF"

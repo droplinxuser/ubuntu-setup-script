@@ -312,8 +312,23 @@ optimize_ignore_tuning_env() {
     fi
   done
   if (( ${#OPTIMIZE_IGNORED_ENV[@]} > 0 )); then
-    warn "Ignoring tuning overrides for --optimize (the profile is hardware-derived): ${OPTIMIZE_IGNORED_ENV[*]}"
+    warn "Ignoring tuning overrides (the profile is hardware-derived, on install and --optimize alike): ${OPTIMIZE_IGNORED_ENV[*]}"
   fi
+  return 0
+}
+
+# The in-memory half of the profile reset, shared by a fresh install and
+# --optimize (1.22.57).  setup.sh sourced /etc/default/setup-tuning and the
+# SETUP_* environment before parsing the command line; --optimize dropped
+# those tuning pins but an install applied them, so a host whose file said
+# TCP_CC="cubic" (or whose shell exported SETUP_PHP_WORKERS_PER_CPU=2) was
+# installed with cubic and a doubled pool, and the next --optimize wrote bbr
+# and restarted PHP-FPM.  Both paths now start from the same profile.
+tuning_env_reset() {
+  optimize_ignore_tuning_env
+  TCP_CC=bbr
+  QDISC=fq
+  unset STORAGE_CLASS 2>/dev/null || true
   return 0
 }
 

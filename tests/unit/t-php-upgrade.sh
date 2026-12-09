@@ -559,5 +559,33 @@ sa 9.7 || true
 check "set_active: switching back re-points the link" link_to "$SA/lbin/php" "$SA/root/9.7/bin/php"
 check "set_active: /usr/bin/php follows when dpkg does not own it" link_to "$SA/usrbin/php" "$SA/root/9.7/bin/php"
 
+# 1.22.57: a rollback restores the nginx tree the switch aligned (C3).
+C3=$(mktemp -d "${TMPDIR:-/tmp}/c3.XXXXXX")
+mkdir -p "$C3/etc/conf.d" "$C3/m"
+printf 'fastcgi_pass 127.0.0.1:9000;\n' > "$C3/etc/conf.d/site.conf"
+printf '#!/bin/sh\nexit 0\n' > "$C3/nginx-ok"; printf '#!/bin/sh\ngrep -q 127.0.0.1 %s/etc/conf.d/site.conf || exit 1\n' "$C3" > "$C3/nginx-old-only"
+printf '#!/bin/sh\nexit 1\n' > "$C3/nginx-bad"; chmod +x "$C3"/nginx-*
+o=$(C3M=$C3/m PHP_UPGRADE_NGINX_ETC=$C3/etc bash -c '
+  info() { echo "INFO $*"; }; warn() { echo "WARN $*"; }
+  source "$1"; PHP_UPGRADE_MANIFEST_DIR=$C3M
+  php_upgrade_nginx_snapshot || exit 9
+  printf "fastcgi_pass unix:/run/php/php-fpm.sock;\n" > "$2/etc/conf.d/site.conf"; : > "$2/etc/conf.d/new.conf"
+  php_upgrade_nginx_restore "$2/nginx-ok"; echo "rc=$? snap=${PHP_UPGRADE_NGINX_SNAPSHOT:-none}"' _ "$ROOT/lib/php-upgrade.sh" "$C3" 2>&1) || true
+check "upgrade rollback: nginx gets the pre-switch tree back (TCP pass, no new file)" \
+  bash -c 'grep -qx "fastcgi_pass 127.0.0.1:9000;" "$1/etc/conf.d/site.conf" && [[ ! -e $1/etc/conf.d/new.conf ]] && [[ $2 == *"rc=0 snap=none"* ]]' _ "$C3" "$o"
+check "upgrade rollback: the switched tree is kept beside the manifest" grep -q "php-fpm.sock" "$C3/m/nginx-switched/conf.d/site.conf"
+o=$(C3M=$C3/m PHP_UPGRADE_NGINX_ETC=$C3/etc bash -c '
+  info() { :; }; warn() { echo "WARN $*"; }
+  source "$1"; PHP_UPGRADE_MANIFEST_DIR=$C3M
+  php_upgrade_nginx_snapshot
+  printf "fastcgi_pass unix:/run/php/php-fpm.sock;\n" > "$2/etc/conf.d/site.conf"
+  php_upgrade_nginx_restore "$2/nginx-bad"; echo "rc=$?"' _ "$ROOT/lib/php-upgrade.sh" "$C3" 2>&1) || true
+check "upgrade rollback: a pre-switch tree nginx rejects is not left in place" \
+  bash -c 'grep -q php-fpm.sock "$1/etc/conf.d/site.conf" && [[ $2 == *"nginx rejected the pre-switch configuration"*rc=1* ]]' _ "$C3" "$o"
+check "upgrade: the switch snapshots nginx before aligning it, the rollback restores it" \
+  bash -c '[[ $1 == *"php_upgrade_nginx_snapshot"*"nginx_apply_profile /etc/nginx"* && $2 == *"php_upgrade_nginx_restore"* ]]' _ "$(declare -f php_upgrade_optimize)" "$(declare -f php_upgrade_rollback)"
+rm -rf "$C3"
+
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

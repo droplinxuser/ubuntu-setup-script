@@ -713,6 +713,8 @@ main() {
   # as --optimize does on an existing host.  --upgrade-php plans from the live
   # PHP worker measurement instead (the upgrade driver calls the planner).
   if (( ! OPTIMIZE && ! PURGE && ! RESTART_ALL )) && [[ -z ${UPGRADE_PHP:-} ]]; then
+    # The same starting profile as --optimize (tuning pins ignored).
+    tuning_env_reset
     record_explicit_options
     plan_install_budget
   fi

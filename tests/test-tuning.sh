@@ -7737,14 +7737,14 @@ check "valkey_build_purge applies the same last-consumer rule" \
 unset -f pb_sdnotify_ok pb_sdnotify_case bc_strip_ok llvm_case shared_units_case
 
 # ---- 1.21.71: login limiter only, auth_basic, auto-commented directives
-check "server-configs fixture: the credential zone and the 403/404 zones only (generic GET/POST zones removed)" \
-  bash -c '[[ $(grep -cE "^[[:space:]]*limit_req_zone" "$1") -eq 3 ]] && grep -qE "zone=limit_req_login:" "$1" && ! grep -qE "limit_req_post_head|limit_req_get_perip|limit_req_whitelist" "$1"' \
+check "server-configs fixture: the credential, 403/404 and GET-search zones only (generic GET/POST zones removed)" \
+  bash -c '[[ $(grep -cE "^[[:space:]]*limit_req_zone" "$1") -eq 4 ]] && grep -qE "zone=limit_req_login:" "$1" && grep -qE "zone=limit_req_search:" "$1" && ! grep -qE "limit_req_post_head|limit_req_get_perip|limit_req_whitelist" "$1"' \
   _ "$FIXTURES/http.d/limit_req.conf"
 lr_tuned() {
   local T="$TMP/lr71"; rm -rf "$T"; mkdir -p "$T"; cp -a "$FIXTURES/." "$T/"
   tune_reset_changes
   tune_nginx_configs "$T" >/dev/null 2>&1 || true
-  [[ $(grep -cE "^[[:space:]]*limit_req_zone" "$T/http.d/limit_req.conf") -eq 3 ]] \
+  [[ $(grep -cE "^[[:space:]]*limit_req_zone" "$T/http.d/limit_req.conf") -eq 4 ]] \
     && grep -qE '^[[:space:]]*limit_req_log_level[[:space:]]+info;' "$T/http.d/limit_req.conf" \
     && ! grep -q 'setup.sh exempt' "$T/http.d/limit_req.conf"
 }

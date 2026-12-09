@@ -948,6 +948,12 @@ php_upgrade_optimize() {
   # [PATH=] ini sections that derive from the nginx tree.
   if [[ -n ${OPT_PHP_SOCKET:-} && -f /etc/nginx/nginx.conf ]]; then
     tune_reset_changes
+    # 1.22.57: the tree as it was before this switch touched it, for
+    # php_upgrade_rollback.  The rollback used to restore /etc/php only:
+    # a pool moved from TCP to the socket left nginx pointing at the socket
+    # while the old version came back on TCP, and every PHP site answered
+    # 502 after "PHP OLD is active again".
+    php_upgrade_nginx_snapshot || warn "Could not copy /etc/nginx for the rollback"
     if nginx_apply_profile /etc/nginx; then
       for change in "${TUNE_CHANGES[@]}"; do info "nginx: ${change}"; done
       php_refresh_after_nginx info "" || rc=1
@@ -1084,9 +1090,42 @@ php_upgrade_rollback() {
   else
     warn "PHP ${old} did not start; inspect journalctl -u php${old}-fpm"
   fi
+  php_upgrade_nginx_restore "$bin" || true
   if systemctl is-active --quiet nginx 2>/dev/null && "$bin" -t -q >/dev/null 2>&1; then
     systemctl reload nginx 2>/dev/null || true
   fi
+  return 0
+}
+
+# /etc/nginx before the switch aligned it with the new socket (1.22.57).
+PHP_UPGRADE_NGINX_SNAPSHOT=""
+php_upgrade_nginx_snapshot() {
+  local dir=${PHP_UPGRADE_MANIFEST_DIR:?}/nginx-config etc=${PHP_UPGRADE_NGINX_ETC:-/etc/nginx}
+  [[ -d $etc ]] || return 0
+  rm -rf -- "$dir"
+  mkdir -p -- "$dir" && chmod 0700 "$dir" && cp -a -- "$etc/." "$dir/" || { rm -rf -- "$dir"; return 1; }
+  PHP_UPGRADE_NGINX_SNAPSHOT=$dir
+}
+
+# Put that tree back when the switch is rolled back, only if nginx accepts
+# it; the tree the switch wrote is kept beside it for inspection.
+php_upgrade_nginx_restore() { # nginx-binary
+  local snap=$PHP_UPGRADE_NGINX_SNAPSHOT etc=${PHP_UPGRADE_NGINX_ETC:-/etc/nginx} bin=$1 aside
+  [[ -n $snap && -d $snap && -d $etc ]] || return 0
+  aside=${PHP_UPGRADE_MANIFEST_DIR:?}/nginx-switched
+  rm -rf -- "$aside"; mkdir -p -- "$aside" && chmod 0700 "$aside" && cp -a -- "$etc/." "$aside/" || return 1
+  if command -v rsync >/dev/null 2>&1; then
+    rsync -a --delete -- "$snap/" "$etc/" || return 1
+  else
+    find "$etc" -mindepth 1 -delete && cp -a -- "$snap/." "$etc/" || return 1
+  fi
+  if [[ -x $bin ]] && ! "$bin" -t -q >/dev/null 2>&1; then
+    rsync -a --delete -- "$aside/" "$etc/" 2>/dev/null || cp -a -- "$aside/." "$etc/"
+    warn "nginx rejected the pre-switch configuration; the switched tree stays (copy: ${snap})"
+    return 1
+  fi
+  info "nginx configuration restored from before the switch (the switched tree: ${aside})"
+  PHP_UPGRADE_NGINX_SNAPSHOT=""
   return 0
 }
 
