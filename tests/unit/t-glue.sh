@@ -580,7 +580,7 @@ check "node: 64 MB a process at least" eq "$(NODE_PROC_ROOT=$NP node_mem_mb)" 64
 rm -rf "$NP"; mkdir -p "$NP"
 check "node: no Node service books nothing" eq "$(NODE_PROC_ROOT=$NP node_mem_mb)" 0
 check "node: the plan takes the booking off the services' share and reports it" \
-  bash -c '[[ $1 == *"OPT_NODE_MB=\$(node_mem_mb"* && $1 == *"- OPT_CENTRIFUGO_MB - OPT_NODE_MB - OPT_ANUBIS_MB ))"* && $1 == *"+ OPT_CENTRIFUGO_MB + OPT_NODE_MB + OPT_ANUBIS_MB ))"* ]]' _ "$(declare -f plan_memory_budget)"
+  bash -c '[[ $1 == *"OPT_NODE_MB=\$(node_mem_mb"* && $1 == *"- OPT_CENTRIFUGO_MB - OPT_NODE_MB - OPT_ANUBIS_MB ))"* && $1 == *"+ OPT_CENTRIFUGO_MB + OPT_NODE_MB + OPT_ANUBIS_MB + OPT_GATED_PHP_MB ))"* ]]' _ "$(declare -f plan_memory_budget)"
 check "node: the memory summary names Node.js" has "$(OPT_NODE_MB=375 memory_plan_summary Memory 2>/dev/null)" "Node.js=375MB"
 node_plan() { # node-MB -> overcommit MB of a 4 GB PHP+MariaDB plan
   ( OPT_DETECTED=(nginx php:8.5 mariadb); OPT_INSTALL_PLAN=1; stub_node=$1

@@ -847,41 +847,47 @@ vc() { # VER "FPM-MODULES" "CLI-MODULES" "SET" [REPORTED-VERSION] -> output, sta
   [[ -n ${VC_WARN:-} ]] && printf '%s\n' "$VC_WARN" > "$d/fpm.warn"
   if ! _pb_ver_ge "$1" 8.5; then oc=$d/opcache.so; : > "$oc"; fi
   mkdir -p "$d/work"
-  o=$(tool_run "verify_candidates '$1' '$d/fpm' '$d/cli' '$oc' '$4' '$d/work'") || rc=$?
+  o=$(tool_run "verify_candidates '$1' '$d/fpm' '$d/cli' '$oc' '$4' '$d/work' '${VC_LENIENT:-}'") || rc=$?
   printf '%s\nstatus=%s\n' "$o" "$rc"
 }
 C84="core date hash json pcre reflection spl standard random opcache"
 C81="core date hash json pcre reflection spl standard opcache"
 SET="curl opcache pcntl phar"
-out=$(vc 8.4 "$C84 cgi-fcgi curl phar" "$C84 curl phar pcntl" "$SET") || true
+out=$(vc 8.4 "$C84 cgi-fcgi curl" "$C84 curl phar pcntl" "$SET") || true
 check "verify: FPM without pcntl and the CLI with it pass" has "$out" "status=0"
 check "verify: the JIT result is printed" has "$out" $'1\nstatus=0'
-out=$(vc 8.4 "$C84 cgi-fcgi curl phar" "$C84 curl phar" "$SET") || true
+out=$(vc 8.4 "$C84 cgi-fcgi curl" "$C84 curl phar" "$SET") || true
 check "verify: a CLI without pcntl is refused" has "$out" "cli candidate lacks the pcntl module"
-out=$(vc 8.4 "$C84 cgi-fcgi curl phar pcntl" "$C84 curl phar pcntl" "$SET") || true
-check "verify: pcntl in FPM too is harmless" has "$out" "status=0"
-out=$(vc 8.4 "$C84 cgi-fcgi curl phar" "$C84 curl phar pcntl cgi-fcgi" "$SET") || true
+out=$(vc 8.4 "$C84 cgi-fcgi curl pcntl" "$C84 curl phar pcntl" "$SET") || true
+check "verify: pcntl in a new FPM is refused (1.22.58)" has "$out" "fpm candidate has modules outside the set: pcntl"
+out=$(vc 8.4 "$C84 cgi-fcgi curl phar" "$C84 curl phar pcntl" "$SET") || true
+check "verify: phar in a new FPM is refused (1.22.58)" has "$out" "fpm candidate has modules outside the set: phar"
+out=$(VC_LENIENT=lenient vc 8.4 "$C84 cgi-fcgi curl phar pcntl" "$C84 curl phar pcntl" "$SET") || true
+check "verify: lenient (BOLT on an installed build) accepts them in FPM" has "$out" "status=0"
+check "verify: the BOLT pass re-verifies leniently" \
+  grep -qE 'verify_candidates .*"\$work" lenient >/dev/null' "$ROOT/tools/php-build.sh"
+out=$(vc 8.4 "$C84 cgi-fcgi curl" "$C84 curl phar pcntl cgi-fcgi" "$SET") || true
 check "verify: cgi-fcgi is allowed in FPM only" has "$out" "cli candidate has modules outside the set: cgi-fcgi"
-out=$(vc 8.4 "$C84 curl phar" "$C84 curl phar pcntl" "$SET") || true
+out=$(vc 8.4 "$C84 curl" "$C84 curl phar pcntl" "$SET") || true
 check "verify: FPM does not need to list cgi-fcgi" has "$out" "status=0"
-out=$(vc 8.4 "$C84 cgi-fcgi curl phar intl" "$C84 curl phar pcntl" "$SET") || true
+out=$(vc 8.4 "$C84 cgi-fcgi curl intl" "$C84 curl phar pcntl" "$SET") || true
 check "verify: a module outside the set is refused" has "$out" "fpm candidate has modules outside the set: intl"
-out=$(vc 8.4 "${C84/ opcache/} cgi-fcgi curl phar" "$C84 curl phar pcntl" "$SET") || true
+out=$(vc 8.4 "${C84/ opcache/} cgi-fcgi curl" "$C84 curl phar pcntl" "$SET") || true
 check "verify: a candidate without OPcache is refused" has "$out" "fpm candidate lacks the opcache module"
-out=$(vc 8.4 "${C84/ random/} cgi-fcgi curl phar" "${C84/ random/} curl phar pcntl" "$SET") || true
+out=$(vc 8.4 "${C84/ random/} cgi-fcgi curl" "${C84/ random/} curl phar pcntl" "$SET") || true
 check "verify: 8.4 requires random" has "$out" "lacks the random module"
-out=$(vc 8.1 "$C81 cgi-fcgi curl phar" "$C81 curl phar pcntl" "$SET") || true
+out=$(vc 8.1 "$C81 cgi-fcgi curl" "$C81 curl phar pcntl" "$SET") || true
 check "verify: 8.1 has no random" has "$out" "status=0"
-out=$(vc 8.5 "$C84 lexbor uri cgi-fcgi curl phar" "$C84 lexbor uri curl phar pcntl" "$SET") || true
+out=$(vc 8.5 "$C84 lexbor uri cgi-fcgi curl" "$C84 lexbor uri curl phar pcntl" "$SET") || true
 check "verify: 8.5 allows lexbor and uri" has "$out" "status=0"
-out=$(vc 8.5 "$C84 cgi-fcgi curl phar" "$C84 curl phar pcntl" "$SET") || true
+out=$(vc 8.5 "$C84 cgi-fcgi curl" "$C84 curl phar pcntl" "$SET") || true
 check "verify: 8.5 does not require lexbor and uri" has "$out" "status=0"
-out=$(vc 8.4 "$C84 lexbor cgi-fcgi curl phar" "$C84 curl phar pcntl" "$SET") || true
+out=$(vc 8.4 "$C84 lexbor cgi-fcgi curl" "$C84 curl phar pcntl" "$SET") || true
 check "verify: lexbor before 8.5 is outside the set" has "$out" "outside the set: lexbor"
-out=$(vc 8.4 "$C84 cgi-fcgi curl phar" "$C84 curl phar pcntl" "$SET" 8.3.9) || true
+out=$(vc 8.4 "$C84 cgi-fcgi curl" "$C84 curl phar pcntl" "$SET" 8.3.9) || true
 check "verify: a candidate of another series is refused" has "$out" "not a PHP 8.4 release"
 out=$(VC_WARN='PHP Warning:  Module "curl" is already loaded in Unknown on line 0' \
-  vc 8.4 "$C84 cgi-fcgi curl phar" "$C84 curl phar pcntl" "$SET") || true
+  vc 8.4 "$C84 cgi-fcgi curl" "$C84 curl phar pcntl" "$SET") || true
 check "verify: a start-up warning is refused" has "$out" "fpm candidate starts with warnings"
 
 
@@ -997,7 +1003,59 @@ check "restart_checked: a changed unit file gets the restart" \
   bash -c '[[ $1 != *"systemctl reload"* && $1 == *"systemctl restart php8.3-fpm"* ]]' _ "$out"
 
 out=$(tool_run 'printf "%s" "$CLI_ONLY_EXTS"') || true
-check "the tool's CLI-only list is pcntl" test "$out" = pcntl
+check "the tool's CLI-only list is pcntl, phar and posix (1.22.58)" test "$out" = "pcntl phar posix"
+mkfml() { # DIR: a configured tree in PHP 8.4's form (fixture)
+  mkdir -p "$1/main"
+  printf '%s\n' '#include "php.h"' '#include "ext/date/php_date.h"' '#include "ext/pcntl/php_pcntl.h"' \
+    '#include "ext/phar/php_phar.h"' '#include "ext/posix/php_posix.h"' '#include "ext/standard/php_standard.h"' \
+    '' 'static zend_module_entry * const php_builtin_extensions[] = {' $'\tphpext_date_ptr,' $'\tphpext_pcntl_ptr,' \
+    $'\tphpext_standard_ptr,' $'\tphpext_phar_ptr,' $'\tphpext_posix_ptr,' '};' > "$1/main/internal_functions_cli.c"
+  printf '%s\n' 'PHP_BINARY_OBJS = main/internal_functions_cli.lo' \
+    'BUILD_CLI = $(LIBTOOL) --mode=link $(CC) $(PHP_GLOBAL_OBJS:.lo=.o) $(PHP_BINARY_OBJS:.lo=.o) $(PHP_CLI_OBJS:.lo=.o) -o $(SAPI_CLI_PATH)' \
+    'BUILD_FPM = $(LIBTOOL) --mode=link $(CC) $(PHP_GLOBAL_OBJS:.lo=.o) $(PHP_BINARY_OBJS:.lo=.o) $(PHP_FASTCGI_OBJS:.lo=.o) $(PHP_FPM_OBJS:.lo=.o) $(EXTRA_LIBS) -o $(SAPI_FPM_PATH)' \
+    '$(SAPI_CLI_PATH): $(PHP_GLOBAL_OBJS) $(PHP_BINARY_OBJS) $(PHP_CLI_OBJS)' \
+    '$(SAPI_FPM_PATH): $(PHP_GLOBAL_OBJS) $(PHP_BINARY_OBJS) $(PHP_FASTCGI_OBJS) $(PHP_FPM_OBJS)' \
+    '-include main/internal_functions_cli.dep' 'main/internal_functions_cli.lo: main/internal_functions_cli.c' \
+    $'\t$(LIBTOOL) --tag=CC --mode=compile $(CC) -Imain/ -c main/internal_functions_cli.c -o main/internal_functions_cli.lo  -MMD -MF main/internal_functions_cli.dep -MT main/internal_functions_cli.lo' \
+    '' 'main/main.lo: main/main.c' $'\t$(LIBTOOL) --mode=compile $(CC) -c main/main.c -o main/main.lo' > "$1/Makefile"
+}
+mkfml "$TMP/fml"
+out=$(tool_run "cd '$TMP/fml' && php_fpm_module_list && echo DONE") || true
+check "php-fpm module list: the split runs" has "$out" DONE
+fpmc=$(cat "$TMP/fml/main/internal_functions_fpm.c" 2>/dev/null || true)
+check "php-fpm module list: no pcntl, phar or posix entry or header" \
+  bash -c '! grep -qE "pcntl|phar|posix" <<<"$1"' _ "$fpmc"
+check "php-fpm module list: date and standard stay" \
+  bash -c 'grep -q "phpext_date_ptr," <<<"$1" && grep -q "phpext_standard_ptr," <<<"$1"' _ "$fpmc"
+check "php-fpm module list: the CLI list is unchanged" grep -q 'phpext_posix_ptr,' "$TMP/fml/main/internal_functions_cli.c"
+mk=$(cat "$TMP/fml/Makefile")
+check "php-fpm module list: the FPM link takes the FPM list" \
+  bash -c 'grep -qE "^BUILD_FPM = .* main/internal_functions_fpm\.o \\\$\(PHP_FASTCGI_OBJS" <<<"$1" && ! grep -E "^BUILD_FPM" <<<"$1" | grep -qF "PHP_BINARY_OBJS"' _ "$mk"
+check "php-fpm module list: the FPM target depends on it" \
+  bash -c 'grep -qE "^\\\$\(SAPI_FPM_PATH\): .*main/internal_functions_fpm\.lo" <<<"$1"' _ "$mk"
+check "php-fpm module list: the CLI link is unchanged" \
+  bash -c 'grep -qF "BUILD_CLI = \$(LIBTOOL) --mode=link \$(CC) \$(PHP_GLOBAL_OBJS:.lo=.o) \$(PHP_BINARY_OBJS:.lo=.o)" <<<"$1" && grep -qF "\$(SAPI_CLI_PATH): \$(PHP_GLOBAL_OBJS) \$(PHP_BINARY_OBJS)" <<<"$1"' _ "$mk"
+check "php-fpm module list: a compile rule for the FPM list" \
+  bash -c 'grep -qx "main/internal_functions_fpm.lo: main/internal_functions_fpm.c" <<<"$1" && grep -qF -- "-c main/internal_functions_fpm.c -o main/internal_functions_fpm.lo" <<<"$1"' _ "$mk"
+mkfml "$TMP/fml2"; sed -i.bak 's/^PHP_BINARY_OBJS = .*/PHP_BINARY_OBJS = main\/other.lo/' "$TMP/fml2/Makefile"
+out=$(tool_run "cd '$TMP/fml2' && php_fpm_module_list && echo DONE") || true
+check "php-fpm module list: another Makefile form stops the build" lacks "$out" DONE
+mkfml "$TMP/fml3"; sed -i.bak '/^\t\$(LIBTOOL) --tag=CC/d' "$TMP/fml3/Makefile"
+out=$(tool_run "cd '$TMP/fml3' && php_fpm_module_list && echo DONE") || true
+check "php-fpm module list: no compile rule stops the build" lacks "$out" DONE
+check "the build splits the module list after configure, before make" \
+  bash -c 'c=$(grep -n "^  env \"\${cfg_env\[@\]}\" ./configure" "$1" | cut -d: -f1); p=$(grep -n "^  if fpm_split_wanted \"\$set\"; then$" "$1" | cut -d: -f1); m=$(grep -n "^  nice -n 10 make -j" "$1" | cut -d: -f1); [[ -n $c && -n $p && -n $m ]] && (( c < p && p < m ))' _ "$ROOT/tools/php-build.sh"
+check "a build without the split verifies leniently, with it strictly" \
+  bash -c 'b=$(sed -n "/^  local vc_mode=lenient$/,/^  fi$/p" "$1"); grep -qF "php_fpm_module_list; vc_mode=\"\"" <<<"$b" && grep -qF "\"\$work\" \"\$vc_mode\")" "$1"' _ "$ROOT/tools/php-build.sh"
+out=$(tool_run 'for s in "curl gd mysqli pcntl phar posix" "bcmath curl pcntl phar posix pdo_sqlite"; do fpm_split_wanted "$s" && echo split || echo keep; done; PHP_BUILD_FPM_CLI_ONLY=1 fpm_split_wanted "bcmath" && echo forced; PHP_BUILD_FPM_CLI_ONLY=0 fpm_split_wanted "curl" || echo off') || true
+check "split: the three applications' sets split, a generic set keeps them" test "$out" = $'split\nkeep\nforced\noff'
+# The gate's invariant: the generic set always has bcmath, the three
+# applications' rows never do (in both copies of the table).
+out=$(bash -c 'source "$1/lib/php-build.sh" >/dev/null 2>&1; source "$1/lib/php-upgrade.sh" >/dev/null 2>&1
+  printf "generic=%s\n" "$(php_build_app_exts php | grep -cx bcmath)" "$(php_build_app_exts laravel | grep -cx bcmath)"
+  for a in wordpress xenforo chevereto; do printf "%s=%s/%s\n" "$a" "$(php_build_app_exts "$a" | grep -cx bcmath)" "$(php_upgrade_app_requirements "$a" | grep -cix bcmath)"; done' _ "$ROOT") || true
+check "split gate: the generic set carries bcmath, the three applications' sets do not" \
+  test "$out" = $'generic=1\ngeneric=1\nwordpress=0/0\nxenforo=0/0\nchevereto=0/0'
 out=$(tool_run 'core_required 8.1 | paste -sd, -; core_required 8.2 | paste -sd, -; core_allowed 8.5 fpm | paste -sd, -') || true
 check "core of 8.1 has no random" has "$out" $'core,date,hash,json,pcre,reflection,spl,standard\n'
 check "core of 8.2 adds random" has "$out" "standard,random"

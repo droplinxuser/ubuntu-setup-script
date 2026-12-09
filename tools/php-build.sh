@@ -158,8 +158,15 @@ LIB_RECIPE=6
 BUILD_RECIPE=5
 # Libraries php-fpm/php must NOT take from Ubuntu (they are linked statically).
 STATIC_LIBS_RE='^(libssl|libcrypto|libxml2|libpcre2-8|libz|libicu[a-z0-9]*|libcurl|libsodium|libgmp|libjpeg|libpng16|libwebp|libsharpyuv|libzip|libonig|libsystemd|libiconv|libsqlite3|libmimalloc|libMagick(Core|Wand)-[0-9][0-9A-Za-z.]*)\.so'
-# Extensions only the CLI SAPI builds (pcntl's config.m4 names cli/cgi).
-CLI_ONLY_EXTS="pcntl"
+# Extensions registered in the CLI only (1.22.58).  They serve the CLI
+# tools (wp-cli and composer are phars, XenForo's cmd.php checks the CLI
+# user), not a web request.  Every program SAPI (cli, fpm) links PHP's one
+# static list, main/internal_functions_cli.c, so pcntl's [cli] class in its
+# config.m4 never kept it out of php-fpm; php_fpm_module_list gives php-fpm
+# its own list without these, so php-fpm no longer offers pcntl_*, posix_*
+# or phar:// to web code.  Builds pick this up at their next rebuild (no
+# recipe bump: no fleet-wide rebuild for it).
+CLI_ONLY_EXTS="pcntl phar posix"
 
 valid_ver() { [[ ${1:-} =~ ^[0-9]+\.[0-9]+$ ]]; }
 # 8.1 is the oldest series the build recipe supports (section 8).
@@ -1016,6 +1023,57 @@ PHP86_ALIASES=(
 # A DL_LOAD line in another form is left alone; the candidate check, which
 # starts each SAPI with opcache.so loaded, still refuses a binary that
 # frees across allocators.
+# php-fpm's own static module list (1.22.58).  Run in the configured tree,
+# before make.  configure writes main/internal_functions_cli.c, the list
+# both php and php-fpm link through PHP_BINARY_OBJS.  The FPM copy drops the
+# CLI_ONLY_EXTS entries, Makefile gets a compile rule for it, and the FPM
+# link (BUILD_FPM and its prerequisites) takes it in place of the CLI list.
+# The extensions' objects stay in the link (PHP_GLOBAL_OBJS); with nothing
+# registering them, php-fpm -m does not list them and their functions,
+# classes and stream wrappers do not exist there.  A tree in another form
+# stops the build: verify_candidates would refuse the FPM anyway.
+# Whether php-fpm gets its own module list for SET (1.22.58).  Only for the
+# applications whose web code was checked (WordPress, XenForo, Chevereto:
+# posix_* behind function_exists, no phar at request time).  The generic set
+# lib/php-build.sh gives every other PHP root (Laravel, Symfony, Flarum,
+# Lychee, a plain "php" site) always carries bcmath and none of the three
+# applications' sets does, so bcmath in the set keeps the CLI-only
+# extensions in php-fpm as before (t-php-build.sh checks that invariant).
+# PHP_BUILD_FPM_CLI_ONLY=0 or 1 overrides it.
+fpm_split_wanted() { # SET
+  case ${PHP_BUILD_FPM_CLI_ONLY:-} in
+    1) return 0 ;;
+    0) return 1 ;;
+  esac
+  ! set_has "$1" bcmath
+}
+php_fpm_module_list() {
+  local cli=main/internal_functions_cli.c fpm=main/internal_functions_fpm.c e rule
+  [[ -f $cli && -f Makefile ]] || die "PHP: no $cli or Makefile (configure did not finish)"
+  grep -qE '^PHP_BINARY_OBJS = main/internal_functions_cli\.lo *$' Makefile \
+    || die "PHP: PHP_BINARY_OBJS is not main/internal_functions_cli.lo; php-fpm's module list cannot be split"
+  grep -qF '$(PHP_BINARY_OBJS:.lo=.o)' <<<"$(grep -E '^BUILD_FPM *=' Makefile)" \
+    || die "PHP: BUILD_FPM does not link \$(PHP_BINARY_OBJS); php-fpm's module list cannot be split"
+  grep -qE '^\$\(SAPI_FPM_PATH\):.*\$\(PHP_BINARY_OBJS\)' Makefile \
+    || die "PHP: no \$(SAPI_FPM_PATH) rule on \$(PHP_BINARY_OBJS); php-fpm's module list cannot be split"
+  rule=$(awk '/^main\/internal_functions_cli\.lo:/ { p = 1; print; next } p && /^\t/ { print; next } p { exit }' Makefile)
+  [[ $(grep -c . <<<"$rule") -eq 2 ]] || die "PHP: no compile rule for main/internal_functions_cli.lo in Makefile"
+  cp "$cli" "$fpm"
+  for e in $CLI_ONLY_EXTS; do
+    sed -i -E "\\|^#include \"ext/${e}/[^\"]+\"\$|d; /^[[:space:]]*phpext_${e}_ptr,\$/d" "$fpm"
+  done
+  for e in $CLI_ONLY_EXTS; do
+    ! grep -qE "phpext_${e}_ptr|\"ext/${e}/" "$fpm" || die "PHP: $e is still in $fpm"
+  done
+  grep -q 'phpext_standard_ptr,' "$fpm" || die "PHP: $fpm lost the standard module"
+  printf '\n%s\n' "${rule//internal_functions_cli/internal_functions_fpm}" >> Makefile
+  sed -i -E '/^BUILD_FPM *=/ s/\$\(PHP_BINARY_OBJS:\.lo=\.o\)/main\/internal_functions_fpm.o/' Makefile
+  sed -i -E '/^\$\(SAPI_FPM_PATH\):/ s/\$\(PHP_BINARY_OBJS\)/main\/internal_functions_fpm.lo/' Makefile
+  grep -qE '^BUILD_FPM *=.* main/internal_functions_fpm\.o ' Makefile \
+    && grep -qE '^\$\(SAPI_FPM_PATH\):.* main/internal_functions_fpm\.lo' Makefile \
+    || die "PHP: could not point the php-fpm link at $fpm"
+}
+
 php_no_deepbind() { # SRC
   local h=$1/Zend/zend_portability.h
   grep -q 'RTLD_GLOBAL | RTLD_DEEPBIND)' "$h" || return 0
@@ -1217,6 +1275,12 @@ cmd_build() { # X.Y [exact]
   sed -i -E "s|^#define[[:space:]]+PHP_INCLUDE_PATH[[:space:]].*|#define PHP_INCLUDE_PATH \"${INCLUDE_PATH}\"|" main/build-defs.h
   grep -qF "#define PHP_INCLUDE_PATH \"$INCLUDE_PATH\"" main/build-defs.h \
     || die "could not set PHP_INCLUDE_PATH in main/build-defs.h"
+  local vc_mode=lenient
+  if fpm_split_wanted "$set"; then
+    php_fpm_module_list; vc_mode=""
+  else
+    say "PHP $ver: php-fpm keeps ${CLI_ONLY_EXTS// /, } (the set has bcmath: a PHP application other than WordPress, XenForo or Chevereto)"
+  fi
   # mimalloc: the object goes into the two program links only
   # (EXTRA_LDFLAGS_PROGRAM: php and php-fpm; never opcache.so), where its
   # malloc family replaces glibc's for the whole process.  verify requires
@@ -1272,7 +1336,7 @@ cmd_build() { # X.Y [exact]
     ! elf_prf_undefined "$oc" \
       || { rm -rf "$stage.new"; die "PHP $ver: the instrumented opcache.so was linked without the profile runtime (undefined __llvm_profile_* symbols)"; }
   fi
-  jit=$(verify_candidates "$ver" "$stage.new/sbin/php-fpm" "$cli" "$oc" "$set" "$work") \
+  jit=$(verify_candidates "$ver" "$stage.new/sbin/php-fpm" "$cli" "$oc" "$set" "$work" "$vc_mode") \
     || { rm -rf "$stage.new"; die "PHP $ver: the candidate failed verification (log: $log); nothing was staged"; }
   case $pgo_mode in
     gen)
@@ -1344,14 +1408,15 @@ core_allowed() { # X.Y sapi
 }
 
 # A candidate must be a release of X.Y, start without a warning, carry
-# exactly the set plus the version's core in each SAPI (pcntl only in the
-# CLI), have OPcache (before 8.5 through the candidate's own opcache.so),
+# exactly the set plus the version's core in each SAPI (CLI_ONLY_EXTS in
+# the CLI only; with 'lenient', a php-fpm built before 1.22.58 may still
+# carry them: the BOLT pass re-verifies an installed build), have OPcache (before 8.5 through the candidate's own opcache.so),
 # Debian's compiled-in defaults, link none of the libraries it builds from
 # Ubuntu, run a phar through the CLI, and accept an FPM configuration.
 # Prints jit=1/0 (the JIT is reported, not required: a site runs without
 # it).
-verify_candidates() { # X.Y fpm cli opcache.so set work
-  local ver=$1 fpm=$2 cli=$3 oc=$4 set=$5 work=$6 sapi bin cv out got want allowed m extra needed f
+verify_candidates() { # X.Y fpm cli opcache.so set work [lenient]
+  local ver=$1 fpm=$2 cli=$3 oc=$4 set=$5 work=$6 lenient=${7:-} sapi bin cv out got want allowed m extra needed f
   local -a ocd=()
   [[ -n $oc ]] && ocd=(-d "zend_extension=$oc")
   for sapi in fpm cli; do
@@ -1370,9 +1435,10 @@ verify_candidates() { # X.Y fpm cli opcache.so set work
     for m in $want; do
       grep -qxF "$m" <<<"$got" || die "$sapi candidate lacks the $m module"
     done
-    # Allowed: the whole set (a CLI-only extension that a release also
-    # builds into FPM is harmless) and the version's optional core.
-    allowed=$( { printf '%s\n' "$want" $set; core_allowed "$ver" "$sapi"; } | sort -u)
+    # Allowed: what is wanted and the version's optional core; the whole
+    # set only for the CLI, or a lenient FPM check (a build from before
+    # php_fpm_module_list).
+    allowed=$( { printf '%s\n' "$want"; [[ $sapi == cli || $lenient == lenient ]] && printf '%s\n' $set; core_allowed "$ver" "$sapi"; } | sort -u)
     extra=$(grep -vxF -f <(printf '%s\n' "$allowed") <<<"$got" || true)
     [[ -z $extra ]] || die "$sapi candidate has modules outside the set: $(tr '\n' ' ' <<<"$extra")"
   done
@@ -1822,7 +1888,7 @@ cmd_bolt() {
   install_stripped "$work/php-fpm.bolt" "$work/php-fpm.final"
   # Verified as it will run: stripped, with the version's opcache.so.
   [[ -f $dir/lib/opcache.so ]] && oc=$dir/lib/opcache.so
-  verify_candidates "$ver" "$work/php-fpm.final" "$dir/bin/php" "$oc" "$(set_norm "$(info_get "$ver" exts)")" "$work" >/dev/null
+  verify_candidates "$ver" "$work/php-fpm.final" "$dir/bin/php" "$oc" "$(set_norm "$(info_get "$ver" exts)")" "$work" lenient >/dev/null
   install -m 600 "$work/php-fpm.fdata" "$dir/sbin/php-fpm.fdata"
   install -m 755 "$work/php-fpm.final" "$dir/sbin/php-fpm.new"
   mv -f "$dir/sbin/php-fpm.new" "$dir/sbin/php-fpm"

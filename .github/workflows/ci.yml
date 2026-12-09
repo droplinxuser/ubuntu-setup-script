@@ -80,6 +80,9 @@ jobs:
         run: |
           # Each failing case also becomes an annotation (readable without
           # the job log).
+          # pipefail: without it the step took tee's status, and failing
+          # rows (the --centrifugo fixtures, 1.22.53-1.22.57) passed CI.
+          set -o pipefail
           bash tests/test-dry-run-matrix.sh 2>&1 | tee /tmp/matrix.out || {
             grep '^FAIL' /tmp/matrix.out | head -n 20 | sed 's/^/::error title=Dry-run matrix::/'
             # An abort prints no FAIL line: show where it stopped.

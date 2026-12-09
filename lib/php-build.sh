@@ -128,9 +128,11 @@ php_build_pgo_persist() {
 # Always built, both SAPIs.  The always-on core of PHP itself (Core date
 # hash json pcre Reflection SPL standard, random from 8.2, lexbor/uri from
 # 8.5) is not configurable and not listed.  phar/posix/tokenizer/pcntl are
-# for the CLI tools (wp-cli and composer are phars); pcntl only builds into
-# the CLI (its config.m4), so php-fpm -m never lists it.  phar is in the FPM
-# too: Sury's FPM loaded it as well, so it is no regression.  No readline
+# for the CLI tools (wp-cli and composer are phars).  Since 1.22.58 pcntl,
+# phar and posix are registered in the CLI only (tools/php-build.sh
+# CLI_ONLY_EXTS, php_fpm_module_list): php-fpm -m does not list them.  Before
+# that all three were in php-fpm too (both binaries linked one module list,
+# whatever pcntl's config.m4 says).  No readline
 # (it would link libedit/readline from Ubuntu: php -a is line-mode only).
 PHP_BASE_EXTS=(ctype curl dom fileinfo filter gd iconv libxml mbstring mysqlnd openssl opcache
   pcntl phar posix session simplexml tokenizer zlib)

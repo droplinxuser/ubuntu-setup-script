@@ -587,5 +587,32 @@ check "upgrade: the switch snapshots nginx before aligning it, the rollback rest
 rm -rf "$C3"
 
 
+
+# ---------------------------------------------------------------------------
+# 1.22.58: PGO and BOLT are queued right after a committed switch
+# ---------------------------------------------------------------------------
+qr_run() { # [env...] -> the systemd-run calls, one per line
+  (
+    : > "$TMP/qr.calls"
+    PHP_BUILD_TOOL=$TMP/qr-tool; : > "$PHP_BUILD_TOOL"; chmod +x "$PHP_BUILD_TOOL"
+    systemd-run() { printf '%s\n' "$*" >> "$TMP/qr.calls"; }
+    systemctl() { :; }
+    info() { :; }
+    for kv in "$@"; do export "${kv?}"; done
+    php_upgrade_queue_retune 8.4
+    cat "$TMP/qr.calls"
+  )
+}
+out=$(qr_run)
+check "upgrade-php queues the PGO retune 5 minutes after the switch" \
+  bash -c 'grep -q -- "--unit=setup-php-retune-pgo --on-active=5min" <<<"$1" && grep -q "qr-tool retune$" <<<"$1"' _ "$out"
+check "upgrade-php queues the BOLT retune about an hour after the switch" \
+  has "$out" "--unit=setup-php-retune-bolt --on-active=65min"
+check "the queued passes run at low priority" has "$out" "--property=OOMScoreAdjust=900"
+out=$(qr_run SETUP_PHP_RETUNE_AFTER_UPGRADE=0)
+check "SETUP_PHP_RETUNE_AFTER_UPGRADE=0 queues nothing" test -z "$out"
+check "the retune is queued after the lock is released, before the report" \
+  bash -c 'grep -A1 -E "^  php_upgrade_lock_release$" "$1" | grep -qF "  php_upgrade_queue_retune \"\$target\""' _ "$ROOT/lib/php-upgrade.sh"
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

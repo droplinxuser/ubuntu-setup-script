@@ -815,7 +815,7 @@ check "fts plan: measured, only InnoDB tables count" eq "$(fts_plan_rows 0 "$row
 check "fts plan: predicted, a MyISAM table within the cap counts" eq "$(fts_plan_rows 1 "$rows")" "2:300"
 check "fts plan: predicted, nothing when the conversion is off" \
   eq "$(SETUP_MARIADB_INNODB=0 fts_plan_rows 1 "$rows")" "1:100"
-check "fts plan: the memory plan predicts under --optimize" has "$(declare -f plan_memory_budget)" 'mariadb_fts_plan "${OPTIMIZE:-0}"'
+check "fts plan: the memory plan predicts under --optimize" has "$(declare -f plan_memory_budget)" 'mariadb_fts_plan "${MARIADB_FTS_PREDICT:-${OPTIMIZE:-0}}"'
 check "fts plan: optimize_mariadb measures again after the conversion" \
   bash -c '[[ $1 == *"mariadb_innodb_convert;"*"mariadb_fts_plan 0"*"mariadb_compute_profile"* ]]' _ "$(declare -f optimize_mariadb)"
 check "fts summary: no unverified restart claim" lacks "$(MARIADB_FTS_TABLES=1 MARIADB_FTS_MAX_INDEX_MB=512 mariadb_fts_summary)" "applies at the next"

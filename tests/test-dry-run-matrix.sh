@@ -579,7 +579,7 @@ chmod 755 "$CF_DIR/stub/ss" "$CF_DIR/nginx"
 run_cf() {
   local expect=$1 text=$2 out rc
   shift 2
-  local -a envs=(PATH="$CF_DIR/stub:$PATH" NGINX_BIN="$CF_DIR/nginx" CENTRIFUGO_BUILD_SYSTEMD_DIR="$CF_DIR/units"
+  local -a envs=(SETUP_TEST_DRY_FIXTURE=1 PATH="$CF_DIR/stub:$PATH" NGINX_BIN="$CF_DIR/nginx" CENTRIFUGO_BUILD_SYSTEMD_DIR="$CF_DIR/units"
     VALKEY_BUILD_SYSTEMD_DIR="$CF_DIR/units" CENTRIFUGO_ETC="$CF_DIR/etc" CENTRIFUGO_BUILD_ROOT="$CF_DIR/root"
     SETUP_WWW_ROOT="$CF_DIR/www")
   while (( $# )) && [[ $1 != -- ]]; do envs+=("$1"); shift; done

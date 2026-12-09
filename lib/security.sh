@@ -497,10 +497,21 @@ harden_wordpress_files() {
   # most of a 95-second silent pause in --optimize.  GNU find's "," operator
   # evaluates both branches for every entry and -fprint0 writes each branch
   # to its own list, so a world-writable archive lands in both.
+  # Only entries the PHP pool user owns lose o+w (1.22.58): PHP writes them
+  # as their owner, so nothing it needs changes.  A world-writable entry
+  # owned by someone else (XenForo's data/ or internal_data/ set to 0777
+  # for a deploy user, a root-owned upload directory) is how www-data
+  # writes there at all; removing o+w broke attachments and the code cache,
+  # so those are only reported.  Sticky directories (1777, a shared temp
+  # directory) are left alone.
+  local www_user=${HARDEN_WWW_USER:-www-data} foreign foreign_count
+  id -u "$www_user" >/dev/null 2>&1 || www_user=www-data
   ww=$(tmp_file) || return 0
   big_list=$(tmp_file) || return 0
+  foreign=$(tmp_file) || return 0
   find "$root" -xdev \
-    \( \( -type f -o -type d \) -perm -0002 -fprint0 "$ww" \) , \
+    \( \( -type f -o -type d \) -perm -0002 ! -perm -1000 -user "$www_user" -fprint0 "$ww" \) , \
+    \( \( -type f -o -type d \) -perm -0002 ! -perm -1000 ! -user "$www_user" -fprint0 "$foreign" \) , \
     \( -type f \( -name '*.zip' -o -name '*.sql' -o -name '*.sql.gz' -o -name '*.lz4' -o -name '*.tar.gz' \) \
        -size +100M ! -path '*/mysql_database/*' ! -path '*/wpvividbackups/*' -fprint0 "$big_list" \) \
     2>/dev/null || true
@@ -514,10 +525,17 @@ harden_wordpress_files() {
     xargs -0 -r chmod o-w -- < "$ww" 2>/dev/null || true
     harden_note "  - world-writable entries fixed: ${count}"
   fi
+  foreign_count=$(tr -cd '\0' < "$foreign" | wc -c)
+  if (( foreign_count > 0 )); then
+    harden_note "  - world-writable entries not owned by ${www_user}: ${foreign_count} under ${root}; left as they are (PHP may write there through o+w)"
+    local -a foreign_list=()
+    mapfile -t -d '' -n 5 foreign_list < "$foreign"
+    for f in "${foreign_list[@]}"; do harden_note "      ${f}"; done
+  fi
   local -a big risky served=() exposed=() roots=()
   local r unserved=0
   mapfile -t -d '' big < "$big_list"
-  rm -f "$ww" "$big_list"
+  rm -f "$ww" "$big_list" "$foreign"
   # Only an archive below a directory nginx serves can be downloaded.  An
   # application's private store next to its public root (Pingvin Share's
   # pingvin_data/uploads/shares/*/archive.zip, a backup directory) is not,

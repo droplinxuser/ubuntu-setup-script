@@ -161,8 +161,14 @@ done < <(grep -hoE '^[A-Z_]+=\$\{[A-Z_]+:-/' "$ROOT"/lib/*.sh | sed -E 's/^[A-Z_
 check "setup.sh unsets every environment path a library reads (missing: ${missing:-none})" test -z "$missing"
 out=$(env NGINX_ROOT=/etc/nginx SETUP_WATCHDOG_SRC=/tmp/evil bash -c "$unset_cmd"'; printf "%s|%s" "${NGINX_ROOT:-}" "${SETUP_WATCHDOG_SRC:-}"' 2>/dev/null || true)
 check "setup.sh: exported NGINX_ROOT and SETUP_WATCHDOG_SRC are dropped (got '${out}')" test "$out" = "|"
-check "setup.sh: the unset runs only outside the unit tests" \
-  bash -c '[[ $(grep -B1 "^  unset NGINX_ROOT " "$1" | head -n1) == "if [[ \${SETUP_TEST_SOURCE_ONLY:-0} != 1 ]]; then" ]]' _ "$ROOT/setup.sh"
+check "setup.sh: the unset runs only outside the unit tests and matrix dry runs" \
+  bash -c '[[ $(grep -B1 "^  unset NGINX_ROOT " "$1" | head -n1) == "if (( ! SETUP_KEEP_TEST_PATHS )); then" ]]' _ "$ROOT/setup.sh"
+# 1.22.58: the dry-run matrix's fixture paths survive only a --dry-run.
+guard_cmd=$(sed -n '/^SETUP_KEEP_TEST_PATHS=0$/,/NEEDRESTART_SETUP_CONF$/p' "$ROOT/setup.sh")$'\nfi'
+out=$(env -u SETUP_TEST_SOURCE_ONLY SETUP_TEST_DRY_FIXTURE=1 NGINX_BIN=/fx/nginx bash -c "$guard_cmd"'; printf "%s" "${NGINX_BIN:-}"' _ --dry-run --centrifugo 2>/dev/null || true)
+check "setup.sh: SETUP_TEST_DRY_FIXTURE=1 keeps fixture paths for a --dry-run (got '${out}')" test "$out" = /fx/nginx
+out=$(env -u SETUP_TEST_SOURCE_ONLY SETUP_TEST_DRY_FIXTURE=1 NGINX_BIN=/fx/nginx bash -c "$guard_cmd"'; printf "%s" "${NGINX_BIN:-}"' _ --centrifugo 2>/dev/null || true)
+check "setup.sh: SETUP_TEST_DRY_FIXTURE=1 is ignored by a real run (got '${out}')" test -z "$out"
 
 # ---------------------------------------------------------------------------
 # XenForo config.php: read as the owner, never follow a symlink

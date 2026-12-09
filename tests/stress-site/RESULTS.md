@@ -1,11 +1,43 @@
 # Full-stack stress test reports
 
 One section per audit cycle, newest first, from 1.22.0 on.  The current
-cycle report is `AUDIT-20261209-1.22.57.md`.  Older cycle reports and the
+cycle report is `AUDIT-20261210-1.22.58.md`.  Older cycle reports and the
 1.21.x sections of this file were removed from the tree;
 every one is still in git history, for example
 `git show b066be9:tests/stress-site/RESULTS.md` (sections back to 1.19.1)
 or `git show b066be9:tests/stress-site/AUDIT-20261130-1.22.36.md`.
+
+## 1.22.58 sweeps and release A/B — Xeon E-2236 (2026-12-10)
+
+Same forum and method as 1.22.57 (seeded XenForo 2.3.14, PHP 8.5 with
+PGO + BOLT, clock 3.6 GHz, `mitigations=off`, wrk -t4 -c100 over loopback
+HTTPS, 3 rounds with the order rotated, bodies confirmed).  Full method in
+`AUDIT-20261210-1.22.58.md`.
+
+| Sweep | Result | Decision |
+|---|---|---|
+| JIT root/side traces and exit counters 8192 / 512 / 32768 (PHP: 1024 / 128 / 8192) | uncached +2.2 to +3.6 %, ranges apart; member p99 -5 to -8 %; JIT code 0.9 -> 2.0 MB | default on 3+ CPUs (AMD not measured) |
+| JIT limits 32768 / 1024 / 65536 | +1.1 to +2.6 % | not adopted (below 8192) |
+| `innodb_log_write_ahead_size=4096` (drive reports 512) | inserts -2.5 % s, ranges apart; other loads equal | held for an AMD A/B |
+| `innodb_max_dirty_pages_pct_lwm=10` | no change | unchanged (0) |
+| Cache HIT vs the same 15 KB body as a static file | 143.9-146.9k vs 146.1-147.2k req/s | no map/if rewrite (bound 1-2 %) |
+| Route survey, 20 routes | static JS compressed per request: `core-compiled.js` 25,386 plain / 5,684 br / 2,706 gzip | open (operator decision) |
+| php-fpm without pcntl/posix/phar (PHP 8.4, no PGO) | -1.1 to +0.7 %, ranges overlap | shipped (security, neutral) |
+
+Release A/B (1.22.57 + tree 1.7.15 vs 1.22.58 + tree 1.7.16), req/s
+median and change:
+
+| Tier | 1.22.57 | 1.22.58 |
+|---|---:|---:|
+| guest home (cached) | 145,771 | 144,105 (-1.1 %) |
+| guest thread (cached) | 109,082 | 111,475 (+2.2 %) |
+| guest home (uncached) | 398 | 416 (+4.5 %) |
+| guest thread (uncached) | 400 | 413 (+3.2 %) |
+| member home | 358 | 371 (+3.6 %) |
+| member thread | 307 | 320 (+4.2 %) |
+
+Anubis gate on (5 rounds): cached 37,785 -> 38,001, uncached 431 -> 435,
+pass holder 433 -> 435.
 
 ## Gladios vs the Anubis gate — Xeon E-2236 (2026-12-09)
 

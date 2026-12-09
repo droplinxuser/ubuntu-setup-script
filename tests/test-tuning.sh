@@ -953,6 +953,12 @@ check "--purge php releases the shared build units with the last build" \
 # Web-root hygiene: one walk of the tree (a 7.7M-file XenForo host spent
 # ~95 s in five separate walks plus a WordPress-only malware scan).
 hw=$TMP/hygiene; mkdir -p "$hw/site/public/data" "$hw/site/mysql_database" "$hw/opendir"
+mkdir -p "$hw/sticky"; chmod 1777 "$hw/sticky"
+hw_foreign=0
+if (( EUID == 0 )) && id -u nobody >/dev/null 2>&1; then
+  mkdir -p "$hw/site/public/internal_data"; chmod 777 "$hw/site/public/internal_data"
+  chown nobody "$hw/site/public/internal_data"; hw_foreign=1
+fi
 : > "$hw/site/public/ww.txt"; chmod 666 "$hw/site/public/ww.txt"; chmod 777 "$hw/opendir"
 truncate -s 101M "$hw/site/public/dump.sql"
 truncate -s 101M "$hw/site/public/data/ww-backup.zip"; chmod 666 "$hw/site/public/data/ww-backup.zip"
@@ -960,6 +966,7 @@ truncate -s 101M "$hw/site/mysql_database/db.sql"
 hw_run() {
   (
     SETUP_WWW_ROOT=$hw
+    HARDEN_WWW_USER=$(id -un)
     # Never the host's /etc/nginx: on a machine with nginx installed the
     # served-root filter turned the WARNINGs below into notes.
     HARDEN_NGINX_DIR=${HARDEN_NGINX_DIR:-$hw/no-nginx}
@@ -974,9 +981,17 @@ hw_run
 check "hygiene walks the web root once (plus the depth-limited plugin check)" \
   test "$(wc -c < "$TMP/hygiene.calls")" -eq 2
 check "hygiene fixes world-writable files and directories" \
-  bash -c '! find "$1" -perm -0002 \( -type f -o -type d \) | grep -q .' _ "$hw"
+  bash -c '! find "$1" -perm -0002 ! -perm -1000 ! -user nobody \( -type f -o -type d \) | grep -q .' _ "$hw"
 check "hygiene counts every world-writable entry (file, dir, archive)" \
   grep -q 'NOTE .*world-writable entries fixed: 3' "$TMP/hygiene.report"
+check "hygiene leaves sticky directories (1777) alone" \
+  test "$(stat -c %a "$hw/sticky")" = 1777
+if (( hw_foreign )); then
+  check "hygiene keeps o+w on a directory the pool user does not own (data/ for a deploy user)" \
+    test "$(stat -c %a "$hw/site/public/internal_data")" = 777
+  check "hygiene reports world-writable entries it leaves" \
+    grep -q 'NOTE .*not owned by .*: 1 under' "$TMP/hygiene.report"
+fi
 check "hygiene reports large archives, including a world-writable one" \
   bash -c 'grep -q "WARN .*public/dump.sql" "$1" && grep -q "WARN .*ww-backup.zip" "$1"' _ "$TMP/hygiene.report"
 check "hygiene keeps mysql_database out of the archive report" \
@@ -1413,7 +1428,14 @@ check "4+ CPU hosts use PHP's default tracing thresholds" \
   test "$(php_jit_threshold_lines 16)" = "opcache.jit_hot_loop = 64
 opcache.jit_hot_func = 127
 opcache.jit_hot_return = 16
-opcache.jit_hot_side_exit = 64"
+opcache.jit_hot_side_exit = 64
+opcache.jit_max_root_traces = 8192
+opcache.jit_max_side_traces = 512
+opcache.jit_max_exit_counters = 32768"
+check "1-2 CPU hosts keep PHP's trace limits (1.22.58)" \
+  not grep -q 'jit_max_' <<<"$(php_jit_threshold_lines 2)"
+check "3 CPU hosts get the raised trace limits (1.22.58)" \
+  grep -qx 'opcache.jit_max_root_traces = 8192' <<<"$(php_jit_threshold_lines 3)"
 check "1-2 CPU hosts use conservative tracing thresholds" \
   test "$(php_jit_threshold_lines 2)" = "opcache.jit_hot_loop = 128
 opcache.jit_hot_func = 255
@@ -6134,6 +6156,78 @@ check "install and --optimize book the same huge pages, direct share, heap and p
   test "$OPT_HUGEPAGES_MB $OPT_ES_DIRECT_MB $OPT_ES_BUDGET_MB $OPT_PHP_CHILDREN" = "$install_view"
 check "the parity host books 592 MB of huge pages and 256 MB direct" \
   test "$OPT_HUGEPAGES_MB:$OPT_ES_DIRECT_MB" = 592:256
+mem_plan_reset
+OPT_DETECTED=()
+
+# 1.22.58: memory plan edges.
+# (a) Below the 4 GB class a PHP-FPM and Valkey left running are not tuned
+#     but are reserved read-only (they booked nothing, so MariaDB was sized
+#     into their memory).
+mem_plan_reset
+mem_total_mb() { printf '3000'; }
+effective_cpus() { printf '2'; }
+OPT_DETECTED=(nginx mariadb)
+mariadb_data_size_mb() { printf '4000'; }
+OPT_GATED_PHP=0 OPT_GATED_VALKEY=0
+plan_memory_budget 2>/dev/null
+gate_free_pool=$OPT_MARIADB_BUDGET_MB
+php_fpm_rss_total_mb() { printf '400'; }
+valkey_current_maxmemory_mb() { printf '256'; }
+OPT_GATED_PHP=1 OPT_GATED_VALKEY=1
+plan_memory_budget 2>/dev/null
+check "under 3500 MB: a running untuned PHP-FPM is reserved as measured (400 MB)" \
+  test "$OPT_GATED_PHP_MB" -eq 400
+check "under 3500 MB: a running untuned Valkey keeps its live maxmemory booked (256 MB)" \
+  test "$OPT_VALKEY_BUDGET_MB" -eq 256
+check "under 3500 MB: MariaDB is planned outside the reserved PHP-FPM and Valkey memory" \
+  test "$OPT_MARIADB_BUDGET_MB" -le $(( gate_free_pool - 400 ))
+check "under 3500 MB: the summary names the untuned PHP-FPM reservation" \
+  grep -qF 'PHP-FPM(untuned)=400MB' <<<"$(memory_plan_summary)"
+OPT_GATED_PHP=0 OPT_GATED_VALKEY=0
+# (b) The 512 MB heap grid never lifts an automatic heap past 25% of RAM.
+mem_plan_reset
+mem_total_mb() { printf '3900'; }
+effective_cpus() { printf '2'; }
+OPT_DETECTED=(nginx elastic)
+elasticsearch_data_size_mb() { printf '4096'; }
+plan_memory_budget 2>/dev/null
+check "3.9 GB host, 4 GB index: the Elasticsearch heap rounds down to 512 MB (cap 975)" \
+  test "$OPT_ES_BUDGET_MB" -eq 512
+mem_total_mb() { printf '65536'; }
+elasticsearch_data_size_mb() { printf '20000'; }
+plan_memory_budget 2>/dev/null
+check "64 GB host, 20 GB index: the heap is a quarter of the store on the grid (5120)" \
+  test "$OPT_ES_BUDGET_MB" -eq 5120
+# (c) At most 512 PHP workers, on every path.
+check "PHP workers: 384 threads at 1.5 per thread are held at 512" \
+  test "$(php_children_from_tenths 384 15)" -eq 512
+check "PHP workers: 256 threads at 2 per thread are held at 512" \
+  test "$(php_children_from_tenths 256 20)" -eq 512
+check "PHP workers: 128 threads at 1.5 per thread stay 192" \
+  test "$(php_children_from_tenths 128 15)" -eq 192
+mem_plan_reset
+mem_total_mb() { printf '1048576'; }
+effective_cpus() { printf '384'; }
+OPT_DETECTED=(nginx php:8.5 mariadb)
+plan_memory_budget 2>/dev/null
+check "384-thread, 1 TB host: the planned pool is at most 512 workers" \
+  test "$OPT_PHP_CHILDREN" -le 512
+# (d) A recorded --mariadb size= above the 80% budget is held to it.
+mem_plan_reset
+mem_total_mb() { printf '8192'; }
+effective_cpus() { printf '4'; }
+OPT_DETECTED=(nginx mariadb)
+printf 'mariadb_size_mb=65536\n' > "$SETUP_STATE_DIR/explicit-options.conf"
+plan_memory_budget 2>/dev/null
+check "a recorded size=64g on an 8 GB host is planned within the 6553 MB budget" \
+  test "$OPT_MARIADB_BUDGET_MB" -le 6553
+rm -f "$SETUP_STATE_DIR/explicit-options.conf"
+check "--mariadb size= above 80% of RAM is clamped at validation" \
+  grep -qF 'is above 80% of this host'"'"'s RAM; using ${maria_cap_mb}m' "$ROOT/lib/validate.sh"
+# (e) The post-import re-plan books the full-text cache of the search table
+#     optimize_mariadb is about to move to InnoDB.
+check "post-import re-plan predicts the InnoDB full-text cache (MARIADB_FTS_PREDICT=1)" \
+  bash -c 'b=$(sed -n "/^reoptimize_mariadb_after_import()/,/^}/p" "$1"); p=$(grep -n "MARIADB_FTS_PREDICT=1" <<<"$b" | cut -d: -f1); m=$(grep -n "^  plan_memory_budget" <<<"$b" | cut -d: -f1); [[ -n $p && -n $m ]] && (( p < m ))' _ "$ROOT/lib/services.sh"
 mem_plan_reset
 OPT_DETECTED=()
 

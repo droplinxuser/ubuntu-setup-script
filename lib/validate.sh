@@ -1028,6 +1028,15 @@ validate_all() {
       warn "--mariadb size=${OPT[mariadb.size]} is below the 128 MB planner floor; using 128m"
       OPT[mariadb.size]=128m
     fi
+    # Nor above the 80% memory budget (1.22.58): size=64g on an 8 GB host
+    # was written verbatim and the plan only warned about the overcommit.
+    local maria_cap_mb
+    maria_cap_mb=$(( $(mem_total_mb) * 80 / 100 ))
+    if [[ ${OPT[mariadb.size]} != auto ]] && (( maria_cap_mb >= 128 )) \
+       && (( $(size_to_mb "${OPT[mariadb.size]}") > maria_cap_mb )); then
+      warn "--mariadb size=${OPT[mariadb.size]} is above 80% of this host's RAM; using ${maria_cap_mb}m"
+      OPT[mariadb.size]="${maria_cap_mb}m"
+    fi
     local bind=${OPT[mariadb.bind]:-127.0.0.1}
     if ! normalize_mariadb_bind "$bind"; then
       die "--mariadb bind='${bind}' contains an invalid address '${BIND_BAD_TOKEN}'. Use comma-separated IPv4 addresses, ::1, and/or IPV4."

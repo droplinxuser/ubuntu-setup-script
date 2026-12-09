@@ -576,5 +576,52 @@ if [[ -d $SCN/conf.d/templates ]]; then
     bash -c '! grep -rqE "^[[:space:]]*error_page[[:space:]]" "$1/conf.d/templates"' _ "$SCN"
 fi
 
+
+# ---------------------------------------------------------------------------
+# 1.22.58 / tree 1.7.16: catch-all certificate name, private files in
+# /etc/nginx, WordPress cache scope, SVG sandbox, Flarum login guard
+# ---------------------------------------------------------------------------
+not() { ! "$@"; }
+if command -v openssl >/dev/null 2>&1; then
+  dc_host=$(hostname -f 2>/dev/null || hostname)
+  openssl req -x509 -nodes -newkey rsa:2048 -days 2 -subj "/CN=${dc_host}" \
+    -keyout "$TMP/dc-host.key" -out "$TMP/dc-host.pem" >/dev/null 2>&1
+  openssl req -x509 -nodes -newkey rsa:2048 -days 2 -subj "/CN=origin" \
+    -keyout "$TMP/dc-origin.key" -out "$TMP/dc-origin.pem" >/dev/null 2>&1
+  openssl req -x509 -nodes -newkey rsa:2048 -days 2 -subj "/CN=site-a.example" \
+    -keyout "$TMP/dc-site.key" -out "$TMP/dc-site.pem" >/dev/null 2>&1
+  check "catch-all cert: a self-signed certificate named after this host is replaced" \
+    default_cert_names_host "$TMP/dc-host.pem"
+  check "catch-all cert: CN=origin is kept" not default_cert_names_host "$TMP/dc-origin.pem"
+  check "catch-all cert: an operator certificate with another name is kept" \
+    not default_cert_names_host "$TMP/dc-site.pem"
+fi
+dn_body=$(sed -n '/^deploy_nginx_tree()/,/^}/p' "$ROOT/lib/web.sh")
+check "catch-all cert: generated as CN=origin, never the hostname" \
+  bash -c 'grep -qF -- "-subj \"/CN=origin\"" <<<"$1" && ! grep -qF "CN=\${hostname_fqdn}" <<<"$1"' _ "$dn_body"
+check "tree modes: the 644 pass skips custom.d and private keys" \
+  bash -c 'b=$(grep -B6 -- "-type f -exec chmod 644" <<<"$1"); grep -qF "\$target/custom.d\" -prune" <<<"$b" && grep -qF "*.key" <<<"$b" && grep -qF "*privkey*" <<<"$b"' _ "$dn_body"
+if [[ -f $SCN/h5bp/php_wp.conf ]]; then
+  check "WordPress: scripts other than index.php never use the guest cache" \
+    perl -0ne 'exit(/^location ~ \[\^\/\]\\\.php\$ \{\n(?:[^}\n].*\n|\n)*?fastcgi_cache off;\n/m ? 0 : 1)' "$SCN/h5bp/php_wp.conf"
+  check "WordPress: the front controller keeps the server-level cache" \
+    perl -0ne 'exit(/^location = \/index\.php \{\n(?:[^}\n].*\n|\n)*?fastcgi_cache off/m ? 1 : 0)' "$SCN/h5bp/php_wp.conf"
+  check "WordPress Anubis: only /index.php takes the cache lookup" \
+    grep -qF '"0:/index.php" 1;' "$SCN/h5bp/anubis/available/http.conf"
+  for dn_f in basic basic_headers basic_flarum basic_flarum_headers basic_xf basic_xf_headers; do
+    check "SVG sandbox: h5bp/${dn_f}.conf sends the SVG-only CSP" \
+      grep -q '^include h5bp/security/svg-sandbox.conf;' "$SCN/h5bp/${dn_f}.conf"
+  done
+  check "Flarum: a remember-me login response is never stored" \
+    grep -qE '^fastcgi_no_cache .*\$flarum_upstream_login;' "$SCN/h5bp/php_flarum.conf"
+  dn_re=$(sed -nE 's/^[[:space:]]*"~\*(.*flarum\[\._\]remember=.*)" 1;$/\1/p' "$SCN/http.d/fastcgi_cache_flarum.conf")
+  check "Flarum: login map matches a remember cookie, not a deletion or a session" \
+    perl -e 'my $r = qr/$ARGV[0]/i;
+      exit 1 unless "flarum_remember=abc; Path=/; HttpOnly" =~ $r;
+      exit 1 unless "flarum_session=x; path=/, flarum_remember=abc; path=/" =~ $r;
+      exit 1 if "flarum_remember=; expires=Thu, 01 Jan 1970 00:00:00 GMT" =~ $r;
+      exit 1 if "flarum_session=abc; path=/" =~ $r; exit 0' "$dn_re"
+fi
+
 printf '\nTOTAL pass=%d fail=%d\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]

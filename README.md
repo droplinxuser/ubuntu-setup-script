@@ -579,7 +579,7 @@ the host, plus `PHP_EXT_EXTRA`.
 
 | Set | Extensions |
 |---|---|
-| Base (always) | ctype curl dom fileinfo filter gd iconv libxml mbstring mysqlnd openssl opcache phar posix session simplexml tokenizer zlib, pcntl (CLI only), plus PHP's core |
+| Base (always) | ctype curl dom fileinfo filter gd iconv libxml mbstring mysqlnd openssl opcache session simplexml tokenizer zlib, plus PHP's core; pcntl, phar and posix in the CLI only (since 1.22.58; php-fpm keeps them when a PHP application other than WordPress, XenForo or Chevereto is served) |
 | WordPress | mysqli gd curl mbstring exif zip xml sodium; + redis igbinary for a Redis object-cache drop-in needing `\Redis` or Object Cache Pro |
 | XenForo | mysqli gd curl mbstring zip exif gmp sodium; + xml if the board's code calls `xml_parser_create`, or `utf8_encode`/`utf8_decode` below PHP 8.2; + every `php-ext/NAME` an add-on's `addon.json` requires; + redis igbinary if `src/config.php` selects the `Redis` cache provider or SV RedisCache (`SV\RedisCache\Redis`) |
 | Chevereto | pdo_mysql pdo mysqli redis igbinary gd curl mbstring exif fileinfo xmlwriter zip |
@@ -647,6 +647,7 @@ Pool (`pool.d/www.conf`):
 | MariaDB | socket defaults (`/run/mysqld/mysqld.sock` compiled in) |
 | `opcache.jit` | always `tracing`; no mode switch |
 | `opcache.jit_buffer_size` | OPcache/8, 32-128 MB, inside the OPcache segment (once per pool) |
+| JIT trace limits | 3+ CPUs: `jit_max_root_traces = 8192`, `jit_max_side_traces = 512`, `jit_max_exit_counters = 32768` (PHP: 1024/128/8192; a large application ran out of root traces); 1-2 CPUs keep PHP's |
 | `opcache.validate_timestamps` | 1, `revalidate_freq = 60` (changed files picked up within a minute, no reload) |
 | `opcache.file_cache` | explicitly empty (file-cache scripts are never JIT-compiled) |
 | Uploads | `upload_max_filesize = 100M`, `post_max_size = 102M`, above the Chevereto vhost's `client_max_body_size 101m`, so nginx's 413 is the one limit (PHP would silently empty `$_POST`/`$_FILES`).  Behind Cloudflare Free or Pro the edge caps a request body at 100 MB (413 from Cloudflare), so proxied Chevereto uploads stay a little under 100 MB |
@@ -1443,7 +1444,7 @@ IP ranges, build sources.
 | `tests/test-tuning.sh` | unit tests (no root), including `tests/unit/t-*.sh` (e.g. `t-centrifugo.sh`) |
 | `tests/test-dry-run-matrix.sh` | every flag, app type, purge mode and invalid input via `--dry-run` |
 | CI | both above, `shellcheck`, `tools/check-public-ips.sh` |
-| `tests/stress-site/` | synthetic site `stress.invalid` (`setup-stress-site.sh`); load: `run-stress.sh` (local `wrk`), `run-stress-remote.sh TARGET_IP DOMAIN` (`oha` + `collect-metrics.sh`), `bench-one.sh`, `loopback-tiers.sh`; sweeps (restore the pool): `jit-sweep.sh`, `fpm-sweep.sh` + `set-fpm.sh`, `sweep-php.sh jit\|fpm\|stock`; apps: `deploy-three-apps.sh`, `exercise-apps.sh`, `compat-php.sh`; security: `security-probe.sh`, `guest-cache-cookie-test.sh`. Results: `RESULTS.md`, `AUDIT-20261209-1.22.57.md` |
+| `tests/stress-site/` | synthetic site `stress.invalid` (`setup-stress-site.sh`); load: `run-stress.sh` (local `wrk`), `run-stress-remote.sh TARGET_IP DOMAIN` (`oha` + `collect-metrics.sh`), `bench-one.sh`, `loopback-tiers.sh`, `route-survey.sh`, `bench-slap.sh`; sweeps (restore the pool): `jit-sweep.sh`, `fpm-sweep.sh` + `set-fpm.sh`, `sweep-php.sh jit\|fpm\|stock`; apps: `deploy-three-apps.sh`, `exercise-apps.sh`, `compat-php.sh`; security: `security-probe.sh`, `guest-cache-cookie-test.sh`. Results: `RESULTS.md`, `AUDIT-20261210-1.22.58.md` |
 | `tests/deploy-audit/` | `host-manifest.sh`, `state-snapshot.sh` (diff hosts/config), `restore-baseline.sh` + `compare-manifest.sh` (reset a test host) |
 | `tests/bench-php-matrix/` | XenForo 2.3.13 PHP 8.1-8.6 harness: `install-php-series.sh`, `deploy-xf.sh` (`PLAIN=1`), `install-addons.sh`, `seed-xf.sh`, `bench-xf-php-series.sh`, `bench-thread-tiers.sh` |
 

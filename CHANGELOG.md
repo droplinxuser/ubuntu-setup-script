@@ -8,6 +8,129 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.58 (2026-12-10)
+
+Pair: server-configs-nginx 1.7.16.  Measured on the Xeon E-2236 test host
+(XenForo 2.3.14 seeded, PHP 8.5.13 PGO + BOLT, clock pinned at 3.6 GHz,
+3 rounds with the arm order rotated); report:
+`tests/stress-site/AUDIT-20261210-1.22.58.md`.
+
+Performance:
+
+- **Raised tracing-JIT trace limits** (3+ CPUs):
+  `opcache.jit_max_root_traces = 8192`, `jit_max_side_traces = 512`,
+  `jit_max_exit_counters = 32768` (PHP: 1024 / 128 / 8192).  XenForo had
+  filled PHP's 1024 root traces and used 0.9 MB of the 64 MB JIT buffer,
+  with 64 % of its CPU in the interpreter; with the new limits it compiles
+  2.0 MB.  A/B: uncached guest +2.2 / +3.0 %, member home +2.2 %, member
+  thread +3.6 %, member p99 -5 to -8 %, ranges apart; cached tiers within
+  noise; 32768 roots was no better.  1-2 CPU hosts keep PHP's limits.
+  Tests: `test-tuning.sh`.
+- **Release A/B, 1.22.57 -> 1.22.58** (tree and PHP profile switched
+  together): uncached guest home +4.5 %, guest thread +3.2 %, member home
+  +3.6 %, member thread +4.2 % (ranges apart, p99 down 2-9 %, PHP-FPM CPU
+  per request -3.1 to -4.7 %); cached thread +2.2 %, cached home -1.1 %
+  (inside the noise, p99 equal).  Anubis gate on (5 rounds): cached
+  37,785 -> 38,001, uncached 431 -> 435, pass holder 433 -> 435.
+  `mariadb-slap` unchanged (no MariaDB setting changed).
+
+Security (nginx tree 1.7.16):
+
+- **WordPress: only `index.php` reads the guest cache.**  The server-level
+  `fastcgi_cache` also applied in the regex PHP location, so
+  `wp-login.php`, `wp-cron.php` or a plugin's PHP endpoint answered to a
+  guest could be stored and replayed.  The regex location turns the cache
+  off; the Anubis cache-lookup map keys on `$uri` so it follows the
+  internal redirect.  Tests: `t-net.sh`; CI guards in the tree.
+- **SVG sandbox on every server-level header set**: `basic*.conf` include
+  `svg-sandbox.conf` (an empty value for every other type), so an SVG
+  served outside the static-asset location no longer runs script on the
+  site's origin.  Tests: `t-net.sh` (six files); live: an SVG answers
+  `Content-Security-Policy: default-src 'none'; ...; sandbox`, a `.js`
+  none.
+- **Flarum: a response that sets the remember-me cookie is never cached.**
+  `$flarum_upstream_login` joins `fastcgi_no_cache`, so a logged-in page
+  rendered on the auto-login request cannot be stored for guests.  Tests:
+  `t-net.sh` (map regex: remember cookie yes, deletion or session no).
+- **Private keys keep their mode** (finding 5): the tree deployer's 644
+  pass skips `custom.d/` and `*.key`, `*privkey*`, `*.p12`.  Tests:
+  `t-net.sh`.
+- **The catch-all certificate no longer names the host** (finding 5): it
+  is generated as `CN=origin`; a self-signed one this script made with the
+  hostname is replaced once, written beside the old pair and renamed over
+  it (the old pair stays if openssl fails).  Verified on a 1.22.57 install:
+  "catch-all certificate renamed to CN=origin".  Tests: `t-net.sh`
+  (host-named replaced, `origin` and an operator certificate kept).
+- **WordPress hardening leaves foreign world-writable entries alone**
+  (finding 3): only entries owned by the PHP pool user lose o+w; one owned
+  by another user (an upload or cache directory opened for www-data that
+  way) is reported with up to five paths, and sticky directories are
+  skipped.  Tests: `test-tuning.sh`.
+- **mysqlbackup 1.4** (installed from its `master` branch, so every host
+  takes it at its next install or `--optimize`): database names are never
+  evaluated (a name like `x$(command)` ran as root through the exclude
+  filter's `bash -c`), unsafe names are refused, `~regex` filters match,
+  and only the script's own files are pruned.
+
+Fixes:
+
+- **Memory plan under the 4 GB class** (finding 6): a PHP-FPM or Valkey
+  still running from an earlier install is reserved (the pool's measured
+  RSS; Valkey's live maxmemory) instead of booking nothing; the automatic
+  Elasticsearch heap stays within its 25 % cap after the 512 MB rounding;
+  PHP workers stop at 512 (a 384-thread host planned 768); an explicit
+  MariaDB `size=` above 80 % of RAM is clamped at install and in the plan;
+  the post-import re-plan books the InnoDB full-text cache.  Tests:
+  `test-tuning.sh`, `t-db.sh`, `t-glue.sh`, `t-centrifugo.sh`.
+- **`pcntl`, `phar` and `posix` leave php-fpm** (finding 10).  php and
+  php-fpm link one static module list (`main/internal_functions_cli.c`),
+  so pcntl's `[cli]` class never kept it out of php-fpm either; all three
+  were in every source-built php-fpm.  After configure the build gives
+  php-fpm its own list without them (a copy, a Makefile compile rule, the
+  FPM link pointed at it), and a fresh candidate whose php-fpm still lists
+  them is refused.  Live on PHP 8.4: `posix_getpid`, `pcntl_fork`,
+  `Phar` and the `phar://` wrapper are gone from web requests, the CLI
+  keeps all three (`cmd.php`, wp-cli, composer), XenForo exercise 0
+  unexpected.  Only for the three applications whose web code was checked
+  (`posix_*` behind `function_exists()`): a set with `bcmath`, which the
+  generic set for Laravel, Symfony, Flarum, Lychee and plain PHP roots
+  always has, keeps them in php-fpm (`PHP_BUILD_FPM_CLI_ONLY=0|1`
+  overrides).  Hosts take it at their next PHP rebuild (no recipe bump).
+  Tests: `t-php-build.sh`.
+- **`--upgrade-php` queues PGO and BOLT** (finding 10): the switched
+  version used to serve without them until the daily refresh; two
+  transient timers run `php-build.sh retune` 5 minutes and about an hour
+  after the switch (`SETUP_PHP_RETUNE_AFTER_UPGRADE=0` leaves it to the
+  refresh).  On the test host the PGO pass ran 5 minutes after
+  `--upgrade-php=8.4` and took 10 minutes.  Tests: `t-php-upgrade.sh`.
+- **Dry-run matrix: `--centrifugo` rows ran without their fixture** since
+  1.22.53 (the driver unsets path variables) and CI passed them because
+  the step took `tee`'s status.  `SETUP_TEST_DRY_FIXTURE=1` keeps fixture
+  paths for a `--dry-run` only; CI sets `pipefail`.  Tests: `t-safety.sh`,
+  the matrix (335 pass).
+
+Measured, not adopted:
+
+- `innodb_log_write_ahead_size = 4096` (drive reports 512): inserts
+  -2.5 % s, other loads equal.  Held until it is measured on AMD (redo
+  settings have split Intel and AMD before).
+- `innodb_max_dirty_pages_pct_lwm = 10`: no change.
+- Guest-cache maps, `if` and redirects: a cache hit runs within 1-2 % of
+  the same body served as a static file, so no map rewrite can be
+  measured.
+- Slowest route: XenForo's static JavaScript is compressed per request
+  (`core-compiled.js` 182 KB: 25,386 req/s plain, 5,684 `br`, 2,706
+  `gzip`).  Precompressed siblings were removed in 1.22.1; a cache of
+  compressed responses is left for a decision.
+
+Test harness: `tests/stress-site/bench-slap.sh`, `route-survey.sh`,
+`arm-jit-limits.sh`, `arm-mariadb.sh`, `arm-release.sh`.
+
+Suites: `test-tuning.sh` 5,038 pass / 0 fail, dry-run matrix 335 / 0,
+ShellCheck clean, security probe 58 / 0, Anubis probe 29 / 0, functional
+exercise 0 unexpected on PHP 8.5 and on 8.4 with the split php-fpm.
+php-fpm without the three modules measured neutral (-1.1 to +0.7 %).
+
 ## 1.22.57 (2026-12-09)
 
 Security (nginx tree 1.7.15):

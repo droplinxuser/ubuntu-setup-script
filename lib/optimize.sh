@@ -281,6 +281,8 @@ detect_installed_services() {
   local ver legacy=""
   OPT_DETECTED=()
   OPT_DETECT_NOTES=()
+  OPT_GATED_PHP=0
+  OPT_GATED_VALKEY=0
   if [[ -x $(opt_nginx_bin) && -f /etc/nginx/nginx.conf ]]; then
     OPT_DETECTED+=(nginx)
   fi
@@ -289,7 +291,10 @@ detect_installed_services() {
   # --optimize would create systemd drop-ins for a service that does not exist.
   if ! mem_gate_allows php; then
     legacy=$(php_fpm_versions | paste -sd' ' - || true)
-    [[ -n $legacy ]] && OPT_DETECT_NOTES+=("PHP-FPM ${legacy}: not tuned or migrated (under the 4 GB class this host runs nginx only)")
+    if [[ -n $legacy ]]; then
+      OPT_DETECT_NOTES+=("PHP-FPM ${legacy}: not tuned or migrated (under the 4 GB class this host runs nginx only); its memory is reserved as measured")
+      OPT_GATED_PHP=1
+    fi
   else
     while IFS= read -r ver; do
       [[ -n $ver ]] && OPT_DETECTED+=("php:${ver}")
@@ -318,7 +323,8 @@ detect_installed_services() {
   fi
   if (( valkey_present )); then
     if ! mem_gate_allows valkey; then
-      OPT_DETECT_NOTES+=("Valkey: not tuned or migrated (under the 4 GB class this host runs nginx only)")
+      OPT_DETECT_NOTES+=("Valkey: not tuned or migrated (under the 4 GB class this host runs nginx only); its maxmemory is reserved")
+      OPT_GATED_VALKEY=1
     elif valkey_is_ours; then
       OPT_DETECTED+=(valkey)
     else
@@ -473,6 +479,15 @@ OPT_NODE_MB=0
 # The Anubis challenge (1.22.51): its GOMEMLIMIT, booked the same way
 # (anubis_mem_mb); 0 when ANUBIS is off.
 OPT_ANUBIS_MB=0
+# Below the 4 GB class a PHP-FPM or Valkey still running from an earlier
+# install is never tuned (mem_gate_allows) but still uses memory (1.22.58):
+# detect_installed_services flags it and the plan reserves it read-only
+# (PHP: the pool's measured RSS; Valkey: its live maxmemory), as for a
+# redis-server package.  It used to book nothing, so MariaDB and
+# Elasticsearch were sized into memory the running pool already held.
+OPT_GATED_PHP=0
+OPT_GATED_VALKEY=0
+OPT_GATED_PHP_MB=0
 # Set while plan_install_budget() runs.  A fresh install has no live database
 # or index to measure, so the planner must use the same empty-data floors that
 # --optimize applies instead of the larger "unmeasured" fallbacks.
@@ -776,7 +791,7 @@ plan_memory_budget() {
   local maria_fixed=0 valkey_fixed=0 es_fixed=0
   local data="" current_pool=0 kept_pool=0 maria_capped=0
   local cache_used="" cache_current=0 cache_evicts=1 cache_cap=0 cache_plan="" cache_keep_mb=0
-  local es_store="" es_kept=0 current_heap=0
+  local es_store="" es_kept=0 current_heap=0 es_cap=0
   local remaining data_pool targets_sum alloc_total excess dec
   local explicit=""
   local hp_mb=0 svc_usable=0 es_credit=0 es_op_direct=0 es_book=0
@@ -846,6 +861,18 @@ plan_memory_budget() {
   if (( ! has_cache )) && [[ " ${OPT_DETECTED[*]} " == *" redis "* ]]; then
     has_cache=1
     redis_reserve=1
+  elif (( ! has_cache && ${OPT_GATED_VALKEY:-0} )); then
+    has_cache=1
+    redis_reserve=2
+  fi
+  # A gated PHP-FPM's pool (OPT_GATED_PHP): its measured RSS, off the
+  # services' share like Node.js; nothing is planned for it.
+  OPT_GATED_PHP_MB=0
+  if (( ! ${OPT_INSTALL_PLAN:-0} && ${OPT_GATED_PHP:-0} )); then
+    OPT_GATED_PHP_MB=$(php_fpm_rss_total_mb 2>/dev/null || true)
+    [[ $OPT_GATED_PHP_MB =~ ^[0-9]+$ ]] || OPT_GATED_PHP_MB=0
+    svc_usable=$(( svc_usable - OPT_GATED_PHP_MB ))
+    (( svc_usable < 0 )) && svc_usable=0
   fi
   [[ " ${OPT_DETECTED[*]} " == *" elastic "* ]] && has_es=1
   cpu=$(effective_cpus)
@@ -883,9 +910,15 @@ plan_memory_budget() {
   # they are fixed non-pool memory (mariadb_fixed_nonpool_mb, 1.22.50).
   MARIADB_FTS_TABLES=0 MARIADB_FTS_MAX_INDEX_MB=0
   if (( has_maria )); then
-    mariadb_fts_plan "${OPTIMIZE:-0}"
+    mariadb_fts_plan "${MARIADB_FTS_PREDICT:-${OPTIMIZE:-0}}"
     explicit=$(plan_explicit_option mariadb_size_mb 2>/dev/null || true)
     if [[ $explicit =~ ^[0-9]+$ ]] && (( explicit >= 128 )); then
+      # An explicit size recorded before 1.22.58 may exceed the budget: it
+      # is held to the 80% budget like the installer's check.
+      if (( explicit > usable && usable >= 128 )); then
+        warn "MariaDB: the recorded size= of ${explicit} MB is above the ${usable} MB memory budget; planning ${usable} MB"
+        explicit=$usable
+      fi
       maria_target=$explicit
       maria_fixed=1
     else
@@ -959,7 +992,11 @@ plan_memory_budget() {
   # 128 MB minimum; see valkey_guard_maxmemory_mb for full and
   # non-evicting caches.  The RAM-proportional floor only when no maxmemory
   # is in force and nothing can be measured.
-  if (( redis_reserve )); then
+  if (( redis_reserve == 2 )); then
+    valkey_target=$(valkey_current_maxmemory_mb 2>/dev/null || true)
+    [[ $valkey_target =~ ^[0-9]+$ ]] && (( valkey_target > 0 )) || valkey_target=$(valkey_floor_mb "$total")
+    valkey_fixed=1
+  elif (( redis_reserve )); then
     valkey_target=$(redis_live_maxmemory_mb 2>/dev/null || true)
     [[ $valkey_target =~ ^[0-9]+$ ]] && (( valkey_target > 0 )) || valkey_target=$(valkey_floor_mb "$total")
     valkey_fixed=1
@@ -1070,7 +1107,7 @@ plan_memory_budget() {
       # and MariaDB.  Capped at 25% of RAM like the stand-alone fallback.
       es_target=$(( es_store / 4 ))
       (( es_target < 512 )) && es_target=512
-      local es_cap=$(( total * 25 / 100 ))
+      es_cap=$(( total * 25 / 100 ))
       (( es_cap < 512 )) && es_cap=512
       (( es_target > es_cap )) && es_target=$es_cap
     fi
@@ -1088,6 +1125,13 @@ plan_memory_budget() {
     # drift window is measured against the value that will be written.
     es_target=$(( (es_target + 511) / 512 * 512 ))
     (( es_target > 31744 )) && es_target=31744
+    # The grid never lifts an automatic heap past its 25% cap (1.22.58): a
+    # 3.9 GB host with a 4 GB index was given 1024 MB (26% of RAM) plus
+    # its direct memory.  It rounds down there, to the 512 MB floor at least.
+    if (( ! es_fixed && es_cap > 0 && es_target > es_cap )); then
+      es_target=$(( es_cap / 512 * 512 ))
+      (( es_target < 512 )) && es_target=512
+    fi
     current_heap=$(elasticsearch_current_heap_mb)
     # 1.22.53: a live heap on the 512 MB grid at the target or
     # one step above the target is kept too.  An index store that hovers
@@ -1386,7 +1430,7 @@ plan_memory_budget() {
   # hardware php_floor is capped at half the budget for the data-tier split) and
   # includes the booked Elasticsearch direct memory and OPcache huge pages.
   OPT_MEM_OVERCOMMIT_MB=0
-  booked=$(( maria_alloc + valkey_alloc + es_alloc + es_book + php_budget + hp_mb + OPT_CENTRIFUGO_MB + OPT_NODE_MB + OPT_ANUBIS_MB ))
+  booked=$(( maria_alloc + valkey_alloc + es_alloc + es_book + php_budget + hp_mb + OPT_CENTRIFUGO_MB + OPT_NODE_MB + OPT_ANUBIS_MB + OPT_GATED_PHP_MB ))
   # The snapshot fork of the cache may copy up to its maxmemory (1.22.5):
   # report the room left for it; the plan does not shrink the cache for it.
   OPT_VALKEY_COW_ROOM_MB=$(( total - booked - total / 10 ))
@@ -1493,6 +1537,11 @@ php_children_from_tenths() {
   [[ $tenths =~ ^[0-9]+$ ]] && (( tenths > 0 )) || tenths=10
   n=$(( (cpu * tenths + 9) / 10 ))
   (( n < 2 )) && n=2
+  # At most 512 workers (1.22.58).  The plan's 512 clamp sat below the
+  # capacity cap and the floor, so it never applied: a 256-thread host on
+  # HDD got 512, a 384-thread one 768 static workers (about 144 GB at
+  # 192 MB each).  The writer and the plan read the same value.
+  (( n > 512 )) && n=512
   printf '%s' "$n"
 }
 
@@ -2053,6 +2102,9 @@ memory_plan_summary() {
   if (( ${OPT_ANUBIS_MB:-0} > 0 )); then
     printf ' Anubis=%sMB' "$OPT_ANUBIS_MB"
   fi
+  if (( ${OPT_GATED_PHP_MB:-0} > 0 )); then
+    printf ' PHP-FPM(untuned)=%sMB' "$OPT_GATED_PHP_MB"
+  fi
   printf ')'
   return 0
 }
@@ -2151,6 +2203,13 @@ php_pool_max_children() {
 # fresh install plans with (plan_memory_budget), which is also what an idle
 # new pool measures.  It used to be 96 MB here, so --optimize on a host with
 # PHP-FPM stopped planned a smaller buffer pool than the install had written.
+# Resident memory of every php-fpm process in MB (0: none running).
+php_fpm_rss_total_mb() {
+  local out
+  out=$(ps -o rss= -C php-fpm 2>/dev/null || true)
+  printf '%s\n' "$out" | awk '{ s += $1 } END { printf "%d\n", int(s / 1024) }'
+}
+
 php_worker_allowance_mb() {
   local out="" avg=0 n=0 allowance=64
   # Our build's processes are named php-fpm (ROOT/X.Y/sbin/php-fpm).

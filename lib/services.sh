@@ -2721,6 +2721,10 @@ reoptimize_mariadb_after_import() {
   local line
   OPT_INSTALL_PLAN=0
   detect_installed_services
+  # optimize_mariadb below moves an imported MyISAM/Aria search index to
+  # InnoDB, so its full-text cache is booked now (1.22.58), not by the
+  # first --optimize, which resized the pool a second time.
+  local MARIADB_FTS_PREDICT=1
   plan_memory_budget
   info "$(memory_plan_summary)"
   OPT_REPORT=()

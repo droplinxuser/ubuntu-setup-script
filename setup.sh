@@ -42,7 +42,7 @@ umask 022
 export LC_ALL=C.UTF-8
 
 readonly SCRIPT_NAME="${0##*/}"
-readonly SCRIPT_VERSION="1.22.57"
+readonly SCRIPT_VERSION="1.22.58"
 # Congestion control and qdisc for the OS profile.  The profile is
 # hardware-derived on a fresh install and on --optimize alike (1.22.57,
 # tuning_env_reset): a TCP_CC/QDISC line in /etc/default/setup-tuning or
@@ -58,7 +58,16 @@ QDISC=fq
 # a root timer runs every 30 s.  Only the unit tests (SETUP_TEST_SOURCE_ONLY=1)
 # point these elsewhere; the build tools set their own when they source a
 # library, without going through this driver.
-if [[ ${SETUP_TEST_SOURCE_ONLY:-0} != 1 ]]; then
+# The dry-run matrix (tests/test-dry-run-matrix.sh) points a --dry-run at
+# fixture paths with SETUP_TEST_DRY_FIXTURE=1 (1.22.58): a dry run reads
+# the host and changes nothing, so the paths are kept only then.
+SETUP_KEEP_TEST_PATHS=0
+if [[ ${SETUP_TEST_SOURCE_ONLY:-0} == 1 ]]; then
+  SETUP_KEEP_TEST_PATHS=1
+elif [[ ${SETUP_TEST_DRY_FIXTURE:-0} == 1 && " $* " == *" --dry-run "* ]]; then
+  SETUP_KEEP_TEST_PATHS=1
+fi
+if (( ! SETUP_KEEP_TEST_PATHS )); then
   unset NGINX_ROOT NGINX_BUILD_ROOT NGINX_BIN NGINX_LINK NGINX_BUILD_CACHE NGINX_SYSTEMD_DIR NGINX_TMPFILES \
         PHP_BUILD_ROOT PHP_BUILD_CACHE PHP_BUILD_UNIT_DIR PHP_BUILD_ETC PHP_ACTIVE_FILE PHP_BUILD_TMPFILES \
         PHP_BUILD_TMPFILES_POOLS PHP_BUILD_LINK_BIN PHP_BUILD_LINK_SBIN PHP_BUILD_USR_BIN PHP_BUILD_BACKUP_DIR \

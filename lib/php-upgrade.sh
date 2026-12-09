@@ -901,6 +901,36 @@ php_upgrade_start_wait() {
   return "$rc"
 }
 
+# The switched version serves without PGO or BOLT (both are held back
+# during the switch).  The daily refresh or the next --optimize gave them
+# back, so a host ran up to a day below its tuned throughput (1.22.58).
+# Two transient timers run the tool's retune after this run has released
+# its lock: the PGO pass 5 minutes on, then BOLT an hour on, after the PGO
+# build has served real traffic.  retune does only what is still due and
+# skips while a setup.sh run is active; the daily refresh stays the
+# fallback.  SETUP_PHP_RETUNE_AFTER_UPGRADE=0 leaves it to that refresh.
+php_upgrade_queue_retune() { # X.Y
+  local ver=$1 tool=${PHP_BUILD_TOOL:-} pass delay unit
+  [[ ${SETUP_PHP_RETUNE_AFTER_UPGRADE:-1} == 1 ]] || return 0
+  [[ -x $tool ]] && command -v systemd-run >/dev/null 2>&1 || return 0
+  for pass in pgo:5min bolt:65min; do
+    delay=${pass#*:}; unit="setup-php-retune-${pass%%:*}"
+    systemctl stop "${unit}.timer" "${unit}.service" >/dev/null 2>&1 || true
+    systemctl reset-failed "${unit}.service" >/dev/null 2>&1 || true
+    if systemd-run --quiet --collect --unit="$unit" --on-active="$delay" \
+         --description="PHP ${ver}: PGO/BOLT after --upgrade-php" \
+         --property=Nice=10 --property=IOSchedulingClass=idle --property=OOMScoreAdjust=900 \
+         "$tool" retune >/dev/null 2>&1; then
+      :
+    else
+      info "PHP ${ver}: could not queue the ${pass%%:*} pass; the daily refresh or the next --optimize runs it"
+      return 0
+    fi
+  done
+  info "PHP ${ver}: PGO queued in 5 minutes and BOLT in about an hour (php-build.sh retune; journalctl -u setup-php-retune-pgo)"
+  return 0
+}
+
 # Run the shared PHP tuner on the new tree (the --optimize path: systemd
 # limits, ini template sync, pool normalization, listener migration and
 # verification), then align nginx with the socket.
@@ -1725,6 +1755,7 @@ run_php_upgrade() {
   if (( units_rc == 0 )); then PHP_UPGRADE_UNITS_OK=yes; else PHP_UPGRADE_UNITS_OK=no; rc=1; fi
   if (( ${#PHP_UPGRADE_SKIPPED[@]} > 0 )); then rc=1; fi
   php_upgrade_lock_release
+  php_upgrade_queue_retune "$target"
 
   report=$(php_upgrade_write_report "$target" "$rc")
   printf '\n%sPHP upgrade summary%s\n' "$C_BOLD" "$C_RESET"

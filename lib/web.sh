@@ -2734,6 +2734,17 @@ php_jit_threshold_lines() {
   fi
   printf 'opcache.jit_hot_loop = %s\nopcache.jit_hot_func = %s\nopcache.jit_hot_return = %s\nopcache.jit_hot_side_exit = %s\n' \
     "$loop" "$func" "$ret" "$side"
+  # Trace limits (1.22.58).  PHP's defaults (1024 root traces, 128 side
+  # traces per root, 8192 exit counters) fill up on a large application:
+  # XenForo used 0.9 MB of the 64 MB JIT buffer and ran 64 % of its CPU in
+  # the interpreter.  At 8192/512/32768 it compiles about twice the code
+  # (2.0 MB) and every uncached tier gained 2.2-3.6 % with member p99 down
+  # 5-8 % (Xeon E-2236, 3 rotated rounds); 32768 roots was no better.  The
+  # tables cost about 1 MB of shared memory.  Same host class as the tuned
+  # thresholds above: a 1-2 CPU host keeps PHP's limits.
+  if (( cpu > 2 )); then
+    printf 'opcache.jit_max_root_traces = 8192\nopcache.jit_max_side_traces = 512\nopcache.jit_max_exit_counters = 32768\n'
+  fi
 }
 
 # Document roots whose guest cache may store PHP's own gzip output.  A cached
@@ -3646,6 +3657,23 @@ nginx_secure_auth_files() {
 # Sync CONFIG_SOURCE_DIR into /etc/nginx and normalise what a checkout can
 # carry (ownership, modes, macOS AppleDouble files, sample keys).  The caller
 # has already run fetch_server_configs.
+# 0 when CERT is a self-signed certificate whose CN is this host's name
+# (short or FQDN): the catch-all certificate releases before 1.22.58 made.
+default_cert_names_host() { # cert
+  local subj issuer cn h
+  command -v openssl >/dev/null 2>&1 || return 1
+  subj=$(openssl x509 -noout -subject -nameopt RFC2253 -in "$1" 2>/dev/null) || return 1
+  issuer=$(openssl x509 -noout -issuer -nameopt RFC2253 -in "$1" 2>/dev/null) || return 1
+  [[ ${subj#subject=} == "${issuer#issuer=}" ]] || return 1
+  [[ $subj =~ CN=([^,]+) ]] || return 1
+  cn=${BASH_REMATCH[1]}
+  [[ $cn == origin ]] && return 1
+  for h in "$(hostname -f 2>/dev/null || true)" "$(hostname 2>/dev/null || true)"; do
+    [[ -n $h && ${cn,,} == "${h,,}" ]] && return 0
+  done
+  return 1
+}
+
 deploy_nginx_tree() {
   local target=/etc/nginx
   local log_dir="${LOG_ROOT}/nginx"
@@ -3751,26 +3779,47 @@ deploy_nginx_tree() {
   find "$target" -path "$target/ssl" -prune -o \
        -path "$target/stream.d" -prune -o \
        -type d -exec chmod 755 {} + 2>/dev/null || true
+  # Private keys and the operator's custom.d keep their mode (1.22.58): a
+  # key or a credential kept there (an Authorization header in a custom.d
+  # snippet) was made world-readable, so any PHP code could read it.
   find "$target" -path "$target/ssl" -prune -o \
        -path "$target/stream.d" -prune -o \
+       -path "$target/custom.d" -prune -o \
+       \( -name '*.key' -o -name '*privkey*' -o -name '*.p12' \) -prune -o \
        "${keep_secured[@]}" \
        -type f -exec chmod 644 {} + 2>/dev/null || true
   chmod 755 "$target"/scripts/*.sh 2>/dev/null || true
 
   # The catch-all 443 server needs a unique local certificate.  The repository
-  # ships no private key; generate one per host instead.
+  # ships no private key; generate one per host instead.  Its name is the
+  # neutral "origin" (1.22.58): it named the server's hostname, which a
+  # scan without SNI read whenever the handshake rejection is off, linking
+  # the address to the host.  A certificate this function made with the
+  # hostname is replaced once.
+  # The new pair is written beside the old one and renamed over it, so the
+  # old pair stays in place if openssl fails.
+  local cert_regen=0
   if [[ ! -s "$target/ssl/default/fullchain.pem" \
         || ! -s "$target/ssl/default/privkey.pem" ]]; then
-    local hostname_fqdn
-    hostname_fqdn=$(hostname -f 2>/dev/null || hostname)
+    cert_regen=1
+  elif default_cert_names_host "$target/ssl/default/fullchain.pem"; then
+    cert_regen=2
+  fi
+  if (( cert_regen )); then
     install -d -m 700 "$target/ssl/default"
-    openssl req -x509 -nodes -newkey rsa:2048 -days 397 \
-        -subj "/CN=${hostname_fqdn}" \
-        -addext "subjectAltName=DNS:${hostname_fqdn}" \
-        -keyout "$target/ssl/default/privkey.pem" \
-        -out "$target/ssl/default/fullchain.pem" >/dev/null 2>&1
-    chmod 600 "$target/ssl/default/privkey.pem"
-    chmod 644 "$target/ssl/default/fullchain.pem"
+    if (umask 077; openssl req -x509 -nodes -newkey rsa:2048 -days 397 \
+          -subj "/CN=origin" \
+          -addext "subjectAltName=DNS:origin" \
+          -keyout "$target/ssl/default/privkey.pem.new" \
+          -out "$target/ssl/default/fullchain.pem.new" >/dev/null 2>&1); then
+      chmod 600 "$target/ssl/default/privkey.pem.new"
+      chmod 644 "$target/ssl/default/fullchain.pem.new"
+      mv -f "$target/ssl/default/privkey.pem.new" "$target/ssl/default/privkey.pem"
+      mv -f "$target/ssl/default/fullchain.pem.new" "$target/ssl/default/fullchain.pem"
+      (( cert_regen == 2 )) && info "nginx: catch-all certificate renamed to CN=origin (it named this host)"
+    else
+      warn "nginx: could not generate the catch-all certificate (openssl failed)"
+    fi
   fi
 
   # Central log and cache directories.  All service logs live under
