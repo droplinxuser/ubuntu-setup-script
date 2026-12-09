@@ -272,8 +272,9 @@ Binary swaps: nginx changes binaries with its in-place upgrade (USR2, WINCH,
 QUIT; no dropped connections).  If the new master does not come up within
 10 s or does not answer on 127.0.0.1, the previous binary
 (`sbin/nginx.prev`) is put back and the old master keeps serving; nginx is
-restarted only if no master is left.  PHP-FPM restarts (about a second).  Valkey restarts, which
-empties the cache.
+restarted only if no master is left.  PHP-FPM restarts (about a second).  Valkey restarts once onto the new
+binary; the restart saves the RDB snapshot and reloads it, so the cache
+survives.
 
 **CPU change.**  Each build records a CPU fingerprint in its `build.info`
 (vendor, family, model, stepping, model name and the ISA flags
@@ -475,7 +476,7 @@ Environment options:
 
 | Variable | Default | Effect |
 |---|---|---|
-| `SETUP_BROTLI_LEVEL=1..11` | 1 (1.22.5) | dynamic Brotli level; gzip is the fallback.  1.22.5 (XenForo, pinned clock, two interleaved arms of 5 rounds each): level 1 served 4.2-4.7 % more uncached req/s than level 4 on every tier, p99 equal or lower, for about 16 % more bytes to Cloudflare (11.1 vs 9.5 KB per home page).  Measured on a XenForo member thread page (1.21.63, pinned clock): level 1 = 0.8 ms nginx CPU / 23.9 KB, 2 = 1.3 ms / 18.4 KB, 3 = 1.4 ms / 17.9 KB, 4 = 2.1 ms / 17.1 KB; level 1 gave +4-6 % member req/s for 40 % more bytes.  There is no zstd: Cloudflare asks origins for `br, gzip` only (1.22.36 no longer clears 1.21 zstd stanzas) |
+| `SETUP_BROTLI_LEVEL` | 1, fixed | ignored since 1.22.57 (reported as an ignored tuning variable); dynamic Brotli is always level 1, gzip is the fallback.  Why level 1:  1.22.5 (XenForo, pinned clock, two interleaved arms of 5 rounds each): level 1 served 4.2-4.7 % more uncached req/s than level 4 on every tier, p99 equal or lower, for about 16 % more bytes to Cloudflare (11.1 vs 9.5 KB per home page).  Measured on a XenForo member thread page (1.21.63, pinned clock): level 1 = 0.8 ms nginx CPU / 23.9 KB, 2 = 1.3 ms / 18.4 KB, 3 = 1.4 ms / 17.9 KB, 4 = 2.1 ms / 17.1 KB; level 1 gave +4-6 % member req/s for 40 % more bytes.  There is no zstd: Cloudflare asks origins for `br, gzip` only (1.22.36 no longer clears 1.21 zstd stanzas) |
 | `SETUP_NGINX_COMPRESSION=0` | on | turns the managed compression profile off |
 | `SETUP_XF_JOB_CRON=0` | on | removes the managed crontab entry that runs `cmd.php xf:run-jobs` once a minute as www-data for every XenForo root; persisted as `XF_JOB_CRON` |
 | `SETUP_NGINX_BUILD_BOLT=0` | 1 | skip the BOLT pass of `--optimize` |
@@ -584,7 +585,7 @@ Environment options:
 | `SETUP_PHP_ALLOW_MISSING_EXT=1` | off | accept that a detected application loses an extension the source build cannot provide (install, `--upgrade-php`); the affected sites may fail |
 | `SETUP_PHP_BUILD_BOLT=0` | 1 | skip the BOLT pass of `--optimize` |
 | `SETUP_PHP_PGO=0` | on (1.22.48) | php-fpm is built without profile-guided optimisation.  Persisted as `PHP_PGO` and kept by the profile reset; switching it off rebuilds the plain php-fpm at the next `--optimize`.  Accepts `0/off/no/false` and `1/on/yes/true`; anything else is refused before anything changes |
-| `SETUP_PHP_BUILD_PGO=0` | 1 | skip the PGO pass of one `--optimize` run (not persisted) |
+| `SETUP_PHP_BUILD_PGO` | 1 | `0` skips the PGO pass of one `--optimize` run (not persisted) |
 
 **What it is.**  PHP from php.net, redis and igbinary from PECL, and every
 library PHP links (OpenSSL, PCRE2, zlib-ng, libxml2, libsodium, GMP, GNU
@@ -931,7 +932,7 @@ Hardware profile (`99-setup-optimize.cnf`):
 | Setting | Rule |
 |---|---|
 | Buffer pool | from the plan (see `size=`) |
-| Redo log | pool/4 (64 MB..4 GB on NVMe, 2 GB otherwise) |
+| Redo log | pool/4, at most 4 GB; at least 256 MB when the data directory has 4 GB free (3 GB once the log already has the 256 MB floor), otherwise no floor |
 | `innodb_io_capacity` / `_max` | NVMe 10000/20000 (VPS 3000/6000); SSD 4000/8000 (VPS 1000/2000); HDD 400/800 with `flush_neighbors=1` |
 | I/O threads | `clamp(threads/2, 4, 16)` |
 | `thread_handling` | `pool-of-threads`, sized to the CPUs |
@@ -1471,7 +1472,9 @@ recomputes pool sizes from the current hardware, so a fleet with the same
 hardware converges on one profile.  The
 one exception is the closing tuning pass of a run that installs services and
 adds a `--domain` in the same command: that pass keeps the run's own explicit
-values and `SETUP_*` tuning (a domain-only run resets like `--optimize`). An
+values (a domain-only run resets like `--optimize`).  `SETUP_*` tuning
+variables are not kept: since 1.22.57 an install ignores them too, as
+`--optimize` does. An
 under-floor `--mariadb size=`/`--valkey ram=` is still raised to 128m with a
 warning so install and the first `--optimize` agree.
 
@@ -1622,7 +1625,7 @@ below the 4 GB class and on a host still in a 1.21 state.
 | 2. Build | builds X.Y (FPM and CLI) with the current effective extension set while the current version keeps serving (several minutes, no downtime) |
 | 3. Layout | `/etc/php/X.Y` from the current version's pools (listen lines kept), operator `conf.d` fragments and the managed settings, then the managed `php.ini`, `php-fpm.conf`, unit and tmpfiles; `php-fpm -t` must pass clean before anything stops |
 | 4. Handover | the current unit stops and X.Y starts on the same socket(s) (about a second without PHP); the active marker, `/usr/local/bin/php` and `/usr/bin/php` are switched, the shared tuner runs and nginx reloads |
-| 5. Verify | the unit, every pool listener, `php-fpm -t` without load warnings, OPcache in FPM and CLI, and an HTTP probe of every PHP vhost that answered before.  A hard failure rolls back to the previous version |
+| 5. Verify | the unit, every pool listener, `php-fpm -t` without load warnings, OPcache in FPM and CLI, and an HTTP probe of every PHP vhost that answered before.  A hard failure rolls back to the previous version: `/etc/php` and, since 1.22.57, `/etc/nginx` (copied before nginx is touched, put back only if `nginx -t` accepts it; the switched tree is kept in the upgrade's state directory) |
 | 6. Keep one rollback | X.Y is enabled; the previous version is disabled (not masked) and its build and `/etc/php` tree are kept: `--upgrade-php=OLD` switches back, rebuilding only when that build is stale.  Versions older than that are retired |
 
 The report goes to `/var/log/setup-php-upgrade-<timestamp>.md`.  BOLT for
@@ -1677,7 +1680,7 @@ data directory (NVMe / SSD / HDD) and the host class (`dedi`/`vps`).
 | MariaDB | see the service section: pool = live data +5% (128 MB minimum, also for an empty database on a fresh install; shrunk online when larger), io_capacity by disk x host, thread pool, connections from the PHP pool, table caches from connections, Aria page cache `clamp(RAM/128, 16, 256) MB`; the memory plan books the non-pool memory (log buffer + Aria page cache + 32 MB key buffer, plus `thread_pool_size` active queries x (2.5 MB session buffers + `tmp_table_size`/2)) from the room PHP leaves, never by cutting PHP workers; when it does not fit, `tmp_table_size`/`max_heap_table_size` are capped (16 MB steps, 16 MB minimum) and the rest is named in the report and stays in the 20% OS margin |
 | Elasticsearch | heap = store/4 (512 MB..25% RAM..31 GB); `node.processors` = effective CPUs; search threads cpus/2 (max 16), write threads cpus/4 (max 8); `xpack.ml.enabled: false` (no machine-learning controller on a search-only node; static, applied by the restart the changed block already causes) |
 | Valkey | maxmemory = live +20% (128 MB minimum, shrunk online when more than 10% larger), floor `clamp(RAM/64, 128 MB, 1 GB)` only on a fresh install with nothing to measure; maxclients from the PHP pool; io-threads 1 (fixed; `io_threads=` was removed in 1.22.5) |
-| nginx | `worker_processes` = **2/3 of CPUs** (`worker_cpu_affinity auto` commented out under a cgroup CPU quota, a cpuset smaller than the online CPUs or more than one NUMA node, with the reason in the comment), `worker_connections = clamp(cpus x 2048, 8192, 65535)` and `worker_rlimit_nofile = clamp(cpus x 8192, 65536, 524288)` (VPS: 1024 and 4096 per core), **no PHP upstream keepalive cache** (an idle FastCGI connection pins one PHP-FPM worker; see the live-origin.example audit in `git show b066be9:tests/stress-site/RESULTS.md`), `open_file_cache max = clamp(RAM_MB x 8, 10000, 200000)` bounded by `rlimit - connections`, FastCGI buffers and cache zones by RAM, cache disk budget by RAM/cache filesystem size (capped at half its free space)/installed services (50% RAM nginx-only, 30% nginx+PHP, 25% full stack; a populated FastCGI, proxy or CDN cache is never shrunk below its live size), `directio 16m` on NVMe/SSD (4m on HDD), Brotli 1 (`SETUP_BROTLI_LEVEL` overrides it) and gzip 4 (3 on 1-2 CPUs) |
+| nginx | `worker_processes` = **2/3 of CPUs** (`worker_cpu_affinity auto` commented out under a cgroup CPU quota, a cpuset smaller than the online CPUs or more than one NUMA node, with the reason in the comment), `worker_connections = clamp(cpus x 2048, 8192, 65535)` and `worker_rlimit_nofile = clamp(cpus x 8192, 65536, 524288)` (VPS: 1024 and 4096 per core), **no PHP upstream keepalive cache** (an idle FastCGI connection pins one PHP-FPM worker; see the live-origin.example audit in `git show b066be9:tests/stress-site/RESULTS.md`), `open_file_cache max = clamp(RAM_MB x 8, 10000, 200000)` bounded by `rlimit - connections`, FastCGI buffers and cache zones by RAM, cache disk budget by RAM/cache filesystem size (capped at half its free space)/installed services (50% RAM nginx-only, 30% nginx+PHP, 25% full stack; a populated FastCGI, proxy or CDN cache is never shrunk below its live size), `directio 16m` on NVMe/SSD (4m on HDD), Brotli 1 (fixed; `SETUP_BROTLI_LEVEL` is ignored since 1.22.57) and gzip 4 (3 on 1-2 CPUs) |
 | Kernel / PHP | `vm.nr_hugepages = (OPcache MB + JIT MB + 1)/2 + 8` (8..512; 296 pages = 592 MB on 8 GB+) on hosts with 4 GB+ and PHP, and `opcache.huge_code_pages=1` when the pages exist (measured +3.5 % on the XenForo member/thread tiers); the reservation is booked in the memory plan |
 | Kernel | `somaxconn`/SYN backlog `cpus x 4096` (VPS x 2048, max 65536), conntrack `RAM_MB x 16` (VPS x 8), `tcp_rmem`/`tcp_wmem` default 85 KB under 4 GB, 128 KB under 16 GB, 256 KB above, `netdev_budget 600/8000 us` on dedicated hosts with 8+ CPUs, `vm.dirty_background_bytes = clamp(RAM/100, 64 MB, 512 MB)` and `vm.dirty_bytes = 4x` (tighter on HDD), `vm.min_free_kbytes` 1% of RAM (16 MB floor under 4 GB, 256 MB cap), `vm.swappiness` 1 on NVMe/SSD (10 on HDD), `kernel.shmmax = min(1 GiB, RAM/4)`, `ip_local_reserved_ports` = 3306, 6379, 9000, 9200, 9300 and the sshd ports (the ephemeral range is 1024-65535), BBR + fq (`SETUP_TCP_CC`, `SETUP_QDISC`; `--optimize` reports a NIC whose live root qdisc is not fq yet, which changes at the next reboot, nothing live is replaced), `tcp_notsent_lowat` 16384, 1M-nofile PAM limits. The base profile's `ip_forward`/`forwarding = 0` lines are dropped on a host that already forwards (bridge, Docker/LXD, WireGuard/Tailscale interfaces) and its IPv6 `autoconf`/`accept_ra = 0` lines on a host whose address or default route comes from router advertisements |
 | File descriptors | one plan (1.22.5) sizes every unit's `LimitNOFILE` together with the service's own limit: nginx `worker_connections x 2 + open_file_cache + 64` (at least `worker_rlimit_nofile`), PHP `rlimit_files 524288`, Valkey `maxclients + 32`, MariaDB `open_files_limit` as `mariadbd` computes it from `max_connections` and `table_open_cache` (524288 minimum), Elasticsearch 65535 (its bootstrap check).  Each unit gets its need rounded up to a power of two, never below the 1.22.4 value (nginx, PHP, Valkey 524288; MariaDB, Elasticsearch 1048576) and capped at the live `fs.nr_open` where that is above the floor, so today's sizes write exactly those values.  `fs.file-max` = RAM_MB x 1024 within 1M..10M, raised to the sum of the units present when that is larger (a small all-in-one host or two PHP series); `fs.nr_open` = the same, and at least twice the largest unit limit.  Neither is ever written below the system's own value: when that is already at least the target (stock Ubuntu, where systemd raises `nr_open` to about 1073741816 and `file-max` to LONG_MAX at boot) the key is not written at all; the `--optimize` Verify block lists each unit against its internal limit |
@@ -1738,7 +1741,7 @@ Builds (one-run inputs):
 | `SETUP_BUILD_JOBS` | number | parallel compile/link jobs (default min(CPUs, (MemAvailable - 1 GB) / 1.2 GB)) |
 | `SETUP_BUILD_MAX_FILE_GB` | GB | largest single file a build may write (default 20; enforced with `ulimit -f`), so a runaway log or object file cannot fill the disk |
 | `SETUP_NGINX_BUILD_BOLT`, `SETUP_PHP_BUILD_BOLT`, `SETUP_VALKEY_BUILD_BOLT` | `0` | skip that component's BOLT pass |
-| `SETUP_PHP_BUILD_PGO` | `0` | skip PHP's PGO pass for this run (`SETUP_PHP_PGO=0` turns PGO off for good) |
+| `SETUP_PHP_BUILD_PGO` | `0` (default `1`) | skip PHP's PGO pass for this run (`SETUP_PHP_PGO=0` turns PGO off for good) |
 | `SETUP_MEM_TOTAL_MB` | MB | stands in for the host's RAM in `--dry-run` and the unit tests only |
 
 Tuning variables a fresh install and `--optimize` both ignore and report (1.22.57: an install used to apply them, so the next `--optimize` changed the host; the profile is hardware-derived on both paths):
