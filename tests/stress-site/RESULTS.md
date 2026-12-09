@@ -7,6 +7,98 @@ every one is still in git history, for example
 `git show b066be9:tests/stress-site/RESULTS.md` (sections back to 1.19.1)
 or `git show b066be9:tests/stress-site/AUDIT-20261130-1.22.36.md`.
 
+## Gladios vs the Anubis gate — Xeon E-2236 (2026-12-09)
+
+[Gladios](https://gladios.dev) (github.com/endel/gladios, commit 202a57c,
+MIT code; the gladiator artwork is all rights reserved) is a browser check
+that lives inside nginx: a static challenge page, a SHA-256 proof of work
+in the browser, and a pass cookie (`expires.HMAC(network, expires)`, IPv4
+address or IPv6 /64, 7 days) that nginx's njs module checks on every
+request.  No service of its own, nothing stored.  It fits the same place
+as the 1.22.51 gate (nginx `auth_request`), so it was measured against it
+on the 1.22.57 stack.
+
+Setup.  Gladios needs njs, which the compiled nginx does not have.  Its
+`curl | sh` installer would apt-get Ubuntu's `libnginx-mod-http-js` (built
+for the distro nginx), so the files were copied by hand and njs 1.0.2 was
+built as a dynamic module with the live recipe (`nginx-build.sh
+build-arm`, nginx 1.31.10 pinned: a module only loads into the exact
+version it was built for) and loaded into the running PGO+BOLT binary in
+every arm.  Harness: `tests/bench-php-matrix/gladios/`.  Four arms rotated
+every round:
+
+- `off`: no gate.
+- `anubis`: the shipped gate (Anubis 1.29.0-pre1-uss, difficulty 4 = 16 bits).
+- `gl-gate`: the shipped gate with Gladios as the verifier: the same counter,
+  cache hand-off and exemptions; `auth_request` asks njs instead of Anubis
+  and the challenge is Gladios's static page.
+- `gl-stock`: Gladios as its README installs it (`include
+  snippets/gladios.conf;` in the server, difficulty 16), loopback without a
+  pass exempt so T1/T2 compare.
+
+Both Gladios arms needed `gladios` added to the guest cache's cookie
+allowlist (`http.d/fastcgi_cache.conf`, where `uss_pass-` already is).
+Without it every pass holder's page is uncacheable: pass holder on a
+cached page 442 req/s instead of about 37,000 (smoke run).
+
+Clock 3.6 GHz, `mitigations=off`, wrk -t4 -c100 -d10s over loopback
+HTTPS, 5 rounds, every body checked before each run (90 runs, 0
+failures).  Median req/s [min-max], p99, CPU per request (nginx + PHP-FPM
++ Anubis cgroups):
+
+| Tier | off | anubis | gl-gate | gl-stock |
+|---|---:|---:|---:|---:|
+| T1 guest, cached home | 38,443 [37,352-40,115] | 37,574 [36,959-39,249] | 38,025 [37,508-39,188] | 37,454 [37,359-38,151] |
+| p99 / CPU | 3.13 ms / 164 µs | 2.98 ms / 162 µs | 3.18 ms / 163 µs | 3.16 ms / 165 µs |
+| T2 guest, uncached (exempt) | 442 [441-446] | 441 [426-445] | 445 [435-446] | 445 [440-447] |
+| p99 / CPU | 239 ms / 24.6 ms | 243 ms / 24.6 ms | 239 ms / 24.5 ms | 238 ms / 24.5 ms |
+| T3 pass holder, uncached | — | 441 [425-443] | 440 [436-442] | 439 [437-441] |
+| p99 / nginx CPU | — | 262 ms / 394 µs | 240 ms / 446 µs | 245 ms / 446 µs |
+| T1p pass holder, cached home | — | 37,817 [36,318-38,405] | 37,262 [36,885-39,645] | 34,560 [34,084-34,749] |
+| p99 / CPU | — | 3.09 ms / 174 µs | 3.10 ms / 164 µs | 4.53 ms / 231 µs |
+| T4 challenge page | — | 39,241 [39,034-39,347] | (same page) | 165,539 [164,886-166,285] |
+| p99 / CPU | — | 8.95 ms / 158 µs (Anubis 100) | | 1.10 ms / 48 µs |
+| T5 new puzzle (Gladios API) | — | (in T4) | | 137,293 [135,861-138,109] |
+| T6 verify (Gladios API) | — | see below | | 110,404 [109,566-110,833] |
+
+T1-T3 tie in every arm (PHP is 99 % of an uncached page's CPU).  The njs
+check costs nginx 52 µs more per pass-holder page than Anubis, whose
+verdict sits in nginx's 5-minute cache; it does not move req/s.  Stock
+Gladios checks the pass on cached pages too: -8.6 % req/s and p99 3.1 ->
+4.5 ms against the gate arms on T1p.  Gladios's challenge page is a static
+file: 4.2x the rate at under a third of the CPU of Anubis's rendered page,
+and no second process.  Anubis's solved challenge is single-use, so verify
+was timed as 200 sequential round trips (challenge, solve, answer; new TLS
+connection each), 3 rotated rounds: answer 3.92 ms vs 3.71 ms median,
+Anubis CPU 583-601 µs per round trip vs none (194-198 of 200 Anubis
+answers passed: the 1-in-64 no-gzip refusal noted in 1.22.51).
+
+Visitor side: both ask for 16 bits (about 65,000 hashes).  Each project's
+own worker in Chromium on the workstation, 2 x 25 solves: Anubis median
+205 / 243 ms (6 workers), Gladios 196 / 240 ms (8 workers).  Both need
+JavaScript.  Anubis's worker falls back to pure-JS SHA-256 in Firefox;
+Gladios always uses WebCrypto.
+
+| Behaviour (probes) | anubis | gl-gate | gl-stock |
+|---|---|---|---|
+| static files, cache HITs | never counted | never counted | challenged |
+| uncached pages without a pass | 4 a minute, 5th challenged | 4 a minute, 5th challenged | 1st challenged |
+| challenge answer | 429, no-store, noindex | 200, no-store, noindex | 200, no-store, noindex |
+| pass bound to the client /64 | yes | yes | yes |
+| replayed or forged pass | challenge | challenge + strike log line | challenge + strike log line |
+| crawler address list (`seo-bots.geo`) | exempt | exempt | challenged (needs its own bypass map) |
+| missing `.php`, `/job.php` | 404 / exempt | 404 / exempt | challenged |
+| verifier down or misconfigured | Anubis down: fail open, 2/s per address | secret too short: fail closed, puzzle API 500 | same |
+| puzzle API limit, 40 requests | anubis_api 5/s burst 20 | 31 x 200, 9 x 429 (60/min burst 30) | same |
+| memory | Anubis 24.8 MiB RSS | njs: nginx RSS 180.8 -> 203.3 MiB (summed over 10 processes) | same |
+
+`anubis-probe.sh`: 29 passed, 0 failed.  Not adopted: on the pages that
+cost money the two verifiers tie, and Gladios trades the Anubis process
+for a dynamic njs module (the build tool links every module statically
+and would have to rebuild it with each nginx), a check on every pass
+holder page and a six-week-old project.  Its one clear win is the
+challenge page itself, which only matters during a challenge flood.
+
 ## 1.22.57 sweeps, Centrifugo and release A/B — Xeon E-2236 (2026-12-09)
 
 Same forum and method as 1.22.53 (seeded XenForo 2.3.14, PHP 8.5 with
