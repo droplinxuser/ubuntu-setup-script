@@ -47,6 +47,37 @@ and change:
 | member thread | 241 | 242 (+0.4 %) |
 
 
+### Follow-up: `init_on_alloc=0` (2026-12-09)
+
+The 1.22.57 nginx profile put `kernel_init_pages` at 3.5 % of worker
+samples: Ubuntu's kernel is built with `CONFIG_INIT_ON_ALLOC_DEFAULT_ON`
+and zeroes every page it hands out.  Measured with a reboot per arm (audit
+GRUB drop-in after `zz-setup-mitigations.cfg`, `mitigations=off` in both),
+5 rounds in alternating order, each boot warmed (exercise-apps, 80 s of
+uncached traffic) before the tiers and `mariadb-slap`; the kernel log
+confirmed `heap alloc:on` / `heap alloc:off` on every boot.  Median of 5
+[min-max]:
+
+| Tier | default (on) req/s | `init_on_alloc=0` req/s | p99 on / off |
+|---|---:|---:|---:|
+| guest home (cached) | 147,130 [141,351-150,185] | 147,371 (+0.2 %) [141,659-151,147] | 0.78 / 0.86 ms |
+| guest thread (cached) | 106,521 [104,627-106,629] | 107,170 (+0.6 %) [105,884-111,128] | 1.20 / 1.21 ms |
+| guest home (uncached) | 409 [406-414] | 413 (+1.0 %) [394-415] | 304 / 307 ms |
+| guest thread (uncached) | 302 [298-303] | 300 (-0.7 %) [297-308] | 466 / 476 ms |
+| member home | 358 [354-364] | 361 (+0.8 %) [356-364] | 370 / 375 ms |
+| member thread | 232 [228-234] | 231 (-0.4 %) [229-236] | 632 / 626 ms |
+
+`mariadb-slap` (seconds, median of 5, on / off): write 13.60 / 13.73,
+update 20.25 / 20.37, mixed 12.02 / 12.06, key 5.86 / 5.75.  nginx CPU per
+cached page 0.049 ms in both arms.
+
+No tier gains 2 % and every difference is inside the spread; the cached
+home p99 median is 0.08 ms higher with the option.  The 3.5 % profile
+share did not turn into measurable throughput.
+Decision: unchanged (the kernel default stays; not added to the
+`mitigations=off` drop-in).
+
+
 ## 1.22.53 sweeps, Anubis 1.29.0-pre1 and release A/B — Xeon E-2236 (2026-12-08)
 
 Same forum and method as 1.22.52 (seeded XenForo 2.3.14, PHP 8.5 with
