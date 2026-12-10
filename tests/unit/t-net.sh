@@ -583,15 +583,27 @@ fi
 # ---------------------------------------------------------------------------
 not() { ! "$@"; }
 if command -v openssl >/dev/null 2>&1; then
-  dc_host=$(hostname -f 2>/dev/null || hostname)
-  openssl req -x509 -nodes -newkey rsa:2048 -days 2 -subj "/CN=${dc_host}" \
-    -keyout "$TMP/dc-host.key" -out "$TMP/dc-host.pem" >/dev/null 2>&1
+  # A CN holds at most 64 characters, and a CI runner's FQDN can be longer:
+  # openssl then failed and set -e ended the file without a FAIL line.
+  # default_cert_names_host accepts the short name as well.
+  dc_host=""
+  for dc_h in "$(hostname -f 2>/dev/null || true)" "$(hostname 2>/dev/null || true)"; do
+    if [[ -n $dc_h && ${#dc_h} -le 64 ]]; then dc_host=$dc_h; break; fi
+  done
+  if [[ -n $dc_host ]]; then
+    openssl req -x509 -nodes -newkey rsa:2048 -days 2 -subj "/CN=${dc_host}" \
+      -keyout "$TMP/dc-host.key" -out "$TMP/dc-host.pem" >/dev/null 2>&1 || true
+  fi
   openssl req -x509 -nodes -newkey rsa:2048 -days 2 -subj "/CN=origin" \
     -keyout "$TMP/dc-origin.key" -out "$TMP/dc-origin.pem" >/dev/null 2>&1
   openssl req -x509 -nodes -newkey rsa:2048 -days 2 -subj "/CN=site-a.example" \
     -keyout "$TMP/dc-site.key" -out "$TMP/dc-site.pem" >/dev/null 2>&1
-  check "catch-all cert: a self-signed certificate named after this host is replaced" \
-    default_cert_names_host "$TMP/dc-host.pem"
+  if [[ -s $TMP/dc-host.pem ]]; then
+    check "catch-all cert: a self-signed certificate named after this host is replaced" \
+      default_cert_names_host "$TMP/dc-host.pem"
+  else
+    printf 'SKIP  catch-all cert: no host name of 64 characters or fewer\n'
+  fi
   check "catch-all cert: CN=origin is kept" not default_cert_names_host "$TMP/dc-origin.pem"
   check "catch-all cert: an operator certificate with another name is kept" \
     not default_cert_names_host "$TMP/dc-site.pem"
