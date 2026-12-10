@@ -220,10 +220,6 @@ check "C23: socket mode is idempotent" cmp -s "$vf" "$vf.1"
 valkey_apply_config "$vf" valkey 512 allkeys-lru /run/valkey/valkey.sock adopt tcp
 check "C23: tcp mode restores the remembered port" \
   bash -c 'grep -qx "port 6380" "$1" && ! grep -q "socket-only" "$1"' _ "$vf"
-printf '# setup.sh valkey tcp=on\nport 6380\n' > "$vf"
-valkey_apply_config "$vf" valkey 512 allkeys-lru /run/valkey/valkey.sock adopt socket
-check "1.22.28: an old tcp=on marker is dropped and socket mode closes TCP" \
-  bash -c '! grep -q "tcp=on" "$1" && grep -qx "port 0" "$1"' _ "$vf"
 vf=$TMP/c23-bind.conf
 printf 'bind 10.0.0.5 127.0.0.1\nport 6379\n' > "$vf"
 valkey_apply_config "$vf" valkey 512 allkeys-lru /run/valkey/valkey.sock adopt socket
@@ -272,10 +268,6 @@ check "C23: default with no app and no TCP client is socket only" test "$(decide
 decide >/dev/null; valkey_tcp_decide "$dconf" valkey fake_cli "$SOCK" ""
 check "1.22.28: the socket-only note no longer offers tcp=on" lacks "${VALKEY_TCP_NOTES[*]}" "tcp=on"
 check "1.22.28: a tcp=on argument is ignored (socket only)" test "$(decide on)" = socket
-printf '# setup.sh valkey tcp=on\nport 6379\n' > "$dconf"
-check "1.22.28: a persisted tcp=on no longer keeps TCP" test "$(decide)" = socket
-valkey_tcp_decide "$dconf" valkey fake_cli "$SOCK" ""
-check "1.22.28: ... and the report says it was dropped" has "${VALKEY_TCP_NOTES[*]}" "persisted \`--valkey tcp=on\` was dropped"
 printf 'bind 192.0.2.10\nport 6379\n' > "$dconf"
 check "C23(3): an operator bind keeps TCP" test "$(decide)" = tcp
 printf 'port 6379\n' > "$dconf"
@@ -697,9 +689,6 @@ check "an active server without a client binary keeps TCP" \
 check "callers pass the unit's active state" \
   bash -c 'sed -n "/^optimize_valkey_tune()/,/^}/p" "$1" | grep -q "valkey_tcp_decide \"\$conf\" \"\$kind\" \"\$cli\" \"\$socket_path\" \"\" \"\$active\"" && sed -n "/^install_valkey()/,/^}/p" "$1" | grep -q "valkey_tcp_decide \"\$conf\" valkey \"\$VALKEY_CLI_BIN\" \"\$socket\" \"\" \"\$vk_active\""' _ "$ALL_SRC_FILE"
 # (f) 1.22.28: --valkey tcp= is gone
-rc=$TMP/tcpon.conf; printf 'port 6379\n# setup.sh valkey tcp=on\n' > "$rc"
-VALKEY_TCP_MODE=""; valkey_tcp_decide "$rc" valkey fake_cli "$SOCK" ""
-check "1.22.28: an old tcp=on marker no longer keeps TCP" test "$VALKEY_TCP_MODE" = socket
 check "1.22.28: install_valkey no longer reads OPT[valkey.tcp]" \
   bash -c '! grep -q "OPT\[valkey.tcp\]" "$1"' _ "$ALL_SRC_FILE"
 

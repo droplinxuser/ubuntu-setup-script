@@ -8,6 +8,45 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.62 (2026-12-11)
+
+Pair: server-configs-nginx 1.7.19.  Every live host has run 1.22.61
+`--optimize`; a read-only check of each removed item on every one of them
+found none still in the old state the code converted (the few that were
+had their leftovers moved aside by hand first).  About 1,350 lines out.
+
+Removed (migrations from older releases, no longer needed):
+
+- nginx vhosts and tree: the pre-1.6.48 lean location rewrite
+  (`tune_vhost_lean_locations`), the 1.6.43-1.6.45 Flarum cache gate,
+  the old cached-5xx policy rewrite, the pre-1.14.1 PHP upstream
+  keepalive and `fastcgi_keep_conn on` removal, the pre-1.6.46
+  `ssl_reject_handshake` insert, the pre-1.21.71 `# setup.sh exempt`
+  parse, the pre-1.21.3 route-location anchoring, the XenForo static
+  asset rewrite (`tune_xf_static_assets`), and the retirement of
+  Angie-era `zz-setup-*_conf`, `http.d/*__conf` and legacy tree paths.
+- Certificates: the catch-all regeneration for hostname-CN or RSA origin
+  pairs (before 1.22.58/1.22.60) and the per-domain RSA to ECDSA
+  conversion.  A missing pair is still created as CN=origin P-256.
+- Options: the PHP_JIT_WORDPRESS / PHP_PAGE_GZIP pin cleanup (1.22.49
+  and older) and the `--valkey tcp=on` marker note and drop (1.22.5-1.22.27).
+- Services: the MariaDB 11.0-11.7 flush-method swap compatibility, the
+  legacy `log_slow_admin_statements` key, the pre-1.8.21 Elasticsearch
+  `jvm.options` move, and the 30 -> 7 mysqlbkup retention rewrite.
+- OS and Centrifugo: the `--optimize` cloud-init hostname repair for hosts
+  set up before 1.22.4 (re-run `--basic` to pin a hostname), and the
+  1.22.48 closing-pass recovery for nginx trees older than scn 1.7.8,
+  plus the 1.22.48 test-build link rename.
+- Builds: the pre-recipe-6 `huge_code_pages` probe filter, the pre-1.22.48
+  `build.info` without `pgo=`, the 1.22.2-1.22.4 TLS-library staleness
+  check (recipe 9 already rebuilds those) and the dead rdrand alias in
+  the CPU fingerprint (the fingerprint hash is unchanged).
+
+Kept on purpose: the HTTP/3 and `error_page` cleanups, the certbot and
+TCP-9000 takeovers (a third-party server can still carry them), the 1.21
+state guard, and the removal of any-protocol `ufw allow 80`/`443` rules,
+which most live hosts still have.
+
 ## 1.22.61 (2026-12-10)
 
 Pair: server-configs-nginx 1.7.18.  Both changes came from the first

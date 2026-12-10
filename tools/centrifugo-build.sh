@@ -49,6 +49,8 @@ export LC_ALL=C
 
 ROOT=${CENTRIFUGO_BUILD_ROOT:-/usr/local/lib/setup-centrifugo}
 BIN=$ROOT/bin
+# The unit execs ROOT/centrifugo, and the kernel names the process after that
+# path, so ps, top and journald show "centrifugo".
 CURRENT=$ROOT/centrifugo
 PREV=$ROOT/prev
 INFO=$ROOT/build.info
@@ -387,13 +389,6 @@ cmd_layout() {
   # live test: a failed first run left it enabled).  The first start
   # (lib/centrifugo.sh) enables it.
   if [[ -f $CF_CONFIG && $(unit_state) != masked ]]; then systemctl enable "$UNIT.service" >/dev/null 2>&1 || true; fi
-  # ROOT/centrifugo (not "current", as the 1.22.48 test builds had): the unit
-  # execs it, and the kernel names the process after that path, so ps, top
-  # and journald show "centrifugo".  The old link is moved, not just removed:
-  # an install whose binary is current is never re-activated.
-  if [[ -L $ROOT/current ]]; then
-    if [[ -L $CURRENT ]]; then rm -f "$ROOT/current"; else mv -f "$ROOT/current" "$CURRENT"; fi
-  fi
   # A file that is not a link (a hand-installed binary) is never replaced.
   install -d -m 755 "$LINK_DIR"
   if [[ -e $l && ! -L $l ]]; then say "$l is not a link; left alone (the unit runs $CURRENT)"

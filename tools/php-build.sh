@@ -116,9 +116,6 @@ LOG_TAG=setup-php-build
 # never reached the captured output and the gates passed it (1.22.60).
 # Kept equal to lib/php-build.sh's PHP_FPM_PROBE_INI (a unit test compares).
 FPM_PROBE_INI=(-d error_log=/dev/stderr -d log_errors=1 -d display_startup_errors=1)
-# Startup lines dropped before the warning check (pre-recipe-6 PGO builds
-# print it and serve normally; lib/php-build.sh PHP_FPM_PROBE_BENIGN_RE).
-FPM_PROBE_BENIGN_RE='opcache\.huge_code_pages has no affect'
 # Shared download, version, toolchain, lock and CPU code (nginx and Valkey
 # use it too).
 BUILD_COMMON=${PHP_BUILD_COMMON:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/build-common.sh}
@@ -287,8 +284,8 @@ pgo_enabled() {
 }
 
 # 0 when a PGO pass is due for a build whose build.info says pgo=STATE after
-# TRIES failed or thin passes.  pgo=0 (or no field: a build from before
-# 1.22.48) is due; 1 is done; off is due once PGO is on again; the cheap
+# TRIES failed or thin passes.  pgo=0 is due; 1 is done; off is due once
+# PGO is on again; the cheap
 # pre-build skips (no PHP site yet, no nginx, too little memory or disk)
 # are always due, and so is a training no site answered with a single 2xx
 # (noanswer: the sites are not ready, e.g. a WordPress before its installer;
@@ -298,7 +295,7 @@ pgo_enabled() {
 pgo_retry_due() { # state tries
   local t=${2:-0}
   [[ $t =~ ^[0-9]+$ ]] || t=0
-  case ${1:-0} in
+  case $1 in
     0) return 0 ;;
     1) return 1 ;;
     off) pgo_enabled ;;
@@ -460,7 +457,6 @@ pgo_pair_check() { # X.Y STAGE
       say "PHP $ver: the PGO php-fpm rejects the live $e: $(printf '%s' "$out" | grep -iE 'error|warning|unable' | sed -n 1p)"
       return 1
     }
-    out=$(grep -vE "$FPM_PROBE_BENIGN_RE" <<<"$out" || true)
     # `pre` refuses these at the next start: refuse the pair now.
     if grep -qiE 'unable to load|already loaded|cannot load|PHP (Warning|Fatal)' <<<"$out"; then
       say "PHP $ver: the PGO php-fpm prints load warnings with the live $e: $(grep -iE 'unable to load|already loaded|cannot load|PHP (Warning|Fatal)' <<<"$out" | sed -n 1p)"
@@ -1011,8 +1007,8 @@ lib_artifacts_ok() { # name deps
 # zval_is_true, XtOffsetOf, INI_STR/INI_INT, EMPTY_SWITCH_DEFAULT_CASE,
 # (ZEND_)WRONG_PARAM_COUNT and php_hash_bin2hex (now zend_bin2hex), and
 # igbinary reads PG(unserialize_callback_func), now a zend_string.  A Sury
-# 8.6 host that loads them could not move to the source build (1.22.3
-# migration test; Sury patches the same way).  For 8.6 and later only:
+# 8.6 host that loads them could not move to the source build (seen in a
+# 1.22.3 test; Sury patches the same way).  For 8.6 and later only:
 # each pure alias the tree no longer defines goes back into
 # Zend/zend_portability.h with its 8.5 definition (every source includes
 # that header early), and igbinary reads the callback name through
@@ -1221,7 +1217,7 @@ cmd_build() { # X.Y [exact]
   # never default.profraw in the current directory.
   [[ $pgo_mode == gen ]] && export LLVM_PROFILE_FILE=$work/junk/%p.profraw
   # The trap reads globals only: with SETUP_BUILD_LOCK_HELD=1 (the CPU chain,
-  # the migration) cmd_build runs in the script's own shell, so the EXIT
+  # --upgrade-php) cmd_build runs in the script's own shell, so the EXIT
   # trap fires after main returned, when cmd_build's locals are gone; under
   # set -u a local there failed a successful build with status 1.
   BUILD_LOG_PREFIX="php-$ver-"
@@ -1446,8 +1442,9 @@ core_allowed() { # X.Y sapi
 
 # A candidate must be a release of X.Y, start without a warning, carry
 # exactly the set plus the version's core in each SAPI (CLI_ONLY_EXTS in
-# the CLI only; with 'lenient', a php-fpm built before 1.22.58 may still
-# carry them: the BOLT pass re-verifies an installed build), have OPcache (before 8.5 through the candidate's own opcache.so),
+# the CLI only; with 'lenient' (a set with bcmath, where php-fpm keeps
+# them, and the BOLT pass's re-verify of an installed build), php-fpm may
+# carry them), have OPcache (before 8.5 through the candidate's own opcache.so),
 # Debian's compiled-in defaults, link none of the libraries it builds from
 # Ubuntu, run a phar through the CLI, and accept an FPM configuration.
 # Prints jit=1/0 (the JIT is reported, not required: a site runs without
@@ -1473,8 +1470,8 @@ verify_candidates() { # X.Y fpm cli opcache.so set work [lenient]
       grep -qxF "$m" <<<"$got" || die "$sapi candidate lacks the $m module"
     done
     # Allowed: what is wanted and the version's optional core; the whole
-    # set only for the CLI, or a lenient FPM check (a build from before
-    # php_fpm_module_list).
+    # set only for the CLI, or a lenient FPM check (php-fpm without its own
+    # module list).
     allowed=$( { printf '%s\n' "$want"; [[ $sapi == cli || $lenient == lenient ]] && printf '%s\n' $set; core_allowed "$ver" "$sapi"; } | sort -u)
     extra=$(grep -vxF -f <(printf '%s\n' "$allowed") <<<"$got" || true)
     [[ -z $extra ]] || die "$sapi candidate has modules outside the set: $(tr '\n' ' ' <<<"$extra")"
@@ -1585,7 +1582,6 @@ staged_fpm_test() { # X.Y STAGE
   out=$(PHP_INI_SCAN_DIR=$scan "$st/sbin/php-fpm" "${FPM_PROBE_INI[@]}" -t -y "$e/php-fpm.conf" -c "$e/php.ini" 2>&1) \
     || { rm -rf -- "$scan"; say "PHP $ver: $(printf '%s' "$out" | grep -iE 'error|warning|unable' | sed -n 1p)"; return 1; }
   out+=$'\n'$(PHP_INI_SCAN_DIR=$scan "$st/sbin/php-fpm" "${FPM_PROBE_INI[@]}" -c "$e/php.ini" -m 2>&1 || true)
-  out=$(grep -vE "$FPM_PROBE_BENIGN_RE" <<<"$out" || true)
   rm -rf -- "$scan"
   if grep -qiE 'unable to load|already loaded|cannot load|PHP (Warning|Fatal)' <<<"$out"; then
     say "PHP $ver: $(grep -iE 'unable to load|already loaded|cannot load|PHP (Warning|Fatal)' <<<"$out" | sed -n 1p)"
@@ -2074,7 +2070,6 @@ cmd_pre() {
   out=$(PHP_INI_SCAN_DIR=$e/fpm/conf.d "$dir/sbin/php-fpm" "${FPM_PROBE_INI[@]}" -t -y "$e/fpm/php-fpm.conf" -c "$e/fpm/php.ini" 2>&1) \
     || { printf '%s\n' "$out" >&2; exit 1; }
   out+=$'\n'$(PHP_INI_SCAN_DIR=$e/fpm/conf.d "$dir/sbin/php-fpm" "${FPM_PROBE_INI[@]}" -c "$e/fpm/php.ini" -m 2>&1 || true)
-  out=$(grep -vE "$FPM_PROBE_BENIGN_RE" <<<"$out" || true)
   if grep -qiE 'unable to load|already loaded|cannot load|PHP (Warning|Fatal)' <<<"$out"; then
     grep -iE 'unable to load|already loaded|cannot load|PHP (Warning|Fatal)' <<<"$out" | head -n 5 >&2 || true
     say "PHP $ver: php-fpm prints load warnings with $e/fpm; refusing to start (fix conf.d, or run setup.sh --optimize)"
@@ -2186,10 +2181,8 @@ retune_ver() { # X.Y
   # retried until the next build.)
   # A build that never got its BOLT pass (the pass found the build lock
   # held, or too little traffic) is retried here, as nginx's refresh does.
-  # Before 1.22.4 only a manual --optimize retried it: on the EPYC replica
-  # the post-migration pass and an --optimize started inside its five-minute
-  # delay each found the other holding the lock, and PHP stayed on the
-  # ThinLTO build.  A PGO build this refresh has just activated restarted
+  # A build pass and an --optimize can each find the other holding the
+  # lock.  A PGO build this refresh has just activated restarted
   # php-fpm: its workers have served no real traffic yet (cmd_rebuild waits
   # PHP_BUILD_BOLT_DELAY for that), so its BOLT pass waits for the next
   # refresh or --optimize.
@@ -2211,7 +2204,7 @@ cmd_status() {
     cpu=match; cpu_fingerprint_matches "$(info_get "$ver" cpu)" "$(info_get "$ver" cpu_info)" || cpu=CHANGED
     printf 'PHP %s: build %s (clang %s, recipe %s), pgo=%s, bolt=%s, jit=%s, cpu=%s, running=%s, active=%s, exts=%s\n' "$ver" \
       "$(info_get "$ver" version)" "$(info_get "$ver" llvm)" "$(info_get "$ver" recipe)" \
-      "$(p=$(info_get "$ver" pgo); printf '%s' "${p:-0}")" "$(info_get "$ver" bolt)" \
+      "$(info_get "$ver" pgo)" "$(info_get "$ver" bolt)" \
       "$(info_get "$ver" jit)" "$cpu" "$(unit_runs_build "$ver" && echo yes || echo no)" \
       "$([[ $(active_version) == "$ver" ]] && echo yes || echo no)" "$(info_get "$ver" exts)"
   done

@@ -215,7 +215,6 @@ run_os_tuning() {
   configure_limits
   configure_io_tuning
   configure_who_apparmor
-  repair_cloud_init_hostname
   optimize_converge_dns_ufw
 }
 
@@ -592,7 +591,7 @@ on_exit() {
 # run on an existing host resets the profile as --optimize does.
 run_post_domain_optimize() {
   [[ ${SETUP_DOMAIN_OPTIMIZE:-1} != 0 ]] || return 0
-  local svc keep=0 cf_stale=0
+  local svc keep=0
   # No OS package upgrade in this pass (1.22.52): an install with --basic
   # upgraded the packages minutes ago, and a --domain- or --centrifugo-only
   # run did not ask for one (dist-upgrade and autoremove --purge on a live
@@ -601,18 +600,14 @@ run_post_domain_optimize() {
   for svc in basic nginx php mariadb valkey elastic; do
     [[ ${ENABLED[$svc]:-0} -eq 1 ]] && keep=1
   done
-  # A --centrifugo step stopped only by an /etc/nginx older than
-  # server-configs-nginx 1.7.8 is finished here (centrifugo_tree_stale_only).
-  [[ ${SVC_STATUS[centrifugo]:-} == FAILED ]] && centrifugo_tree_stale_only && cf_stale=1
   # --centrifugo (1.22.48) ends with the same pass: nginx's connection table
   # and nofile are sized for the member WebSockets there, so one command
   # leaves the host ready (the live test found worker_connections short).
-  if [[ ${ENABLED[domain]:-0} -ne 1 ]] && { [[ ${SVC_STATUS[centrifugo]:-} == OK ]] || (( cf_stale )); }; then
+  if [[ ${ENABLED[domain]:-0} -ne 1 && ${SVC_STATUS[centrifugo]:-} == OK ]]; then
     info "Re-tuning installed services for Centrifugo's WebSockets (the --optimize pass)"
     OPTIMIZE=1; OPT_KEEP_EXPLICIT=$keep
     run_optimize
     OPT_KEEP_EXPLICIT=0; OPTIMIZE=0
-    post_optimize_centrifugo_done "$cf_stale"
     return 0
   fi
   if [[ ${SVC_STATUS[domain]:-} != OK ]]; then
@@ -628,14 +623,6 @@ run_post_domain_optimize() {
   run_optimize
   OPT_KEEP_EXPLICIT=0
   OPTIMIZE=0
-  post_optimize_centrifugo_done "$cf_stale"
-}
-# The pass returned 0 (a failure exits through on_exit), so
-# optimize_centrifugo converged: the stale-tree failure is resolved.
-post_optimize_centrifugo_done() { # stale(0|1)
-  (( $1 )) || return 0
-  SVC_STATUS[centrifugo]=OK
-  ok "Centrifugo: the closing pass synced /etc/nginx and wired ${CENTRIFUGO_WIRED:-0} server block(s)"
 }
 
 main() {
@@ -853,8 +840,6 @@ main() {
   # After the summary: a failed tuner exits through on_exit (report written,
   # paused web tier resumed) exactly as a standalone --optimize would.
   run_post_domain_optimize
-  # It can finish a --centrifugo step a stale nginx tree stopped.
-  services_failed || summary_ok=1
   if (( summary_ok )); then
     printf '\n%sAll installations completed successfully.%s\n' "$C_GREEN" "$C_RESET"
     exit 0

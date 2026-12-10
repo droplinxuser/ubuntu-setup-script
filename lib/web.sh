@@ -423,43 +423,6 @@ tune_ensure_in_location() {
   return 0
 }
 
-# A cached 500 (or a stale 500 served by fastcgi_cache_use_stale) hides a
-# recovered application and makes the error look permanent.  Older installs
-# carry the original policy; --optimize upgrades them in place so an existing
-# server gets the fix without a full reinstall.
-tune_cache_error_policy() {
-  local file=$1 label=$2 before after tmp
-  [[ -f $file ]] || return 0
-  # An include without a cache (h5bp/php_chev.conf since the guest cache moved
-  # to php_chev_cache.conf) has no error policy to repair.
-  grep -qE '^[[:space:]]*(fastcgi|proxy)_cache[[:space:]]' "$file" || return 0
-  before=$(file_md5 "$file")
-  sed_in_place -E '/^[[:space:]]*fastcgi_cache_use_stale/ s/[[:space:]]+http_500([[:space:]]|;)/\1/g' "$file"
-  # fastcgi_cache_valid is first-match in file order: a 5xx line placed after
-  # "any" is never reached and the error is cached for the "any" TTL.  Put
-  # (or move) the 0s line in front of the first fastcgi_cache_valid.
-  local l5 lany
-  l5=$(grep -nE '^[[:space:]]*fastcgi_cache_valid[[:space:]]+500([[:space:]]+[0-9]+)+[[:space:]]+0s;' "$file" | head -n1 | cut -d: -f1 || true)
-  lany=$(grep -nE '^[[:space:]]*fastcgi_cache_valid[[:space:]]+any[[:space:]]' "$file" | head -n1 | cut -d: -f1 || true)
-  if [[ -z $l5 ]] || { [[ -n $lany ]] && (( l5 > lany )); }; then
-    tmp=$(tmp_file)
-    awk '
-      /^[[:space:]]*fastcgi_cache_valid[[:space:]]+500([[:space:]]+[0-9]+)+[[:space:]]+0s;/ { next }
-      /^[[:space:]]*fastcgi_cache_valid[[:space:]]/ && !done {
-        print "fastcgi_cache_valid 500 502 503 504 0s;"
-        done = 1
-      }
-      { print }
-      END { if (!done) print "\nfastcgi_cache_valid 500 502 503 504 0s;" }
-    ' "$file" > "$tmp"
-    cat "$tmp" > "$file"
-  fi
-  after=$(file_md5 "$file")
-  [[ $before != "$after" ]] \
-    && tune_note "${label}: never cache error responses; stale 500 disabled"
-  return 0
-}
-
 # The shared FastCGI snippet historically captured PATH_INFO with
 # ^(.+?\.php)(/.*)$; that requires a trailing "/..." and can leave
 # $fastcgi_script_name empty for a bare /index.php.  try_files then sees the
@@ -590,10 +553,9 @@ tune_ensure_index() {
 XF_CACHE_KEY='"$request_method|$scheme|$host|$request_uri|$setup_xf_key_variation|$setup_xf_key_style|$setup_xf_key_language|$setup_cache_enc"'
 # The catch-all 443 server (conf.d/1.https.default.conf) used to finish the
 # handshake with the self-signed default certificate, whose CN/SAN is
-# `hostname -f`; a scanner hitting the bare IP learned the host name.  Hosts
-# deployed before server-configs-nginx 1.6.46 gain `ssl_reject_handshake on;`
-# (the default_ssl include stays: it carries the TLS session cache that
-# SNI vhosts resume from).  Only the shipped catch-all shape is touched.
+# `hostname -f`; a scanner hitting the bare IP learned the host name.  The
+# shipped catch-all carries `ssl_reject_handshake on;` (the default_ssl
+# include stays: it carries the TLS session cache that SNI vhosts resume from).
 #
 # A reverse proxy in front of the origin must send the site name as SNI, or
 # every handshake it makes is refused and the site answers 502 through it.
@@ -607,8 +569,8 @@ XF_CACHE_KEY='"$request_method|$scheme|$host|$request_uri|$setup_xf_key_variatio
 #   1               on: every proxy in front sends SNI (proxy_ssl_server_name
 #                   on; proxy_ssl_name $host)
 #   0               off
-# "Off" comments the directive out with a marker; "on" restores a line this
-# function commented out, or inserts one into a pre-1.6.46 catch-all.
+# Off comments the directive out with a marker; on restores a line this
+# function commented out.
 TLS_REJECT_OFF_MARK='# setup.sh: off, a reverse proxy in front may connect without SNI (SSL_REJECT_UNKNOWN_SNI)'
 
 # Reverse proxies the loaded configuration trusts or admits, one
@@ -617,8 +579,6 @@ TLS_REJECT_OFF_MARK='# setup.sh: off, a reverse proxy in front may connect witho
 #   set_real_ip_from ADDR             the proxy's X-Forwarded-For is trusted
 #   allow ADDR                        origin locked down to the proxy
 #   $realip_remote_addr != "ADDR"     the Pingvin-template 444 gate
-#   ADDR 1; # setup.sh exempt         rate-limit exemption a pre-1.21.71
-#                                     limit_req.conf still carries
 #   ADDR:https on;                    custom.d/https_trusted_peers.map
 # Directives sharing a line are split on ';' first.  Skipped: unix: sources
 # (a local socket never makes a TLS handshake), loopback, `all`, and
@@ -661,8 +621,7 @@ tls_reject_front_proxies() {
     for f in "${queue[@]}"; do
       [[ -f $f && $f != "$ranges" && -z ${seen[$f]:-} ]] || continue
       seen[$f]=1
-      # One directive per line, comments gone (the exempt marker is a
-      # comment, so it is read from the raw file below).
+      # One directive per line, comments gone.
       while IFS= read -r src; do
         [[ -z $src || $src == unix:* || $src == all ]] && continue
         [[ $src =~ ^(127\.|::1(/|$)) ]] && continue
@@ -673,7 +632,6 @@ tls_reject_front_proxies() {
             -e 's/^[[:space:]]*(set_real_ip_from|allow)[[:space:]]+"?([^"[:space:]]+)"?[[:space:]]*$/\2/p' \
             -e 's/.*\$realip_remote_addr[[:space:]]*!?[=~][[:space:]]*"?([0-9A-Fa-f.:\/]+)"?.*/\1/p' \
             -e 's/^[[:space:]]*"?([0-9A-Fa-f.:]+):https"?[[:space:]]+on[[:space:]]*$/\1/p'
-          sed -nE 's/^[[:space:]]*([0-9A-Fa-f.:\/]+)[[:space:]]+1[[:space:]]*;[[:space:]]*# setup\.sh exempt.*/\1/p' "$f"
         } 2>/dev/null)
       while IFS= read -r inc; do
         [[ $inc == /* ]] || inc="$target/$inc"
@@ -695,8 +653,7 @@ tune_default_tls_reject() {
   [[ -f $f ]] || return 0
   grep -qE '^[[:space:]]*listen[[:space:]].*443.*default_server' "$f" || return 0
   # The off path needs only the directive: an operator-edited catch-all
-  # (another return code, no `server_name _;`) is still switched off.  The
-  # insert path below keeps the strict shipped-shape checks.
+  # (another return code, no `server_name _;`) is still switched off.
   [[ $mode =~ ^(auto|0|1)$ ]] || mode=auto
   if [[ $mode == auto ]]; then
     proxies=$(tls_reject_front_proxies "$target" | sort -u | head -n 5 | paste -sd' ' -)
@@ -717,12 +674,6 @@ tune_default_tls_reject() {
     tune_note "1.https.default.conf: unknown/missing SNI refused again (no reverse proxy outside Cloudflare, or SSL_REJECT_UNKNOWN_SNI=1)"
     return 0
   fi
-  grep -qE '^[[:space:]]*ssl_reject_handshake[[:space:]]' "$f" && return 0
-  grep -qE '^[[:space:]]*server_name[[:space:]]+_;' "$f" || return 0
-  grep -qE '^[[:space:]]*return[[:space:]]+444;' "$f" || return 0
-  tune_insert_before "$f" '^[[:space:]]*include[[:space:]]+h5bp/default_ssl\.conf;' \
-    '  ssl_reject_handshake on;' \
-    "1.https.default.conf: unknown/missing SNI refused before a certificate is sent" || true
   return 0
 }
 
@@ -1345,89 +1296,6 @@ certbot_renewal_health() {
   return 0
 }
 
-# Names a file defines that would clash if it were loaded next to another
-# one: cache zones, limit_req zones and map target variables, one per line.
-nginx_http_defined_names() {
-  sed -E 's/#.*//' "$@" 2>/dev/null | awk '
-    { for (i = 1; i <= NF; i++) {
-        if ($i ~ /^keys_zone=/) { v = $i; sub(/^keys_zone=/, "", v); sub(/:.*/, "", v); print "zone:" v }
-        else if ($i ~ /^zone=/ && $0 ~ /limit_req_zone/) { v = $i; sub(/^zone=/, "", v); sub(/:.*/, "", v); print "zone:" v }
-      }
-      if ($1 == "map" && $3 ~ /^\$/) { v = $3; sub(/[{;].*/, "", v); print "var:" v }
-    }' | sort -u
-}
-
-# Old setup.sh releases generated http.d/zz-setup-*_conf files (inactive:
-# nginx.conf includes only *.conf) whose content later moved into active
-# files.  --optimize then reported them as "not included" with the advice to
-# re-run the deployment, which never changed anything; activating one would
-# even break `nginx -t` with a duplicate zone (zz-setup-wordpress-cache_conf
-# redefines keys_zone=fastcgicache, live host 2026-11-20).  An inactive
-# zz-setup-* file is retired (moved to /tmp, never deleted) only when every
-# zone and map variable it defines is already defined by a loaded file.
-tune_retire_superseded_setup_files() {
-  local target=$1 f name moved
-  local -a active=()
-  mapfile -t active < <(nginx_active_http_files "$target")
-  (( ${#active[@]} > 0 )) || return 0
-  local defined
-  defined=$(nginx_http_defined_names "${active[@]}")
-  for f in "$target"/http.d/zz-setup-*; do
-    [[ -f $f && $f != *.conf ]] || continue
-    local -a mine=()
-    mapfile -t mine < <(nginx_http_defined_names "$f")
-    (( ${#mine[@]} > 0 )) || continue
-    local superseded=1
-    for name in "${mine[@]}"; do
-      grep -qxF -- "$name" <<<"$defined" || { superseded=0; break; }
-    done
-    (( superseded )) || continue
-    moved=$(preserve_to_tmp "$f") || continue
-    [[ -n $moved ]] || continue
-    info "Retired superseded ${f#"$target"/} -> ${moved} (not deleted; its zones/maps are defined by loaded files)"
-    tune_note "${f#"$target"/}: superseded legacy file retired to ${moved}"
-  done
-  return 0
-}
-
-# server-configs-nginx 1.6.43-1.6.45 shipped
-# `if ($flarum_guest_cacheable$req_encoded_path)` in h5bp/php_flarum.conf.
-# An `if` reads a lone variable, so nginx looks up a variable literally named
-# "flarum_guest_cacheable$req_encoded_path" and `nginx -t` fails for every
-# Flarum vhost.  The encoded-path flag moves into the map (one 0/1 variable,
-# as XenForo/Chevereto do) and a missing background cache update is added.
-tune_flarum_cache_gate() {
-  local target=$1 inc map before_inc tmp
-  inc="$target/h5bp/php_flarum.conf"
-  map="$target/http.d/fastcgi_cache_flarum.conf"
-  [[ -f $inc ]] || return 0
-  before_inc=$(file_md5 "$inc")
-  if grep -qF 'if ($flarum_guest_cacheable$req_encoded_path)' "$inc" && [[ -f $map ]]; then
-    # Rewrite the map on a copy; both files change only when the copy has
-    # the shipped layout (an operator-edited map is left alone).
-    tmp=$(tmp_file)
-    sed -e 's/^map "\$guest_cache_method:\$flarum_guest_cookie:\$flarum_nocache_uri:\$http_authorization" \$flarum_guest_cacheable {$/map "$guest_cache_method:$flarum_guest_cookie:$flarum_nocache_uri:$req_encoded_path:$http_authorization" $flarum_guest_cacheable {/' \
-        -e 's/^\([[:space:]]*\)"1:0:0:" 1;$/\1"1:0:0:0:" 1;/' "$map" > "$tmp"
-    if grep -qF ':$req_encoded_path:$http_authorization" $flarum_guest_cacheable' "$tmp" \
-       && grep -qF '"1:0:0:0:" 1;' "$tmp"; then
-      cat "$tmp" > "$map"
-      sed_in_place 's/if (\$flarum_guest_cacheable\$req_encoded_path)/if ($flarum_guest_cacheable)/' "$inc"
-    else
-      tune_miss "Flarum guest-cache map not recognised; fix the if (\$flarum_guest_cacheable...) line in h5bp/php_flarum.conf by hand"
-    fi
-  fi
-  if grep -qE '^[[:space:]]*fastcgi_cache_lock[[:space:]]+on;' "$inc" \
-     && ! grep -qE '^[[:space:]]*fastcgi_cache_background_update' "$inc"; then
-    tune_insert_after "$inc" '^[[:space:]]*fastcgi_cache_lock[[:space:]]+on;' \
-      'fastcgi_cache_background_update on;' \
-      "php_flarum.conf: background cache update"
-  fi
-  if [[ $(file_md5 "$inc") != "$before_inc" ]]; then
-    tune_note "php_flarum.conf: guest-cache gate is one 0/1 variable; background cache update"
-  fi
-  return 0
-}
-
 tune_xf_cache_vary() {
   local file=$1
   [[ -f $file ]] || return 0
@@ -1457,80 +1325,6 @@ tune_xf_cache_vary() {
   if [[ $(file_md5 "$file") != "$before" ]]; then
     tune_note "$(basename "$file"): cache key varies on style/language/encoding"
   fi
-  return 0
-}
-
-# XenForo serves its own JS/CSS/images from /js, /styles and /data.  The
-# generated vhost only limits the methods, so browsers revalidate every asset.
-# Add one immutable, 30-day regex location (regex beats the existing prefix
-# blocks).  Idempotent and re-applied after the repository sync on every run.
-tune_xf_static_assets() {
-  local file=${1:-/etc/nginx/h5bp/xf2.conf}
-  [[ -f $file ]] || { tune_miss "XenForo include missing: ${file}"; return 0; }
-  grep -q 'setup.sh: static asset cache' "$file" && return 0
-  local tmp
-  tmp=$(tmp_file) || return 1
-  awk '
-    /^[[:space:]]*### End Xenforo/ && !done {
-      print "    # setup.sh: static asset cache (XenForo /js, /styles, /data)"
-      print "    location ~* ^/(?:js|styles|data)/(?:.*\\.(?:js|css|png|jpe?g|gif|svg|webp|avif|woff2?|ttf|eot|ico))$ {"
-      print "        # One Cache-Control header: `expires` would add a second one."
-      print "        expires off;"
-      print "        add_header Cache-Control \"public, max-age=2592000, immutable\";"
-      print "        # add_header and a regex location replace the inherited header set and"
-      print "        # the method limits of the /data/, /js/ and /styles/ prefix blocks."
-      print "        include h5bp/security/x-content-type-options.conf;"
-      print "        include h5bp/security/strict-transport-security.conf;"
-      print "        limit_except GET OPTIONS { deny all; }"
-      print "        access_log off;"
-      print "        try_files $uri =404;"
-      print "    }"
-      print ""
-      done = 1
-    }
-    { print }
-  ' "$file" > "$tmp"
-  commit_if_changed "$file" "$tmp" \
-    && tune_note "$(basename "$file"): static assets cached 30d (immutable)"
-  return 0
-}
-
-# Directives that may appear only once in the http context.  A custom
-# http.d file (for example zz-site-e-ratelimit.conf) can predate the canonical
-# limit_req.conf and carry its own limit_req_status/limit_req_log_level; the
-# repository sync then makes `nginx -t` fail with "directive is duplicate"
-# and the whole tree rolls back.  Keep the canonical definition and comment
-# the operator copy with a marker; --optimize already snapshots /etc/nginx.
-# Vhosts rendered from the XenForo and Chevereto templates before
-# server-configs-nginx 1.6.26 carry an unanchored route location:
-# "^/(admin.php|install)" also claims /install.sh or /install.log and
-# "^/(dashboard|update)" claims /update.log, ahead of the file-access deny
-# rules, and serves the file.  Existing vhosts are operator-owned and are not
-# re-rendered, so anchor exactly those two generated lines in place.
-tune_vhost_route_anchors() {
-  local target=${1:-/etc/nginx} file tmp
-  [[ -f $target/h5bp/location/security_leftover_files.conf ]] || return 0
-  for file in "$target"/conf.d/*.conf; do
-    [[ -f $file ]] || continue
-    grep -qF -e 'location ~ ^/(admin.php|install) {' \
-             -e 'location ~ ^/(dashboard|update) {' "$file" || continue
-    tmp=$(tmp_file) || return 1
-    awk '
-      function anchored(old, new,    at, ind) {
-        at = index($0, old)
-        if (!at) return 0
-        ind = substr($0, 1, at - 1)
-        print ind new
-        print ind "    include h5bp/location/security_leftover_files.conf;"
-        return 1
-      }
-      anchored("location ~ ^/(admin.php|install) {", "location ~ ^/(?:admin\\.php$|install(?:/|$)) {") { next }
-      anchored("location ~ ^/(dashboard|update) {", "location ~ ^/(?:dashboard|update)(?:/|$) {") { next }
-      { print }
-    ' "$file" > "$tmp"
-    commit_if_changed "$file" "$tmp" \
-      && tune_note "$(basename "$file"): route location anchored (leftover files no longer served)"
-  done
   return 0
 }
 
@@ -1726,8 +1520,8 @@ tune_vhost_cloudflare_ranges() {
 # wrote them); every other line is kept, commented out with
 # NGINX_HTTP3_OFF in front (not the '# setup-nginx-build-off: ' marker,
 # which `nginx-build.sh restore` would uncomment).  Only whole one-line
-# directives are touched.  h5bp/tls/http3.conf itself is an empty stub since
-# server-configs-nginx 1.7.7, so an include this misses still passes.
+# directives are touched.  h5bp/tls/http3.conf is gone from the repository;
+# hosts keep their old empty copy because the deploy rsync does not delete.
 # Every *.conf under the tree is scanned (the synced repository files carry
 # none of these, so in practice operator vhosts and snippets change).
 NGINX_HTTP3_OFF='# setup.sh: HTTP/3 removed (1.22.47): '
@@ -1890,166 +1684,12 @@ nginx_error_page_takeover() { # out [target] [binary]
   return 0
 }
 
-# server-configs-nginx 1.6.48 moved every deny rule of the four application
-# includes into one regex location per application
-# (h5bp/location/security_{xf,wp,chev,flarum}.conf, included by
-# php_xf.conf, php_wp.conf, php_chev_cache.conf/php_chev.conf and
-# php_flarum.conf).  Existing vhosts were rendered from the older templates
-# and still include the full basic*.conf (about twenty more regex locations
-# per request, tried twice) plus template blocks that only repeat what the
-# new rule does.  Bring a vhost onto the lean chain only where that is
-# provably safe:
-#   * basic_xf.conf / basic_flarum.conf / basic.conf become their
-#     header-only twins only when the same server block includes the app's
-#     PHP file directly (depth 1), so the new deny regex is in force there;
-#     a vhost whose PHP include was nested or rewritten to php.conf keeps
-#     the full set and is reported.
-#   * the XenForo template's admin.php|install block and the Chevereto
-#     template's app/importing/composer lines, dashboard|update block and
-#     CHEVERETO_LICENSE_KEY block are removed only in their shipped shape
-#     (comments, the security_* includes and php.conf/php_chev.conf only);
-#     a block with active auth_basic or other directives is kept.
-#   * the Chevereto /images/ nested denies are folded into one allowlist
-#     regex (a media extension on a path without "/."), which refuses
-#     everything the two deny lines refused.
-# Unchanged vhosts keep working and keep every deny rule; they only pay the
-# extra regex calls.  Every change is behind the caller's nginx -t gate.
-tune_vhost_lean_locations() {
-  local target=${1:-/etc/nginx} file tmp name counts switched removed kept
-  [[ -f $target/h5bp/location/security_xf.conf && -f $target/h5bp/basic_headers.conf ]] || return 0
-  for file in "$target"/conf.d/*.conf; do
-    [[ -f $file ]] || continue
-    name=${file##*/}
-    grep -qE '^[[:space:]]*include[[:space:]]+h5bp/(basic(_xf|_flarum)?\.conf|php_(xf|wp|chev_cache|chev|flarum)\.conf);' "$file" || continue
-    tmp=$(tmp_file) || return 1
-    awk '
-      function strip(s) { sub(/#.*/, "", s); return s }
-      function braces(s,   t, a, b) { t = s; a = gsub(/{/, "{", t); t = s; b = gsub(/}/, "}", t); return a - b }
-      function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
-      # 1 when every directive of a removable route block is one the new
-      # deny location already covers (no auth_basic, no nested location).
-      function body_allowed(b,   parts, np, p, x) {
-        if (index(b, "{") || index(b, "}")) return 0
-        np = split(b, parts, ";")
-        for (p = 1; p <= np; p++) {
-          x = trim(parts[p])
-          if (x == "") continue
-          if (x ~ /^include[ \t]+h5bp\/(location\/security_(root_archives|leftover_files|backup_files)|php|php_chev)\.conf$/) continue
-          if (x ~ /^try_files[ \t]/ || x == "internal") continue
-          return 0
-        }
-        return 1
-      }
-      function route_opener(c) {
-        return index(c, "location ~ ^/(?:admin\\.php$|install(?:/|$)) {") || index(c, "location ~ ^/(?:dashboard|update)(?:/|$) {") || index(c, "location /app/CHEVERETO_LICENSE_KEY {")
-      }
-      function flush(   i, j, k, line, code, depth, end, body, ok, inimg, imgopen, shape, imgstart, rest) {
-        # Pass 1: what the block includes at depth 1, nested PHP includes, and
-        # whether ^~ /images/ has exactly the shipped shape (deny, deny, media,
-        # return 403).
-        app = ""; nested = 0; depth = 0; imgopen = 0; imgok = 0; shape = ""
-        for (i = 1; i <= n; i++) {
-          code = strip(buf[i])
-          if (depth == 1 && code ~ /^[ \t]*include[ \t]+h5bp\/php_xf\.conf;/) app = app " xf"
-          if (depth == 1 && code ~ /^[ \t]*include[ \t]+h5bp\/php_flarum\.conf;/) app = app " flarum"
-          if (depth == 1 && code ~ /^[ \t]*include[ \t]+h5bp\/php_(wp|chev_cache|chev)\.conf;/) app = app " generic"
-          if (depth > 1 && code ~ /^[ \t]*include[ \t]+h5bp\/php(_xf|_wp|_chev_cache|_chev|_flarum)?\.conf;/) nested = 1
-          if (depth == 1 && index(code, "location ^~ /images/ {")) { imgopen = 1; shape = ""; imgstart = i }
-          else if (imgopen && depth == 2) {
-            if (index(code, DENY1)) shape = shape "1"
-            else if (index(code, DENY2)) shape = shape "2"
-            else if (index(code, MEDIA)) shape = shape "3"
-            else if (code ~ /^[ \t]*return[ \t]+403;[ \t]*$/) shape = shape "R"
-            else if (code ~ /^[ \t]*location[ \t]/) shape = shape "X"
-          }
-          depth += braces(code)
-          if (imgopen && i > imgstart && depth <= 1) { imgopen = 0; if (shape == "123R") imgok = 1 }
-        }
-        # Pass 2: emit with the edits.
-        depth = 0; inimg = 0
-        for (i = 1; i <= n; i++) {
-          line = buf[i]; code = strip(line)
-          if (depth == 1 && route_opener(code) && ((app ~ /xf/ && index(code, "admin")) || (app ~ /generic/ && !index(code, "admin")))) {
-            if (braces(code) == 0) {
-              # One-line block: its body is between the braces.
-              rest = code; sub(/^[^{]*{/, "", rest); sub(/}[^}]*$/, "", rest)
-              if (body_allowed(rest)) { removed++; continue }
-            } else {
-              k = depth + braces(code); body = ""; end = 0
-              for (j = i + 1; j <= n; j++) {
-                k += braces(strip(buf[j]))
-                if (k <= depth) { end = j; break }
-                body = body " " strip(buf[j])
-              }
-              if (end && body_allowed(body)) {
-                print "    # setup.sh: route block removed (h5bp/location/security_*.conf covers it)"
-                removed++
-                i = end
-                continue
-              }
-            }
-          }
-          if (depth == 1 && app ~ /generic/ && (index(code, "location ~ /(?:app|importing)/ { internal; }") || index(code, "location ~* /(app|content|lib)/.*\\.(po|php|lock|sql)$  { internal; }") || index(code, "location ~* /(?:composer\\.(?:json|lock)|\\.gitignore)$ { internal; }"))) {
-            removed++
-            continue
-          }
-          if (depth == 1 && app ~ /generic/ && index(line, "# app/ and importing/ are \"Require all denied\" upstream (.htaccess).")) continue
-          if (depth == 1 && index(code, "location ^~ /images/ {")) inimg = 1
-          if (inimg && imgok && app ~ /generic/ && depth == 2) {
-            if (index(code, DENY1) || index(code, DENY2)) continue
-            if (index(line, "# Nested deny: ^~ skips the server-level regex locations") || index(line, "# such as /images/.env or /images/x.sql would otherwise be served.")) continue
-            if (index(code, MEDIA)) {
-              match(line, /^[ \t]*/)
-              print substr(line, 1, RLENGTH) "location ~* \"(?s)^(?!.*/\\.).*\\.(?:gif|jpg|jpe|jpeg|png|ico|webp|avif|avifs|jxl|heic|heif|apng|bmp|svg|mov|mp4|webm|mkv|m4v|avi|mp3|ogg|oga|opus|m4a|wav)$\" {"
-              depth += braces(code)
-              continue
-            }
-          }
-          # basic*.conf -> header-only twin when the deny regex is in force.
-          if (depth == 1 && code ~ /^[ \t]*include[ \t]+h5bp\/basic_xf\.conf;/ && app ~ /xf/) { sub(/basic_xf\.conf;/, "basic_xf_headers.conf;", line); switched++ }
-          else if (depth == 1 && code ~ /^[ \t]*include[ \t]+h5bp\/basic_flarum\.conf;/ && app ~ /flarum/) { sub(/basic_flarum\.conf;/, "basic_flarum_headers.conf;", line); switched++ }
-          else if (depth == 1 && code ~ /^[ \t]*include[ \t]+h5bp\/basic\.conf;/ && app ~ /generic/) { sub(/basic\.conf;/, "basic_headers.conf;", line); switched++ }
-          else if (depth == 1 && code ~ /^[ \t]*include[ \t]+h5bp\/basic(_xf|_flarum)?\.conf;/ && nested) kept++
-          print line
-          depth += braces(code)
-          if (inimg && depth <= 1) inimg = 0
-        }
-        n = 0
-      }
-      BEGIN {
-        n = 0; inb = 0
-        DENY1 = "location ~* /\\.(?!well-known/) { deny all; }"
-        DENY2 = "location ~* \\.(?:env|bak|old|orig|sql|sql\\.gz|log|ini|conf|sh|php|phtml|phar)$ { deny all; }"
-        MEDIA = "location ~* \\.(gif|jpg|jpe|jpeg|png|ico|webp|avif|avifs|jxl|heic|heif|apng|bmp|svg|mov|mp4|webm|mkv|m4v|avi|mp3|ogg|oga|opus|m4a|wav)$ {"
-      }
-      {
-        code = strip($0)
-        if (!inb && code ~ /^[ \t]*server[ \t]*{/) { inb = 1; d = 0; n = 0 }
-        if (inb) {
-          buf[++n] = $0
-          d += braces(code)
-          if (d <= 0) { flush(); inb = 0 }
-          next
-        }
-        print
-      }
-      END {
-        if (inb) flush()
-        printf "%d %d %d\n", switched + 0, removed + 0, kept + 0 > "/dev/stderr"
-      }
-    ' "$file" > "$tmp" 2> "${tmp}.counts"
-    counts=$(cat "${tmp}.counts" 2>/dev/null); rm -f "${tmp}.counts"
-    read -r switched removed kept <<<"${counts:-0 0 0}"
-    if commit_if_changed "$file" "$tmp"; then
-      tune_note "${name}: lean deny chain (${switched} basic include(s) switched, ${removed} template rule(s) folded)"
-    fi
-    if (( kept > 0 )); then
-      tune_miss "${name}: deny rules kept server-wide (the application PHP include is nested); only the per-request cost differs"
-    fi
-  done
-  return 0
-}
-
+# Directives that may appear only once in the http context.  A custom
+# http.d file (for example zz-site-e-ratelimit.conf) can predate the canonical
+# limit_req.conf and carry its own limit_req_status/limit_req_log_level; the
+# repository sync then makes `nginx -t` fail with "directive is duplicate"
+# and the whole tree rolls back.  Keep the canonical definition and comment
+# the operator copy with a marker; --optimize already snapshots /etc/nginx.
 NGINX_SINGLE_HTTP_DIRECTIVES=(limit_req_status limit_conn_status
                               limit_req_log_level limit_conn_log_level
                               limit_req_dry_run limit_conn_dry_run)
@@ -2145,49 +1785,6 @@ nginx_vhost_root() {
   fi
   root=${root%\"}; root=${root#\"}
   printf '%s' "${root%/}"
-}
-
-# Remove the FastCGI upstream keepalive cache from nginx.conf.  Every idle
-# connection in that cache occupies one PHP-FPM worker (FPM waits on the open
-# socket for the next request), and the cache is per nginx worker, so the
-# total can reach keepalive x worker_processes and pin the whole FPM pool.
-# A request that then lands on an nginx worker without a cached connection
-# waits for keepalive_timeout (60 s upstream default) before a worker frees.
-# Measured on the live XenForo origin: 4-7 of 64 non-cacheable /login
-# requests stalled 60-112 s with keepalive 16; with the cache removed, 3 x
-# 128 requests stayed at p99 33-38 ms / max 93 ms and p50 was unchanged.
-nginx_disable_php_keepalive() {
-  local file=${1:-} tmp
-  [[ -n $file && -f $file ]] || return 0
-  tmp=$(tmp_file) || return 1
-  awk '
-    /^[[:space:]]*upstream[[:space:]]+local_php[[:space:]]*\{/ { in_php = 1 }
-    in_php && /^[[:space:]]*keepalive([[:space:]]|_timeout[[:space:]])/ { next }
-    in_php && /^[[:space:]]*#[[:space:]]*Reuse enough idle FastCGI/ { next }
-    in_php && /^[[:space:]]*\}/ { in_php = 0 }
-    { print }
-  ' "$file" > "$tmp" || return 1
-  commit_if_changed "$file" "$tmp" \
-    && tune_note "nginx.conf: removed the PHP upstream keepalive cache (idle connections pin FPM workers)"
-  return 0
-}
-
-# `fastcgi_keep_conn on` only has an effect when an upstream keepalive cache
-# exists (nginx's documentation requires the keepalive directive).  Set it to
-# off in every PHP include so a future keepalive value cannot silently pin
-# the pool again, and so an old config tree gets the same behaviour as the
-# current repository default.
-nginx_disable_php_keep_conn() {
-  local target=${1:-/etc/nginx} file
-  for file in "$target"/h5bp/php*.conf; do
-    [[ -f $file ]] || continue
-    # The current repository already ships `off`; only an old tree has
-    # something to rewrite, and "nothing to do" is not a missed tune.
-    grep -qE '^[[:space:]]*fastcgi_keep_conn[[:space:]]+on;' "$file" || continue
-    tune_replace "$file" '^([[:space:]]*fastcgi_keep_conn[[:space:]]+)on;' '\1off;' \
-      "${file#"$target"/}: fastcgi_keep_conn=off"
-  done
-  return 0
 }
 
 # Point the server of `upstream local_php` in nginx.conf at a PHP-FPM
@@ -2513,8 +2110,6 @@ tune_nginx_configs() {
   tune_replace "$nginx_conf" '^([[:space:]]*worker_rlimit_nofile[[:space:]]+)[0-9]+;' "\\1${worker_rlimit};" "nginx.conf: worker_rlimit_nofile=${worker_rlimit}"
   tune_replace "$nginx_conf" '^([[:space:]]*worker_connections[[:space:]]+)[0-9]+;' "\\1${worker_connections};" "nginx.conf: worker_connections=${worker_connections}"
   tune_replace "$nginx_conf" '^([[:space:]]*client_body_buffer_size[[:space:]]+).*;' "\\1${body_buffer};" "nginx.conf: client_body_buffer_size=${body_buffer}"
-  nginx_disable_php_keepalive "$nginx_conf"
-  nginx_disable_php_keep_conn "$target"
 
   if ! grep -qE '^[[:space:]]*worker_rlimit_nofile[[:space:]]' "$nginx_conf"; then
     tune_insert_after "$nginx_conf" '^[[:space:]]*worker_processes[[:space:]]' \
@@ -2726,23 +2321,13 @@ tune_nginx_configs() {
     tune_replace "$php_conf" '^([[:space:]]*fastcgi_busy_buffers_size[[:space:]]+).*;' "\\1${fastcgi_busy};" "${php_conf#"${target}"/}: fastcgi_busy_buffers_size=${fastcgi_busy}"
   done
 
-  tune_cache_error_policy "$target/h5bp/wordpress_cache.conf" "h5bp/wordpress_cache.conf"
-  tune_cache_error_policy "$target/h5bp/php_xf.conf" "h5bp/php_xf.conf"
-  tune_cache_error_policy "$target/h5bp/php_xf_proxy.conf" "h5bp/php_xf_proxy.conf"
-  tune_cache_error_policy "$target/h5bp/php_chev.conf" "h5bp/php_chev.conf"
-  tune_cache_error_policy "$target/h5bp/php_chev_cache.conf" "h5bp/php_chev_cache.conf"
-  tune_cache_error_policy "$target/h5bp/php_flarum.conf" "h5bp/php_flarum.conf"
   # The cache key references $setup_cache_enc, so the map that defines it
   # must exist before the first XenForo vhost is tested (a fresh install
   # tunes the include long before --domain app=xf runs).
   ensure_xf_cookie_bypass_map "$target" || true
-  tune_flarum_cache_gate "$target"
   tune_default_tls_reject "$target"
   tune_xf_cache_vary "$target/h5bp/php_xf.conf"
   tune_xf_cache_vary "$target/h5bp/php_xf_proxy.conf"
-  tune_xf_static_assets "$target/h5bp/xf2.conf"
-  tune_vhost_route_anchors "$target"
-  tune_vhost_lean_locations "$target"
   tune_vhost_cloudflare_ranges "$target"
 
   tune_summary "nginx summary: ${nproc} CPU / ${mem_mb}MB RAM / ${disk_class} / cache_budget=${cache_total_mb}MB"
@@ -3251,26 +2836,9 @@ php_opcache_persist_one() {
   return 0
 }
 
-# The WordPress JIT and page-gzip opt-outs were removed in 1.22.50: drop a
-# line an older release persisted (the --optimize profile reset clears it too)
-# and say once that the environment variable is ignored.
-persist_php_retired_opts() {
-  local f=${SETUP_TUNING_FILE:-/etc/default/setup-tuning} v
-  for v in SETUP_PHP_JIT_WORDPRESS SETUP_PHP_PAGE_GZIP; do
-    [[ -n ${!v+x} ]] && tune_note "PHP: ${v} was removed in 1.22.50 and is ignored (the JIT and page gzip are always on)"
-  done
-  [[ ${EUID} -eq 0 || -n ${SETUP_TUNING_FILE:-} ]] || return 0
-  if [[ -f $f && ! -L $f ]] && grep -qE '^(export[[:space:]]+)?(PHP_JIT_WORDPRESS|PHP_PAGE_GZIP)=' "$f"; then
-    sed_in_place -E '/^(export[[:space:]]+)?(PHP_JIT_WORDPRESS|PHP_PAGE_GZIP)=/d' "$f"
-    tune_note "PHP: removed the retired PHP_JIT_WORDPRESS / PHP_PAGE_GZIP pins from ${f}"
-  fi
-  return 0
-}
-
 persist_php_jit() {
   # PHP_BUILD / PHP_FPM_MODULES are no longer persisted: 1.22 always builds
   # PHP from source with a static extension set (lib/php-build.sh).
-  persist_php_retired_opts
   php_opcache_persist_one PHP_OPCACHE_FILE_OVERRIDE "${PHP_OPCACHE_FILE_OVERRIDE:-1}" "${PHP_OPCACHE_FILE_OVERRIDE_PERSIST:-0}" 1
 }
 
@@ -3928,26 +3496,6 @@ nginx_secure_auth_files() {
   return 0
 }
 
-# Sync CONFIG_SOURCE_DIR into /etc/nginx and normalise what a checkout can
-# carry (ownership, modes, macOS AppleDouble files, sample keys).  The caller
-# has already run fetch_server_configs.
-# 0 when CERT is a self-signed certificate whose CN is this host's name
-# (short or FQDN): the catch-all certificate releases before 1.22.58 made.
-default_cert_names_host() { # cert
-  local subj issuer cn h
-  command -v openssl >/dev/null 2>&1 || return 1
-  subj=$(openssl x509 -noout -subject -nameopt RFC2253 -in "$1" 2>/dev/null) || return 1
-  issuer=$(openssl x509 -noout -issuer -nameopt RFC2253 -in "$1" 2>/dev/null) || return 1
-  [[ ${subj#subject=} == "${issuer#issuer=}" ]] || return 1
-  [[ $subj =~ CN=([^,]+) ]] || return 1
-  cn=${BASH_REMATCH[1]}
-  [[ $cn == origin ]] && return 1
-  for h in "$(hostname -f 2>/dev/null || true)" "$(hostname 2>/dev/null || true)"; do
-    [[ -n $h && ${cn,,} == "${h,,}" ]] && return 0
-  done
-  return 1
-}
-
 # Every certificate this script generates (the catch-all / Cloudflare origin
 # pair and the per-domain self-signed pairs) is ECDSA P-256 (1.22.60,
 # operator decision: every site is behind Cloudflare).  P-256 is the
@@ -3976,32 +3524,6 @@ self_signed_pair_write() { # dir cn san
   return 1
 }
 
-# The per-domain self-signed pairs create_domains wrote before 1.22.60 are
-# RSA-2048: each one (self-signed, CN = its directory's name under
-# TARGET/ssl) is replaced once by an ECDSA pair with the same names.  A
-# CA-issued or Cloudflare Origin CA certificate, one with another CN, a
-# symlink and the catch-all (default/) are never touched.
-nginx_domain_certs_ensure() { # ssl dir (TARGET/ssl)
-  local d name subj issuer
-  command -v openssl >/dev/null 2>&1 || return 0
-  for d in "$1"/*/; do
-    d=${d%/}; name=${d##*/}
-    [[ $name == default || -L $d || -L $d/fullchain.pem || -L $d/privkey.pem ]] && continue
-    [[ -s $d/fullchain.pem && -s $d/privkey.pem ]] || continue
-    subj=$(openssl x509 -noout -subject -nameopt RFC2253 -in "$d/fullchain.pem" 2>/dev/null) || continue
-    issuer=$(openssl x509 -noout -issuer -nameopt RFC2253 -in "$d/fullchain.pem" 2>/dev/null) || continue
-    [[ ${subj#subject=} == "${issuer#issuer=}" ]] || continue
-    [[ $subj =~ ^subject=[[:space:]]*CN=(.+)$ && ${BASH_REMATCH[1]} == "$name" ]] || continue
-    [[ $(cert_key_type "$d/fullchain.pem") == rsa ]] || continue
-    if self_signed_pair_write "$d" "$name" "DNS:${name},DNS:www.${name}"; then
-      info "nginx: self-signed certificate of ${name} changed from RSA to ECDSA P-256"
-    else
-      warn "nginx: could not regenerate the self-signed certificate of ${name} (openssl failed); the RSA pair stays"
-    fi
-  done
-  return 0
-}
-
 # rsa, ec or nothing (unreadable, another algorithm) for CERT's public key.
 cert_key_type() { # cert
   local text
@@ -4013,49 +3535,23 @@ cert_key_type() { # cert
   return 0
 }
 
-# 0 when CERT is the self-signed CN=origin certificate this script makes
-# (1.22.58+).  An operator certificate (another name, or issued by a CA) is
-# never replaced.  LibreSSL prints "subject= CN=..." with a space.
-origin_cert_is_ours() { # cert
-  local subj issuer
-  command -v openssl >/dev/null 2>&1 || return 1
-  subj=$(openssl x509 -noout -subject -nameopt RFC2253 -in "$1" 2>/dev/null) || return 1
-  issuer=$(openssl x509 -noout -issuer -nameopt RFC2253 -in "$1" 2>/dev/null) || return 1
-  [[ ${subj#subject=} == "${issuer#issuer=}" ]] || return 1
-  [[ $subj =~ ^subject=[[:space:]]*CN=origin$ ]]
-}
-
 # The catch-all 443 server needs a unique local certificate.  The repository
 # ships no private key; generate one per host instead.  Its name is the
-# neutral "origin" (1.22.58): it named the server's hostname, which a scan
-# without SNI read whenever the handshake rejection is off, linking the
-# address to the host.  A certificate this function made with the hostname
-# is replaced once, and so is one of ours with an RSA key (every pair
-# before 1.22.60; origin_cert_key_type).  self_signed_pair_write keeps the
-# old pair if openssl fails; the caller's reload picks the new one up.
+# neutral "origin" (1.22.58): the server's hostname, read by a scan without
+# SNI whenever the handshake rejection is off, would link the address to the
+# host.  A missing pair is generated as CN=origin P-256
+# (origin_cert_key_type); an existing pair is never replaced.  The caller's
+# reload picks the new one up.
 nginx_origin_cert_ensure() { # dir (TARGET/ssl/default)
-  local dir=$1 regen=0 want have=""
-  want=$(origin_cert_key_type)
-  if [[ ! -s "$dir/fullchain.pem" || ! -s "$dir/privkey.pem" ]]; then
-    regen=1
-  elif default_cert_names_host "$dir/fullchain.pem"; then
-    regen=2
-  elif origin_cert_is_ours "$dir/fullchain.pem"; then
-    have=$(cert_key_type "$dir/fullchain.pem")
-    if [[ -n $have && $have != "$want" ]]; then regen=3; fi
-  fi
-  (( regen )) || return 0
-  if self_signed_pair_write "$dir" origin "DNS:origin"; then
-    case $regen in
-      2) info "nginx: catch-all certificate renamed to CN=origin (it named this host)" ;;
-      3) info "nginx: origin certificate key changed from ${have^^} to ECDSA P-256" ;;
-    esac
-  else
-    warn "nginx: could not generate the catch-all certificate (openssl failed)"
-  fi
+  local dir=$1
+  [[ -s $dir/fullchain.pem && -s $dir/privkey.pem ]] && return 0
+  self_signed_pair_write "$dir" origin "DNS:origin" || warn "nginx: could not generate the catch-all certificate (openssl failed)"
   return 0
 }
 
+# Sync CONFIG_SOURCE_DIR into /etc/nginx and normalise what a checkout can
+# carry (ownership, modes, macOS AppleDouble files, sample keys).  The caller
+# has already run fetch_server_configs.
 deploy_nginx_tree() {
   local target=/etc/nginx
   local log_dir="${LOG_ROOT}/nginx"
@@ -4095,26 +3591,6 @@ deploy_nginx_tree() {
   local -a stale=()
   mapfile -t stale < <(find "$target" -name '._*' 2>/dev/null || true)
   (( ${#stale[@]} > 0 )) && retire_paths "${stale[@]}"
-
-  # Legacy demo/error pages, sample keys and superseded sample templates that
-  # older deployments may still carry, plus old setup.sh-managed overrides
-  # that duplicated the cache zones, log_format and limiter variables now
-  # provided by the repository tree.
-  # None of these ship in the current repository, so each is retired once per
-  # host; they go to /tmp, never to rm, per the file-safety policy.
-  retire_paths "$target/test" \
-        "$target"/v3.html "$target"/ua.html "$target"/503.html \
-        "$target"/ssl/default/certificate.pem "$target"/ssl/default/private.key \
-        "$target"/conf.d/templates/sample_basic_php.conf \
-        "$target"/conf.d/templates/sample_psi.conf \
-        "$target"/conf.d/templates/sample_pingvin_proxy.conf \
-        "$target"/conf.d/templates/sample_proxy_pass.conf \
-        "$target/http.d/98_setup_cache.conf" \
-        "$target/http.d/99_setup_overrides.conf" \
-        "$target/http.d/limit_req_whitelist.conf" \
-        "$target/http.d/referer_map.conf" \
-        "$target/h5bp/tls/private.key" \
-        "$target/h5bp/tls/certificate.pem"
 
   # Re-add any operator-referenced upstream the new tree dropped (rsync
   # overwrites the file that used to define it; a custom vhost survives).
@@ -4174,7 +3650,6 @@ deploy_nginx_tree() {
 
   # The catch-all / Cloudflare origin certificate (nginx_origin_cert_ensure).
   nginx_origin_cert_ensure "$target/ssl/default"
-  nginx_domain_certs_ensure "$target/ssl"
 
   # Central log and cache directories.  All service logs live under
   # /var/www/logs so they can be collected as one tree.
@@ -4187,10 +3662,6 @@ deploy_nginx_tree() {
     chown www-data:www-data "$cache_dir" 2>/dev/null || true
     chmod 750 "$cache_dir"
   done
-
-  # Before the first test of the synced tree, so that test never reads a
-  # superseded file.
-  tune_retire_superseded_setup_files "$target"
 
   # nginx -t opens the temp paths under /var/cache/nginx and the log
   # directory; A's tmpfiles.d entry creates them (R70, R84).
@@ -4239,34 +3710,11 @@ deploy_nginx_tree() {
   return 0
 }
 
-# Files named with a double underscore are a botched `.conf` rename from an
-# old layout.  nginx.conf includes `http.d/*.conf`, so they are never loaded
-# and only make the tuner warn about a stale cache zone (e.g.
-# `proxy_cache__conf`).  Move them to /tmp; never delete.
-retire_nginx_double_underscore() {
-  local target=${1:-/etc/nginx} file moved
-  for file in "$target"/http.d/*__conf; do
-    [[ -f $file ]] || continue
-    moved=$(preserve_to_tmp "$file" 2>/dev/null || true)
-    if [[ -n $moved ]]; then
-      info "Retired legacy nginx file ${file} -> ${moved} (not deleted)"
-    else
-      warn "Could not move legacy nginx file ${file}; leaving it in place"
-    fi
-  done
-  return 0
-}
-
-# The nginx tree (CONFIG_REPO_REF, SCN main) into /etc/nginx.
-# The 1.21 tree also shipped scripts/limit_nofile.conf and
-# scripts/etc_default_nginx for a unit drop-in and /etc/default/<server>.
-# The nginx.service written by lib/nginx-build.sh sets LimitNOFILE=524288 and
-# UMask=0027 itself and reads no /etc/default file, so neither is required
-# or installed any more.
+# The nginx tree (CONFIG_REPO_REF, SCN main) into /etc/nginx.  Limits live in
+# the nginx.service written by lib/nginx-build.sh.
 sync_nginx_repo_configs() {
   fetch_server_configs || return 1
   deploy_nginx_tree || return 1
-  retire_nginx_double_underscore /etc/nginx
   return 0
 }
 

@@ -807,11 +807,7 @@ mariadb_strip_install_block() {
   local cnf=${3:-/etc/mysql/mariadb.conf.d/50-server.cnf}
   local tmp keys
   [[ -f $cnf ]] || return 0
-  # log_slow_admin_statements is a deprecated MariaDB 11.8 alias
-  # (--log-slow-filter owns it now).  It is no longer generated, but old
-  # managed blocks still carry it, so strip it as a legacy key.
-  keys=$( { mariadb_performance_settings "$size_mb" "$max_conn"; mariadb_logging_settings; \
-            printf 'log_slow_admin_statements = 1\n'; } 2>/dev/null \
+  keys=$( { mariadb_performance_settings "$size_mb" "$max_conn"; mariadb_logging_settings; } 2>/dev/null \
     | sed -n 's/^\([a-z0-9_]*\)[[:space:]]*=.*/\1/p' | paste -sd'|' -)
   [[ -n $keys ]] || return 0
   tmp=$(tmp_file) || return 1
@@ -1284,8 +1280,7 @@ innodb_write_io_threads = ${MARIADB_PROFILE_IO_THREADS}
 innodb_flush_log_at_trx_commit = 2
 EOF
   # The per-file knobs arrived in 11.0 (innodb_flush_method is deprecated
-  # there); an 11.4 server from the MariaDB repository used to get the
-  # deprecated key (1.22.50).
+  # there).
   # loose-innodb_log_write_ahead_size = 4096 (1.22.59): redo writes padded to
   # 4 KiB on drives that report 512-byte blocks; inserts -2.5 % s on Intel,
   # no load slower on AMD.  loose-: older 11.x patch releases lack the key.
@@ -2047,10 +2042,8 @@ install_valkey() {
 #
 # TCP (8th argument, 1.22.5, decided by valkey_tcp_decide): "socket" writes
 # `port 0` (socket only) and remembers the TCP port in a marker, "tcp"
-# writes that TCP port (the 1.22.5 "tcp-on" mode went with `--valkey
-# tcp=on` in 1.22.28; its marker is dropped).  Empty leaves any port line
-# as it is.  A kept operator
-# bind always keeps TCP.
+# writes that TCP port.  Empty leaves any port line as it is.  A kept
+# operator bind always keeps TCP.
 valkey_apply_config() {
   local conf=$1 kind=$2 max_mb=$3 policy=$4 socket=${5:-} adopt=${6:-} tcp=${7:-}
   local keep_persist="" keep_bind="" dir dbfile port port_re=""
@@ -2103,7 +2096,7 @@ valkey_apply_config() {
   tmp=$(tmp_file) || { write_failed "$conf" "no scratch file"; return 1; }
   if [[ -f $conf ]]; then
     sed -E \
-      -e '/^# setup\.sh (kept operator (persistence|bind)|valkey tcp=on|socket-only: tcp port [0-9]+)$/d' \
+      -e '/^# setup\.sh (kept operator (persistence|bind)|socket-only: tcp port [0-9]+)$/d' \
       -e "/^[[:space:]]*(bind|protected-mode|save|maxmemory|maxmemory-policy|maxmemory-samples|supervised|io-threads|io-threads-do-reads|tcp-backlog|tcp-keepalive|timeout|maxclients|hz|appendonly|lazyfree-[a-z-]+|unixsocket|unixsocketperm|logfile|dir|dbfilename|rdbcompression|rdb-save-incremental-fsync|stop-writes-on-bgsave-error|shutdown-on-sigterm${port_re})[[:space:]]/d" \
       -e '/^# setup\.sh managed valkey$/d' \
       "$conf" > "$tmp" || { write_failed "$conf" "staging copy"; return 1; }

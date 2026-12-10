@@ -106,8 +106,8 @@ install_stripped() { # src dst
 # arch_capabilities, hypervisor, constant_tsc, ...) never count: a routine
 # kernel-update reboot must not look like a CPU change, because a change
 # keeps every compiled service down until the native rebuild finished.
-# Linux spells three of the extensions differently (pni = SSE3, abm = LZCNT,
-# rdrand); they are mapped to the allow-list names.  aarch64: implementer,
+# Linux spells two of the extensions differently (pni = SSE3, abm = LZCNT);
+# they are mapped to the allow-list names.  aarch64: implementer,
 # architecture, variant, part, revision and the Features line.
 #
 # rdrnd and rdseed are not part of the fingerprint (1.22.4).  The kernel
@@ -141,7 +141,7 @@ cpu_fingerprint_text() {
   [[ -r $info ]] || return 0
   awk -F'[[:space:]]*:[[:space:]]*' -v allow="$CPU_ISA_FLAGS" '
     BEGIN { n = split(allow, a, " "); for (i = 1; i <= n; i++) ok[a[i]] = 1
-            alias["pni"] = "sse3"; alias["abm"] = "lzcnt"; alias["rdrand"] = "rdrnd"
+            alias["pni"] = "sse3"; alias["abm"] = "lzcnt"
             alias["3dnowprefetch"] = "prfchw" }
     # The first processor block only: every core of one host is the same CPU.
     /^[[:space:]]*$/ { if (seen) exit; next }
@@ -211,8 +211,8 @@ cpu_fingerprint_superset() { # BUILT BUILT_TEXT
   local -a rec
   IFS=, read -r -a rec <<<"${btext##*isa=}"
   for f in "${rec[@]}"; do
-    # x86: a recorded flag outside today's allow-list (rdrnd, a dropped
-    # name) is not compared; aarch64 Features are all ISA.
+    # x86: a recorded flag outside today's allow-list (a name dropped from
+    # the list) is not compared; aarch64 Features are all ISA.
     [[ $nid == *"CPU implementer="* || " $CPU_ISA_FLAGS " == *" $f "* ]] || continue
     [[ ",${now##*isa=}," == *",$f,"* ]] || return 1
   done

@@ -936,10 +936,10 @@ out=$(fts_dropin 0 0 10.11.14)
 check "flush: 10.11 keeps innodb_flush_method = O_DIRECT" has "$out" "innodb_flush_method = O_DIRECT"
 check "flush: ... and no per-file knobs" lacks "$out" "innodb_data_file_buffering"
 not_cnf_same() { ! cnf_only_pool_changed "$1" "$2"; }
-printf '[mysqld]\ninnodb_buffer_pool_size = 1G\n# MariaDB <= 11.7 uses the legacy flush method.\ninnodb_flush_method = O_DIRECT\nsort_buffer_size = 1M\n' > "$TMP/fl-old.cnf"
+printf '[mysqld]\ninnodb_buffer_pool_size = 1G\n# MariaDB 10.x uses the legacy flush method.\ninnodb_flush_method = O_DIRECT\nsort_buffer_size = 1M\n' > "$TMP/fl-old.cnf"
 printf '[mysqld]\ninnodb_buffer_pool_size = 1G\n# MariaDB 11.0+ per-file buffering knobs (OFF = O_DIRECT).\ninnodb_data_file_buffering = OFF\ninnodb_data_file_write_through = OFF\ninnodb_log_file_buffering = OFF\ninnodb_log_file_write_through = OFF\nsort_buffer_size = 1M\n' > "$TMP/fl-new.cnf"
 printf '[mysqld]\ninnodb_buffer_pool_size = 1G\ninnodb_flush_method = fsync\nsort_buffer_size = 1M\n' > "$TMP/fl-fsync.cnf"
-check "flush: O_DIRECT -> the 11.0+ per-file knobs alone needs no restart" cnf_only_pool_changed "$TMP/fl-old.cnf" "$TMP/fl-new.cnf"
+check "flush: 10.x O_DIRECT -> the 11.0+ per-file knobs alone needs no restart" cnf_only_pool_changed "$TMP/fl-old.cnf" "$TMP/fl-new.cnf"
 check "flush: fsync -> the per-file knobs is still a restart-only change" not_cnf_same "$TMP/fl-fsync.cnf" "$TMP/fl-new.cnf"
 
 # 1.22.59: redo write-ahead 4096 on 11.0+, loose- and deferred to the next restart.

@@ -14,9 +14,8 @@
 # ---------------------------------------------------------------------------
 
 # The nginx fd limit and UMask live in our nginx.service (lib/nginx-build.sh
-# writes LimitNOFILE=524288 and UMask=0027), so --optimize writes no
-# nginx.service.d drop-in and no /etc/default/nginx any more (1.21's
-# ensure_nginx_limits and the synced scripts/limit_nofile.conf are gone).
+# writes LimitNOFILE=524288 and UMask=0027); --optimize writes no nginx
+# limits drop-in and no /etc/default/nginx.
 
 # ---------------------------------------------------------------------------
 # Shared post-nginx PHP refresh
@@ -129,8 +128,8 @@ optimize_nginx() {
   version=$("$nginx_bin" -v 2>&1 | head -n1 || true)
   opt_report "## nginx"
   opt_report "- Version: \`${version:-unknown}\`; active: ${active}"
-  # The tree is all the sync and the tuner write (the unit's limits are in
-  # our nginx.service, not in a drop-in or /etc/default/nginx).
+  # The tree is all the sync and the tuner write; the unit's limits are in
+  # our nginx.service.
   opt_backup /etc/nginx nginx
   tune_reset_changes
 
@@ -447,8 +446,7 @@ optimize_php_services() {
     # Replace a stale managed php.ini copy before tuning.  Keep the live
     # timezone; everything else follows configs/php/custom_dan.ini.
     # (The fd/core limits and the graceful stop are part of our unit text,
-    # php_build_unit_text: the 1.21 limits drop-in is moved aside by
-    # php_build_unit_write and must not be written again here.)
+    # php_build_unit_text; no limits drop-in is written here.)
     sync_php_ini_template "$ver"
     if ! tune_php_fpm_version "$ver"; then
       opt_restore "/etc/php/${ver}" "php-${ver}" || true
@@ -616,17 +614,17 @@ MARIADB_ONLINE_KEYS=$(IFS='|'; printf '%s' "${MARIADB_ONLINE_ORDER[*]}")
 # loose-innodb_log_write_ahead_size (1.22.59) is read-only: a 2.5 % insert
 # gain waits for the next natural restart.
 MARIADB_DEFERRED_KEYS='loose-innodb_buffer_pool_size_max|innodb_open_files|innodb_log_buffer_size|aria_pagecache_buffer_size|innodb_ft_cache_size|innodb_ft_total_cache_size|loose-innodb_log_write_ahead_size'
-# innodb_flush_method = O_DIRECT and the four 11.0+ per-file knobs at OFF are
-# one setting written two ways: 1.22.50 moved MariaDB 11.0-11.7 from the
-# first (deprecated there) to the second, and that swap alone must not
-# restart the database.  Any other flush method still differs.
+# innodb_flush_method = O_DIRECT (MariaDB 10.x) and the four 11.0+ per-file
+# knobs at OFF are one setting written two ways: a server moving from 10.x to
+# 11.x flips the drop-in between them, and that alone must not restart the
+# database.  Any other flush method still differs.
 MARIADB_FLUSH_SAME='innodb_flush_method[[:space:]]*=[[:space:]]*O_DIRECT[[:space:]]*$|innodb_(data|log)_file_(buffering|write_through)[[:space:]]*=[[:space:]]*OFF[[:space:]]*$'
 cnf_only_pool_changed() {
   local old=$1 new=$2
   [[ -f $old && -f $new ]] || return 1
   diff -q \
-    <(grep -vE "^[[:space:]]*(${MARIADB_ONLINE_KEYS}|${MARIADB_DEFERRED_KEYS})[[:space:]]*=" "$old" | grep -vE "^[[:space:]]*(${MARIADB_FLUSH_SAME})" | grep -vE '^# MariaDB (11\.[08]\+ per-file buffering knobs|<= 11\.7 uses the legacy flush method|10\.x uses the legacy flush method)') \
-    <(grep -vE "^[[:space:]]*(${MARIADB_ONLINE_KEYS}|${MARIADB_DEFERRED_KEYS})[[:space:]]*=" "$new" | grep -vE "^[[:space:]]*(${MARIADB_FLUSH_SAME})" | grep -vE '^# MariaDB (11\.[08]\+ per-file buffering knobs|<= 11\.7 uses the legacy flush method|10\.x uses the legacy flush method)') \
+    <(grep -vE "^[[:space:]]*(${MARIADB_ONLINE_KEYS}|${MARIADB_DEFERRED_KEYS})[[:space:]]*=" "$old" | grep -vE "^[[:space:]]*(${MARIADB_FLUSH_SAME})" | grep -vE '^# MariaDB (11\.0\+ per-file buffering knobs|10\.x uses the legacy flush method)') \
+    <(grep -vE "^[[:space:]]*(${MARIADB_ONLINE_KEYS}|${MARIADB_DEFERRED_KEYS})[[:space:]]*=" "$new" | grep -vE "^[[:space:]]*(${MARIADB_FLUSH_SAME})" | grep -vE '^# MariaDB (11\.0\+ per-file buffering knobs|10\.x uses the legacy flush method)') \
     >/dev/null 2>&1
 }
 
@@ -2459,9 +2457,8 @@ valkey_live_tcp_clients() { # cli socket [port] [active]
 # The socket-only decision (C23, 1.22.5; enforced in 1.22.28).  Sets
 # VALKEY_TCP_MODE (socket or tcp, the 8th argument of valkey_apply_config)
 # and VALKEY_TCP_NOTES (report lines).  Socket only is the rule: 1.22.28
-# removed `--valkey tcp=on` (a persisted marker is ignored and dropped) and
-# moves the known applications to the socket first
-# (valkey_socket_migrate_apps).  TCP stays open only as a safety net, with
+# removed `--valkey tcp=on` and moves the known applications to the socket
+# first (valkey_socket_migrate_apps).  TCP stays open only as a safety net, with
 # a WARNING naming the cause, when an operator bind serves other hosts,
 # when an application config connects over loopback TCP (WordPress incl.
 # W3 Total Cache, LiteSpeed Cache and unknown object-cache drop-ins,
@@ -2479,9 +2476,6 @@ valkey_tcp_decide() { # conf kind cli socket [tcp-option] [active]
   port=$(valkey_conf_tcp_port "$conf")
   VALKEY_APP_SCAN=$(valkey_app_cache_scan "$port")
   # The 5th argument (the removed tcp option) is ignored.
-  if grep -qx '# setup.sh valkey tcp=on' "$conf" 2>/dev/null; then
-    VALKEY_TCP_NOTES+=("the persisted \`--valkey tcp=on\` was dropped: 1.22.28 runs Valkey socket-only")
-  fi
   bind=$(valkey_conf_operator_bind "$conf")
   if [[ -n $bind ]]; then
     VALKEY_TCP_MODE=tcp
@@ -2847,29 +2841,8 @@ optimize_valkey_tune() {
 }
 
 # Elasticsearch reads every *.options file in jvm.options.d in lexical order,
-# and the JVM keeps the last -Xms/-Xmx.  Older setup.sh releases wrote the heap
-# to jvm.options during install and to zz-setup-optimize.options during
-# --optimize, leaving two conflicting heap pairs behind (the 31 GB install
-# value and the optimized one).  Always own one file and remove the legacy one
-# when it is recognisably the file this script generated.
+# and the JVM keeps the last -Xms/-Xmx: zz-setup-optimize.options sorts last.
 readonly ES_JVM_OPTIONS="/etc/elasticsearch/jvm.options.d/zz-setup-optimize.options"
-
-es_jvm_options_is_managed() {
-  local file=$1 line count=0 xs=0 xx=0 other=0
-  [[ -f $file ]] || return 1
-  while IFS= read -r line; do
-    [[ -n $line ]] || continue
-    count=$(( count + 1 ))
-    case $line in
-      -Xms*|-Xmx*)
-        [[ $line == -Xms* ]] && xs=$(( xs + 1 )) || xx=$(( xx + 1 ))
-        ;;
-      -XX:+UseG1GC|-XX:MaxGCPauseMillis=200|-XX:+HeapDumpOnOutOfMemoryError|-Dlog4j2.formatMsgNoLookups=true) ;;
-      *) other=$(( other + 1 )) ;;
-    esac
-  done < "$file"
-  (( other == 0 && xs == 1 && xx == 1 && count >= 4 && count <= 6 ))
-}
 
 write_es_jvm_options() {
   local heap_mb=$1 dir=${2:-/etc/elasticsearch/jvm.options.d}
@@ -2885,28 +2858,11 @@ write_es_jvm_options() {
 EOF
   chmod 644 "$jvm"
   chown root:elasticsearch "$jvm" 2>/dev/null || true
-  # Never delete or move an operator's own jvm.options.  Only the recognisable
-  # file this script generated is moved to /tmp.  A minimal operator heap file
-  # is preserved; zz-setup-optimize.options sorts last and owns the effective
-  # heap, and the override is reported explicitly.
-  if [[ -f $legacy ]]; then
-    if es_jvm_options_is_managed "$legacy"; then
-      if preserve_to_tmp "$legacy" >/dev/null; then
-        info "Moved legacy managed ${legacy} to /tmp; ${jvm} owns the heap"
-        if (( ${OPTIMIZE:-0} )); then
-          opt_report "- Moved legacy managed \`${legacy}\` to /tmp; \`${jvm}\` owns the heap"
-        fi
-      else
-        warn "Could not move ${legacy}; ${jvm} still takes precedence"
-        if (( ${OPTIMIZE:-0} )); then
-          opt_report "- **WARNING**: could not move \`${legacy}\`; \`${jvm}\` still takes precedence"
-        fi
-      fi
-    elif grep -qE '^[[:space:]]*-Xm[sx]' "$legacy"; then
-      warn "Operator ${legacy} also sets -Xms/-Xmx; ${jvm} takes precedence"
-      if (( ${OPTIMIZE:-0} )); then
-        opt_report "- Warning: operator \`${legacy}\` also sets -Xms/-Xmx; \`${jvm}\` takes precedence"
-      fi
+  # An operator jvm.options is never touched; ours sorts last and wins.
+  if [[ -f $legacy ]] && grep -qE '^[[:space:]]*-Xm[sx]' "$legacy"; then
+    warn "Operator ${legacy} also sets -Xms/-Xmx; ${jvm} takes precedence"
+    if (( ${OPTIMIZE:-0} )); then
+      opt_report "- Warning: operator \`${legacy}\` also sets -Xms/-Xmx; \`${jvm}\` takes precedence"
     fi
   fi
   return 0
@@ -3038,9 +2994,8 @@ elasticsearch_fix_single_node_replicas() {
 optimize_elastic() {
   local active=0 yml=/etc/elasticsearch/elasticsearch.yml ram_mb heap_mb
   local jvm=$ES_JVM_OPTIONS
-  local legacy=/etc/elasticsearch/jvm.options.d/jvm.options
   local unit=/etc/systemd/system/elasticsearch.service.d/limits.conf
-  local es_before jvm_before legacy_before unit_before es_after jvm_after unit_after changed=0 i
+  local es_before jvm_before unit_before es_after jvm_after unit_after changed=0 i
   local es_url=""
   systemctl is-active --quiet elasticsearch 2>/dev/null && active=1
   opt_report "## Elasticsearch"
@@ -3078,7 +3033,6 @@ optimize_elastic() {
 
   es_before=$(file_md5 "$yml")
   jvm_before=$(file_md5 "$jvm")
-  legacy_before=$(file_md5 "$legacy")
   unit_before=$(file_md5 "$unit")
 
   write_es_jvm_options "$heap_mb"
@@ -3129,12 +3083,6 @@ optimize_elastic() {
   unit_after=$(file_md5 "$unit")
   [[ $es_before != "$es_after" || $jvm_before != "$jvm_after" \
      || $unit_before != "$unit_after" ]] && changed=1
-  # Moving the legacy jvm.options file changes the effective heap without
-  # changing the managed file, so count it as a change too.
-  if [[ $legacy_before != "$(file_md5 "$legacy")" ]]; then
-    changed=1
-    opt_report "- Moved legacy \`${legacy}\` to /tmp (superseded by zz-setup-optimize.options; not deleted)"
-  fi
   if (( changed )); then
     opt_report "- Heap=${heap_mb}m; bootstrap.memory_lock=true; performance block written"
   else

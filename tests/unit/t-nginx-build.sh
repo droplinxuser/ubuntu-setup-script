@@ -992,7 +992,7 @@ tnb_tls_bad() ( # TLS_LIB -> "<lib> | CONF_INVALID | check rc"
 )
 check "TLS: an unknown TLS library falls back to aws-lc, is recorded and refused by check" \
   bash -c '[[ $1 == "aws-lc | TLS_LIB=wolfssl: expected aws-lc;"*" | check=1" ]]' _ "$(tnb_tls_bad wolfssl)"
-# A build whose recorded tls_opts= key differs from the aws-lc key is stale.
+# A current aws-lc build is not stale for its TLS library.
 tnb_tls_stale() ( # build.info-text conf-text -> cmd_check output
   tnb_env "$TMP/tnb-tls"
   unset NGINX_BUILD_TLS_LIB
@@ -1004,9 +1004,6 @@ tnb_tls_stale() ( # build.info-text conf-text -> cmd_check output
   { printf 'recipe=%s\n' "$BUILD_RECIPE"; printf '%b' "$1"; } > "$STATE/build.info"
   ( cmd_check ) 2>&1; echo "rc=$?"
 )
-check "TLS: a build with another tls_opts= key is stale (rebuilt on aws-lc)" \
-  bash -c '[[ $1 == *"TLS options openssl -> aws-lc"* && $1 == *rc=10* ]]' _ \
-  "$(tnb_tls_stale 'openssl=3.6.1\ntls_lib=openssl\ntls_opts=396cac09f8d67cc9\n' '')"
 check "TLS: a current aws-lc build is not stale for its TLS library" \
   bash -c '[[ $1 != *"TLS options"* && $1 == *rc=0* ]]' _ \
   "$(tnb_tls_stale "aws-lc=1.66.2\ntls_lib=aws-lc\ntls_opts=$TNB_AWSLC_KEY\n" '')"

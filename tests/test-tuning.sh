@@ -314,8 +314,8 @@ mbk_install_offline() {
 check "mysqlbackup install: a failed download warns and does not abort" mbk_install_offline
 check "mysqlbackup install: install_mariadb calls it" \
   grep -q '^  install_mysqlbackup "\$user" "\$pass"$' "$ALL_SRC"
-# 1.22.40: a week of dumps (7) is the default; old defaults move to 7 and an
-# operator's own count is kept.
+# 1.22.40: a week of dumps (7) is the default; only the upstream sample
+# defaults (3, 5) move to 7 and any other count, 30 included, is kept.
 check "mysqlbackup retention: MYSQLBKUP_KEEP is 7" test "$MYSQLBKUP_KEEP" -eq 7
 check "mysqlbackup retention: a fresh install writes MYSQLBKUP_KEEP" \
   grep -qF 's/^MAX_BACKUPS=.*/MAX_BACKUPS=${MYSQLBKUP_KEEP}/" /etc/mysqlbkup.config' <<<"$mbk_install_src"
@@ -329,7 +329,7 @@ mbk_keep_after() {  # mbk_keep_after VALUE -> MAX_BACKUPS after the hardening ru
            | sed '1s|.*|  for cfgf in "$cfgf"; do|')"
   grep '^MAX_BACKUPS=' "$cfgf" | cut -d= -f2
 }
-check "mysqlbackup retention: the old setup default 30 moves to 7" test "$(mbk_keep_after 30)" = 7
+check "mysqlbackup retention: a count of 30 is now kept as an operator choice" test "$(mbk_keep_after 30)" = 30
 check "mysqlbackup retention: the upstream default 5 moves to 7" test "$(mbk_keep_after 5)" = 7
 check "mysqlbackup retention: an operator's own count (14) is kept" test "$(mbk_keep_after 14)" = 14
 check "mysqlbackup retention: 7 stays 7" test "$(mbk_keep_after 7)" = 7
@@ -487,7 +487,6 @@ skip_name_resolve = 1
 # BEGIN setup.sh managed mariadb
 [mariadbd]
 innodb_io_capacity = 3000
-log_slow_admin_statements = 1
 bind-address = 127.0.0.1
 # END setup.sh managed mariadb
 EOF
@@ -498,8 +497,6 @@ check "legacy bare InnoDB sizes are removed from 50-server" \
   bash -c "! grep -qE '^(innodb_log_buffer_size|innodb_log_file_size|innodb_buffer_pool_size|innodb_io_capacity)[[:space:]]*=' '$TMP/50-server.cnf'"
 check "legacy bare tmp_table_size is removed from 50-server" \
   bash -c "! grep -q '^tmp_table_size[[:space:]]*=' '$TMP/50-server.cnf'"
-check "deprecated log_slow_admin_statements is removed from 50-server" \
-  bash -c "! grep -q '^log_slow_admin_statements[[:space:]]*=' '$TMP/50-server.cnf'"
 check "base MariaDB settings stay in 50-server" \
   grep -qx 'skip_name_resolve = 1' "$TMP/50-server.cnf"
 check "managed base MariaDB settings stay in 50-server" \
@@ -510,16 +507,6 @@ mariadb_hash=$(md5sum "$TMP/50-server.cnf" | awk '{print $1}')
 mariadb_strip_install_block 16351 1500 "$TMP/50-server.cnf" >/dev/null 2>&1
 check "MariaDB legacy-key cleanup is idempotent" \
   test "$mariadb_hash" = "$(md5sum "$TMP/50-server.cnf" | awk '{print $1}')"
-
-# A managed JVM file (heap plus the fixed GC flags) is recognised; a richer
-# operator file must be preserved (with a warning from write_es_jvm_options).
-printf -- '-Xms4g\n-Xmx4g\n-XX:+UseG1GC\n-XX:MaxGCPauseMillis=200\n' > "$TMP/managed.options"
-printf -- '-Xms4g\n-Xmx4g\n-XX:MaxDirectMemorySize=1g\n' > "$TMP/custom.options"
-check "managed JVM options are detected" \
-  es_jvm_options_is_managed "$TMP/managed.options"
-not_managed() { ! es_jvm_options_is_managed "$1"; }
-check "custom JVM options are not treated as managed" \
-  not_managed "$TMP/custom.options"
 
 # A --basic-only run must regenerate installed service entries even when the
 # managed block is gone (for example after --purge basic).  Fake crontab and
@@ -870,26 +857,20 @@ check "hosts: an empty line removes the entry (the original had none)" \
 
 # cloud-init (manage_etc_hosts from the provider's vendor-data) re-renders
 # /etc/hosts at every boot from its own hostname: --basic pins ours in a
-# cloud.cfg.d drop-in, and --optimize repairs hosts renamed before 1.22.4
-# (found on a provider bare-metal EPYC host, 1.22.4).
+# cloud.cfg.d drop-in (found on a provider bare-metal EPYC host, 1.22.4).
 ci_case() { # case -> prints the drop-in, the hosts file and the info lines
   local d=$TMP/ci-$1
   rm -rf "$d"; mkdir -p "$d/cloud.cfg.d"
   printf '127.0.1.1\tprovider-name provider-name\n127.0.0.1\tlocalhost\n' > "$d/hosts"
   (
     # STATE_DIR is the suite's (readonly); the marker is removed again below.
-    SETUP_HOSTS_FILE=$d/hosts SETUP_CLOUD_HOSTNAME_CFG=$d/cloud.cfg.d/99-setup-hostname.cfg
+    SETUP_CLOUD_HOSTNAME_CFG=$d/cloud.cfg.d/99-setup-hostname.cfg
     mkdir -p "$STATE_DIR"; rm -f "$STATE_DIR/applied-hostname"
     info() { printf 'INFO %s\n' "$*"; }
     hostnamectl() { printf 'web1\n'; }
     case $1 in
       pin) cloud_init_pin_hostname web1 ;;
-      repair) printf 'web1\n' > "$STATE_DIR/applied-hostname"; repair_cloud_init_hostname ;;
-      renamed) printf 'old1\n' > "$STATE_DIR/applied-hostname"; repair_cloud_init_hostname ;;
-      nocloud) rm -rf "$d/cloud.cfg.d"; printf 'web1\n' > "$STATE_DIR/applied-hostname"; repair_cloud_init_hostname ;;
-      again) printf 'web1\n' > "$STATE_DIR/applied-hostname"; repair_cloud_init_hostname >/dev/null; repair_cloud_init_hostname ;;
-      fqdn) printf '127.0.1.1\tweb1.example.com web1\n127.0.0.1\tlocalhost\n' > "$d/hosts"; : > "$SETUP_CLOUD_HOSTNAME_CFG"
-            printf 'web1\n' > "$STATE_DIR/applied-hostname"; repair_cloud_init_hostname ;;
+      nocloud) rm -rf "$d/cloud.cfg.d"; cloud_init_pin_hostname web1 ;;
     esac
     printf '== cfg\n'; cat "$SETUP_CLOUD_HOSTNAME_CFG" 2>/dev/null || printf 'none\n'
     printf '== hosts\n'; cat "$d/hosts"
@@ -899,25 +880,11 @@ ci_case() { # case -> prints the drop-in, the hosts file and the info lines
 out=$(ci_case pin)
 check "cloud-init: --basic writes hostname and fqdn into the drop-in" \
   bash -c '[[ $1 == *"hostname: web1"* && $1 == *"fqdn: web1"* ]]' _ "$out"
-out=$(ci_case repair)
-check "cloud-init: --optimize pins the name --basic applied and fixes the reverted 127.0.1.1 line" \
-  bash -c '[[ $1 == *"hostname: web1"* && $1 == *"$(printf "127.0.1.1\tweb1")"* && $1 != *provider-name* ]]' _ "$out"
-out=$(ci_case renamed)
-check "cloud-init: a host renamed since --basic is left alone" \
-  bash -c '[[ $(sed -n "/^== cfg\$/{n;p;}" <<<"$1") == none && $1 == *provider-name* ]]' _ "$out"
 out=$(ci_case nocloud)
-check "cloud-init: no cloud.cfg.d (no cloud-init) writes no drop-in" \
+check "cloud-init: no cloud.cfg.d (no cloud-init): --basic writes no drop-in" \
   bash -c '[[ $(sed -n "/^== cfg\$/{n;p;}" <<<"$1") == none ]]' _ "$out"
-out=$(ci_case again)
-check "cloud-init: a second --optimize changes nothing and reports nothing" \
-  bash -c '[[ $1 != *INFO* ]]' _ "$out"
-out=$(ci_case fqdn)
-check "cloud-init: a 127.0.1.1 line that lists the FQDN first is left alone" \
-  bash -c '[[ $1 != *INFO* && $1 == *"$(printf "127.0.1.1\tweb1.example.com web1")"* ]]' _ "$out"
 check "cloud-init: --purge basic removes the drop-in" \
   grep -qF 'rm -f "$SETUP_CLOUD_HOSTNAME_CFG"' "$ROOT/lib/purge.sh"
-check "--optimize runs the cloud-init hostname repair with the OS tuners" \
-  bash -c 'sed -n "/^run_os_tuning()/,/^}/p" "$1" | grep -q repair_cloud_init_hostname' _ "$ROOT/lib/restart.sh"
 check "CPU governor: the original energy_performance_preference is recorded and restored" \
   bash -c 'grep -q "original-epp" "$1" && grep -q "original-epp" "$2"' _ "$ROOT/lib/os.sh" "$ROOT/lib/purge.sh"
 
@@ -1067,27 +1034,6 @@ check "dry-run preview reads ours from the profile it would write" \
 check "the shipped profile sets rp_filter 2 (Ubuntu's own value)" \
   test "$(sysctl_file_value "$ROOT/configs/system/sysctl.conf" net.ipv4.conf.all.rp_filter)" = 2
 
-# Superseded legacy zz-setup-*_conf files (live host: zz-setup-wordpress-
-# cache_conf redefined keys_zone=fastcgicache and map $nocacheuri).
-ls_t=$TMP/legacy-zz; mkdir -p "$ls_t/http.d"
-printf 'http {\n  include http.d/*.conf;\n}\n' > "$ls_t/nginx.conf"
-printf 'map $request_uri $nocacheuri {\n  default 0;\n}\nfastcgi_cache_path /home/c levels=1:2 keys_zone=fastcgicache:512m max_size=1G;\n' > "$ls_t/http.d/fastcgi_cache.conf"
-printf 'map $request_uri $nocacheuri {\n  default 0;\n}\n\nfastcgi_cache_path /home/c levels=1:2 keys_zone=fastcgicache:512m max_size=2G;\n' > "$ls_t/http.d/zz-setup-wordpress-cache_conf"
-printf 'fastcgi_cache_path /home/o levels=1:2 keys_zone=onlyhere:16m;\n' > "$ls_t/http.d/zz-setup-unique_conf"
-printf 'fastcgi_cache_path /home/c levels=1:2 keys_zone=fastcgicache:16m;\n' > "$ls_t/http.d/operator_conf"
-( tune_reset_changes; tune_retire_superseded_setup_files "$ls_t" ) >/dev/null 2>&1
-check "legacy zz-setup file whose zones/maps are all loaded elsewhere is retired" \
-  test ! -e "$ls_t/http.d/zz-setup-wordpress-cache_conf"
-check "legacy zz-setup file with a zone nothing else defines is kept" test -f "$ls_t/http.d/zz-setup-unique_conf"
-check "an inactive file without the zz-setup- prefix (operator's) is kept" test -f "$ls_t/http.d/operator_conf"
-check "loaded files are never touched by the legacy retirement" test -f "$ls_t/http.d/fastcgi_cache.conf"
-legacy_before_test() {
-  sed -n '/^deploy_nginx_tree()/,/^}/p' "$ROOT/lib/web.sh" \
-    | grep -nE 'tune_retire_superseded_setup_files|nginx_test_tree ' | head -n 1 \
-    | grep -q tune_retire_superseded_setup_files
-}
-check "the sync retires superseded legacy files before its first nginx -t" legacy_before_test
-
 # Elasticsearch exposure through UFW (live host: network.host = public IP,
 # X-Pack off, UFW admitting only the forum server).  The warning fired twice
 # on that correctly firewalled host.
@@ -1191,30 +1137,6 @@ check "tune_insert_after leaves http2 on intact" \
   grep -qx 'http2 on;' "$TMP/anchor.conf"
 
 # ---------------------------------------------------------------------------
-# Error-response cache policy (applies to old installs during --optimize)
-# ---------------------------------------------------------------------------
-cat > "$TMP/cache-policy.conf" <<'EOF'
-fastcgi_cache fastcgicache;
-fastcgi_cache_valid any 5s;
-fastcgi_cache_use_stale error timeout updating http_500 http_503;
-EOF
-tune_reset_changes
-tune_cache_error_policy "$TMP/cache-policy.conf" "test cache"
-check "error policy removes http_500 from use_stale" \
-  bash -c "! grep -q 'http_500' '$TMP/cache-policy.conf'"
-check "error policy keeps http_503 stale handling" \
-  grep -q 'http_503' "$TMP/cache-policy.conf"
-check "error policy disables caching of 5xx responses" \
-  grep -qx 'fastcgi_cache_valid 500 502 503 504 0s;' "$TMP/cache-policy.conf"
-check "error policy records the change" test "${#TUNE_CHANGES[@]}" -eq 1
-
-tune_reset_changes
-tune_cache_error_policy "$TMP/cache-policy.conf" "test cache"
-check "error policy is idempotent" test "${#TUNE_CHANGES[@]}" -eq 0
-check "error policy keeps a single 5xx rule" \
-  test "$(grep -c 'fastcgi_cache_valid 500' "$TMP/cache-policy.conf")" -eq 1
-
-# ---------------------------------------------------------------------------
 # XenForo guest-cache key (style and language variation)
 # ---------------------------------------------------------------------------
 cat > "$TMP/xf-cache.conf" <<'EOF'
@@ -1244,20 +1166,6 @@ check "XF cache repair is idempotent" \
 tune_reset_changes
 tune_xf_cache_vary "$TMP/xf-cache.conf"
 check "XF cache repair records no second change" test "${#TUNE_CHANGES[@]}" -eq 0
-
-# Static assets get one immutable, 30-day location block.
-printf '    ### End Xenforo\n' > "$TMP/xf2.conf"
-tune_reset_changes
-tune_xf_static_assets "$TMP/xf2.conf"
-check "XF static assets get a 30-day immutable cache" \
-  grep -q 'public, max-age=2592000, immutable' "$TMP/xf2.conf"
-check "XF static assets send one Cache-Control header and HSTS" \
-  bash -c 'grep -q "expires off;" "$1" && grep -q "strict-transport-security.conf" "$1"' _ "$TMP/xf2.conf"
-check "XF static asset repair is idempotent" \
-  test "$(grep -c 'static asset cache' "$TMP/xf2.conf")" -eq 1
-tune_reset_changes
-tune_xf_static_assets "$TMP/xf2.conf"
-check "XF static asset repair records no second change" test "${#TUNE_CHANGES[@]}" -eq 0
 
 # ---------------------------------------------------------------------------
 # FastCGI snippet and server-level index repair (pretty URLs)
@@ -1466,10 +1374,6 @@ check "no WordPress or page-gzip section without an encoding-aware cache" \
   test -z "$(php_jit_path_sections "$TMP/jit-nginx")"
 check "the two removed options are read nowhere (1.22.50)" \
   test "$(cat "$ROOT/setup.sh" "$ROOT"/lib/*.sh | grep -vE '^[[:space:]]*#' | grep -cE '\(\( *!? *PHP_(JIT_WORDPRESS|PAGE_GZIP)|PHP_(JIT_WORDPRESS|PAGE_GZIP)_PERSIST')" -eq 0
-printf 'TCP_CC=bbr\nPHP_JIT_WORDPRESS=0\nexport PHP_PAGE_GZIP=0\nXF_JOB_CRON=1\n' > "$TMP/retired-tuning"
-( SETUP_TUNING_FILE="$TMP/retired-tuning"; tune_note() { :; }; persist_php_retired_opts )
-check "an older release's PHP_JIT_WORDPRESS / PHP_PAGE_GZIP pins are dropped from the host file" \
-  test "$(paste -sd' ' "$TMP/retired-tuning")" = "TCP_CC=bbr XF_JOB_CRON=1"
 
 # Guest-cache page compression and Chevereto session GC ([PATH=] sections).
 mkdir -p "$TMP/jit-nginx/h5bp" "$TMP/jit-chev/public/app"
@@ -1639,25 +1543,7 @@ check "client_body_buffer_size is inside the http block and sized for RAM" \
 check "worker_rlimit_nofile is inserted after worker_processes" \
   test "$(awk '/^worker_processes/{getline; print}' "$TMP/nginx/nginx.conf")" = \
        "$(grep 'worker_rlimit_nofile' "$TMP/nginx/nginx.conf")"
-# Idle FastCGI upstream connections pin PHP-FPM workers (see the live-origin
-# audit): the tuner must remove the cache inside `upstream local_php` and
-# leave the http-level keepalive_timeout alone.
-check "PHP upstream keepalive cache is removed" \
-  test "$(awk '/^upstream[[:space:]]+local_php/{f=1} f&&/^[[:space:]]*}[[:space:]]*$/{f=0} f&&/^[[:space:]]*keepalive([[:space:]]|_timeout)/{n++} END{print n+0}' "$TMP/nginx/nginx.conf")" -eq 0
 check "the plan reports keepalive as off" grep -q "keepalive=off" <(declare -f optimize_plan)
-check "fastcgi_keep_conn is forced off in every PHP include" \
-  test "$(grep -h '^fastcgi_keep_conn on;' "$TMP/nginx"/h5bp/php*.conf | wc -l)" -eq 0
-check "fastcgi_keep_conn off is present where it was on" \
-  grep -q '^fastcgi_keep_conn off;' "$TMP/nginx/h5bp/php.conf"
-# The current server-configs-nginx tree already ships `off`: a second pass
-# has nothing to rewrite and must not report six "tune not applied" warnings
-# on every fresh install.
-tune_reset_changes
-nginx_disable_php_keep_conn "$TMP/nginx"
-check "fastcgi_keep_conn already off is not a missed tune" \
-  test "${#TUNE_MISSES[@]}" -eq 0
-check "fastcgi_keep_conn already off is not reported as a change" \
-  test "${#TUNE_CHANGES[@]}" -eq 0
 check "the Elasticsearch drop-in creates logs 0640 (UMask=0027)" \
   grep -q 'UMask=0027' <(declare -f elasticsearch_write_systemd_limits)
 check "the CPU governor uses a native unit, not the SysV cpufrequtils package" \
@@ -3293,12 +3179,6 @@ cp "$TMP/gcm/chev.before" "$TMP/gcm-old/conf.d/chev.conf"
 nginx_migrate_guest_cache_includes "$TMP/gcm-old"
 check "no migration without h5bp/php_chev_cache.conf" \
   cmp -s "$TMP/gcm/chev.before" "$TMP/gcm-old/conf.d/chev.conf"
-# An include that does not cache has no error policy to repair.
-printf 'location ~ [^/]\\.php(/|$) {\nfastcgi_pass local_php;\n}\n' > "$TMP/nocache.conf"
-cp "$TMP/nocache.conf" "$TMP/nocache.before"
-tune_cache_error_policy "$TMP/nocache.conf" "no cache"
-check "cache error policy leaves a non-caching include untouched" \
-  cmp -s "$TMP/nocache.conf" "$TMP/nocache.before"
 tune_reset_changes
 ensure_xf_guest_cache "$TMP/xfguest"
 check "in-location repair is idempotent" test "${#TUNE_CHANGES[@]}" -eq 0
@@ -3311,33 +3191,12 @@ check "application notices are added before the report is written" \
   test -n "$audit_line" -a -n "$report_line" -a "$audit_line" -lt "$report_line"
 
 # ---------------------------------------------------------------------------
-# Managed Elasticsearch heap file
+# Elasticsearch heap file
 # ---------------------------------------------------------------------------
-cat > "$TMP/es-managed.options" <<'EOF'
--Xms8192m
--Xmx8192m
--XX:+UseG1GC
--XX:MaxGCPauseMillis=200
--XX:+HeapDumpOnOutOfMemoryError
--Dlog4j2.formatMsgNoLookups=true
-EOF
-check "es_jvm_options_is_managed accepts the generated heap file" \
-  es_jvm_options_is_managed "$TMP/es-managed.options"
-printf -- '-Xms1g\n-Xmx1g\n' > "$TMP/es-operator.options"
-es_operator_refused() { ! es_jvm_options_is_managed "$1"; }
-check "es_jvm_options_is_managed ignores a minimal operator file" \
-  es_operator_refused "$TMP/es-operator.options"
-{ cat "$TMP/es-managed.options"; printf -- '-Xmn1g\n'; } > "$TMP/es-mixed.options"
-check "es_jvm_options_is_managed ignores a file with extra JVM flags" \
-  es_operator_refused "$TMP/es-mixed.options"
-
 mkdir -p "$TMP/esopt"
-cp "$TMP/es-managed.options" "$TMP/esopt/jvm.options"
 write_es_jvm_options 2048 "$TMP/esopt"
 check "write_es_jvm_options writes the managed heap file" \
   grep -qx -- '-Xmx2048m' "$TMP/esopt/zz-setup-optimize.options"
-check "write_es_jvm_options moves the legacy managed heap file out of the config directory" \
-  test ! -e "$TMP/esopt/jvm.options"
 printf -- '-Xms1g\n-Xmx1g\n' > "$TMP/esopt/jvm.options"
 write_es_jvm_options 2048 "$TMP/esopt"
 check "write_es_jvm_options preserves an operator heap file" \
@@ -4740,28 +4599,8 @@ check "duplicate http log level is commented in the operator copy" \
   grep -qx '# setup.sh: duplicate limit_req_log_level info; (kept in http.d/limit_req.conf)' "$TMP/dedupe/http.d/zz-custom.conf"
 
 # ---------------------------------------------------------------------------
-# 1.21.0: cache error policy order, validated XenForo key, virtual disks
+# 1.21.0: validated XenForo key, virtual disks
 # ---------------------------------------------------------------------------
-cat > "$TMP/cache-order.conf" <<'EOF'
-location @c {
-fastcgi_cache fastcgicache;
-fastcgi_cache_valid 200 5m;
-fastcgi_cache_valid any 5s;
-fastcgi_cache_valid 500 502 503 504 0s;
-}
-EOF
-tune_reset_changes
-tune_cache_error_policy "$TMP/cache-order.conf" "order"
-check "5xx rule is moved in front of the any rule" \
-  test "$(grep -n 'fastcgi_cache_valid 500' "$TMP/cache-order.conf" | cut -d: -f1)" -lt "$(grep -n 'fastcgi_cache_valid any' "$TMP/cache-order.conf" | cut -d: -f1)"
-check "moving the 5xx rule keeps a single copy" \
-  test "$(grep -c 'fastcgi_cache_valid 500' "$TMP/cache-order.conf")" -eq 1
-check "moving the 5xx rule keeps it inside the location" \
-  test "$(tail -n1 "$TMP/cache-order.conf")" = "}"
-tune_reset_changes
-tune_cache_error_policy "$TMP/cache-order.conf" "order"
-check "5xx rule order repair is idempotent" test "${#TUNE_CHANGES[@]}" -eq 0
-
 cat > "$TMP/xf-key-old.conf" <<'EOF'
     fastcgi_cache_key "$request_method$scheme$host$request_uri$cookie_xf_style_variation$cookie_xf_style_id$cookie_xf_language_id$setup_cache_enc";
 EOF
@@ -5351,27 +5190,6 @@ vk_io_refused() ( kv_set valkey io_threads 4 ) >/dev/null 2>&1
 check "--valkey io_threads=4 is refused as an unknown option" not vk_io_refused
 
 # ---------------------------------------------------------------------------
-# 1.21.3: generated vhosts get anchored route locations
-# ---------------------------------------------------------------------------
-va="$TMP/anchor"; mkdir -p "$va/conf.d" "$va/h5bp/location"
-: > "$va/h5bp/location/security_leftover_files.conf"
-printf 'server {\n    location ~ ^/(admin.php|install) {\n        include h5bp/php.conf;\n    }\n}\n' > "$va/conf.d/xf.conf"
-printf 'server {\n    location ~ ^/(dashboard|update) {\n        include h5bp/php_chev.conf;\n    }\n}\n' > "$va/conf.d/chev.conf"
-printf 'server {\n    location / { }\n}\n' > "$va/conf.d/other.conf"
-cp "$va/conf.d/other.conf" "$va/other.orig"
-tune_vhost_route_anchors "$va" >/dev/null 2>&1
-check "XenForo admin/install location is anchored" \
-  grep -qF 'location ~ ^/(?:admin\.php$|install(?:/|$)) {' "$va/conf.d/xf.conf"
-check "Chevereto dashboard/update location is anchored" \
-  grep -qF 'location ~ ^/(?:dashboard|update)(?:/|$) {' "$va/conf.d/chev.conf"
-check "the leftover-file rule is included once" \
-  test "$(grep -c security_leftover_files "$va/conf.d/xf.conf")" -eq 1
-cp "$va/conf.d/xf.conf" "$va/xf.first"
-tune_vhost_route_anchors "$va" >/dev/null 2>&1
-check "anchoring is idempotent" cmp -s "$va/conf.d/xf.conf" "$va/xf.first"
-check "an unrelated vhost is untouched" cmp -s "$va/conf.d/other.conf" "$va/other.orig"
-
-# ---------------------------------------------------------------------------
 # 1.21.3: interrupted runs, pool listeners, report mode, repeat --basic
 # ---------------------------------------------------------------------------
 check "a dropped SSH session unwinds through on_exit" grep -q "trap 'exit 129' HUP" "$ALL_SRC"
@@ -5787,43 +5605,7 @@ check "OPcache table: 19512 and 19518 files*1.5 give the same text" \
 check "OPcache table: an exact prime is kept" test "$(php_opcache_table_size 65407)" = 65407
 check "OPcache table: the 128256 ceiling is written as 130987" test "$(php_opcache_table_size 128256)" = 130987
 
-# ---------------------------------------------------------------------------
-# Flarum guest-cache gate migration (server-configs-nginx 1.6.43-1.6.45)
-# ---------------------------------------------------------------------------
-fl="$TMP/flarum-tree"
-mkdir -p "$fl/h5bp" "$fl/http.d"
-cat > "$fl/h5bp/php_flarum.conf" <<'EOF'
-location ~ [^/]\.php(/|$) {
-if ($flarum_guest_cacheable$req_encoded_path) { return 418; }
-}
-location @flarum_guest_cache {
-fastcgi_cache_lock      on;
-}
-EOF
-cat > "$fl/http.d/fastcgi_cache_flarum.conf" <<'EOF'
-map "$guest_cache_method:$flarum_guest_cookie:$flarum_nocache_uri:$http_authorization" $flarum_guest_cacheable {
-    default 0;
-    "1:0:0:" 1;
-}
-EOF
-tune_flarum_cache_gate "$fl"
-check "Flarum gate: the if tests one variable" \
-  grep -qx 'if ($flarum_guest_cacheable) { return 418; }' "$fl/h5bp/php_flarum.conf"
-check "Flarum gate: the map carries the encoded-path flag" \
-  grep -qF ':$flarum_nocache_uri:$req_encoded_path:$http_authorization" $flarum_guest_cacheable {' "$fl/http.d/fastcgi_cache_flarum.conf"
-check "Flarum gate: the cacheable key gains the extra 0" \
-  grep -qx '    "1:0:0:0:" 1;' "$fl/http.d/fastcgi_cache_flarum.conf"
-check "Flarum gate: background cache update is added after the lock" \
-  bash -c 'grep -A1 "fastcgi_cache_lock      on;" "$1" | grep -qx "fastcgi_cache_background_update on;"' _ "$fl/h5bp/php_flarum.conf"
-fl_sum=$(cat "$fl/h5bp/php_flarum.conf" "$fl/http.d/fastcgi_cache_flarum.conf" | cksum)
-tune_flarum_cache_gate "$fl"
-check "Flarum gate: a second pass changes nothing" \
-  test "$fl_sum" = "$(cat "$fl/h5bp/php_flarum.conf" "$fl/http.d/fastcgi_cache_flarum.conf" | cksum)"
-printf 'map "$x" $flarum_guest_cacheable {\n    default 0;\n}\n' > "$fl/http.d/fastcgi_cache_flarum.conf"
-printf 'if ($flarum_guest_cacheable$req_encoded_path) { return 418; }\n' > "$fl/h5bp/php_flarum.conf"
-tune_flarum_cache_gate "$fl"
-check "Flarum gate: an operator-edited map leaves the include untouched" \
-  grep -qF 'if ($flarum_guest_cacheable$req_encoded_path)' "$fl/h5bp/php_flarum.conf"
+# Flarum guest cache: the if tests one variable (server-configs-nginx 1.6.45).
 check_tree "Flarum gate: the shipped tree has no joined-variable if" \
   bash -c '! grep -rqF "\$flarum_guest_cacheable\$req_encoded_path" "$1/h5bp" "$1/http.d"' _ "$NGINX_TREE"
 
@@ -5920,13 +5702,12 @@ cat > "$tl/conf.d/1.https.default.conf" <<'EOF'
 server {
   listen      443 ssl default_server deferred backlog=16383 reuseport fastopen=256;
   server_name _;
+  ssl_reject_handshake on;
   include h5bp/default_ssl.conf;
   return 444;
 }
 EOF
 tune_default_tls_reject "$tl"
-check "default TLS server: reject handshake inserted before the cert include" \
-  bash -c 'grep -B1 "include h5bp/default_ssl.conf;" "$1" | grep -qx "  ssl_reject_handshake on;"' _ "$tl/conf.d/1.https.default.conf"
 tl_sum=$(cksum < "$tl/conf.d/1.https.default.conf")
 tune_default_tls_reject "$tl"
 check "default TLS server: a second pass changes nothing" test "$tl_sum" = "$(cksum < "$tl/conf.d/1.https.default.conf")"
@@ -6006,10 +5787,6 @@ check "TLS reject guard: a trusted HTTPS peer in custom.d counts" \
 rm -f "$tp/custom.d/https_trusted_peers.map"
 check "TLS reject guard: the shipped https_map key is not an address comparison" \
   test -z "$(tls_proxies_for 'map "$realip_remote_addr:$http_x_forwarded_proto" $app_https { default ""; }')"
-printf 'geo $limit_req_whitelist {\n  default 0;\n  127.0.0.1 1;\n  203.0.113.23 1; # setup.sh exempt\n}\n' > "$tp/http.d/limit_req.conf"
-check "TLS reject guard: a pre-1.21.71 rate-limit exemption counts, loopback does not" \
-  test "$(tls_proxies_for 'server { }')" = "limit_req.conf:203.0.113.23"
-rm -f "$tp/http.d/limit_req.conf"
 check "TLS reject guard: loopback and allow all are not proxies" \
   test -z "$(tls_proxies_for 'server { allow 127.0.0.1; allow ::1; set_real_ip_from 127.0.0.1; allow all; }')"
 check "TLS reject guard: a CIDR wider than the Cloudflare range it starts in counts" \
@@ -6501,159 +6278,6 @@ if command -v php >/dev/null 2>&1; then
     cmp -s "$xfg/config.php" "$TMP/xfgzip/broken.php"
 fi
 
-
-# ---------------------------------------------------------------------------
-# Lean deny chain: vhost migration (server-configs-nginx 1.6.48)
-# ---------------------------------------------------------------------------
-lv=$TMP/leanvhost; mkdir -p "$lv/conf.d" "$lv/h5bp/location"
-: > "$lv/h5bp/location/security_xf.conf"; : > "$lv/h5bp/basic_headers.conf"
-cat > "$lv/conf.d/xf.conf" <<'EOF'
-server {
-    listen 443 ssl;
-    server_name xf.test;
-    include h5bp/xf2.conf;
-
-    location ~ ^/(?:admin\.php$|install(?:/|$)) {
-        #auth_basic "Private";
-        #auth_basic_user_file htpasswd/xfadmin;
-        include              h5bp/location/security_root_archives.conf;
-        include              h5bp/location/security_leftover_files.conf;
-        include              h5bp/php.conf;
-    }
-
-    include h5bp/php_xf.conf;
-    include h5bp/basic_xf.conf;
-}
-EOF
-cat > "$lv/conf.d/xfauth.conf" <<'EOF'
-server {
-    server_name xfauth.test;
-    location ~ ^/(?:admin\.php$|install(?:/|$)) {
-        auth_basic "Private";
-        auth_basic_user_file htpasswd/xfadmin;
-        include              h5bp/php.conf;
-    }
-    include h5bp/php_xf.conf;
-    include h5bp/basic_xf.conf;
-}
-EOF
-cat > "$lv/conf.d/nested.conf" <<'EOF'
-server {
-    server_name nested.test;
-    location /forum/ {
-        include h5bp/php.conf;
-    }
-    include h5bp/basic_xf.conf;
-}
-EOF
-cat > "$lv/conf.d/chev.conf" <<'EOF'
-server {
-    server_name chev.test;
-    # app/ and importing/ are "Require all denied" upstream (.htaccess).
-    location ~ /(?:app|importing)/ { internal; }
-    location ~* /(app|content|lib)/.*\.(po|php|lock|sql)$  { internal; }
-    location ~* /(?:composer\.(?:json|lock)|\.gitignore)$ { internal; }
-
-    location ^~ /images/ {
-        # Nested deny: ^~ skips the server-level regex locations, so a file
-        # such as /images/.env or /images/x.sql would otherwise be served.
-        location ~* /\.(?!well-known/) { deny all; }
-        location ~* \.(?:env|bak|old|orig|sql|sql\.gz|log|ini|conf|sh|php|phtml|phar)$ { deny all; }
-        location ~* \.(gif|jpg|jpe|jpeg|png|ico|webp|avif|avifs|jxl|heic|heif|apng|bmp|svg|mov|mp4|webm|mkv|m4v|avi|mp3|ogg|oga|opus|m4a|wav)$ {
-        break;
-        }
-    return 403;
-    }
-    location ~ ^/(?:dashboard|update)(?:/|$) {
-        try_files $uri $uri/ /index.php$is_args$query_string;
-        include h5bp/location/security_leftover_files.conf;
-        #auth_basic "Private";
-        include h5bp/php_chev.conf;
-    }
-    location /app/CHEVERETO_LICENSE_KEY {
-      internal;
-    }
-    include h5bp/php_chev_cache.conf;
-    include h5bp/basic.conf;
-}
-EOF
-sed -e 's/chev.test/chevedit.test/' -e 's|location ~\* /\\.(?!well-known/) { deny all; }|location ~* /\\.(?!well-known/) { return 404; }|' "$lv/conf.d/chev.conf" > "$lv/conf.d/chevedit.conf"
-TUNE_MISSES=()
-tune_vhost_lean_locations "$lv" >/dev/null 2>&1
-check "lean chain: a template XenForo vhost switches to basic_xf_headers.conf" \
-  grep -qx '    include h5bp/basic_xf_headers.conf;' "$lv/conf.d/xf.conf"
-check "lean chain: the template admin.php|install block is folded" \
-  bash -c '! grep -q "admin\\\\.php" "$1"' _ "$lv/conf.d/xf.conf"
-check "lean chain: an active auth_basic admin block is kept" \
-  grep -q 'auth_basic "Private";' "$lv/conf.d/xfauth.conf"
-check "lean chain: a vhost without a server-level app PHP include keeps basic_xf.conf" \
-  grep -qx '    include h5bp/basic_xf.conf;' "$lv/conf.d/nested.conf"
-check "lean chain: the kept vhost is reported" \
-  bash -c 'printf "%s\n" "$@" | grep -q "nested.conf: deny rules kept server-wide"' _ "${TUNE_MISSES[@]}"
-check "lean chain: Chevereto switches to basic_headers.conf and folds its template rules" \
-  bash -c 'grep -qx "    include h5bp/basic_headers.conf;" "$1" && ! grep -qE "app\|importing|CHEVERETO_LICENSE_KEY|dashboard\|update" "$1"' _ "$lv/conf.d/chev.conf"
-check "lean chain: Chevereto /images/ becomes one allowlist that refuses dot paths" \
-  bash -c 'grep -qF "location ~* \"(?s)^(?!.*/\\.).*\\.(?:gif|" "$1" && ! grep -q "deny all; }" "$1"' _ "$lv/conf.d/chev.conf"
-check "lean chain: an edited /images/ block keeps its nested denies" \
-  bash -c 'grep -qF "{ return 404; }" "$1" && grep -qF "|sh|php|phtml|phar)\$ { deny all; }" "$1"' _ "$lv/conf.d/chevedit.conf"
-lv_md5=$(cat "$lv"/conf.d/*.conf | md5sum)
-tune_vhost_lean_locations "$lv" >/dev/null 2>&1
-check "lean chain: a second run changes nothing" test "$(cat "$lv"/conf.d/*.conf | md5sum)" = "$lv_md5"
-
-
-# Review findings: one-line blocks, the /images/ scope, non-app vhosts.
-cat > "$lv/conf.d/oneline.conf" <<'EOF'
-server {
-    server_name oneline.test;
-    location ~ ^/(?:admin\.php$|install(?:/|$)) { auth_basic "Private"; auth_basic_user_file htpasswd/xfadmin; include h5bp/php.conf; }
-    client_max_body_size 20m;
-    include h5bp/php_xf.conf;
-    include h5bp/basic_xf.conf;
-}
-EOF
-cat > "$lv/conf.d/chevone.conf" <<'EOF'
-server {
-    server_name chevone.test;
-    location /app/CHEVERETO_LICENSE_KEY { internal; }
-    include h5bp/php_chev_cache.conf;
-    location ^~ /content/ {
-        location ~* /\.(?!well-known/) { deny all; }
-        location ~* \.(?:env|bak|old|orig|sql|sql\.gz|log|ini|conf|sh|php|phtml|phar)$ { deny all; }
-    }
-    location ^~ /images/ {
-        location ~* /\.(?!well-known/) { deny all; }
-        location ~* \.(?:env|bak|old|orig|sql|sql\.gz|log|ini|conf|sh|php|phtml|phar)$ { deny all; }
-        location ~* \.(gif|jpg|jpe|jpeg|png|ico|webp|avif|avifs|jxl|heic|heif|apng|bmp|svg|mov|mp4|webm|mkv|m4v|avi|mp3|ogg|oga|opus|m4a|wav)$ {
-        break;
-        }
-        location ~* \.pdf$ { break; }
-    return 403;
-    }
-    include h5bp/basic.conf;
-}
-EOF
-cat > "$lv/conf.d/plain.conf" <<'EOF'
-server {
-    server_name plain.test;
-    location / { proxy_pass http://127.0.0.1:3000; }
-    include h5bp/basic.conf;
-}
-EOF
-TUNE_MISSES=()
-tune_vhost_lean_locations "$lv" >/dev/null 2>&1
-check "lean chain: a one-line admin block with auth_basic is kept" \
-  grep -qF 'auth_basic "Private"; auth_basic_user_file' "$lv/conf.d/oneline.conf"
-check "lean chain: the line after a one-line block is never dropped" \
-  bash -c 'grep -qx "    client_max_body_size 20m;" "$1" && grep -qx "    include h5bp/php_chev_cache.conf;" "$2"' _ "$lv/conf.d/oneline.conf" "$lv/conf.d/chevone.conf"
-check "lean chain: a one-line CHEVERETO_LICENSE_KEY block is folded" \
-  bash -c '! grep -q CHEVERETO_LICENSE_KEY "$1"' _ "$lv/conf.d/chevone.conf"
-check "lean chain: nested denies outside ^~ /images/ are never touched" \
-  test "$(sed -n '/location ^~ \/content\//,/^    }/p' "$lv/conf.d/chevone.conf" | grep -c 'deny all; }')" = 2
-check "lean chain: an /images/ block with an extra nested location is not folded" \
-  test "$(sed -n '/location ^~ \/images\//,/^    }/p' "$lv/conf.d/chevone.conf" | grep -c 'deny all; }')" = 2
-check "lean chain: a vhost without an application PHP include is not reported" \
-  bash -c '! printf "%s\n" "$@" | grep -q "plain.conf"' _ "${TUNE_MISSES[@]}"
-check "lean chain: a plain vhost keeps basic.conf" grep -qx '    include h5bp/basic.conf;' "$lv/conf.d/plain.conf"
 check "a nested php_wp.conf is rewritten before the tree test (exact locations cannot nest)" \
   bash -c 'sed -n "/^nginx_migrate_guest_cache_includes()/,/^}/p" "$1" | grep -qF "nginx_rewrite_include_at_level \"\$vhost\" php_wp.conf php.conf nested"' _ "$ROOT/lib/optimize.sh"
 if command -v php >/dev/null 2>&1; then

@@ -68,12 +68,6 @@ PHP_BUILD_CHANGED=0
 # to php-error.log, where startup warnings went unseen (1.22.60).  The same
 # list as tools/php-build.sh FPM_PROBE_INI.
 PHP_FPM_PROBE_INI=(-d error_log=/dev/stderr -d log_errors=1 -d display_startup_errors=1)
-# Startup lines the probes drop before looking for warnings: every PGO php-fpm
-# built before recipe 6 (1.22.60) prints the huge_code_pages one under its
-# managed opcache.huge_code_pages=1 and serves normally; refusing it would
-# keep php-fpm down on a host whose rebuild has not run yet.  The same as
-# tools/php-build.sh FPM_PROBE_BENIGN_RE.
-PHP_FPM_PROBE_BENIGN_RE='opcache\.huge_code_pages has no affect'
 # Set with PHP_BUILD_CHANGED when the unit file or its drop-ins changed:
 # only those need a restart (systemd applies them only to a new process);
 # everything else (a binary, ini, pools) is applied by a reload (1.22.18).
@@ -153,11 +147,11 @@ PHP_BASE_EXTS=(ctype curl dom fileinfo filter gd iconv libxml mbstring mysqlnd o
 # intl: ICU doubles the binary every site shares (only --php ext=intl).
 PHP_GENERIC_EXTS=(mysqli pdo_mysql pdo tokenizer bcmath sqlite3 pdo_sqlite xml xmlwriter zip exif)
 # Everything tools/php-build.sh can build statically (no library outside
-# the build recipe).  --php ext= and the migration's union accept these.
+# the build recipe).  --php ext= accepts these.
 # imagick (1.22.11) is opt-in only like intl: it builds ImageMagick from
 # source (JPEG, PNG, WebP, GIF) and is never part of a default or
-# per-application set; --php ext=imagick, or a migrated host whose Sury PHP
-# loaded it.
+# per-application set; --php ext=imagick, or kept because the current build
+# or the serving PHP already loads it.
 PHP_BUILDABLE_EXTS=(bcmath calendar ctype curl dom exif fileinfo filter ftp gd gettext gmp iconv
   igbinary imagick intl libxml mbstring mysqli mysqlnd opcache openssl pcntl pdo pdo_mysql pdo_sqlite phar
   posix redis session shmop simplexml soap sockets sodium sqlite3 sysvmsg sysvsem sysvshm tokenizer
@@ -555,7 +549,7 @@ _pb_composer_base() { # root
 # installed.json pretty-printed (one key per line, a package's "name"
 # before its "require"); a one-line object is read as well.  No PHP or jq
 # needed (a fresh host has neither).  Left out: names with no source build
-# (ldap, xsl...: the migration lists them as "cannot be built") and
+# (ldap, xsl...: no source build; php_build_effective_exts refuses them) and
 # imagick, which stays opt-in (--php ext=imagick, or kept because the
 # serving PHP loads it).
 _pb_composer_exts() { # root
@@ -670,7 +664,7 @@ _pb_prev_union() { # X.Y
 #   php_upgrade_app_required_extensions (install mode) and the redis rule,
 #   sqlite3/pdo_sqlite when the root uses SQLite; "php" roots: the generic
 #   set; PHP_BUILD_APPS (--domain app= types being created); PHP_EXT_EXTRA
-#   (--php ext=, and the migration's union of what Sury loaded);
+#   (--php ext=);
 #   and the set the current build has (X.Y's record, and the active
 #   version's when X.Y is another one: _pb_prev_union): detection only
 #   ADDS (R11), so a transient miss (unmounted volume, unreadable config,
@@ -741,14 +735,12 @@ php_build_effective_exts() { # [X.Y]
     fi
     # Wanted by an application, but the PHP that serves the sites now does
     # not load it either (1.22.22): those sites already run without it, so
-    # leaving it out changes nothing.  A live XenForo with the SV RedisCache
-    # add-on on Sury PHP 8.6 (no php8.6-redis package; Credis fallback)
-    # failed its migration build on "redis builds up to PHP 8.5" while the
-    # pre-flight, which waives what the current PHP does not load, had
-    # planned it.  "Serving" is asked of PHP X.Y itself (our build:
-    # php_upgrade_loaded_modules); without
-    # an answer (a fresh install, nothing serving X.Y), or when it does load
-    # the module, the build still refuses.
+    # leaving it out changes nothing (e.g. redis on a series above its
+    # PHP_EXT_SERIES_MAX while the serving X.Y build runs without it).
+    # "Serving" is asked of PHP X.Y itself (our build:
+    # php_upgrade_loaded_modules); without an answer (a fresh install,
+    # nothing serving X.Y), or when it does load the module, the build
+    # still refuses.
     if (( ! serving_asked )); then
       serving_asked=1
       declare -F php_upgrade_loaded_modules >/dev/null 2>&1 \
@@ -889,7 +881,6 @@ php_fpm_test() { # X.Y
   [[ -x $bin ]] || { printf 'no compiled php-fpm for PHP %s (%s)\n' "$ver" "$bin"; return 1; }
   out=$(PHP_INI_SCAN_DIR=$e/conf.d "$bin" "${PHP_FPM_PROBE_INI[@]}" -t -y "$e/php-fpm.conf" -c "$e/php.ini" 2>&1) || rc=$?
   out+=$'\n'$(PHP_INI_SCAN_DIR=$e/conf.d "$bin" "${PHP_FPM_PROBE_INI[@]}" -c "$e/php.ini" -m 2>&1 || true)
-  out=$(grep -vE "$PHP_FPM_PROBE_BENIGN_RE" <<<"$out" || true)
   printf '%s\n' "$out"
   (( rc == 0 )) || return 1
   if grep -qiE 'unable to load|already loaded|cannot load|PHP (Warning|Fatal)' <<<"$out"; then return 1; fi
@@ -1412,10 +1403,9 @@ php_build_current() { # X.Y
 php_build_bolted() { grep -qx 'bolt=1' "$PHP_BUILD_ROOT/$1/build.info" 2>/dev/null; }
 # A build.info field of X.Y (empty when absent).
 _pb_info() { awk -F= -v k="$2" '$1 == k { print substr($0, length(k) + 2); exit }' "$PHP_BUILD_ROOT/$1/build.info" 2>/dev/null || true; } # X.Y key
-# build.info pgo= (0, 1, off, skipped:*, failed:*; empty on a build from
-# before 1.22.48, which counts as 0) and whether a PGO pass is due: the
-# tool's pgo_retry_due (the same rules: the cheap skips and a training no
-# site answered (noanswer) or an interrupted pass always, thin and
+# build.info pgo= (0, 1, off, skipped:*, failed:*) and whether a PGO pass
+# is due: the tool's pgo_retry_due (the same rules: the cheap skips and a
+# training no site answered (noanswer) or an interrupted pass always, thin and
 # failed passes PHP_BUILD_PGO_MAX_TRIES times per build, off once PGO is
 # on again).
 php_build_pgo_state() { _pb_info "$1" pgo; } # X.Y
@@ -1423,7 +1413,7 @@ php_build_pgo_due() { # X.Y
   local t
   t=$(_pb_info "$1" pgo_tries); [[ $t =~ ^[0-9]+$ ]] || t=0
   case $(php_build_pgo_state "$1") in
-    ''|0) return 0 ;;
+    0) return 0 ;;
     1) return 1 ;;
     off) [[ ${PHP_PGO:-1} != 0 ]] ;;
     skipped:noapp|skipped:nonginx|skipped:memory|skipped:disk|skipped:noanswer) return 0 ;;

@@ -937,10 +937,10 @@ harden_system() {
     [[ -f $cfgf ]] || continue
     local keep
     keep=$(grep -E '^MAX_BACKUPS=' "$cfgf" 2>/dev/null | head -n1 | cut -d= -f2)
-    # 1.22.40: keep 7 dumps (a week of nightly backups).  Only the values that
-    # were ever a default (upstream 3 and 5, setup.sh 30 until 1.22.39) are
-    # moved to 7; any other count is an operator choice and is kept.
-    if [[ $keep == 3 || $keep == 5 || $keep == 30 ]]; then
+    # Keep 7 dumps (a week of nightly backups).  Only the upstream sample
+    # defaults 3 and 5 are moved to 7; any other count is an operator choice
+    # and is kept.
+    if [[ $keep == 3 || $keep == 5 ]]; then
       sed_in_place "s/^MAX_BACKUPS=.*/MAX_BACKUPS=${MYSQLBKUP_KEEP}/" "$cfgf"
     fi
   done

@@ -646,30 +646,6 @@ cloud_init_pin_hostname() {
   chmod 644 "$SETUP_CLOUD_HOSTNAME_CFG"
 }
 
-# --optimize on a host that --basic renamed before 1.22.4: write the drop-in
-# and put the 127.0.1.1 line back if cloud-init already reverted it.  Only
-# while the live hostname is still the one --basic applied (an operator who
-# renamed the host since is left alone).
-repair_cloud_init_hostname() {
-  local applied live
-  [[ -s "${STATE_DIR}/applied-hostname" ]] || return 0
-  applied=$(<"${STATE_DIR}/applied-hostname")
-  live=$(hostnamectl hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || true)
-  [[ -n $applied && $applied == "$live" ]] || return 0
-  [[ -d $(dirname "$SETUP_CLOUD_HOSTNAME_CFG") ]] || return 0
-  if [[ ! -f $SETUP_CLOUD_HOSTNAME_CFG ]]; then
-    cloud_init_pin_hostname "$applied"
-    info "cloud-init: pinned the hostname $applied ($SETUP_CLOUD_HOSTNAME_CFG), so its /etc/hosts rewrite at boot keeps it"
-  fi
-  local hosts=${SETUP_HOSTS_FILE:-/etc/hosts}
-  # Correct when any name on a 127.0.1.1 line is the applied one (a line
-  # that lists the FQDN first is left alone).
-  if ! awk -v h="$applied" '$1 == "127.0.1.1" { for (i = 2; i <= NF; i++) if ($i == h) f = 1 } END { exit !f }' "$hosts" 2>/dev/null; then
-    hosts_set_loopback_line "$hosts" "$(printf '127.0.1.1\t%s' "$applied")"
-    info "/etc/hosts: 127.0.1.1 names $applied again (cloud-init had reverted it)"
-  fi
-}
-
 configure_hostname() {
   local host=$1
   step "Hostname"

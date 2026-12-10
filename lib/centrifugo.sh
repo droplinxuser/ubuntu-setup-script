@@ -681,19 +681,6 @@ centrifugo_nginx_render() { # file mode(wire|unwire) notes-file
 centrifugo_nginx_tree_ready() {
   [[ -f ${CENTRIFUGO_NGINX_ETC}/h5bp/location/xf_centrifugo.conf && -f ${CENTRIFUGO_NGINX_ETC}/http.d/xf_centrifugo.conf ]]
 }
-# The --centrifugo step ends with the closing --optimize pass (lib/restart.sh
-# run_post_domain_optimize): standalone, or after a --domain that succeeded.
-centrifugo_closing_pass_due() {
-  [[ $CF_CTX == install && ${SETUP_DOMAIN_OPTIMIZE:-1} != 0 ]] \
-    && [[ ${ENABLED[domain]:-0} -ne 1 || ${SVC_STATUS[domain]:-} == OK ]]
-}
-# A failed --centrifugo step the closing pass can finish: nginx=auto met an
-# /etc/nginx older than server-configs-nginx 1.7.8 (every 1.22.47 host)
-# while our unit serves.  optimize_nginx syncs the tree before
-# optimize_centrifugo wires the vhosts.
-centrifugo_tree_stale_only() {
-  [[ ${CENTRIFUGO_NGINX:-auto} == auto ]] && ! centrifugo_nginx_tree_ready && centrifugo_unit_is_ours && centrifugo_healthy
-}
 
 # Wire (or unwire) every vhost: changed files are kept as copies, the tree
 # is tested with the compiled nginx, and a failure puts every file back.
@@ -705,11 +692,7 @@ centrifugo_nginx_apply() { # wire|unwire
   CENTRIFUGO_WIRED=0
   if [[ $mode == wire ]]; then
     if ! centrifugo_nginx_tree_ready; then
-      if centrifugo_closing_pass_due; then
-        cf_warn "${CENTRIFUGO_NGINX_ETC} lacks h5bp/location/xf_centrifugo.conf (server-configs-nginx 1.7.8 or newer): nothing wired yet; this run's closing --optimize pass syncs it and wires the vhosts"
-      else
-        cf_warn "${CENTRIFUGO_NGINX_ETC} lacks h5bp/location/xf_centrifugo.conf (server-configs-nginx 1.7.8 or newer): run setup.sh --optimize to sync it, then --centrifugo again; nothing wired"
-      fi
+      cf_warn "${CENTRIFUGO_NGINX_ETC} lacks h5bp/location/xf_centrifugo.conf (server-configs-nginx 1.7.8 or newer): run setup.sh --optimize to sync it, then --centrifugo again; nothing wired"
       return 1
     fi
     while IFS= read -r f; do seen[$f]=1; done < <(while IFS= read -r r; do centrifugo_vhosts_for_root "$r"; done < <(centrifugo_xf_roots))

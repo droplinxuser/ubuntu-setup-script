@@ -468,8 +468,8 @@ check "series ceiling: the failure names the ceiling" has "$out" "redis builds u
 out=$(effp PHP_BUILD_ROOT="$NOROOT" PHP_BUILD_NGINX="$TMP/t-none" PHP_BUILD_APPS=chevereto 8.5) || true
 check "series ceiling: Chevereto on PHP 8.5 keeps redis" csv_has "$out" redis
 # 1.22.22: an application wants redis on 8.6, but the PHP serving it now
-# (Sury 8.6 without php8.6-redis) does not load it either: the sites already
-# run without it, so it is left out instead of failing the migration build.
+# (an 8.6 build without redis) does not load it either: the sites already
+# run without it, so it is left out instead of failing the build.
 out=$( ( PHP_BUILD_ROOT=$NOROOT; PHP_BUILD_NGINX=$TMP/t-none
          php_build_detect_apps() { printf 'chevereto\t%s\n' "$TMP/chev-live"; }
          php_upgrade_loaded_modules() { printf '%s\n' core curl mysqli pdo_mysql gd mbstring; }
@@ -1893,7 +1893,7 @@ for a in "$@"; do
   [[ $prev == -d && $a == error_log=* ]] && dest=${a#error_log=}
   prev=$a
 done
-line=${FAKE_FPM_LINE:-'[10-Dec-2026 00:00:00 UTC] PHP Warning:  Module "redis" is already loaded in Unknown on line 0'}
+line='[10-Dec-2026 00:00:00 UTC] PHP Warning:  Module "redis" is already loaded in Unknown on line 0'
 if [[ -z $dest || $dest == /dev/stderr ]]; then printf '%s\n' "$line" >&2; else printf '%s\n' "$line" >> "$dest"; fi
 case " $* " in
   *" -t "*) echo "NOTICE: configuration file test is successful" >&2 ;;
@@ -1944,46 +1944,6 @@ out=$(tool_run "ROOT='$W/tool/root'; PHP_ETC='$W/tool/etc'
 check "pre: a warning logged to error_log keeps the unit down" \
   bash -c '[[ $1 == *"already loaded"* && $1 == *"refusing to start"* && $1 == *RC=1* ]]' _ "$out"
 check "the tool's probes leave php-error.log alone" test ! -e "$W/tool/php-error.log"
-
-# 1.22.60: a pre-recipe-6 PGO php-fpm prints the huge_code_pages warning
-# under the managed opcache.huge_code_pages=1 and serves normally.  The
-# probes drop that one line, so a host whose rebuild has not run yet keeps
-# php-fpm up; any other warning beside it still refuses.
-export FAKE_FPM_LINE='[10-Dec-2026 00:00:00 UTC] PHP Warning:  Zend OPcache: opcache.huge_code_pages has no affect as huge page is not supported in Unknown on line 0'
-out=$( ( sandbox "$W/hcp-lib"; mk_build 8.4
-         mk_routed_fpm "$W/hcp-lib/root/8.4/sbin/php-fpm"
-         mk_routed_etc "$W/hcp-lib/etc/8.4/fpm" "$W/hcp-lib/php-error.log"
-         rc=0; php_fpm_test 8.4 || rc=$?; printf 'rc=%s\n' "$rc" ) 2>&1 ) || true
-check "php_fpm_test: the huge_code_pages warning of an older PGO build passes" has "$out" "rc=0"
-mk_routed_etc "$W/hcp-tool/etc/8.4/fpm" "$W/hcp-tool/php-error.log"
-mkdir -p "$W/hcp-tool/root/8.4/bin"
-mk_routed_fpm "$W/hcp-tool/root/8.4/sbin/php-fpm"; mk_routed_fpm "$W/hcp-tool/root/8.4/bin/php"
-printf 'version=8.4.3\ncpu=x\n' > "$W/hcp-tool/root/8.4/build.info"
-out=$(tool_run "ROOT='$W/hcp-tool/root'; PHP_ETC='$W/hcp-tool/etc'
-  cpu_fingerprint_matches() { return 0; }; cpu_fingerprint() { printf x; }; systemd-tmpfiles() { :; }
-  ( cmd_pre 8.4 ) && echo RC=0 || echo RC=1") || true
-check "pre: the huge_code_pages warning of an older PGO build starts the unit" has "$out" "RC=0"
-mk_routed_fpm "$W/hcp-tool/stage/sbin/php-fpm"
-out=$(tool_run "PHP_ETC='$W/hcp-tool/etc'; staged_fpm_test 8.4 '$W/hcp-tool/stage' && echo RC=0 || echo RC=1") || true
-check "staged_fpm_test: the huge_code_pages warning alone does not refuse" has "$out" "RC=0"
-out=$(tool_run "ROOT='$W/hcp-tool/root'; PHP_ETC='$W/hcp-tool/etc'; pgo_pair_check 8.4 '$W/hcp-tool/stage' && echo RC=0 || echo RC=1") || true
-check "pgo_pair_check: the huge_code_pages warning alone is not a load warning" \
-  bash -c '[[ $1 != *"prints load warnings"* ]]' _ "$out"
-export FAKE_FPM_LINE='[10-Dec-2026 00:00:00 UTC] PHP Warning:  Zend OPcache: opcache.huge_code_pages has no affect as huge page is not supported in Unknown on line 0
-[10-Dec-2026 00:00:00 UTC] PHP Warning:  Module "redis" is already loaded in Unknown on line 0'
-out=$(tool_run "ROOT='$W/hcp-tool/root'; PHP_ETC='$W/hcp-tool/etc'
-  cpu_fingerprint_matches() { return 0; }; cpu_fingerprint() { printf x; }; systemd-tmpfiles() { :; }
-  ( cmd_pre 8.4 ) && echo RC=0 || echo RC=1") || true
-check "pre: another warning beside it still keeps the unit down" \
-  bash -c '[[ $1 == *"already loaded"* && $1 == *RC=1* ]]' _ "$out"
-unset FAKE_FPM_LINE
-check "benign probe lines: tools/php-build.sh and lib/php-build.sh agree" \
-  test "$(tool_run 'printf %s "$FPM_PROBE_BENIGN_RE"')" = "$PHP_FPM_PROBE_BENIGN_RE"
-check "benign probe lines: every tool probe filters them (activate, PGO pair, pre)" \
-  test "$(grep -c 'grep -vE "$FPM_PROBE_BENIGN_RE"' "$ROOT/tools/php-build.sh")" = 3
-
-
-
 
 # 1.22.60: the profile-use configure lost HAVE_ATTRIBUTE_ALIGNED (huge code pages)
 mkdir -p "$W/probes"

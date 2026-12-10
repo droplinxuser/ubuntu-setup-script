@@ -126,7 +126,7 @@ line in an operator vhost is commented out with the
 
 | Option | Default | Effect |
 |---|---|---|
-| `host=FQDN` | `<threads>c-<RAM_GB>g-<storage>` (e.g. `8c-32g-1T`) | hostname via `hostnamectl`; repeat runs without `host=` keep it. With cloud-init, `/etc/cloud/cloud.cfg.d/99-setup-hostname.cfg` keeps it across a provider's `manage_etc_hosts` rewrite (`--optimize` adds it where missing; `--purge basic` removes it) |
+| `host=FQDN` | `<threads>c-<RAM_GB>g-<storage>` (e.g. `8c-32g-1T`) | hostname via `hostnamectl`; repeat runs without `host=` keep it. With cloud-init, `/etc/cloud/cloud.cfg.d/99-setup-hostname.cfg` keeps it across a provider's `manage_etc_hosts` rewrite (`--purge basic` removes it) |
 | `time=REGION/CITY` | `Asia/Manila` | timezone; repeat runs without `time=` keep it |
 | `auto_updates=on\|off` | `off` | automatic updates; see below |
 | (automatic) CPU mitigations | always off | see below |
@@ -574,9 +574,7 @@ the set, core and `pcntl`) and pass `php-fpm -t` against the live pool.  The
 running build serves until then.  Every php-fpm probe (the unit's
 `ExecStartPre`, activation, the PGO pair check, `--optimize` and the
 `--upgrade-php` verify) sends startup warnings to its own output, not to
-`php-error.log`, so a warning refuses the start (1.22.60).  One line is
-ignored: "opcache.huge_code_pages has no affect", which every PGO build
-before recipe 6 prints while it serves normally.  php-fpm is stripped (`php-fpm.lto` keeps
+`php-error.log`, so a warning refuses the start (1.22.60).  php-fpm is stripped (`php-fpm.lto` keeps
 the symbols for BOLT).
 
 #### Extension sets (per application)
@@ -753,7 +751,7 @@ Installed:
 `mysqlbackup` keeps 7 dumps per database (a week of nightlies), deleting old
 ones only after a verified dump; a failed dump never replaces good ones.  A
 re-run keeps `/etc/mysqlbkup.config` (`--basic`/`--optimize` raise a count of
-3, 5 or 30 to 7).  A failed download keeps the installed script.  `--optimize`
+3 or 5 to 7).  A failed download keeps the installed script.  `--optimize`
 updates `/usr/local/bin/mysqlbkup.sh` when the repository differs, never
 touching `/etc/mysqlbkup.cnf` or `/etc/mysqlbkup.config`.
 
@@ -1090,9 +1088,9 @@ Steps:
    generates (this one, CN=origin, and each `ssl/<domain>/` pair) is ECDSA
    P-256, with no RSA option (1.22.60): it is the smallest and fastest key
    Cloudflare and browsers accept (+25 % full handshakes/s against RSA-2048
-   on the Xeon test host).  `--optimize` replaces a self-signed RSA pair it
-   made earlier once, with the same names; a CA-issued, Cloudflare Origin
-   CA or renamed certificate is never touched.  The pair:
+   on the Xeon test host).  An existing pair is never replaced, so a
+   CA-issued, Cloudflare Origin CA or renamed certificate is never touched.
+   The pair:
    - Qualifies only if the block sets its own certbot `ssl_certificate` and
      `ssl_certificate_key` and every name is an exact host resolving solely
      to Cloudflare (`http.d/cloudflare.conf`); wildcard, regex or `.suffix`

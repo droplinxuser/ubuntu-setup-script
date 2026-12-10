@@ -189,7 +189,7 @@ tls_setup "${NGINX_BUILD_TLS_LIB:-$(conf_value TLS_LIB aws-lc)}"
 
 
 # build.info tls_opts=: the hash of the library name (sha256 of "aws-lc");
-# `check` reports a build whose recorded key differs stale.
+# a record only (a TLS change bumps BUILD_RECIPE instead).
 tls_key() { # lib
   printf '%s' "$1" | sha256sum | cut -c1-16
 }
@@ -1545,13 +1545,6 @@ cmd_check() { # [info]
   conf_invalid_die
   [[ $(info_get recipe "$info") == "$BUILD_RECIPE" ]] || stale+="recipe $(info_get recipe "$info") -> $BUILD_RECIPE, "
   [[ $(info_get ci "$info") != 1 ]] || stale+="CI build, "
-  # The TLS library: a build.info whose tls_opts= key differs is stale.
-  have=$(info_get tls_opts "$info")
-  want=$(tls_key "$TLS_LIB")
-  if [[ $have != "$want" ]]; then
-    have=$(info_get tls_lib "$info")
-    stale+="TLS options ${have:-openssl} -> $TLS_LIB, "
-  fi
   bcpu=$(info_get cpu "$info")
   cpu_fingerprint_matches "$bcpu" "$(info_get cpu_info "$info")" || stale+="cpu ${bcpu:-unknown} -> $(cpu_fingerprint), "
   n=$(info_get llvm "$info")

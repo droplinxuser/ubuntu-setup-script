@@ -275,7 +275,6 @@ due() { # state tries [PHP_BUILD_PGO]
   P "pgo_retry_due '$1' '$2' && echo due || echo no" "${3:+export PHP_BUILD_PGO=$3}"
 }
 check "pgo_retry_due: pgo=0 is due" test "$(due 0 0)" = due
-check "pgo_retry_due: no pgo= (a build from before 1.22.48) is due" test "$(due '' '')" = due
 check "pgo_retry_due: pgo=1 is not" test "$(due 1 0)" = no
 check "pgo_retry_due: pgo=off is not while PGO is off" test "$(due off 0 0)" = no
 check "pgo_retry_due: pgo=off is due once PGO is on" test "$(due off 0 1)" = due
@@ -890,9 +889,6 @@ check "refresh: a failure at the retry cap is not retried" bash -c '[[ $(grep -E
 d=$O/status; rm -rf "$d"; PGO_STATE=failed:train mk_sandbox "$d" 8.4
 out=$(T "$d" 'cpu_fingerprint_matches() { return 0; }; cmd_status')
 check "status: pgo= before bolt=" has "$out" "pgo=failed:train, bolt=0,"
-sed -i '/^pgo=/d' "$d/root/8.4/build.info"
-out=$(T "$d" 'cpu_fingerprint_matches() { return 0; }; cmd_status')
-check "status: a build from before 1.22.48 shows pgo=0 (due)" has "$out" "pgo=0, bolt=0,"
 
 # ---------------------------------------------------------------------------
 # 1.22.50: live traffic (guest cache keys, vhost access logs)

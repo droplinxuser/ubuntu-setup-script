@@ -908,13 +908,10 @@ mk_vhost site-a.example "$BOARD_A"; rm -f "$CENTRIFUGO_NGINX_ETC/h5bp/location/x
 out=$(centrifugo_nginx_wire 2>&1); rc=$?
 check "nginx: without server-configs-nginx 1.7.8 nothing is wired" \
   bash -c '[[ $1 != 0 && $2 == *"1.7.8"* ]] && cmp -s "$3" "$4"' _ "$rc" "$out" "$VH_A" "$TMP/vh_a.orig"
-check "nginx: ... a --centrifugo run says its closing --optimize pass wires it" has "$out" "this run's closing --optimize pass syncs it and wires the vhosts"
-out=$(SETUP_DOMAIN_OPTIMIZE=0 centrifugo_nginx_wire 2>&1)
-check "nginx: ... without that pass (SETUP_DOMAIN_OPTIMIZE=0) it asks for --optimize, then --centrifugo" \
+check "nginx: ... it asks for --optimize, then --centrifugo" \
   has "$out" "run setup.sh --optimize to sync it, then --centrifugo again"
 # The closing pass (lib/restart.sh run_post_domain_optimize): a standalone
-# --centrifugo on a 1.22.47 host (tree before 1.7.8, still stale here)
-# ends wired in one run; this run's explicit sizes are kept.
+# --centrifugo ends wired and tuned in one run; this run's explicit sizes are kept.
 pdo_case() ( # centrifugo-status [enabled service...] -> what the pass did
   local s=$1 k pdo=none
   shift
@@ -928,25 +925,14 @@ pdo_case() ( # centrifugo-status [enabled service...] -> what the pass did
   run_post_domain_optimize
   printf '%s status=%s failed=%s after=%s%s' "$pdo" "${SVC_STATUS[centrifugo]}" "$(services_failed && echo 1 || echo 0)" "$OPTIMIZE" "$OPT_KEEP_EXPLICIT"
 )
-printf '%s\n' '# setup-centrifugo-unit 1.22' > "$CENTRIFUGO_UNIT_FILE"; : > "$CF_STUB/healthy"
-check "closing pass: a --centrifugo step stopped only by the stale tree gets the pass and counts as done" \
-  eq "$(pdo_case FAILED)" "optimize=1 keep=0 status=OK failed=0 after=00"
+: > "$CF_STUB/healthy"
 check "closing pass: --basic --php ... --centrifugo (no --domain) keeps this run's explicit sizes" \
   eq "$(pdo_case OK basic php mariadb)" "optimize=1 keep=1 status=OK failed=0 after=00"
 check "closing pass: --centrifugo alone resets the profile like --optimize" \
   eq "$(pdo_case OK)" "optimize=1 keep=0 status=OK failed=0 after=00"
-check "closing pass: a stale tree with nginx=off is not this case (no pass)" \
-  eq "$(CENTRIFUGO_NGINX=off pdo_case FAILED)" "none status=FAILED failed=1 after=00"
-rm -f "$CF_STUB/healthy"
-check "closing pass: a stale tree with Centrifugo not answering gets no pass" \
-  eq "$(pdo_case FAILED)" "none status=FAILED failed=1 after=00"
-: > "$CF_STUB/healthy"
 : > "$CENTRIFUGO_NGINX_ETC/h5bp/location/xf_centrifugo.conf"
-check "closing pass: another failure (the tree is current) gets no pass" \
+check "closing pass: a FAILED --centrifugo step gets no pass" \
   eq "$(pdo_case FAILED)" "none status=FAILED failed=1 after=00"
-rm -f "$CENTRIFUGO_UNIT_FILE"
-check "main: the summary is re-read after the closing pass" \
-  bash -c 'b=$(sed -n "/^main()/,/^}/p" "$1"); p=$(grep -nx "  run_post_domain_optimize" <<<"$b" | cut -d: -f1); s=$(grep -nx "  services_failed || summary_ok=1" <<<"$b" | cut -d: -f1); [[ -n $p && -n $s && $s -gt $p ]]' _ "$ALL_SRC_FILE"
 printf 'events {\n    worker_connections 8192;\n}\n' > "$CENTRIFUGO_NGINX_ETC/nginx.conf"
 out=$(NGINX_CENTRIFUGO_CONNS=50000 centrifugo_nginx_capacity_check 2>&1)
 check "nginx: a standalone --centrifugo asks for --optimize when worker_connections is too small" has "$out" "run setup.sh --optimize"
