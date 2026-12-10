@@ -8,6 +8,52 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.61 (2026-12-10)
+
+Pair: server-configs-nginx 1.7.18.  Both changes came from the first
+`--optimize anubis=on` run on a live XenForo origin behind its own front
+proxy.
+
+Fixes:
+
+- **Vhosts that trust their front proxy keep Cloudflare visitors' addresses.**
+  A server-level `set_real_ip_from <proxy>;` replaces the http-level
+  Cloudflare list (nginx does not merge the levels).  Where Cloudflare also
+  reached the origin directly, every visitor behind one edge was one
+  address: XenForo logged the edge, limit_req counted them together and
+  the Anubis gate answered "over-page-limit" for all of them.  The
+  `--optimize` tuner `tune_vhost_cloudflare_ranges` writes
+  `http.d/cloudflare_ranges_conf` (the ranges only, byte for byte what
+  `scripts/cloudflare.sh` now writes daily) and adds
+  `include http.d/cloudflare_ranges_conf;` after a block's last own
+  `set_real_ip_from`, only when trusting Cloudflare there cannot let a
+  visitor pick an address:
+  - the header in force is CF-Connecting-IP (the block's own or the
+    http-level one, which Cloudflare overwrites and a proxy running this
+    tree sets itself), or X-Forwarded-For without `real_ip_recursive`;
+  - X-Forwarded-For with `real_ip_recursive on` is reported, not changed:
+    a request sent from a Cloudflare Worker comes from a Cloudflare address
+    and nginx would walk past it to an entry the sender wrote.  X-Real-IP
+    and other pass-through headers are reported too;
+  - a real-IP directive below the server's own level or sharing a line, an
+    include outside `h5bp/`, a `$realip_remote_addr` gate or a Cloudflare
+    range already listed leaves the block alone (the first two reported).
+  Comments start only at a token's start and quoted braces do not count,
+  as in nginx.  Tests: `t-net.sh` (23 tuner checks, mawk included, and the
+  `cloudflare.sh` ranges file).
+
+Challenge page:
+
+- **The challenge page is neutral and restyled.**  It names "Bot Check"
+  instead of Anubis in all 32 translations, and "Proof of Work" no longer
+  links anywhere (the translations lost the anchor and the sanitizer keeps
+  only an anchor's text).  New styling: a card with a red accent bar, a
+  shield mark, a slim progress bar, a "Why am I seeing this?" toggle, dark
+  mode, a phone layout and reduced motion; the continue button takes its
+  colours from the stylesheet.  Fork commit `e7331bf9`; `anubis-build.conf`
+  pins it, so the next `--optimize` or daily refresh rebuilds Anubis (the
+  signing key is kept, so passes stay valid).
+
 ## 1.22.60 (2026-12-10)
 
 Pair: server-configs-nginx 1.7.17.  Measured on the Xeon E-2236 test host

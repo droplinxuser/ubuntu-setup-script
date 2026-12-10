@@ -467,8 +467,10 @@ in front of uncached PHP pages.  Off by default; recorded as `ANUBIS` in
 | valid pass cookie | no | no (login/search POSTs still meet the credential limit) |
 
 - The challenge page (about 6 KB, `429`, `no-store`) solves a SHA-256 proof of
-  work (difficulty 4) and reloads.  The pass cookie `uss_pass-auth` is signed
-  with the host's ed25519 key, bound to the address (IPv6: /64), valid 7 days.
+  work (difficulty 4) and reloads.  It is neutral: it says "Bot Check", links
+  nowhere, and has a card layout with dark mode.  The pass cookie
+  `uss_pass-auth` is signed with the host's ed25519 key, bound to the
+  address (IPv6: /64), valid 7 days.
   Members count until they pass once; browsers without JavaScript cannot pass.
 - Built per host from
   [`droplinxuser/anubis-compiled`](https://github.com/droplinxuser/anubis-compiled)
@@ -1472,7 +1474,12 @@ missing or denied URLs.
 
 - **TLS:** self-signed certs suit Cloudflare "Full"; for direct TLS use an
   external ACME client. The Cloudflare real-IP list
-  (`http.d/cloudflare.conf`, daily via `scripts/cloudflare.sh`) is automatic, so the login limiter keys on the visitor.
+  (`http.d/cloudflare.conf`, daily via `scripts/cloudflare.sh`) is automatic,
+  so the login limiter keys on the visitor.  A vhost that lists its own
+  front proxy (`set_real_ip_from`) loses that list; `--optimize` adds
+  `include http.d/cloudflare_ranges_conf;` after its lines when its header
+  is CF-Connecting-IP or non-recursive X-Forwarded-For, and reports the
+  rest (1.22.61).
 - **No HTTP/3:** nginx is built without it (Cloudflare uses TCP to origins).
   Nothing listens on UDP 443; `--basic` opens only 80/tcp and 443/tcp, replacing any-protocol rules.
   `--nginx`/`--optimize` delete `include h5bp/tls/http3.conf;` and comment
