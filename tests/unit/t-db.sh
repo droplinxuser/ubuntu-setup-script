@@ -883,5 +883,14 @@ printf '[mysqld]\ninnodb_buffer_pool_size = 1G\ninnodb_flush_method = fsync\nsor
 check "flush: O_DIRECT -> the 11.0+ per-file knobs alone needs no restart" cnf_only_pool_changed "$TMP/fl-old.cnf" "$TMP/fl-new.cnf"
 check "flush: fsync -> the per-file knobs is still a restart-only change" not_cnf_same "$TMP/fl-fsync.cnf" "$TMP/fl-new.cnf"
 
+# 1.22.59: redo write-ahead 4096 on 11.0+, loose- and deferred to the next restart.
+out=$(fts_dropin 0 0 11.8.6)
+check "write-ahead: 11.8 gets loose-innodb_log_write_ahead_size = 4096" has "$out" "loose-innodb_log_write_ahead_size = 4096"
+out=$(fts_dropin 0 0 10.11.14)
+check "write-ahead: 10.11 does not" lacks "$out" "innodb_log_write_ahead_size"
+printf '[mysqld]\ninnodb_buffer_pool_size = 1G\nloose-innodb_log_write_ahead_size = 4096\nsort_buffer_size = 1M\n' > "$TMP/wa-new.cnf"
+printf '[mysqld]\ninnodb_buffer_pool_size = 1G\nsort_buffer_size = 1M\n' > "$TMP/wa-old.cnf"
+check "write-ahead: adding the key alone needs no restart" cnf_only_pool_changed "$TMP/wa-old.cnf" "$TMP/wa-new.cnf"
+
 printf '\nTOTAL: %d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

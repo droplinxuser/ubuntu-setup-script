@@ -1257,6 +1257,10 @@ EOF
   # The per-file knobs arrived in 11.0 (innodb_flush_method is deprecated
   # there); an 11.4 server from the MariaDB repository used to get the
   # deprecated key (1.22.50).
+  # loose-innodb_log_write_ahead_size = 4096 (1.22.59): redo writes padded to
+  # 4 KiB on drives that report 512-byte blocks; inserts -2.5 % s on Intel,
+  # no load slower on AMD.  loose-: older 11.x patch releases lack the key.
+  # No comment line in the file: cnf_only_pool_changed compares comments too.
   if (( major >= 11 )); then
     cat <<'EOF'
 # MariaDB 11.0+ per-file buffering knobs (OFF = O_DIRECT).
@@ -1264,6 +1268,7 @@ innodb_data_file_buffering = OFF
 innodb_data_file_write_through = OFF
 innodb_log_file_buffering = OFF
 innodb_log_file_write_through = OFF
+loose-innodb_log_write_ahead_size = 4096
 EOF
   else
     cat <<'EOF'

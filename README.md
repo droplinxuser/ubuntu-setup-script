@@ -762,6 +762,7 @@ Hardware profile (`99-setup-optimize.cnf`):
 | Redo log | pool/4, at most 4 GB; at least 256 MB when the data directory has 4 GB free (3 GB once at the floor). On 10.6 a change waits for the next restart |
 | `innodb_io_capacity` / `_max` | NVMe 10000/20000 (VPS 3000/6000); SSD 4000/8000 (VPS 1000/2000); HDD 400/800 with `flush_neighbors=1` |
 | I/O threads | `clamp(threads/2, 4, 16)` |
+| Redo write-ahead | `loose-innodb_log_write_ahead_size = 4096` on 11.0+ (1.22.59); restart-only, applied at the next restart, never forces one |
 | `thread_handling` | `pool-of-threads`, sized to the CPUs |
 | `max_connections` | PHP workers x 1.25 + 50 (threads x 32 without PHP), 200..2000, at least `Max_used_connections` + 25%, at most the live value |
 | Table caches | `clamp(max_connections x 16, 4000, 32768)` |

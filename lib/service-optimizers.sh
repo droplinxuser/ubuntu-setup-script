@@ -613,7 +613,9 @@ MARIADB_ONLINE_KEYS=$(IFS='|'; printf '%s' "${MARIADB_ONLINE_ORDER[*]}")
 # read-only too and follow the search index size in 8 MB steps: a larger
 # full-text cache is worth having, not worth a restart with the web tier
 # paused.  innodb_ft_result_cache_limit is dynamic (online list above).
-MARIADB_DEFERRED_KEYS='loose-innodb_buffer_pool_size_max|innodb_open_files|innodb_log_buffer_size|aria_pagecache_buffer_size|innodb_ft_cache_size|innodb_ft_total_cache_size'
+# loose-innodb_log_write_ahead_size (1.22.59) is read-only: a 2.5 % insert
+# gain waits for the next natural restart.
+MARIADB_DEFERRED_KEYS='loose-innodb_buffer_pool_size_max|innodb_open_files|innodb_log_buffer_size|aria_pagecache_buffer_size|innodb_ft_cache_size|innodb_ft_total_cache_size|loose-innodb_log_write_ahead_size'
 # innodb_flush_method = O_DIRECT and the four 11.0+ per-file knobs at OFF are
 # one setting written two ways: 1.22.50 moved MariaDB 11.0-11.7 from the
 # first (deprecated there) to the second, and that swap alone must not

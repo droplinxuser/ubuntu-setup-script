@@ -8,6 +8,34 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.59 (2026-12-10)
+
+AMD half of the 1.22.58 A/Bs, measured on an AMD EPYC 7401P (Zen 1, two
+NVMe drives that report 512-byte blocks) on a private stack in a temporary
+directory: MariaDB 11.8.6, PHP 8.6 php-fpm (12 static workers), nginx,
+seeded XenForo 2.3.14.  Six rotated rounds per web A/B, four per
+`mariadb-slap` A/B, every response body checked (0 failures).  Report:
+`tests/stress-site/AUDIT-20261210-1.22.58.md` section 9.
+
+Performance:
+
+- **`loose-innodb_log_write_ahead_size = 4096` on MariaDB 11.0+.**  Held
+  in 1.22.58 for this A/B.  Xeon: inserts -2.5 % s; AMD: inserts, updates
+  and mixed unchanged, key reads -3.8 % s.  No load slower on either.  The
+  key is read-only and listed in `MARIADB_DEFERRED_KEYS`, so `--optimize`
+  does not restart a running database for it; it applies at the next
+  restart.  `loose-` keeps older 11.x patch releases that lack it
+  starting.  10.11 is unchanged.  Tests: `t-db.sh` (3 checks).
+
+Confirmed on AMD, unchanged:
+
+- JIT trace limits 8192 / 512 / 32768 (1.22.58 default on 3+ CPUs): the
+  four uncached tiers within -0.1 to +0.1 %, p99 within noise; the
+  larger limits compile 1.18 MB of JIT code instead of 0.95 MB.  No
+  regression, so the default stays (Xeon: +2.2 to +3.6 %).
+- php-fpm without pcntl, posix and phar (1.22.58): +0.2 to +0.9 % against
+  a php-fpm built from the same tree with them.
+
 ## 1.22.58 (2026-12-10)
 
 Pair: server-configs-nginx 1.7.16.  Measured on the Xeon E-2236 test host
@@ -113,7 +141,7 @@ Measured, not adopted:
 
 - `innodb_log_write_ahead_size = 4096` (drive reports 512): inserts
   -2.5 % s, other loads equal.  Held until it is measured on AMD (redo
-  settings have split Intel and AMD before).
+  settings have split Intel and AMD before); adopted in 1.22.59.
 - `innodb_max_dirty_pages_pct_lwm = 10`: no change.
 - Guest-cache maps, `if` and redirects: a cache hit runs within 1-2 % of
   the same body served as a static file, so no map rewrite can be

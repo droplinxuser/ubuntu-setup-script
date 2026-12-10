@@ -16,13 +16,13 @@ HTTPS, 3 rounds with the order rotated, bodies confirmed).  Full method in
 
 | Sweep | Result | Decision |
 |---|---|---|
-| JIT root/side traces and exit counters 8192 / 512 / 32768 (PHP: 1024 / 128 / 8192) | uncached +2.2 to +3.6 %, ranges apart; member p99 -5 to -8 %; JIT code 0.9 -> 2.0 MB | default on 3+ CPUs (AMD not measured) |
+| JIT root/side traces and exit counters 8192 / 512 / 32768 (PHP: 1024 / 128 / 8192) | uncached +2.2 to +3.6 %, ranges apart; member p99 -5 to -8 %; JIT code 0.9 -> 2.0 MB | default on 3+ CPUs (AMD: -0.1 to +0.1 %, kept) |
 | JIT limits 32768 / 1024 / 65536 | +1.1 to +2.6 % | not adopted (below 8192) |
-| `innodb_log_write_ahead_size=4096` (drive reports 512) | inserts -2.5 % s, ranges apart; other loads equal | held for an AMD A/B |
+| `innodb_log_write_ahead_size=4096` (drive reports 512) | inserts -2.5 % s, ranges apart; other loads equal | AMD: no load slower, key reads -3.8 %; default in 1.22.59 |
 | `innodb_max_dirty_pages_pct_lwm=10` | no change | unchanged (0) |
 | Cache HIT vs the same 15 KB body as a static file | 143.9-146.9k vs 146.1-147.2k req/s | no map/if rewrite (bound 1-2 %) |
 | Route survey, 20 routes | static JS compressed per request: `core-compiled.js` 25,386 plain / 5,684 br / 2,706 gzip | open (operator decision) |
-| php-fpm without pcntl/posix/phar (PHP 8.4, no PGO) | -1.1 to +0.7 %, ranges overlap | shipped (security, neutral) |
+| php-fpm without pcntl/posix/phar (PHP 8.4, no PGO) | -1.1 to +0.7 %, ranges overlap | shipped (security, neutral; AMD +0.2 to +0.9 %) |
 
 Release A/B (1.22.57 + tree 1.7.15 vs 1.22.58 + tree 1.7.16), req/s
 median and change:
