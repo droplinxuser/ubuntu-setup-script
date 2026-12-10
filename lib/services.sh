@@ -890,10 +890,16 @@ mariadb_tmp_table_mb() {
 # in the error log.  The cache is sized from the largest such table XenForo
 # really queries: 1/32 of its data+index, 8 MB steps (normal growth does not
 # rewrite the drop-in on every run), 8..76 MB (the server's maximum is
-# 80,000,000 bytes).  innodb_ft_total_cache_size (default 640,000,000
-# bytes, the sum over all tables) is only written when the per-table caches
-# need more, up to 1600 MB.  Both are read-only: a change waits for the next
-# restart (MARIADB_DEFERRED_KEYS).  innodb_ft_result_cache_limit bounds one
+# 80,000,000 bytes).  Since 1.22.60 any other InnoDB FULLTEXT table of 64 MB
+# or more (an add-on's or another application's) counts too: the cache is
+# one global setting, and such a table logged the same warnings while the
+# plan only looked for xf_search_index.  All the caches together are held
+# to RAM/16 (each at least 8 MB, MariaDB's own default), so many tables on
+# a small host cannot take the buffer pool's room.
+# innodb_ft_total_cache_size (default 640,000,000 bytes, the sum over all
+# tables) is only written when the per-table caches need more, up to
+# 1525 MB (1,600,000,000 bytes).  Both are read-only: a change waits for the
+# next restart (MARIADB_DEFERRED_KEYS).  innodb_ft_result_cache_limit bounds one
 # query's result set (default 2,000,000,000 bytes, also on a 4 GB host):
 # RAM/16 in 64 MB steps, 64..1907 MB, dynamic.  A board on XFES leaves its table idle: no
 # keys for it, and --optimize no longer moves it to InnoDB.
@@ -910,62 +916,84 @@ mariadb_xf_uses_es() { # schema
   [[ $v == 1 ]]
 }
 
-# Every xf_search_index: schema TAB engine TAB MB TAB fulltext(0|1) TAB es(0|1).
-mariadb_xf_search_tables() {
-  local rows s e mb ft es
+# Every table with a FULLTEXT index (1.22.60; xf_search_index only before):
+# schema TAB engine TAB MB TAB fulltext(1) TAB es(0|1) TAB table.  es is 1
+# for an xf_search_index that XFES serves.  One query: the FULLTEXT list
+# and the table sizes are each read once and joined, never per table.
+mariadb_fulltext_tables() {
+  local rows s e mb t es
   rows=$(mariadb -N -B -e "SELECT t.table_schema, t.engine,
       CAST(CEIL((COALESCE(t.data_length,0) + COALESCE(t.index_length,0)) / 1048576) AS UNSIGNED),
-      EXISTS(SELECT 1 FROM information_schema.statistics s
-             WHERE s.table_schema = t.table_schema AND s.table_name = t.table_name
-               AND s.index_type = 'FULLTEXT')
-    FROM information_schema.tables t
-    WHERE t.table_name = 'xf_search_index' AND t.table_type = 'BASE TABLE'
-      AND t.table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')
-    ORDER BY t.table_schema" 2>/dev/null) || return 0
-  while IFS=$'\t' read -r s e mb ft; do
-    [[ -n $s ]] || continue
-    es=0; mariadb_xf_uses_es "$s" && es=1
-    printf '%s\t%s\t%s\t%s\t%s\n' "$s" "$e" "$mb" "$ft" "$es"
+      t.table_name
+    FROM (SELECT DISTINCT table_schema, table_name FROM information_schema.statistics
+          WHERE index_type = 'FULLTEXT'
+            AND table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')) f
+    JOIN information_schema.tables t
+      ON t.table_schema = f.table_schema AND t.table_name = f.table_name
+    WHERE t.table_type = 'BASE TABLE'
+    ORDER BY t.table_schema, t.table_name" 2>/dev/null) || return 0
+  while IFS=$'\t' read -r s e mb t; do
+    [[ -n $s && -n $t ]] || continue
+    es=0
+    [[ $t == xf_search_index ]] && mariadb_xf_uses_es "$s" && es=1
+    printf '%s\t%s\t%s\t1\t%s\t%s\n' "$s" "$e" "$mb" "$es" "$t"
   done <<<"$rows"
 }
 
+# A FULLTEXT table other than xf_search_index counts from this size: a
+# smaller one fits MariaDB's default cache, and booking it would only take
+# room from the buffer pool.
+MARIADB_FTS_OTHER_MIN_MB=64
+
 # Fill MARIADB_FTS_TABLES / MARIADB_FTS_MAX_INDEX_MB from the running server:
-# the InnoDB FULLTEXT xf_search_index tables XenForo queries.  Nothing to
+# the InnoDB FULLTEXT xf_search_index tables XenForo queries, and any other
+# InnoDB FULLTEXT table of MARIADB_FTS_OTHER_MIN_MB or more.  Nothing to
 # measure (no server, a fresh install) leaves both at 0: no keys are written
 # but the result limit.
 # PREDICT=1 (the memory plan of an --optimize run, 1.22.53): a MyISAM or
 # Aria search table that mariadb_innodb_convert will move this run (within
 # SETUP_MARIADB_INNODB_SEARCH_MAX_MB) is counted already, so the pool is
 # planned beside its cache; optimize_mariadb measures again after the
-# conversion, and the drop-in follows what actually moved.
+# conversion, and the drop-in follows what actually moved.  The conversion
+# leaves other FULLTEXT tables alone, so only InnoDB ones count.
 mariadb_fts_plan() { # [predict]
-  local predict=${1:-0} s e mb ft es n=0 max=0 smax=${SETUP_MARIADB_INNODB_SEARCH_MAX_MB:-512}
+  local predict=${1:-0} s e mb ft es t n=0 max=0 smax=${SETUP_MARIADB_INNODB_SEARCH_MAX_MB:-512}
   [[ $smax =~ ^[0-9]+$ ]] || smax=512
   MARIADB_FTS_TABLES=0 MARIADB_FTS_MAX_INDEX_MB=0
   command -v mariadb >/dev/null 2>&1 || return 0
   systemctl is-active --quiet mariadb 2>/dev/null || return 0
-  while IFS=$'\t' read -r s e mb ft es; do
+  while IFS=$'\t' read -r s e mb ft es t; do
     [[ $ft == 1 && $es == 0 ]] || continue
     [[ $mb =~ ^[0-9]+$ ]] || mb=0
-    if [[ $e != InnoDB ]]; then
+    if [[ $t != xf_search_index ]]; then
+      if [[ $e != InnoDB ]] || (( mb < MARIADB_FTS_OTHER_MIN_MB )); then continue; fi
+    elif [[ $e != InnoDB ]]; then
       [[ $predict == 1 && ${SETUP_MARIADB_INNODB:-1} == 1 && $e =~ ^(MyISAM|Aria)$ ]] || continue
       (( mb <= smax )) || continue
     fi
     n=$(( n + 1 ))
     (( mb > max )) && max=$mb
-  done < <(mariadb_xf_search_tables)
+  done < <(mariadb_fulltext_tables)
   MARIADB_FTS_TABLES=$n MARIADB_FTS_MAX_INDEX_MB=$max
   return 0
 }
 
-# innodb_ft_cache_size in MB for the largest searched index (0: no key).
-mariadb_fts_cache_mb() { # index-MB tables
-  local idx=${1:-0} n=${2:-0} mb
+# innodb_ft_cache_size in MB for the largest searched index (0: no key):
+# 1/32 of it in 8 MB steps, 8..76, and all TABLES caches together at most
+# RAM/16 (MemTotal unless given; never below 8 MB, the server's default).
+mariadb_fts_cache_mb() { # index-MB tables [ram-MB]
+  local idx=${1:-0} n=${2:-0} ram=${3:-} mb cap
   [[ $idx =~ ^[0-9]+$ && $n =~ ^[0-9]+$ ]] || { printf '0'; return 0; }
   (( n > 0 )) || { printf '0'; return 0; }
+  [[ $ram =~ ^[0-9]+$ ]] || ram=$(mem_total_mb)
   mb=$(( (idx / 32 + 7) / 8 * 8 ))
   (( mb < 8 )) && mb=8
   (( mb > 76 )) && mb=76
+  if [[ $ram =~ ^[0-9]+$ ]] && (( ram > 0 )); then
+    cap=$(( ram / 16 / n / 8 * 8 ))
+    (( mb > cap )) && mb=$cap
+    (( mb < 8 )) && mb=8
+  fi
   printf '%s' "$mb"
 }
 
@@ -999,14 +1027,15 @@ mariadb_fts_summary() {
   c=$(mariadb_fts_cache_mb "${MARIADB_FTS_MAX_INDEX_MB:-0}" "${MARIADB_FTS_TABLES:-0}")
   if (( c > 0 )); then
     t=$(mariadb_fts_total_mb "$c" "${MARIADB_FTS_TABLES:-0}")
-    printf 'InnoDB full-text: %s XenForo search table(s) on MySQL search, largest %s MB: innodb_ft_cache_size=%sM%s, result limit %sM' \
+    printf 'InnoDB full-text: %s searched FULLTEXT table(s) (XenForo search on MySQL, others from 64 MB), largest %s MB: innodb_ft_cache_size=%sM%s, result limit %sM' \
       "$MARIADB_FTS_TABLES" "$MARIADB_FTS_MAX_INDEX_MB" "$c" "$( (( t > 0 )) && printf ', innodb_ft_total_cache_size=%sM' "$t")" "$(mariadb_fts_result_limit_mb "$(mem_total_mb)")"
   else
-    printf 'InnoDB full-text: no XenForo search table on MySQL search (none, or XFES): default caches, result limit %sM' "$(mariadb_fts_result_limit_mb "$(mem_total_mb)")"
+    printf 'InnoDB full-text: no searched FULLTEXT table (none, XFES, or under 64 MB): default caches, result limit %sM' "$(mariadb_fts_result_limit_mb "$(mem_total_mb)")"
   fi
 }
 
-# Full-text cache memory the plan books: one cache per searched table.
+# Full-text cache memory the plan books: one cache per searched table
+# (mariadb_fts_cache_mb already holds the sum to RAM/16).
 mariadb_fts_booked_mb() {
   local c
   c=$(mariadb_fts_cache_mb "${MARIADB_FTS_MAX_INDEX_MB:-0}" "${MARIADB_FTS_TABLES:-0}")
@@ -1015,7 +1044,7 @@ mariadb_fts_booked_mb() {
 
 # Fixed non-pool memory: log buffer + Aria page cache + key_buffer (32 MB)
 # + query_cache_size (allocated in full when set; 0 when opted out) + the
-# InnoDB full-text caches of the searched XenForo tables (1.22.50).
+# InnoDB full-text caches of the searched FULLTEXT tables (1.22.50).
 mariadb_fixed_nonpool_mb() {
   local ram=${1:-0}
   printf '%s' $(( $(mariadb_log_buffer_mb "$ram") + $(mariadb_aria_mb "$ram") + 32 + $(mariadb_query_cache_mb "$ram") + $(mariadb_fts_booked_mb) ))
@@ -1290,7 +1319,7 @@ key_buffer_size = 32M
 aria_pagecache_buffer_size = ${MARIADB_PROFILE_ARIA_MB}M
 innodb_ft_result_cache_limit = $(mariadb_fts_result_limit_mb "$(mem_total_mb)")M
 EOF
-  # InnoDB full-text caches for XenForo's MySQL search (1.22.50, see
+  # InnoDB full-text caches (1.22.50; any FULLTEXT table since 1.22.60, see
   # mariadb_fts_plan): only when a searched InnoDB FULLTEXT table exists.
   local fts_c fts_t
   fts_c=$(mariadb_fts_cache_mb "${MARIADB_FTS_MAX_INDEX_MB:-0}" "${MARIADB_FTS_TABLES:-0}")
@@ -1953,7 +1982,9 @@ install_valkey() {
   # not wipe AOF persistence or rebind a cache that serves other app servers.
   # The keep logic only fires for an unmanaged file with non-default values or
   # for a marker a previous tune wrote, so a fresh install is unaffected.
-  valkey_apply_config "$conf" valkey "$valkey_mb" "$policy" "$socket" adopt "$tcp_mode"
+  # A failed write keeps the old file, and the server is not restarted.
+  valkey_apply_config "$conf" valkey "$valkey_mb" "$policy" "$socket" adopt "$tcp_mode" \
+    || { warn "Valkey: ${conf} was not written; the previous configuration stays, no restart"; return 1; }
   info "Valkey maxmemory: ${valkey_mb} MB (${policy}; shared memory plan)"
   tail -24 "$conf"
 
@@ -2037,10 +2068,14 @@ valkey_apply_config() {
   [[ -n $dbfile ]] || dbfile=dump.rdb
   port=$(valkey_conf_tcp_port "$conf")
   [[ -n $tcp ]] && port_re='|port'
-  sed_in_place -E '/^# setup\.sh (kept operator (persistence|bind)|valkey tcp=on|socket-only: tcp port [0-9]+)$/d' "$conf"
-  sed_in_place -E "/^[[:space:]]*(bind|protected-mode|save|maxmemory|maxmemory-policy|maxmemory-samples|supervised|io-threads|io-threads-do-reads|tcp-backlog|tcp-keepalive|timeout|maxclients|hz|appendonly|lazyfree-[a-z-]+|unixsocket|unixsocketperm|logfile|dir|dbfilename|rdbcompression|rdb-save-incremental-fsync|stop-writes-on-bgsave-error|shutdown-on-sigterm${port_re})[[:space:]]/d" "$conf"
-  sed_in_place -E '/^# setup\.sh managed valkey$/d' "$conf"
-  {
+  # The whole new file is staged and swapped in once (1.22.60): deleting the
+  # managed keys in place and appending after meant a full disk left a
+  # config with no maxmemory, bind, port 0 or socket, and the caller then
+  # restarted on it.  On failure the old file stays and 1 is returned.
+  local tmp block crc=0
+  # The block is built first and appended with one write, so a short write
+  # is seen (the x keeps the trailing newline through the substitution).
+  block=$( {
     printf '%s\n' '# setup.sh managed valkey' \
       'supervised systemd' \
       "logfile ${LOG_ROOT}/${kind}/${kind}.log"
@@ -2063,7 +2098,19 @@ valkey_apply_config() {
       "unixsocket ${socket}" \
       'unixsocketperm 770'
     valkey_tuning_lines "$max_mb" "$policy"
-  } >> "$conf"
+  }; printf x )
+  block=${block%x}
+  tmp=$(tmp_file) || { write_failed "$conf" "no scratch file"; return 1; }
+  if [[ -f $conf ]]; then
+    sed -E \
+      -e '/^# setup\.sh (kept operator (persistence|bind)|valkey tcp=on|socket-only: tcp port [0-9]+)$/d' \
+      -e "/^[[:space:]]*(bind|protected-mode|save|maxmemory|maxmemory-policy|maxmemory-samples|supervised|io-threads|io-threads-do-reads|tcp-backlog|tcp-keepalive|timeout|maxclients|hz|appendonly|lazyfree-[a-z-]+|unixsocket|unixsocketperm|logfile|dir|dbfilename|rdbcompression|rdb-save-incremental-fsync|stop-writes-on-bgsave-error|shutdown-on-sigterm${port_re})[[:space:]]/d" \
+      -e '/^# setup\.sh managed valkey$/d' \
+      "$conf" > "$tmp" || { write_failed "$conf" "staging copy"; return 1; }
+  fi
+  printf '%s' "$block" >> "$tmp" || { write_failed "$conf" "staging copy"; return 1; }
+  commit_if_changed "$conf" "$tmp" || crc=$?
+  (( crc != 2 ))
 }
 
 # The operator's non-loopback `bind` line an adopted cache keeps (other app
@@ -2842,14 +2889,10 @@ create_domains() {
     chmod 700 "$certdir"
     if [[ ! -s "${certdir}/fullchain.pem" || ! -s "${certdir}/privkey.pem" ]]; then
       info "Generating a self-signed certificate for ${d}"
-      openssl req -x509 -nodes -newkey rsa:2048 -days 397 \
-        -subj "/CN=${d}" \
-        -addext "subjectAltName=DNS:${d},DNS:www.${d}" \
-        -keyout "${certdir}/privkey.pem" \
-        -out "${certdir}/fullchain.pem" >/dev/null 2>&1 \
+      # ECDSA P-256 like every pair this script makes (1.22.60); an existing
+      # pair is never replaced here.
+      self_signed_pair_write "$certdir" "$d" "DNS:${d},DNS:www.${d}" \
         || die "Could not generate a certificate for ${d}"
-      chmod 600 "${certdir}/privkey.pem"
-      chmod 644 "${certdir}/fullchain.pem"
     fi
 
     # Never overwrite an existing non-empty vhost; the operator may have

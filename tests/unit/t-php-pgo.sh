@@ -115,7 +115,7 @@ mk_live() { # dir ver
   mk_fake "$r/sbin/php-fpm.lto" PLAIN-LTO "$2.3"
   mk_fake "$r/bin/php" PLAIN-CLI "$2.3"
   if [[ $2 == 8.[0-4] ]]; then mkdir -p "$r/lib"; printf 'PLAIN-OPCACHE\n' > "$r/lib/opcache.so"; fi
-  printf 'recipe=5\nversion=%s.3\nseries=%s\nllvm=23\nexts=ctype,opcache\nmalloc=mimalloc\ncpu=x\nbolt=%s\npgo=%s\n' \
+  printf 'recipe=6\nversion=%s.3\nseries=%s\nllvm=23\nexts=ctype,opcache\nmalloc=mimalloc\ncpu=x\nbolt=%s\npgo=%s\n' \
     "$2" "$2" "${BOLT:-0}" "${PGO_STATE:-0}" > "$r/build.info"
   if [[ -n ${PGO_TRIES:-} ]]; then printf 'pgo_tries=%s\n' "$PGO_TRIES" >> "$r/build.info"; fi
   return 0

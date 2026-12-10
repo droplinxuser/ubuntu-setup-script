@@ -8,6 +8,121 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.60 (2026-12-10)
+
+Pair: server-configs-nginx 1.7.17.  Measured on the Xeon E-2236 test host
+(XenForo 2.3.14 seeded with 100,400 posts, PHP 8.5.13 PGO + BOLT, clock
+pinned at 3.6 GHz, 3 rounds with the arm order rotated) and on the AMD
+EPYC 7401P host (private stack in a temporary directory, 6 rounds); report:
+`tests/stress-site/AUDIT-20261210-1.22.60.md`.
+
+Performance:
+
+- **`opcache.huge_code_pages` works on PGO builds again (PHP recipe 6).**
+  In the profile-use build clang warned "function control flow change
+  detected (hash mismatch)" for every configure test program (the profile
+  holds PHP's `main`).  PHP's probes that demand silence (variable
+  attribute `aligned`, function attributes `ifunc` and `target`) then
+  answered no, so every PGO php-fpm was built without
+  `HAVE_ATTRIBUTE_ALIGNED`: OPcache compiled the text remap out and logged
+  "opcache.huge_code_pages has no affect" at each start.  The profile-use
+  CFLAGS now carry `-Wno-backend-plugin`, the build stops if
+  `main/php_config.h` lacks `HAVE_ATTRIBUTE_ALIGNED`, and `BUILD_RECIPE` 6
+  makes `--optimize` and the refresh timer rebuild PGO builds once.  AMD
+  (no BOLT; the text remap on): uncached guest home +3.1 %, guest thread
+  +4.3 %, member home +3.0 %, member thread +4.7 %, ranges apart.  Xeon
+  (BOLT): within noise either way, because PHP remaps only the first
+  executable segment and BOLT moves the hot code to a second one (open
+  item).  Tests: `t-php-build.sh`.
+- **Every generated certificate is ECDSA P-256** (operator decision: every
+  site is behind Cloudflare).  The catch-all / Cloudflare origin pair and
+  each `--domain` self-signed pair; there is no RSA option.  Full
+  handshakes per second against RSA-2048: +25 % on the Xeon (p99 3.6 ms vs
+  30 ms), 2.1x on AMD.  `--optimize` replaces a self-signed RSA pair it made
+  earlier once, with the same names (CN and SAN); a CA-issued, Cloudflare
+  Origin CA, renamed or symlinked certificate is never touched.  Tests:
+  `t-net.sh`.
+- **TLS session tickets on** (server-configs-nginx 1.7.17, operator
+  decision).  AWS-LC resumes TLS 1.2 sessions from the shared session
+  cache but no TLS 1.3 session, so with tickets off every TLS 1.3
+  reconnect paid a full handshake.  New-connection throughput: +45 %
+  (RSA) / +15 % (ECDSA) on the Xeon, +28 % (ECDSA) on AMD.  nginx rotates
+  the keys in the shared zone (no static key file); 0-RTT stays off.
+- **nginx maps and `if`s merged** (server-configs-nginx 1.7.17): fewer
+  regular expressions per request, cache keys unchanged.  Release A/B of
+  the whole tree: AMD cached guest home +6.3 %, cached guest thread
+  +4.5 %, uncached member home +0.1 %; Xeon every tier within -0.7 to
+  +0.6 % (noise).  Anubis T1-T3 within noise on the Xeon.
+- **Cache budget split:** a FastCGI/proxy cache zone that no vhost or
+  include uses, and that holds no objects, gets 64M on disk and an 8m key
+  zone; the rest of the budget goes to the zones in use.  A zone named by a
+  variable keeps the even split.  Tests: `test-tuning.sh`, `t-net.sh`.
+- **FTS cache sizing covers every large FULLTEXT table:** any InnoDB
+  FULLTEXT table of 64 MB or more counts beside XenForo's
+  `xf_search_index` (an add-on's or another application's table logged the
+  same "FTS cache" warnings); all caches together are held to RAM/16 (each
+  at least 8 MB).  The "1600 MB" comment now reads 1525 MB.  Tests:
+  `t-db.sh`.
+
+Measured and not adopted (no tier ≥ 2 % faster, or one slower):
+
+- `ssl_prefer_server_ciphers on` for AES-128: AWS-LC ignores the server
+  order for TLS 1.3 (`ssl_conf_command` is unsupported there).
+- `innodb_log_file_size = 1G`: -1.3 to +0.8 % on both hosts.
+- `innodb_adaptive_hash_index = ON`: updates 9.7 % (AMD) / 13.7 % (Xeon)
+  slower.
+- 16 FPM workers instead of 12 (Xeon): guest home -1.9 %.
+- JIT `aggressive` thresholds (Xeon): +0.6 to +1.2 %.
+
+Security:
+
+- **Log mode repair** runs as the service account and never follows a
+  symlink; log subdirectories are set to 750 as well.
+- **WordPress hardening:** the world-writable fix runs as the pool user;
+  quarantine and purge refuse (and report) a hit below a symlinked
+  directory; `wp-config.php` owner and mode are set through an
+  `O_NOFOLLOW` open, and a hard-linked config is skipped.  Tests:
+  `t-hardening.sh`.
+- **php-fpm startup warnings are no longer invisible to the gates.**  Every
+  probe (`ExecStartPre`, activation, the PGO pair check, `--optimize`, the
+  `--upgrade-php` verify) sends them to its own output instead of
+  `php-error.log`, so an "Unable to load" or "already loaded" line refuses
+  the start.  The huge_code_pages line of pre-recipe-6 PGO builds is
+  ignored: without that, a host restarting php-fpm before its rebuild
+  would keep php-fpm down (found on the Xeon).  **Rollout:** a host whose
+  `conf.d` already causes another startup warning now refuses to start
+  php-fpm until it is fixed; `--optimize` names the line.
+
+Fixes:
+
+- `--upgrade-php` ends with status 1 when a configuration file could not
+  be written, and a rebuild of the current series queues the PGO and BOLT
+  passes like a switch.
+- The MariaDB deferred-key check reads back every key of
+  `MARIADB_DEFERRED_KEYS` (write-ahead, `innodb_open_files`, the pool
+  ceiling), `loose-` prefixes included.
+- The Valkey configuration is written whole and swapped in; a write error
+  reports FAILED and does not restart.
+- The Elasticsearch URL is read from YAML list, block and comma forms.
+- The daily Anubis refresh runs only when the gate is on; source-cache
+  pruning ignores non-version `build.info` keys; `SETUP_UFW_SSH_LIMIT` is
+  persisted.
+- BOLT passes run at nice 19, idle I/O class, `oom_score_adj` 900 and a
+  file-size limit, and are skipped (retried later) below
+  `SETUP_BOLT_MIN_FREE_MB` (default 4096) free on the build filesystem.
+
+Tooling:
+
+- `restore-baseline.sh`: a `find` typo fixed; package versions and
+  apt marks are rolled back (versions the archive lost are reported),
+  `SNAPSHOT=1`, and a "NOT AT BASELINE" line.  The host manifest records
+  apt marks; `state-snapshot.sh` covers more of /etc.
+- `tools/check-public-ips.sh`: adjacent-address fix and `--self-test`.
+- New `tools/check-names.sh` (CI step): a denylist of real names from the
+  `NAMES_DENYLIST_TEXT` secret or a local file; a hit prints a hash, never
+  the name.  Skipped when neither is set.
+- CI runs `bash -n` over every script.
+
 ## 1.22.59 (2026-12-10)
 
 AMD half of the 1.22.58 A/Bs, measured on an AMD EPYC 7401P (Zen 1, two
@@ -4726,7 +4841,7 @@ Audit cycle on the Xeon E-2236 host; report in
 ## 1.21.45 (2026-11-20)
 
 - **Security hardening no longer walks a large web root eight times.**  On
-  the JamiiForums host (XenForo, no WordPress, 7.7M files / 1.3 TB under
+  a large XenForo production host (no WordPress, 7.7M files / 1.3 TB under
   /var/www) `--optimize` paused silently for 95 seconds: the generic
   hygiene checks walked the whole tree five times (world-writable files,
   then directories, each counted and then fixed, plus the large-archive

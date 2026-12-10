@@ -569,7 +569,12 @@ profile recorded on this host:
 **Checks before it serves.**  The candidate must start without warnings, list
 exactly the expected modules (FPM: the set, PHP's core and `cgi-fcgi`; CLI:
 the set, core and `pcntl`) and pass `php-fpm -t` against the live pool.  The
-running build serves until then.  php-fpm is stripped (`php-fpm.lto` keeps
+running build serves until then.  Every php-fpm probe (the unit's
+`ExecStartPre`, activation, the PGO pair check, `--optimize` and the
+`--upgrade-php` verify) sends startup warnings to its own output, not to
+`php-error.log`, so a warning refuses the start (1.22.60).  One line is
+ignored: "opcache.huge_code_pages has no affect", which every PGO build
+before recipe 6 prints while it serves normally.  php-fpm is stripped (`php-fpm.lto` keeps
 the symbols for BOLT).
 
 #### Extension sets (per application)
@@ -768,7 +773,7 @@ Hardware profile (`99-setup-optimize.cnf`):
 | Table caches | `clamp(max_connections x 16, 4000, 32768)` |
 | Temp tables | `clamp(RAM/256, 32, 256) MB`, at most pool/8 |
 | Query cache | type 1, size RAM/1024 in 8 MB steps clamped to 16-64 MB, `query_cache_limit = 1M` |
-| Full-text | per InnoDB XenForo `xf_search_index` searched by MySQL (not with XFES active): `innodb_ft_cache_size` = largest index/32, 8..76 MB; `innodb_ft_total_cache_size` only above the 640,000,000-byte default (max 1525 MB); both restart-only and booked in the plan. `innodb_ft_result_cache_limit` = RAM/16, 64..1907 MB, online. An index Elasticsearch serves keeps its engine |
+| Full-text | per InnoDB XenForo `xf_search_index` searched by MySQL (not with XFES active), and any other InnoDB FULLTEXT table of 64 MB or more (1.22.60): `innodb_ft_cache_size` = largest index/32, 8..76 MB, all tables together at most RAM/16 (each at least 8 MB); `innodb_ft_total_cache_size` only above the 640,000,000-byte default (max 1525 MB); both restart-only and booked in the plan. `innodb_ft_result_cache_limit` = RAM/16, 64..1907 MB, online. An index Elasticsearch serves keeps its engine |
 | Flush method | O_DIRECT: on 11.0+ the four `innodb_{data,log}_file_{buffering,write_through}` = OFF; on 10.x `innodb_flush_method = O_DIRECT` |
 | `flush_log_at_trx_commit` | 2: an OS crash or power loss can lose about 1 s of commits (a MariaDB crash loses none). For full durability set `innodb_flush_log_at_trx_commit = 1` under `[mysqld]` in a later-sorting file such as `/etc/mysql/mariadb.conf.d/99-zz-local.cnf` (never edited by setup.sh) and restart MariaDB; it costs one fsync per commit |
 | Logs | slow log (1 s, 100 rows, plan+explain) and `log_error` under `/var/www/logs/mariadb/` |
@@ -883,8 +888,8 @@ options follow their domain.
 | `SETUP_DOMAIN_OPTIMIZE=0` | on | (environment) skip the closing tuning pass, for deploy scripts that copy the app later and tune separately |
 
 Creates `/var/www/<domain>/public/` (owned by www-data),
-`/etc/nginx/ssl/<domain>/` (self-signed certificate for Cloudflare "Full"
-mode; replace for direct TLS) and `/etc/nginx/conf.d/<domain>.conf` (tested
+`/etc/nginx/ssl/<domain>/` (self-signed ECDSA P-256 certificate for
+Cloudflare "Full" mode; replace for direct TLS) and `/etc/nginx/conf.d/<domain>.conf` (tested
 with `nginx -t`).
 
 - Existing vhosts, databases and trees are preserved; application code is not
@@ -1079,7 +1084,13 @@ Steps:
    `X-Cache-Status` (`HIT`, `MISS`, `BYPASS`, `EXPIRED`).
 
    **Cloudflare-proxied sites** (SSL "Full") move from certbot to the
-   self-signed `/etc/nginx/ssl/default` pair:
+   self-signed `/etc/nginx/ssl/default` pair.  Every pair setup.sh
+   generates (this one, CN=origin, and each `ssl/<domain>/` pair) is ECDSA
+   P-256, with no RSA option (1.22.60): it is the smallest and fastest key
+   Cloudflare and browsers accept (+25 % full handshakes/s against RSA-2048
+   on the Xeon test host).  `--optimize` replaces a self-signed RSA pair it
+   made earlier once, with the same names; a CA-issued, Cloudflare Origin
+   CA or renamed certificate is never touched.  The pair:
    - Qualifies only if the block sets its own certbot `ssl_certificate` and
      `ssl_certificate_key` and every name is an exact host resolving solely
      to Cloudflare (`http.d/cloudflare.conf`); wildcard, regex or `.suffix`
@@ -1270,8 +1281,11 @@ class and on a 1.21-state host.
 | 5. Verify | unit, every pool listener, `php-fpm -t` without warnings, OPcache in FPM and CLI, HTTP probe of every PHP vhost that answered before. A hard failure rolls back `/etc/php` and `/etc/nginx` (restored only if `nginx -t` accepts it; the switched tree stays in the upgrade's state directory) |
 | 6. Keep one rollback | previous version disabled (not masked), build and `/etc/php` tree kept: `--upgrade-php=OLD` switches back, rebuilding only if stale. Older versions are retired |
 
-Report: `/var/log/setup-php-upgrade-<timestamp>.md`. BOLT waits for the next
-`--optimize`. Only PHP and services on its socket are touched.
+Report: `/var/log/setup-php-upgrade-<timestamp>.md`. After a switch, and
+after a rebuild of the current series (1.22.60), PGO is queued for 5
+minutes later and BOLT about an hour later (`SETUP_PHP_RETUNE_AFTER_UPGRADE=0`
+leaves both to the next `--optimize` or refresh).  A configuration file it
+could not write ends `--upgrade-php` with status 1. Only PHP and services on its socket are touched.
 
 ## Manual follow-ups (never automated)
 
@@ -1308,7 +1322,7 @@ directory (NVMe / SSD / HDD), host class (`dedi`/`vps`).
 | MariaDB | pool = live data +5% (min 128 MB, shrunk online); io_capacity by disk x host; thread pool; connections from the PHP pool; table caches from connections; Aria cache `clamp(RAM/128, 16, 256) MB`. Non-pool memory (log buffer, Aria cache, 32 MB key buffer, `thread_pool_size` x (2.5 MB + `tmp_table_size`/2)) comes from the room PHP leaves, never from PHP workers; if short, `tmp_table_size`/`max_heap_table_size` are capped (16 MB steps, min 16 MB), the rest is reported and stays in the 20% OS margin |
 | Elasticsearch | heap = store/4 (512 MB..25% RAM..31 GB); `node.processors` = CPUs; search threads cpus/2 (max 16), write cpus/4 (max 8); `xpack.ml.enabled: false` |
 | Valkey | maxmemory = live +20% (min 128 MB, shrunk online when >10% larger); fresh install with nothing to measure: `clamp(RAM/64, 128 MB, 1 GB)`; maxclients from the PHP pool; io-threads 1 (fixed) |
-| nginx | `worker_processes` = **2/3 of CPUs** (`worker_cpu_affinity auto` commented out, with the reason, under a CPU quota, a reduced cpuset or multiple NUMA nodes); `worker_connections = clamp(cpus x 2048, 8192, 65535)`, `worker_rlimit_nofile = clamp(cpus x 8192, 65536, 524288)` (VPS: 1024/4096 per core); **no PHP upstream keepalive** (an idle FastCGI connection pins a worker); `open_file_cache max = clamp(RAM_MB x 8, 10000, 200000)` within `rlimit - connections`; FastCGI buffers and cache zones by RAM; cache disk budget 50% RAM nginx-only, 30% with PHP, 25% full stack, max half the cache filesystem's free space, never below a populated cache's live size; `directio 16m` (4m on HDD); Brotli 1 and gzip 4 (3 on 1-2 CPUs), fixed |
+| nginx | `worker_processes` = **2/3 of CPUs** (`worker_cpu_affinity auto` commented out, with the reason, under a CPU quota, a reduced cpuset or multiple NUMA nodes); `worker_connections = clamp(cpus x 2048, 8192, 65535)`, `worker_rlimit_nofile = clamp(cpus x 8192, 65536, 524288)` (VPS: 1024/4096 per core); **no PHP upstream keepalive** (an idle FastCGI connection pins a worker); `open_file_cache max = clamp(RAM_MB x 8, 10000, 200000)` within `rlimit - connections`; FastCGI buffers and cache zones by RAM; cache disk budget 50% RAM nginx-only, 30% with PHP, 25% full stack, max half the cache filesystem's free space, never below a populated cache's live size; a zone no vhost or include uses (and that holds no objects) gets only 64M on disk and an 8m key zone, so the budget goes to the zones in use (1.22.60; a zone named by a variable keeps the even split); `directio 16m` (4m on HDD); Brotli 1 and gzip 4 (3 on 1-2 CPUs), fixed |
 | Kernel / PHP | with 4 GB+ and PHP: `vm.nr_hugepages = (OPcache MB + JIT MB + 1)/2 + 8` (8..512) and `opcache.huge_code_pages=1`; booked in the memory plan |
 | Kernel | `somaxconn`/SYN backlog `cpus x 4096` (VPS 2048, max 65536); conntrack `RAM_MB x 16` (VPS 8); `tcp_rmem`/`tcp_wmem` default 85 KB <4 GB, 128 KB <16 GB, else 256 KB; `netdev_budget 600/8000 us` (dedicated, 8+ CPUs); `vm.dirty_background_bytes = clamp(RAM/100, 64 MB, 512 MB)`, `vm.dirty_bytes` 4x (less on HDD); `vm.min_free_kbytes` 1% RAM (16 MB floor <4 GB, 256 MB cap); `vm.swappiness` 1 (HDD 10); `kernel.shmmax = min(1 GiB, RAM/4)`; `ip_local_reserved_ports` = 3306, 6379, 9000, 9200, 9300 and the sshd ports (ephemeral 1024-65535); BBR + fq (a NIC not on fq yet is reported and switches at reboot); `tcp_notsent_lowat` 16384; 1M-nofile PAM limits. `ip_forward`/`forwarding = 0` is skipped on forwarding hosts (bridge, Docker/LXD, WireGuard/Tailscale); IPv6 `autoconf`/`accept_ra = 0` on hosts using router advertisements |
 | File descriptors | each unit's `LimitNOFILE` is sized with the service's own limit: nginx `worker_connections x 2 + open_file_cache + 64` (≥ `worker_rlimit_nofile`), PHP `rlimit_files 524288`, Valkey `maxclients + 32`, MariaDB `open_files_limit` as `mariadbd` computes it (min 524288), Elasticsearch 65535; rounded up to a power of two, floor 524288 (nginx, PHP, Valkey) / 1048576 (MariaDB, Elasticsearch), capped at `fs.nr_open` when above the floor. `fs.file-max` = RAM_MB x 1024 (1M..10M) or the units' sum if larger; `fs.nr_open` the same, ≥ 2x the largest unit. Not written when the system value is already higher (stock Ubuntu). Verify block lists each unit |
@@ -1379,6 +1393,7 @@ Builds (one-run):
 | `SETUP_BUILD_JOBS` | number | parallel jobs (default min(CPUs, (MemAvailable - 1 GB) / 1.2 GB)) |
 | `SETUP_BUILD_MAX_FILE_GB` | GB | largest file a build may write (default 20, `ulimit -f`) |
 | `SETUP_NGINX_BUILD_BOLT`, `SETUP_PHP_BUILD_BOLT`, `SETUP_VALKEY_BUILD_BOLT` | `0` | skip that BOLT pass |
+| `SETUP_BOLT_MIN_FREE_MB` | MB | default `4096`: a BOLT pass starts only with this much free on the build directory's filesystem (and `SETUP_BUILD_MIN_ROOT_MB`, default 2048, on `/`); else "BOLT skipped: low disk" and the next run retries. perf, perf2bolt and llvm-bolt run at nice 19, idle I/O class, `oom_score_adj` 900 and a file-size limit (1.22.60) |
 | `SETUP_PHP_BUILD_PGO` | `0` (default `1`) | skip PHP's PGO pass for this run (`SETUP_PHP_PGO=0` turns PGO off for good) |
 | `SETUP_MEM_TOTAL_MB` | MB | fake RAM for `--dry-run` and unit tests only |
 

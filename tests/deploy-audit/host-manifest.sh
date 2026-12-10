@@ -21,6 +21,10 @@ echo
 echo "== packages =="
 dpkg-query -W -f='${Package}\t${Version}\t${Status}\n' | sort
 echo
+# restore-baseline.sh puts these marks back after rolling versions back.
+echo "== apt-mark auto =="
+apt-mark showauto 2>/dev/null | sort
+echo
 echo "== dpkg count =="
 dpkg-query -W -f='.\n' | wc -l
 echo

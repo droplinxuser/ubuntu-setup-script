@@ -522,7 +522,15 @@ harden_wordpress_files() {
   count=$(tr -cd '\0' < "$ww" | wc -c)
   if (( count > 0 )); then
     harden_note "  - world-writable entries: ${count} under ${root}; fixing in batches"
-    xargs -0 -r chmod o-w -- < "$ww" 2>/dev/null || true
+    # As the pool user, who owns every listed entry (1.22.60): it can swap
+    # an entry or a parent for a symlink during the long walk, and root's
+    # chmod would then follow it (/var/www/a -> / turned /tmp into 1775).
+    # The kernel refuses that user a chmod on anything it does not own.
+    if [[ $www_user == "$(id -un)" ]]; then
+      xargs -0 -r chmod o-w -- < "$ww" 2>/dev/null || true
+    else
+      runuser -u "$www_user" -- xargs -0 -r chmod o-w -- < "$ww" 2>/dev/null || true
+    fi
     harden_note "  - world-writable entries fixed: ${count}"
   fi
   foreign_count=$(tr -cd '\0' < "$foreign" | wc -c)
@@ -567,12 +575,80 @@ harden_wordpress_files() {
   return 0
 }
 
+# Run rm or mv on a malware hit inside the pinned physical directory that
+# holds it (1.22.60).  The web user owns the tree and can swap a parent for
+# a symlink after the scan, so a full path given to root's rm or mv could
+# reach outside the WordPress root.  The hit's directory must resolve to the
+# same place below the root's real path (no symlinked component); the
+# command then runs from inside it on ./name.  Once there, a renamed parent
+# moves the shell with it, and rm and mv never follow the last component.
+# 0 when the command ran and succeeded.
+harden_confined_op() { # rm|mv path root [destination]
+  local op=$1 f=$2 r=$3 dest=${4:-} real_root parent rel want base
+  base=${f##*/}
+  [[ $f == "$r"/* && -n $base && $base != . && $base != .. ]] || return 1
+  real_root=$(realpath -e -- "$r" 2>/dev/null) || return 1
+  parent=${f%/*}
+  rel=${parent#"$r"}
+  want=$real_root$rel
+  [[ $(realpath -e -- "$parent" 2>/dev/null) == "$want" ]] || return 1
+  (
+    cd -P -- "$want" 2>/dev/null || exit 1
+    [[ $(pwd -P) == "$want" ]] || exit 1
+    case $op in
+      rm) rm -rf -- "./${base}" ;;
+      mv) [[ -n $dest ]] || exit 1; mv -- "./${base}" "$dest" ;;
+      *) exit 1 ;;
+    esac
+  )
+}
+
+# The scanned root a hit was found below (the first that contains it).
+harden_hit_root() { # path roots...
+  local f=$1 r
+  shift
+  for r in "$@"; do
+    if [[ $f == "$r"/* ]]; then printf '%s\n' "$r"; return 0; fi
+  done
+  return 1
+}
+
+# wp-config.php -> root:www-data 0640 through one open file (1.22.60).  The
+# directory belongs to the web user, who can swap the file for a symlink
+# between the -L test and a path-based chmod, which follows it.  perl opens
+# it with O_NOFOLLOW (O_NONBLOCK so a FIFO cannot stall the run), checks the
+# open file is regular with one link, and changes that file with fchown and
+# fchmod.  A symlinked parent can still redirect the open to another file
+# named wp-config.php; nothing else.  0 when changed.
+harden_wp_conf_perms() { # conf [uid] [group]
+  perl -e '
+    use Fcntl qw(O_RDONLY O_NOFOLLOW O_NONBLOCK);
+    my ($path, $uid, $group) = @ARGV;
+    sysopen(my $fh, $path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or exit 2;
+    my @st = stat($fh) or exit 2;
+    (-f _ && $st[3] == 1) or exit 3;
+    my $gid = getgrnam($group);
+    defined $gid or exit 2;
+    chown($uid, $gid, $fh) or exit 2;
+    chmod(0640, $fh) or exit 2;
+    exit 0;
+  ' -- "$1" "${2:-0}" "${3:-www-data}" 2>/dev/null
+}
+
+harden_malware_refused() { # paths...
+  local f
+  (( $# > 0 )) || return 0
+  harden_warn "  - malware: left ${#} path(s) below a symlinked or moved directory (remove by hand after checking):"
+  for f in "${@:1:20}"; do harden_warn "      ${f}"; done
+  return 0
+}
+
 # Known WordPress webshell families and the plugin-name pattern used by the
 # WP2SHELL/SEO-spam droppers.  Quarantine by default so a false positive can
 # be restored; SETUP_PURGE_MALWARE=1 removes the files instead.
 scan_wordpress_malware() {
-  local ts q f rel count=0 conf
-  local -a hits roots=()
+  local ts q f r rel count=0 conf
+  local -a hits roots=() refused=()
   [[ -d ${SETUP_WWW_ROOT:-/var/www} ]] || return 0
   # The signatures are WordPress dropper families, so only WordPress roots
   # are walked: the directory of each wp-config.php (it may sit one level
@@ -600,9 +676,19 @@ scan_wordpress_malware() {
     harden_note "  - malware scan: no known webshell signatures found"
     return 0
   fi
+  # A hit below a symlinked directory, or one that now resolves outside its
+  # WordPress root, is reported and left: root never deletes or moves
+  # through a link the web user can plant (1.22.60).
   if [[ ${SETUP_PURGE_MALWARE:-0} == 1 ]]; then
-    for f in "${hits[@]}"; do rm -rf -- "$f" && count=$((count+1)); done
+    for f in "${hits[@]}"; do
+      if r=$(harden_hit_root "$f" "${roots[@]}") && harden_confined_op rm "$f" "$r" 2>/dev/null; then
+        count=$((count+1))
+      elif [[ -e $f || -L $f ]]; then
+        refused+=("$f")
+      fi
+    done
     harden_warn "  - malware: deleted ${count} known malicious path(s)"
+    harden_malware_refused "${refused[@]}"
     return 0
   fi
   ts=$(date +%Y%m%d-%H%M%S); q="/var/lib/setup-quarantine/${ts}"
@@ -610,14 +696,17 @@ scan_wordpress_malware() {
   for f in "${hits[@]}"; do
     rel=${f#/}
     mkdir -p "$q/$(dirname "$rel")"
-    if mv -- "$f" "$q/$rel" 2>/dev/null; then
+    if r=$(harden_hit_root "$f" "${roots[@]}") && harden_confined_op mv "$f" "$r" "$q/$rel" 2>/dev/null; then
       printf '%s\n' "$f" >> "$q/MANIFEST.txt"
       count=$((count+1))
+    elif [[ -e $f || -L $f ]]; then
+      refused+=("$f")
     fi
   done
   chmod -R 000 "$q" 2>/dev/null || true
   chmod 600 "$q/MANIFEST.txt" 2>/dev/null || true
   harden_warn "  - malware: quarantined ${count} path(s) to ${q} (SETUP_PURGE_MALWARE=1 deletes)"
+  harden_malware_refused "${refused[@]}"
   return 0
 }
 
@@ -809,8 +898,8 @@ harden_wordpress() {
       harden_note "  - not a WordPress config (no DB_NAME); skipped"
       continue
     fi
-    chown -h root:www-data "$conf" 2>/dev/null || true
-    chmod 640 "$conf" 2>/dev/null || true
+    harden_wp_conf_perms "$conf" \
+      || harden_note "  - owner and mode left as they are (no longer a regular file with one link)"
     for kv in "DISALLOW_FILE_EDIT:true" "DISABLE_WP_CRON:true" "WP_DEBUG_DISPLAY:false" "FORCE_SSL_ADMIN:true"; do
       harden_php "$helper" set "$conf" "${kv%%:*}" "${kv#*:}" literal >/dev/null 2>&1 \
         || { harden_warn "  - could not set ${kv%%:*}"; rc=1; }

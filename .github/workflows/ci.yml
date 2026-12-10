@@ -25,8 +25,22 @@ jobs:
       # tools/check-public-ips.sh); checked in both repositories.
       - name: No public server addresses
         run: |
+          bash tools/check-public-ips.sh --self-test
           bash tools/check-public-ips.sh
           bash tools/check-public-ips.sh server-configs-nginx
+
+      # Real hostnames, domains and site names: the denylist is the
+      # NAMES_DENYLIST_TEXT secret (one name per line), never a tracked
+      # file.  Skipped when the secret is unset (forks); a hit prints
+      # file:line and a hash prefix, not the name.
+      - name: No real server names
+        env:
+          NAMES_DENYLIST_TEXT: ${{ secrets.NAMES_DENYLIST_TEXT }}
+        run: |
+          bash tools/check-names.sh --self-test
+          git log -1 --format=%B > "$RUNNER_TEMP/commit-msg"
+          bash tools/check-names.sh -m "$RUNNER_TEMP/commit-msg"
+          bash tools/check-names.sh server-configs-nginx
 
       # lib/*.sh includes lib/nginx-build.sh, lib/php-build.sh,
       # lib/php-upgrade.sh, lib/valkey-build.sh, lib/centrifugo-build.sh and
@@ -49,6 +63,10 @@ jobs:
           bash -n tests/bench-php-matrix/switch-nginx-arm.sh
           for f in tests/bench-php-matrix/switch-valkey-arm.sh tests/bench-php-matrix/bench-valkey.sh; do bash -n "$f"; done
           for f in tests/bench-centrifugo/*.sh; do bash -n "$f"; done
+          # Every other tracked script under tests/ and tools/ (deploy-audit,
+          # stress-site probes, bench harnesses): a syntax error there went
+          # unnoticed until 1.22.59.
+          git ls-files -z 'tests/*.sh' 'tools/*.sh' | xargs -0 -n1 bash -n
 
       - name: ShellCheck
         run: |
@@ -73,7 +91,8 @@ jobs:
               tests/bench-php-matrix/switch-php-arm.sh tests/bench-php-matrix/bench-php-sources.sh \
               tools/fleet-update.sh \
               tests/bench-php-matrix/switch-nginx-arm.sh tests/bench-php-matrix/switch-valkey-arm.sh \
-              tests/bench-php-matrix/bench-valkey.sh tests/bench-centrifugo/*.sh; do echo "$f"; done
+              tests/bench-php-matrix/bench-valkey.sh tests/bench-centrifugo/*.sh \
+              tests/deploy-audit/*.sh tools/check-public-ips.sh tools/check-names.sh; do echo "$f"; done
           } | xargs -P "$(nproc)" -I{} sh -c 'shellcheck -S warning {}'
 
       - name: Dry-run matrix

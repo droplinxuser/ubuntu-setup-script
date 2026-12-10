@@ -20,8 +20,28 @@ changed=$(join -t$'\t' -j1 <(cut -f1,2 /tmp/cmp-pkg-base.$$ | sort) <(cut -f1,2 
 echo "- Added: ${added:-none}"
 echo "- Removed: ${removed:-none}"
 echo "- Version changed: ${changed:-none}"
+# name=version for each package installed in the baseline that is absent,
+# not installed, or at another version now: restore-baseline.sh installs
+# exactly these and prints what is left as NOT AT BASELINE.
+drift=$(awk -F'\t' 'FILENAME == ARGV[1] { if ($3 ~ /ok installed$/) cur[$1] = $2; next }
+                    $3 ~ /ok installed$/ && cur[$1] != $2 { print $1 "=" $2 }' \
+          /tmp/cmp-pkg-cur.$$ /tmp/cmp-pkg-base.$$ | paste -sd' ' -)
+echo "- Baseline versions missing or changed: ${drift:-none}"
 echo "- Count: baseline $(wc -l < /tmp/cmp-pkg-base.$$), current $(wc -l < /tmp/cmp-pkg-cur.$$)"
 rm -f /tmp/cmp-pkg-base.$$ /tmp/cmp-pkg-cur.$$
+
+# Manifests from 1.22.60 on record apt's auto marks; older ones do not.
+echo
+echo "## apt-mark auto"
+if grep -q '^== apt-mark auto ==' "$BASE" && grep -q '^== apt-mark auto ==' "$CUR"; then
+  section "$BASE" "apt-mark auto" | sed '/^$/d' | sort -u > /tmp/cmp-auto-base.$$
+  section "$CUR" "apt-mark auto" | sed '/^$/d' | sort -u > /tmp/cmp-auto-cur.$$
+  echo "- Auto now, not in baseline: $(comm -13 /tmp/cmp-auto-base.$$ /tmp/cmp-auto-cur.$$ | paste -sd' ' -)"
+  echo "- Auto in baseline, not now: $(comm -23 /tmp/cmp-auto-base.$$ /tmp/cmp-auto-cur.$$ | paste -sd' ' -)"
+  rm -f /tmp/cmp-auto-*.$$
+else
+  echo "- not recorded in both manifests"
+fi
 
 echo
 echo "## /etc file digests"

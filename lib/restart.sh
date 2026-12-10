@@ -271,6 +271,25 @@ optimize_cron() {
   return 1
 }
 
+# Directories 750, files 640 below a service log directory.  The service
+# account owns the tree, so it can swap a subdirectory for a symlink while
+# root works: find -exec chmod resolved every listed path again and could be
+# sent to /etc (1.22.60).  chmod -R walks by directory fd and skips symlinks
+# it meets.  a-x comes first, so X then marks directories only, never a file.
+# The walk runs as the owner (the tree was just chowned to it): a file
+# swapped for a symlink after chmod's lstat is still followed by chmod
+# before coreutils 9.5, and the kernel refuses that user a foreign target.
+log_dir_modes() { # dir [owner]
+  local owner=${2:-}
+  chmod 750 -- "$1" 2>/dev/null || return 1
+  if [[ -n $owner && $owner != "$(id -un)" ]]; then
+    runuser -u "$owner" -- chmod -R a-x,u=rwX,g=rX,o= -- "$1" 2>/dev/null || true
+  else
+    chmod -R a-x,u=rwX,g=rX,o= -- "$1" 2>/dev/null || true
+  fi
+  return 0
+}
+
 # Older releases created every /var/www/logs/<service> directory as www-data.
 # A service that writes its own log (MariaDB, Valkey, Elasticsearch) then
 # fails to reopen or rotate it, sometimes only after the next restart.  Fix
@@ -299,8 +318,7 @@ repair_log_ownership() {
       continue
     fi
     if chown -R "$owner:$grp" "$dir" 2>/dev/null \
-       && chmod 750 "$dir" 2>/dev/null; then
-      find "$dir" -type f -exec chmod 640 {} + 2>/dev/null || true
+       && log_dir_modes "$dir" "$owner"; then
       repair_note "- Logs: ${dir} -> ${owner}:${grp} (750/640)"
     else
       warn "Could not repair ${dir} ownership"

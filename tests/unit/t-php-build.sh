@@ -1247,10 +1247,12 @@ fpmt() ( # -> output, rc=N; argv in $F/argv.log
 )
 out=$(fpmt) || true
 check "php_fpm_test: a clean tree passes" has "$out" "rc=0"
+# 1.22.60: startup warnings go to the captured stderr, not php-error.log.
+PROBE="-d error_log=/dev/stderr -d log_errors=1 -d display_startup_errors=1"
 check "php_fpm_test: -t with -y php-fpm.conf and -c php.ini" \
-  file_line "$F/argv.log" "$F/root/8.4/sbin/php-fpm|scan=$F/etc/8.4/fpm/conf.d|-t -y $F/etc/8.4/fpm/php-fpm.conf -c $F/etc/8.4/fpm/php.ini"
+  file_line "$F/argv.log" "$F/root/8.4/sbin/php-fpm|scan=$F/etc/8.4/fpm/conf.d|$PROBE -t -y $F/etc/8.4/fpm/php-fpm.conf -c $F/etc/8.4/fpm/php.ini"
 check "php_fpm_test: the module list with FPM's php.ini" \
-  file_line "$F/argv.log" "$F/root/8.4/sbin/php-fpm|scan=$F/etc/8.4/fpm/conf.d|-c $F/etc/8.4/fpm/php.ini -m"
+  file_line "$F/argv.log" "$F/root/8.4/sbin/php-fpm|scan=$F/etc/8.4/fpm/conf.d|$PROBE -c $F/etc/8.4/fpm/php.ini -m"
 check "php_fpm_test: an exported CLI scan dir never reaches FPM" file_lacks "$F/argv.log" "/operator/cli/scan"
 printf 'PHP Warning:  Module "redis" is already loaded in Unknown on line 0\n' > "$F/root/8.4/sbin/php-fpm.warn"
 out=$(fpmt) || true
@@ -1871,7 +1873,133 @@ b=$(tool_run 'declare -f build_libs')
 check "build_libs: each library runs in a waited background subshell with set -e and is checked" \
   bash -c 'grep -qF "( set -e;" <<<"$1" && grep -qF "wait \"\$!\" || ! lib_artifacts_ok \"\$name\" \"\$deps\"" <<<"$1" && ! grep -qF "|| { log_excerpt" <<<"$1"' _ "$b"
 
+# 1.22.60 (fpm-warning-gates-blind): PHP logs a startup warning to error_log,
+# which custom_dan.ini points at php-error.log, so the -t / -m gates never
+# saw it.  This fake php-fpm routes its warning the same way: to the
+# error_log of the scanned ini, or of a later `-d error_log=`, and to stderr
+# only when that is /dev/stderr (or unset).
+mk_routed_fpm() { # path
+  mkdir -p "${1%/*}"
+  cat > "$1" <<'FPM'
+#!/bin/bash
+case " $* " in *" -v "*) echo "PHP 8.4.3 (fpm-fcgi) (built: Jan  1 2026)"; exit 0 ;; esac
+dest="" prev=""
+for f in "${PHP_INI_SCAN_DIR:-/nonexistent}"/*.ini; do
+  [[ -f $f ]] || continue
+  v=$(sed -n 's/^error_log[[:space:]]*=[[:space:]]*//p' "$f" | tail -n 1)
+  [[ -n $v ]] && dest=$v
+done
+for a in "$@"; do
+  [[ $prev == -d && $a == error_log=* ]] && dest=${a#error_log=}
+  prev=$a
+done
+line=${FAKE_FPM_LINE:-'[10-Dec-2026 00:00:00 UTC] PHP Warning:  Module "redis" is already loaded in Unknown on line 0'}
+if [[ -z $dest || $dest == /dev/stderr ]]; then printf '%s\n' "$line" >&2; else printf '%s\n' "$line" >> "$dest"; fi
+case " $* " in
+  *" -t "*) echo "NOTICE: configuration file test is successful" >&2 ;;
+  *" -m "*) printf '[PHP Modules]\nCore\n\n[Zend Modules]\nZend OPcache\n\n' ;;
+esac
+exit 0
+FPM
+  chmod 755 "$1"
+}
+mk_routed_etc() { # FPM-DIR (ETC/8.4/fpm, as the unit reads it) LOG
+  mkdir -p "$1/conf.d"
+  printf '[global]\n' > "$1/php-fpm.conf"; : > "$1/php.ini"
+  printf 'log_errors = On\nerror_log = %s\n' "$2" > "$1/conf.d/custom_dan.ini"
+}
+W=$TMP/routed
+mk_routed_fpm "$W/probe/php-fpm"; mk_routed_etc "$W/probe/fpm" "$W/probe/php-error.log"
+PHP_INI_SCAN_DIR=$W/probe/fpm/conf.d "$W/probe/php-fpm" -t >/dev/null 2>"$W/probe/stderr" || true
+check "routed fake: without the probe options the warning reaches only php-error.log" \
+  bash -c 'grep -q "already loaded" "$1" && ! grep -q "already loaded" "$2"' _ "$W/probe/php-error.log" "$W/probe/stderr"
+check "probe options: tools/php-build.sh and lib/php-build.sh agree" \
+  has "$(tool_run 'printf "<%s>" "${FPM_PROBE_INI[@]}"')" "$(printf '<%s>' "${PHP_FPM_PROBE_INI[@]}")"
+check "probe options: error_log goes to stderr" test "${PHP_FPM_PROBE_INI[1]}" = "error_log=/dev/stderr"
 
+# php_fpm_test (--optimize's php_build_start, --upgrade-php's verify).
+out=$( ( sandbox "$W/lib"; mk_build 8.4
+         mk_routed_fpm "$W/lib/root/8.4/sbin/php-fpm"
+         mk_routed_etc "$W/lib/etc/8.4/fpm" "$W/lib/php-error.log"
+         rc=0; php_fpm_test 8.4 || rc=$?; printf 'rc=%s\n' "$rc" ) 2>&1 ) || true
+check "php_fpm_test: a warning logged to error_log fails the test" \
+  bash -c '[[ $1 == *"already loaded"* && $1 == *rc=1* ]]' _ "$out"
+check "php_fpm_test: the probe leaves php-error.log alone" test ! -e "$W/lib/php-error.log"
+
+# The tool: the activate test, the PGO pair check and the unit's pre.
+mk_routed_etc "$W/tool/etc/8.4/fpm" "$W/tool/php-error.log"
+mk_routed_fpm "$W/tool/stage/sbin/php-fpm"
+out=$(tool_run "PHP_ETC='$W/tool/etc'; staged_fpm_test 8.4 '$W/tool/stage' && echo RC=0 || echo RC=1") || true
+check "staged_fpm_test: a warning logged to error_log refuses the activation" \
+  bash -c '[[ $1 == *"already loaded"* && $1 == *RC=1* ]]' _ "$out"
+mkdir -p "$W/tool/root/8.4/bin"
+mk_routed_fpm "$W/tool/root/8.4/sbin/php-fpm"; mk_routed_fpm "$W/tool/root/8.4/bin/php"
+printf 'version=8.4.3\ncpu=x\n' > "$W/tool/root/8.4/build.info"
+out=$(tool_run "ROOT='$W/tool/root'; PHP_ETC='$W/tool/etc'; pgo_pair_check 8.4 '$W/tool/stage' && echo RC=0 || echo RC=1") || true
+check "pgo_pair_check: a warning logged to error_log refuses the PGO pair" \
+  bash -c '[[ $1 == *"prints load warnings"* && $1 == *RC=1* ]]' _ "$out"
+out=$(tool_run "ROOT='$W/tool/root'; PHP_ETC='$W/tool/etc'
+  cpu_fingerprint_matches() { return 0; }; cpu_fingerprint() { printf x; }; systemd-tmpfiles() { :; }
+  ( cmd_pre 8.4 ) && echo RC=0 || echo RC=1") || true
+check "pre: a warning logged to error_log keeps the unit down" \
+  bash -c '[[ $1 == *"already loaded"* && $1 == *"refusing to start"* && $1 == *RC=1* ]]' _ "$out"
+check "the tool's probes leave php-error.log alone" test ! -e "$W/tool/php-error.log"
+
+# 1.22.60: a pre-recipe-6 PGO php-fpm prints the huge_code_pages warning
+# under the managed opcache.huge_code_pages=1 and serves normally.  The
+# probes drop that one line, so a host whose rebuild has not run yet keeps
+# php-fpm up; any other warning beside it still refuses.
+export FAKE_FPM_LINE='[10-Dec-2026 00:00:00 UTC] PHP Warning:  Zend OPcache: opcache.huge_code_pages has no affect as huge page is not supported in Unknown on line 0'
+out=$( ( sandbox "$W/hcp-lib"; mk_build 8.4
+         mk_routed_fpm "$W/hcp-lib/root/8.4/sbin/php-fpm"
+         mk_routed_etc "$W/hcp-lib/etc/8.4/fpm" "$W/hcp-lib/php-error.log"
+         rc=0; php_fpm_test 8.4 || rc=$?; printf 'rc=%s\n' "$rc" ) 2>&1 ) || true
+check "php_fpm_test: the huge_code_pages warning of an older PGO build passes" has "$out" "rc=0"
+mk_routed_etc "$W/hcp-tool/etc/8.4/fpm" "$W/hcp-tool/php-error.log"
+mkdir -p "$W/hcp-tool/root/8.4/bin"
+mk_routed_fpm "$W/hcp-tool/root/8.4/sbin/php-fpm"; mk_routed_fpm "$W/hcp-tool/root/8.4/bin/php"
+printf 'version=8.4.3\ncpu=x\n' > "$W/hcp-tool/root/8.4/build.info"
+out=$(tool_run "ROOT='$W/hcp-tool/root'; PHP_ETC='$W/hcp-tool/etc'
+  cpu_fingerprint_matches() { return 0; }; cpu_fingerprint() { printf x; }; systemd-tmpfiles() { :; }
+  ( cmd_pre 8.4 ) && echo RC=0 || echo RC=1") || true
+check "pre: the huge_code_pages warning of an older PGO build starts the unit" has "$out" "RC=0"
+mk_routed_fpm "$W/hcp-tool/stage/sbin/php-fpm"
+out=$(tool_run "PHP_ETC='$W/hcp-tool/etc'; staged_fpm_test 8.4 '$W/hcp-tool/stage' && echo RC=0 || echo RC=1") || true
+check "staged_fpm_test: the huge_code_pages warning alone does not refuse" has "$out" "RC=0"
+out=$(tool_run "ROOT='$W/hcp-tool/root'; PHP_ETC='$W/hcp-tool/etc'; pgo_pair_check 8.4 '$W/hcp-tool/stage' && echo RC=0 || echo RC=1") || true
+check "pgo_pair_check: the huge_code_pages warning alone is not a load warning" \
+  bash -c '[[ $1 != *"prints load warnings"* ]]' _ "$out"
+export FAKE_FPM_LINE='[10-Dec-2026 00:00:00 UTC] PHP Warning:  Zend OPcache: opcache.huge_code_pages has no affect as huge page is not supported in Unknown on line 0
+[10-Dec-2026 00:00:00 UTC] PHP Warning:  Module "redis" is already loaded in Unknown on line 0'
+out=$(tool_run "ROOT='$W/hcp-tool/root'; PHP_ETC='$W/hcp-tool/etc'
+  cpu_fingerprint_matches() { return 0; }; cpu_fingerprint() { printf x; }; systemd-tmpfiles() { :; }
+  ( cmd_pre 8.4 ) && echo RC=0 || echo RC=1") || true
+check "pre: another warning beside it still keeps the unit down" \
+  bash -c '[[ $1 == *"already loaded"* && $1 == *RC=1* ]]' _ "$out"
+unset FAKE_FPM_LINE
+check "benign probe lines: tools/php-build.sh and lib/php-build.sh agree" \
+  test "$(tool_run 'printf %s "$FPM_PROBE_BENIGN_RE"')" = "$PHP_FPM_PROBE_BENIGN_RE"
+check "benign probe lines: every tool probe filters them (activate, PGO pair, pre)" \
+  test "$(grep -c 'grep -vE "$FPM_PROBE_BENIGN_RE"' "$ROOT/tools/php-build.sh")" = 3
+
+
+
+
+# 1.22.60: the profile-use configure lost HAVE_ATTRIBUTE_ALIGNED (huge code pages)
+mkdir -p "$W/probes"
+printf '#define HAVE_ATTRIBUTE_ALIGNED 1\n#define HAVE_FUNC_ATTRIBUTE_TARGET 1\n' > "$W/probes/ok.h"
+printf '/* #undef HAVE_ATTRIBUTE_ALIGNED */\n' > "$W/probes/lost.h"
+out=$(tool_run "configure_probes_ok '$W/probes/ok.h' && echo OK=1 || echo OK=0; configure_probes_ok '$W/probes/lost.h' && echo LOST=1 || echo LOST=0; configure_probes_ok '$W/probes/none.h' && echo NONE=1 || echo NONE=0") || true
+check "configure_probes_ok: a php_config.h with HAVE_ATTRIBUTE_ALIGNED passes" \
+  bash -c '[[ $1 == *OK=1* ]]' _ "$out"
+check "configure_probes_ok: an #undef HAVE_ATTRIBUTE_ALIGNED fails" \
+  bash -c '[[ $1 == *LOST=0* ]]' _ "$out"
+check "configure_probes_ok: a missing php_config.h fails" \
+  bash -c '[[ $1 == *NONE=0* ]]' _ "$out"
+check "the profile-use flags silence -Wbackend-plugin (configure probes)" \
+  bash -c 'b=$(sed -n "/^    use) \[\[ -s/,/;;/p" "$1"); grep -qF -- "-Wno-backend-plugin" <<<"$b"' _ "$ROOT/tools/php-build.sh"
+check "the build checks the probes right after configure" \
+  bash -c 'c=$(grep -n "^  env \"\${cfg_env\[@\]}\" ./configure" "$1" | cut -d: -f1); p=$(grep -n "^  configure_probes_ok main/php_config.h" "$1" | cut -d: -f1); [[ -n $c && -n $p ]] && (( c < p ))' _ "$ROOT/tools/php-build.sh"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

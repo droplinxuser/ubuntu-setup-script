@@ -631,10 +631,10 @@ cnf_only_pool_changed() {
 }
 
 # Value of KEY in a my.cnf-style FILE as bytes (K/M/G suffixes), empty when
-# the key is absent.
+# the key is absent.  A 'loose-' prefix on the line matches the bare key.
 cnf_key_bytes() {
   local file=$1 key=$2 val num unit
-  val=$(sed -nE "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*([0-9]+[kKmMgG]?).*/\1/p" "$file" 2>/dev/null | tail -n1)
+  val=$(sed -nE "s/^[[:space:]]*(loose-)?${key}[[:space:]]*=[[:space:]]*([0-9]+[kKmMgG]?).*/\2/p" "$file" 2>/dev/null | tail -n1)
   [[ -n $val ]] || return 0
   num=${val%%[kKmMgG]*}
   unit=${val#"$num"}
@@ -932,12 +932,17 @@ MARIADB_REDO_REPORTED=0
 # later run read "already optimized" while the server still ran the old
 # values.  One line lists each that differs, live -> drop-in; nothing is
 # SET and nothing restarts.  A full-text key absent from the drop-in means
-# MariaDB's default.  A key the server cannot report is skipped.
+# MariaDB's default.  A key the server cannot report (a loose- key the
+# release does not know) is skipped.  The list follows
+# MARIADB_DEFERRED_KEYS, so a new deferred key cannot go silent (1.22.60:
+# write-ahead, innodb_open_files and the pool ceiling were never read back).
 mariadb_deferred_live_check() { # cnf
   local cnf=$1 key want live joined
-  local -a out=()
+  local -a out=() keys=()
   [[ -f $cnf ]] || return 0
-  for key in innodb_log_buffer_size aria_pagecache_buffer_size innodb_ft_cache_size innodb_ft_total_cache_size innodb_log_file_size; do
+  IFS='|' read -r -a keys <<<"$MARIADB_DEFERRED_KEYS"
+  for key in "${keys[@]}" innodb_log_file_size; do
+    key=${key#loose-}
     want=$(cnf_key_bytes "$cnf" "$key")
     if [[ -z $want ]]; then
       case $key in
@@ -953,7 +958,14 @@ mariadb_deferred_live_check() { # cnf
     live=$(mariadb -N -B -e "SELECT @@${key}" 2>/dev/null || true)
     [[ $live =~ ^[0-9]+$ ]] || continue
     (( live == want )) && continue
-    out+=("${key} $(( live / 1048576 ))M -> $(( want / 1048576 ))M")
+    # The server rounds the pool ceiling up to its allocation extent.
+    [[ $key == innodb_buffer_pool_size_max ]] && (( live > want && live - want < 67108864 )) && continue
+    # Counts and sub-MB sizes (innodb_open_files, write-ahead) as written.
+    if (( live >= 1048576 || want >= 1048576 )); then
+      out+=("${key} $(( live / 1048576 ))M -> $(( want / 1048576 ))M")
+    else
+      out+=("${key} ${live} -> ${want}")
+    fi
   done
   (( ${#out[@]} )) || return 0
   joined=$(printf '%s; ' "${out[@]}")
@@ -2684,7 +2696,11 @@ optimize_valkey_tune() {
   for tcp_note in "${VALKEY_TCP_NOTES[@]}"; do opt_report "- ${tcp_note}"; done
   # Same writer as the installer: base directives (RDB snapshots, local
   # bind, port, log path, socket) plus the tuning block.
-  valkey_apply_config "$conf" "$kind" "$max_mb" "$policy" "$socket_path" adopt "$VALKEY_TCP_MODE"
+  if ! valkey_apply_config "$conf" "$kind" "$max_mb" "$policy" "$socket_path" adopt "$VALKEY_TCP_MODE"; then
+    # The old file is untouched: nothing to apply, nothing to restart.
+    opt_report "- FAILED: could not write \`${conf}\` (disk full?); the previous ${kind} configuration stays in effect, no restart"
+    return 1
+  fi
   if grep -qx '# setup.sh kept operator persistence' "$conf"; then
     opt_report "- Kept the existing persistence settings (\`appendonly yes\`): this ${kind} holds data that must survive a restart"
   fi

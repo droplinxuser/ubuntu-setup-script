@@ -614,5 +614,76 @@ check "SETUP_PHP_RETUNE_AFTER_UPGRADE=0 queues nothing" test -z "$out"
 check "the retune is queued after the lock is released, before the report" \
   bash -c 'grep -A1 -E "^  php_upgrade_lock_release$" "$1" | grep -qF "  php_upgrade_queue_retune \"\$target\""' _ "$ROOT/lib/php-upgrade.sh"
 
+# ---------------------------------------------------------------------------
+# 1.22.60: the rebuild mode (--upgrade-php=<current series>) queues the same
+# retune, and a failed configuration write fails both modes
+# ---------------------------------------------------------------------------
+# run_php_upgrade with the build and the queue as recording stubs.
+# STUB_ENSURE_RC is php_build_ensure's status; STUB_WRITE_FAIL=1 makes the
+# build record a failed write (write_failed, the ledger --optimize reads).
+rebuild_run() ( # SANDBOX [build.info line...] -> the output, then rc=N
+  local d=$1 rc=0 l
+  shift
+  sandbox "$d"
+  stub_host
+  rm -rf "$PHP_BUILD_ROOT/9.7"
+  mk_build 9.7
+  for l in "$@"; do printf '%s\n' "$l" >> "$PHP_BUILD_ROOT/9.7/build.info"; done
+  php_active_set 9.7
+  : > "$STUB_LOG"
+  php_upgrade_refusals() { :; }
+  php_ext_request_apply() { :; }
+  php_upgrade_effective_exts() { printf 'ctype\n'; }
+  php_upgrade_checked() {
+    printf 'checked %s\n' "$*" >> "$STUB_LOG"
+    if [[ ${STUB_WRITE_FAIL:-0} == 1 ]]; then write_failed "$PHP_BUILD_ETC/9.7/fpm/php.ini" "test"; fi
+    return "${STUB_ENSURE_RC:-0}"
+  }
+  php_upgrade_queue_retune() { printf 'queue_retune %s\n' "$*" >> "$STUB_LOG"; }
+  UPGRADE_PHP=9.7
+  run_php_upgrade 2>&1 || rc=$?
+  printf 'rc=%s\n' "$rc"
+)
+RR=$TMP/rebuild
+out=$(rebuild_run "$RR") || true
+check "rebuild mode: runs the full upgrade-context ensure" file_has "$RR/stub.log" "checked php_build_ensure 9.7 full upgrade info"
+check "rebuild mode: a build without PGO queues the retune" file_has "$RR/stub.log" "queue_retune 9.7"
+check "rebuild mode: and ends OK" has "$out" "rc=0"
+out=$(rebuild_run "$RR" pgo=1 bolt=1) || true
+check "rebuild mode: a build with PGO and BOLT queues nothing" file_lacks "$RR/stub.log" "queue_retune"
+check "rebuild mode: and still ends OK" has "$out" "rc=0"
+out=$(rebuild_run "$RR" pgo=1 bolt=nolbr) || true
+check "rebuild mode: BOLT impossible on this host (nolbr) and PGO done queues nothing" file_lacks "$RR/stub.log" "queue_retune"
+out=$(rebuild_run "$RR" pgo=1 bolt=0) || true
+check "rebuild mode: PGO done, BOLT still due queues the retune" file_has "$RR/stub.log" "queue_retune 9.7"
+out=$(STUB_ENSURE_RC=1 rebuild_run "$RR") || true
+check "rebuild mode: a failed rebuild queues nothing" file_lacks "$RR/stub.log" "queue_retune"
+check "rebuild mode: and fails" has "$out" "rc=1"
+out=$(STUB_WRITE_FAIL=1 rebuild_run "$RR" pgo=1 bolt=1) || true
+check "rebuild mode: a failed configuration write ends non-zero" has "$out" "rc=1"
+check "rebuild mode: and names the file kept" has "$out" "Writes: FAILED for 1 file(s), each kept as it was: $RR/etc/9.7/fpm/php.ini"
+check "rebuild mode: and does not claim success" lacks "$out" "is active and its build is current"
+# A write that failed before this run is not this run's failure.
+wf_pre() ( local b; write_failed "$TMP/earlier.ini" "earlier" 2>/dev/null; b=$(write_fail_count); if php_upgrade_writes_failed "$b"; then echo grew; else echo same; fi )
+check "writes ledger: only failures after the baseline count" test "$(wf_pre)" = same
+wf_grew() ( local b; b=$(write_fail_count); write_failed "$TMP/now.ini" "now" 2>/dev/null; if php_upgrade_writes_failed "$b" 2>/dev/null; then echo grew; else echo same; fi )
+check "writes ledger: a failure after the baseline counts" test "$(wf_grew)" = grew
+# The switch path takes the baseline at the start and checks it before the
+# report (the report's Result and the exit status then say ATTENTION / 1).
+check "switch: the ledger is read before the lock release and the report" \
+  bash -c 'b=$(grep -B1 -E "^  php_upgrade_lock_release$" "$1"); [[ $b == *"  if php_upgrade_writes_failed \"\$wfail_before\"; then rc=1; fi"* ]]' _ "$RUN_SRC"
+check "switch: the baseline is taken before anything is built" \
+  bash -c '(( $1 > 0 && $1 < $2 ))' _ "$(line_no "$RUN_SRC" 'wfail_before=$(write_fail_count)')" "$(line_no "$RUN_SRC" 'php_upgrade_checked php_build_ensure')"
+
+# php_upgrade_loaded_modules sends startup warnings to the (discarded)
+# stderr, never to php-error.log (fpm-warning-gates-blind).
+LM=$TMP/lm-probe
+lm_args() ( sandbox "$LM"; mk_build 9.7; export FAKE_LOG=$LM/argv.log; rm -f "$FAKE_LOG"; php_upgrade_loaded_modules 9.7 >/dev/null; cat "$FAKE_LOG" )
+out=$(lm_args) || true
+check "loaded modules: the -m probe sends startup warnings to stderr" \
+  has "$out" "-d error_log=/dev/stderr -d log_errors=1 -d display_startup_errors=1"
+check "loaded modules: and never displays them on the parsed stdout" \
+  has "$out" "-d display_startup_errors=1 -d display_errors=0 -m"
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

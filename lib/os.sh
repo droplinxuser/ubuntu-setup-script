@@ -1849,6 +1849,26 @@ configure_limits() {
   cat "$dropin"
 }
 
+# The SSH rule: SETUP_UFW_SSH_LIMIT (one run), then UFW_SSH_LIMIT of
+# /etc/default/setup-tuning, then 1 (ufw limit); 0 is a plain ALLOW.
+ufw_ssh_limit_value() {
+  local v=${SETUP_UFW_SSH_LIMIT:-${UFW_SSH_LIMIT:-1}}
+  [[ $v == 0 ]] || v=1
+  printf '%s' "$v"
+}
+
+# An explicit SETUP_UFW_SSH_LIMIT is recorded (1.22.60, setup.sh sets
+# UFW_SSH_LIMIT_PERSIST): --optimize runs configure_ufw too, and without the
+# record it turned the documented ALLOW workaround back into a limit.
+ufw_ssh_limit_persist() {
+  (( ${UFW_SSH_LIMIT_PERSIST:-0} )) || return 0
+  local v
+  v=$(ufw_ssh_limit_value)
+  persist_tuning_var UFW_SSH_LIMIT "$v"
+  UFW_SSH_LIMIT_PERSIST=0
+  info "UFW: UFW_SSH_LIMIT=${v} persisted in /etc/default/setup-tuning"
+}
+
 configure_ufw() {
   step "UFW firewall"
   ensure_state
@@ -1888,16 +1908,18 @@ configure_ufw() {
   # host that runs many short ssh/scp commands is locked out for minutes and,
   # on some kernels, the reject surfaces as "Connection refused".  A human
   # never hits it; a provisioning/CI address does.  SETUP_UFW_SSH_LIMIT=0
-  # writes a plain ALLOW rule for this run (documented in the README).
-  local ssh_limit=${SETUP_UFW_SSH_LIMIT:-1}
-  [[ $ssh_limit == 0 ]] || ssh_limit=1
+  # writes a plain ALLOW rule (documented in the README), kept by later runs
+  # (ufw_ssh_limit_persist).
+  ufw_ssh_limit_persist
+  local ssh_limit
+  ssh_limit=$(ufw_ssh_limit_value)
   if (( ! ssh_limit )); then
     while IFS= read -r ssh_port; do
       [[ $ssh_port =~ ^[0-9]+$ ]] || continue
       ufw delete limit "${ssh_port}/tcp" >/dev/null 2>&1 || true
       ufw insert 1 allow "${ssh_port}/tcp" >/dev/null 2>&1 \
         || ufw allow "${ssh_port}/tcp" >/dev/null 2>&1 || true
-      info "UFW: SSH port ${ssh_port}/tcp is a plain ALLOW rule (SETUP_UFW_SSH_LIMIT=0)"
+      info "UFW: SSH port ${ssh_port}/tcp is a plain ALLOW rule (UFW_SSH_LIMIT=0)"
     done < <(sshd_listen_ports)
   else
   while IFS= read -r ssh_port; do

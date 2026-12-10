@@ -597,8 +597,126 @@ if command -v openssl >/dev/null 2>&1; then
     not default_cert_names_host "$TMP/dc-site.pem"
 fi
 dn_body=$(sed -n '/^deploy_nginx_tree()/,/^}/p' "$ROOT/lib/web.sh")
+oc_body=$(sed -n '/^nginx_origin_cert_ensure()/,/^}/p' "$ROOT/lib/web.sh")
 check "catch-all cert: generated as CN=origin, never the hostname" \
-  bash -c 'grep -qF -- "-subj \"/CN=origin\"" <<<"$1" && ! grep -qF "CN=\${hostname_fqdn}" <<<"$1"' _ "$dn_body"
+  bash -c 'grep -qF "self_signed_pair_write \"\$dir\" origin \"DNS:origin\"" <<<"$1" && ! grep -qF "hostname_fqdn" <<<"$1"' _ "$oc_body"
+check "catch-all cert: deploy_nginx_tree makes it through nginx_origin_cert_ensure" \
+  has "$dn_body" "nginx_origin_cert_ensure \"\$target/ssl/default\""
+
+# 1.22.60: ECDSA P-256 origin certificate (forced, no RSA option).  Each
+# run is a subshell so no variable leaks into the next case.
+if command -v openssl >/dev/null 2>&1; then
+  OC=$TMP/origin-cert
+  oc_sum() { cat "$1/fullchain.pem" "$1/privkey.pem" | cksum; }
+  oc_pair_matches() { # dir: the certificate belongs to the key
+    local a b
+    a=$(openssl x509 -noout -pubkey -in "$1/fullchain.pem" 2>/dev/null || true)
+    b=$(openssl pkey -pubout -in "$1/privkey.pem" 2>/dev/null || true)
+    [[ -n $a && $a == "$b" ]]
+  }
+  oc_rsa() { # dir subject: a 2048-bit RSA self-signed pair, as before 1.22.60
+    mkdir -p "$1"
+    openssl req -x509 -nodes -newkey rsa:2048 -days 397 -subj "$2" \
+      -keyout "$1/privkey.pem" -out "$1/fullchain.pem" >/dev/null 2>&1
+    chmod 600 "$1/privkey.pem"
+  }
+
+  ( unset SETUP_ORIGIN_CERT_KEY ORIGIN_CERT_KEY; nginx_origin_cert_ensure "$OC/new" ) >/dev/null 2>&1
+  check "origin cert: a new certificate has an EC key by default" \
+    test "$(cert_key_type "$OC/new/fullchain.pem")" = ec
+  oc_text=$(openssl pkey -in "$OC/new/privkey.pem" -noout -text 2>/dev/null || true)
+  check "origin cert: the new key is P-256" has "$oc_text" prime256v1
+  oc_text=$(openssl x509 -in "$OC/new/fullchain.pem" -noout -text 2>/dev/null || true)
+  check "origin cert: signed with SHA-256" has "$oc_text" ecdsa-with-SHA256
+  check "origin cert: the new certificate is CN=origin and recognised as ours" \
+    origin_cert_is_ours "$OC/new/fullchain.pem"
+  check "origin cert: key mode 600, certificate 644" \
+    test "$(stat -c %a "$OC/new/privkey.pem"):$(stat -c %a "$OC/new/fullchain.pem")" = 600:644
+  check "origin cert: no .new leftovers" \
+    test ! -e "$OC/new/privkey.pem.new" -a ! -e "$OC/new/fullchain.pem.new"
+  oc_before=$(oc_sum "$OC/new")
+  ( unset SETUP_ORIGIN_CERT_KEY ORIGIN_CERT_KEY; nginx_origin_cert_ensure "$OC/new" ) >/dev/null 2>&1
+  check "origin cert: an EC certificate is kept on the next run" \
+    test "$(oc_sum "$OC/new")" = "$oc_before"
+
+  # A pre-1.22.60 RSA certificate this script made is replaced once.
+  oc_rsa "$OC/old" "/CN=origin"
+  oc_out=$( (unset SETUP_ORIGIN_CERT_KEY ORIGIN_CERT_KEY; nginx_origin_cert_ensure "$OC/old") 2>&1 )
+  check "origin cert: our RSA certificate is replaced by an EC one" \
+    test "$(cert_key_type "$OC/old/fullchain.pem")" = ec
+  check "origin cert: the replacement pair matches" oc_pair_matches "$OC/old"
+  check "origin cert: the replacement key keeps mode 600" \
+    test "$(stat -c %a "$OC/old/privkey.pem")" = 600
+  check "origin cert: the replacement is reported" has "$oc_out" "from RSA to EC"
+  oc_before=$(oc_sum "$OC/old")
+  ( unset SETUP_ORIGIN_CERT_KEY ORIGIN_CERT_KEY; nginx_origin_cert_ensure "$OC/old" ) >/dev/null 2>&1
+  check "origin cert: the RSA replacement happens once" \
+    test "$(oc_sum "$OC/old")" = "$oc_before"
+
+  # Operator certificates are never touched: another name, or CN=origin
+  # issued by a CA rather than self-signed.
+  oc_rsa "$OC/operator" "/CN=site-a.example"
+  oc_before=$(oc_sum "$OC/operator")
+  ( unset SETUP_ORIGIN_CERT_KEY ORIGIN_CERT_KEY; nginx_origin_cert_ensure "$OC/operator" ) >/dev/null 2>&1
+  check "origin cert: an operator RSA certificate with another name is untouched" \
+    test "$(oc_sum "$OC/operator")" = "$oc_before"
+  oc_rsa "$OC/ca" "/CN=Example Test CA"
+  mkdir -p "$OC/casigned"
+  openssl req -new -nodes -newkey rsa:2048 -subj "/CN=origin" \
+    -keyout "$OC/casigned/privkey.pem" -out "$OC/casigned/req.csr" >/dev/null 2>&1
+  openssl x509 -req -days 2 -in "$OC/casigned/req.csr" \
+    -CA "$OC/ca/fullchain.pem" -CAkey "$OC/ca/privkey.pem" -set_serial 1 \
+    -out "$OC/casigned/fullchain.pem" >/dev/null 2>&1
+  oc_before=$(oc_sum "$OC/casigned")
+  ( unset SETUP_ORIGIN_CERT_KEY ORIGIN_CERT_KEY; nginx_origin_cert_ensure "$OC/casigned" ) >/dev/null 2>&1
+  check "origin cert: a CA-issued CN=origin RSA certificate is untouched" \
+    test "$(oc_sum "$OC/casigned")" = "$oc_before"
+
+  # Forced ECDSA (1.22.60, operator decision): no RSA option is read.
+  ( ORIGIN_CERT_KEY=rsa SETUP_ORIGIN_CERT_KEY=rsa nginx_origin_cert_ensure "$OC/forced" ) >/dev/null 2>&1
+  check "origin cert: an old ORIGIN_CERT_KEY=rsa is ignored (always P-256)" \
+    test "$(cert_key_type "$OC/forced/fullchain.pem")" = ec
+  check "origin cert: origin_cert_key_type is ec whatever the environment says" \
+    test "$(ORIGIN_CERT_KEY=rsa SETUP_ORIGIN_CERT_KEY=rsa origin_cert_key_type)" = ec
+
+  # Per-domain self-signed pairs (create_domains before 1.22.60: RSA-2048)
+  # are converted once; anything else under ssl/ is left alone.
+  DC=$TMP/domain-certs
+  oc_rsa "$DC/ssl/site-a.example" "/CN=site-a.example"
+  oc_rsa "$DC/ssl/site-b.example" "/CN=site-c.example"
+  oc_rsa "$DC/ssl/default" "/CN=origin"
+  mkdir -p "$DC/ssl/site-d.example"
+  openssl req -new -nodes -newkey rsa:2048 -subj "/CN=site-d.example" \
+    -keyout "$DC/ssl/site-d.example/privkey.pem" -out "$DC/ssl/site-d.example/req.csr" >/dev/null 2>&1
+  openssl x509 -req -days 2 -in "$DC/ssl/site-d.example/req.csr" \
+    -CA "$OC/ca/fullchain.pem" -CAkey "$OC/ca/privkey.pem" -set_serial 2 \
+    -out "$DC/ssl/site-d.example/fullchain.pem" >/dev/null 2>&1
+  dc_b=$(oc_sum "$DC/ssl/site-b.example"); dc_def=$(oc_sum "$DC/ssl/default"); dc_d=$(oc_sum "$DC/ssl/site-d.example")
+  dc_out=$(nginx_domain_certs_ensure "$DC/ssl" 2>&1)
+  check "domain certs: our RSA self-signed pair becomes ECDSA" \
+    test "$(cert_key_type "$DC/ssl/site-a.example/fullchain.pem")" = ec
+  check "domain certs: the new pair matches and keeps the names" \
+    oc_pair_matches "$DC/ssl/site-a.example"
+  dc_text=$(openssl x509 -in "$DC/ssl/site-a.example/fullchain.pem" -noout -text 2>/dev/null || true)
+  check "domain certs: CN and both SAN names" \
+    bash -c '[[ $1 == *"CN=site-a.example"* && $1 == *"DNS:site-a.example"* && $1 == *"DNS:www.site-a.example"* ]]' _ "$dc_text"
+  check "domain certs: key mode 600" test "$(stat -c %a "$DC/ssl/site-a.example/privkey.pem")" = 600
+  check "domain certs: the change is reported" has "$dc_out" "site-a.example changed from RSA to ECDSA P-256"
+  check "domain certs: a self-signed pair with another CN is untouched" test "$(oc_sum "$DC/ssl/site-b.example")" = "$dc_b"
+  check "domain certs: the catch-all directory is left to nginx_origin_cert_ensure" test "$(oc_sum "$DC/ssl/default")" = "$dc_def"
+  check "domain certs: a CA-issued certificate is untouched" test "$(oc_sum "$DC/ssl/site-d.example")" = "$dc_d"
+  dc_a=$(oc_sum "$DC/ssl/site-a.example")
+  nginx_domain_certs_ensure "$DC/ssl" >/dev/null 2>&1
+  check "domain certs: the conversion happens once" test "$(oc_sum "$DC/ssl/site-a.example")" = "$dc_a"
+  mkdir -p "$DC/new"
+  ( self_signed_pair_write "$DC/new" site-e.example "DNS:site-e.example,DNS:www.site-e.example" ) >/dev/null 2>&1
+  check "domain certs: self_signed_pair_write makes a P-256 pair (create_domains' path)" \
+    bash -c '[[ $(openssl pkey -in "$1/privkey.pem" -noout -text 2>/dev/null) == *prime256v1* ]]' _ "$DC/new"
+fi
+check "deploy_nginx_tree converts the per-domain pairs after the catch-all" \
+  bash -c 'a=$(grep -n "nginx_origin_cert_ensure \"\$target/ssl/default\"" <<<"$1" | cut -d: -f1); b=$(grep -n "nginx_domain_certs_ensure \"\$target/ssl\"" <<<"$1" | cut -d: -f1); [[ -n $a && -n $b ]] && (( a < b ))' _ "$dn_body"
+check "no RSA certificate is generated anywhere (1.22.60)" \
+  bash -c '! grep -rqE "newkey rsa|genrsa" "$1"/lib "$1"/setup.sh "$1"/tools' _ "$ROOT"
 check "tree modes: the 644 pass skips custom.d and private keys" \
   bash -c 'b=$(grep -B6 -- "-type f -exec chmod 644" <<<"$1"); grep -qF "\$target/custom.d\" -prune" <<<"$b" && grep -qF "*.key" <<<"$b" && grep -qF "*privkey*" <<<"$b"' _ "$dn_body"
 if [[ -f $SCN/h5bp/php_wp.conf ]]; then
@@ -622,6 +740,10 @@ if [[ -f $SCN/h5bp/php_wp.conf ]]; then
       exit 1 if "flarum_remember=; expires=Thu, 01 Jan 1970 00:00:00 GMT" =~ $r;
       exit 1 if "flarum_session=abc; path=/" =~ $r; exit 0' "$dn_re"
 fi
+
+# 1.22.60: a new --domain self-signed pair is written by self_signed_pair_write (P-256).
+check "domain cert: create_domains writes its pair through self_signed_pair_write" \
+  bash -c 'b=$(sed -n "/^create_domains() {/,/^}/p" "$1"); grep -qF "self_signed_pair_write \"\$certdir\" \"\$d\"" <<<"$b" && ! grep -qF "openssl req" <<<"$b"' _ "$ROOT/lib/services.sh"
 
 printf '\nTOTAL pass=%d fail=%d\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]

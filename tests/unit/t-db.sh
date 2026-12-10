@@ -11,7 +11,9 @@
 # (DB4, the fd ceilings, is covered in tests/unit/t-nofile.sh.)
 #   DB6  1.22.50 InnoDB full-text caches sized from the XenForo search index
 #        (none when XFES serves search), deferred to the next restart; the
-#        11.0+ per-file flush knobs.
+#        11.0+ per-file flush knobs.  1.22.60: any InnoDB FULLTEXT table of
+#        64 MB+, caches held to RAM/16; every deferred key read back; the
+#        Elasticsearch URL from a YAML host list.
 # No root, no services and no system changes: every probe is a stub, the
 # crontab and the host tuning file are fixtures under /tmp.
 # Usage: bash tests/unit/t-db.sh
@@ -759,7 +761,20 @@ check "qc summary: off" eq "$(MARIADB_PROFILE_QC_MB=0 mariadb_query_cache_summar
 # DB6 (1.22.50): InnoDB full-text caches for XenForo MySQL search
 # ---------------------------------------------------------------------------
 check "fts cache: 100M/512M/4G index -> 8/16/76 MB" \
-  eq "$(mariadb_fts_cache_mb 100 1):$(mariadb_fts_cache_mb 512 1):$(mariadb_fts_cache_mb 4096 1)" "8:16:76"
+  eq "$(mariadb_fts_cache_mb 100 1 65536):$(mariadb_fts_cache_mb 512 1 65536):$(mariadb_fts_cache_mb 4096 1 65536)" "8:16:76"
+# 1.22.60: all caches together held to RAM/16, never below the 8 MB default.
+check "fts cache: small host, small index (2 GB RAM, 200 MB) -> 8 MB" eq "$(mariadb_fts_cache_mb 200 1 2048)" 8
+check "fts cache: medium host (8 GB RAM, 1 GB index) -> 32 MB" eq "$(mariadb_fts_cache_mb 1024 1 8192)" 32
+check "fts cache: large host (64 GB RAM, 20 GB index) -> the 76 MB maximum" eq "$(mariadb_fts_cache_mb 20480 1 65536)" 76
+check "fts cache: 10 large tables on 4 GB are held to RAM/16 (24 MB each)" eq "$(mariadb_fts_cache_mb 4096 10 4096)" 24
+check "fts cache: ... and the same tables on 64 GB keep 76 MB" eq "$(mariadb_fts_cache_mb 4096 10 65536)" 76
+check "fts cache: the RAM cap never goes below the 8 MB default" eq "$(mariadb_fts_cache_mb 4096 40 2048)" 8
+check "fts cache: MemTotal is the default RAM" \
+  eq "$( mem_total_mb() { printf '4096'; }; mariadb_fts_cache_mb 4096 10 )" 24
+check "fts total: the RAM cap keeps 10 tables on 4 GB under the default total" \
+  eq "$(mariadb_fts_total_mb "$(mariadb_fts_cache_mb 4096 10 4096)" 10)" 0
+check "fts booking: follows the RAM cap" \
+  eq "$( mem_total_mb() { printf '4096'; }; MARIADB_FTS_TABLES=10 MARIADB_FTS_MAX_INDEX_MB=4096 mariadb_fts_booked_mb )" 240
 check "fts cache: no searched table -> no key" eq "$(mariadb_fts_cache_mb 4096 0)" 0
 check "fts cache: junk input -> no key" eq "$(mariadb_fts_cache_mb abc 1)" 0
 check "fts total: 8 tables x 76 MB is under the 640 MB default -> no key" eq "$(mariadb_fts_total_mb 76 8)" 0
@@ -796,7 +811,7 @@ printf '[mysqld]\ninnodb_buffer_pool_size = 1G\n' > "$TMP/fts-a.cnf"
 printf '[mysqld]\ninnodb_buffer_pool_size = 1G\ninnodb_ft_cache_size = 16M\ninnodb_ft_result_cache_limit = 1907M\n' > "$TMP/fts-b.cnf"
 check "fts: adding the keys alone needs no restart" cnf_only_pool_changed "$TMP/fts-a.cnf" "$TMP/fts-b.cnf"
 check "fts: the summary names the cache" has "$(MARIADB_FTS_TABLES=1 MARIADB_FTS_MAX_INDEX_MB=512 mariadb_fts_summary)" "innodb_ft_cache_size=16M"
-check "fts: the summary says when there is nothing to size" has "$(MARIADB_FTS_TABLES=0 mariadb_fts_summary)" "no XenForo search table on MySQL search"
+check "fts: the summary says when there is nothing to size" has "$(MARIADB_FTS_TABLES=0 mariadb_fts_summary)" "no searched FULLTEXT table (none, XFES, or under 64 MB)"
 check "fts: the plan measures the search tables" has "$(declare -f plan_memory_budget)" "mariadb_fts_plan"
 check "fts: XFES detection needs the add-on active and xfesEnabled" \
   bash -c '[[ $1 == *XFES* && $1 == *active* && $1 == *xfesEnabled* ]]' _ "$(declare -f mariadb_xf_uses_es)"
@@ -807,14 +822,41 @@ fts_plan_rows() { # predict rows -> tables:max
   ( FTS_ROWS=$2
     command() { [[ $1 == -v && $2 == mariadb ]] && return 0; builtin command "$@"; }
     systemctl() { return 0; }
-    mariadb_xf_search_tables() { printf '%b' "$FTS_ROWS"; }
+    mariadb_fulltext_tables() { printf '%b' "$FTS_ROWS"; }
     mariadb_fts_plan "$1"; printf '%s:%s' "$MARIADB_FTS_TABLES" "$MARIADB_FTS_MAX_INDEX_MB" )
 }
-rows='a\tInnoDB\t100\t1\t0\nb\tMyISAM\t300\t1\t0\nc\tMyISAM\t900\t1\t0\nd\tMyISAM\t50\t1\t1\n'
+rows='a\tInnoDB\t100\t1\t0\txf_search_index\nb\tMyISAM\t300\t1\t0\txf_search_index\nc\tMyISAM\t900\t1\t0\txf_search_index\nd\tMyISAM\t50\t1\t1\txf_search_index\n'
 check "fts plan: measured, only InnoDB tables count" eq "$(fts_plan_rows 0 "$rows")" "1:100"
 check "fts plan: predicted, a MyISAM table within the cap counts" eq "$(fts_plan_rows 1 "$rows")" "2:300"
 check "fts plan: predicted, nothing when the conversion is off" \
   eq "$(SETUP_MARIADB_INNODB=0 fts_plan_rows 1 "$rows")" "1:100"
+# 1.22.60: any InnoDB FULLTEXT table of 64 MB or more counts, not only
+# xf_search_index on a board without XFES.
+rows='wp\tInnoDB\t700\t1\t0\twp_relevance_index\n'
+check "fts plan: a non-XenForo FULLTEXT table counts" eq "$(fts_plan_rows 0 "$rows")" "1:700"
+rows='xf\tInnoDB\t120\t1\t1\txf_search_index\nxf\tInnoDB\t2048\t1\t0\txf_addon_ft\n'
+check "fts plan: an add-on FULLTEXT table on an XFES board still counts" eq "$(fts_plan_rows 0 "$rows")" "1:2048"
+rows='wp\tInnoDB\t63\t1\t0\tsmall_ft\nwp\tInnoDB\t64\t1\t0\tmid_ft\n'
+check "fts plan: a non-XenForo table under 64 MB fits the default and is skipped" eq "$(fts_plan_rows 0 "$rows")" "1:64"
+rows='wp\tMyISAM\t300\t1\t0\twp_ft\nwp\tAria\t300\t1\t0\twp_ft2\n'
+check "fts plan: a non-InnoDB non-XenForo table is never predicted (the conversion leaves it)" eq "$(fts_plan_rows 1 "$rows")" "0:0"
+rows='xf\tInnoDB\t300\t1\t0\txf_search_index\nxf\tInnoDB\t900\t1\t0\txf_other_ft\n'
+check "fts plan: the largest table of either kind sizes the cache" eq "$(fts_plan_rows 0 "$rows")" "2:900"
+# The list query: every FULLTEXT table in one statement, sizes joined once.
+fts_list() {
+  ( mariadb() { printf 'xf\tInnoDB\t300\txf_search_index\nxf\tInnoDB\t90\txf_addon_ft\nwp\tInnoDB\t5\twp_ft\n'; }
+    mariadb_xf_uses_es() { printf '%s\n' "$1" >> "$TMP/fts-es.calls"; return 0; }
+    mariadb_fulltext_tables )
+}
+rm -f "$TMP/fts-es.calls"
+out=$(fts_list)
+check "fts list: xf_search_index carries the XFES flag" has "$out" "$(printf 'xf\tInnoDB\t300\t1\t1\txf_search_index')"
+check "fts list: another table is listed with es=0" has "$out" "$(printf 'xf\tInnoDB\t90\t1\t0\txf_addon_ft')"
+check "fts list: XFES is asked once, for the xf_search_index schema only" eq "$(cat "$TMP/fts-es.calls")" "xf"
+src=$(declare -f mariadb_fulltext_tables)
+check "fts list: one query on FULLTEXT indexes, no table-name filter" \
+  bash -c '[[ $1 == *"index_type = '"'"'FULLTEXT'"'"'"* && $1 == *"JOIN information_schema.tables"* && $1 != *"table_name = '"'"'xf_search_index'"'"'"* && $1 != *"EXISTS("* ]]' _ "$src"
+check "fts: the 1525 MB total cap is what the comment says" lacks "$(sed -n '/^# InnoDB full-text search (1.22.50)/,/^MARIADB_FTS_TABLES=/p' "$ROOT/lib/services.sh")" "1600 MB"
 check "fts plan: the memory plan predicts under --optimize" has "$(declare -f plan_memory_budget)" 'mariadb_fts_plan "${MARIADB_FTS_PREDICT:-${OPTIMIZE:-0}}"'
 check "fts plan: optimize_mariadb measures again after the conversion" \
   bash -c '[[ $1 == *"mariadb_innodb_convert;"*"mariadb_fts_plan 0"*"mariadb_compute_profile"* ]]' _ "$(declare -f optimize_mariadb)"
@@ -840,6 +882,23 @@ out=$(deferred_live 'innodb_ft_cache_size=16777216\ninnodb_ft_total_cache_size=6
 check "deferred: a removed full-text key means the default" has "$out" "innodb_ft_cache_size 16M -> 7M"
 out=$(deferred_live '' "$cnf")
 check "deferred: an unreadable server is left alone" eq "$out" ""
+# 1.22.60: the list follows MARIADB_DEFERRED_KEYS, loose- keys included.
+cnf='[mysqld]\nloose-innodb_log_write_ahead_size = 4096\ninnodb_open_files = 8000\nloose-innodb_buffer_pool_size_max = 6144M\n'
+out=$(deferred_live 'innodb_log_write_ahead_size=512\ninnodb_open_files=4000\ninnodb_buffer_pool_size_max=6442450944\ninnodb_ft_cache_size=8000000\ninnodb_ft_total_cache_size=640000000\n' "$cnf")
+check "deferred: a loose- write-ahead key is read back (512 -> 4096)" has "$out" "innodb_log_write_ahead_size 512 -> 4096"
+check "deferred: innodb_open_files is read back as a count" has "$out" "innodb_open_files 4000 -> 8000"
+check "deferred: SELECT uses the bare name, never loose-" lacks "$out" "loose-"
+check "deferred: a matching pool ceiling is not named" lacks "$out" "innodb_buffer_pool_size_max"
+out=$(deferred_live 'innodb_log_write_ahead_size=4096\ninnodb_open_files=8000\ninnodb_buffer_pool_size_max=6450839552\ninnodb_ft_cache_size=8000000\ninnodb_ft_total_cache_size=640000000\n' "$cnf")
+check "deferred: a pool ceiling the server rounded up is not named" eq "$out" ""
+out=$(deferred_live 'innodb_log_write_ahead_size=4096\ninnodb_open_files=8000\ninnodb_ft_cache_size=8000000\ninnodb_ft_total_cache_size=640000000\n' "$cnf" 10.11.9)
+check "deferred: a key the server does not know is skipped" eq "$out" ""
+out=$(deferred_live 'innodb_buffer_pool_size_max=4294967296\ninnodb_ft_cache_size=8000000\ninnodb_ft_total_cache_size=640000000\n' "$cnf")
+check "deferred: a pool ceiling below the drop-in is named" has "$out" "innodb_buffer_pool_size_max 4096M -> 6144M"
+check "cnf_key_bytes: a loose- line matches the bare key" \
+  eq "$(cnf_key_bytes <(printf 'loose-innodb_log_write_ahead_size = 4096\n') innodb_log_write_ahead_size)" "4096"
+check "cnf_key_bytes: the loose- name still matches its own line" \
+  eq "$(cnf_key_bytes <(printf 'loose-innodb_buffer_pool_size_max = 2G\n') loose-innodb_buffer_pool_size_max)" "2147483648"
 check "deferred: every no-restart exit of optimize_mariadb reports them" \
   test "$(grep -c 'mariadb_deferred_live_check' <<<"$(declare -f optimize_mariadb)")" -ge 4
 # 1.22.53: a --mariadb re-run on a running server applies online what
@@ -891,6 +950,38 @@ check "write-ahead: 10.11 does not" lacks "$out" "innodb_log_write_ahead_size"
 printf '[mysqld]\ninnodb_buffer_pool_size = 1G\nloose-innodb_log_write_ahead_size = 4096\nsort_buffer_size = 1M\n' > "$TMP/wa-new.cnf"
 printf '[mysqld]\ninnodb_buffer_pool_size = 1G\nsort_buffer_size = 1M\n' > "$TMP/wa-old.cnf"
 check "write-ahead: adding the key alone needs no restart" cnf_only_pool_changed "$TMP/wa-old.cnf" "$TMP/wa-new.cnf"
+
+# ---------------------------------------------------------------------------
+# Elasticsearch HTTP URL from a YAML list (1.22.60): network.host / http.host
+# as a flow list, block items or a comma string; the restart probe must hit
+# a bound address, not http://_local_ or http://"127.0.0.1".
+# ---------------------------------------------------------------------------
+es_url() { # yml-body -> url
+  ( printf '%b' "$1" > "$TMP/es-url.yml"
+    detect_local_ipv4() { printf '203.0.113.7'; }
+    elasticsearch_http_url "$TMP/es-url.yml" )
+}
+check "es url: flow list [_local_, _site_] probes loopback" eq "$(es_url 'network.host: [_local_, _site_]\n')" "http://127.0.0.1:9200"
+check "es url: quoted flow list" eq "$(es_url 'network.host: ["127.0.0.1", "203.0.113.5"]\n')" "http://127.0.0.1:9200"
+check "es url: single-quoted list without loopback takes the first address" \
+  eq "$(es_url "network.host: ['203.0.113.5', '2001:db8::5']\nhttp.port: 9201\n")" "http://203.0.113.5:9201"
+check "es url: block items, loopback preferred over an earlier _site_" \
+  eq "$(es_url 'network.host:\n  - _site_\n  - "_local_"\ncluster.name: c\n')" "http://127.0.0.1:9200"
+check "es url: block items with a comment line, first concrete address" \
+  eq "$(es_url 'network.host:\n  - "203.0.113.5"\n  # second\n  - 203.0.113.6\nhttp.port: 9300\n')" "http://203.0.113.5:9300"
+check "es url: an IPv6-only list is bracketed" eq "$(es_url 'network.host: ["2001:db8::9"]\n')" "http://[2001:db8::9]:9200"
+check "es url: a quoted bracketed IPv6 scalar" eq "$(es_url 'network.host: "[2001:db8::9]"\n')" "http://[2001:db8::9]:9200"
+check "es url: a comma string takes the first address" eq "$(es_url 'network.host: 203.0.113.5, 203.0.113.6\n')" "http://203.0.113.5:9200"
+check "es url: _site_ alone resolves to the host address" eq "$(es_url 'network.host: _site_\n')" "http://203.0.113.7:9200"
+check "es url: _local:ipv6_ probes [::1]" eq "$(es_url 'network.host: [_local:ipv6_]\n')" "http://[::1]:9200"
+check "es url: an interface name alone falls back to loopback" eq "$(es_url 'network.host: [_eth0_]\n')" "http://127.0.0.1:9200"
+check "es url: an http.host list wins over network.host" \
+  eq "$(es_url 'network.host: 203.0.113.5\nhttp.host: [_local_]\n')" "http://127.0.0.1:9200"
+check "es url: an empty http.host list falls back to network.host" \
+  eq "$(es_url 'http.host: []\nnetwork.host: 203.0.113.4\n')" "http://203.0.113.4:9200"
+check "es url: the scalar forms still work" \
+  eq "$(es_url 'network.host: "203.0.113.5" # remote client\nhttp.port: "9201"\n')" "http://203.0.113.5:9201"
+check "es url: no host key -> loopback" eq "$(es_url 'cluster.name: c\n')" "http://127.0.0.1:9200"
 
 printf '\nTOTAL: %d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

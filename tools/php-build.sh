@@ -110,6 +110,15 @@ MYSQL_SOCK=/run/mysqld/mysqld.sock
 # expect (1.21 copied it from the package binary).
 INCLUDE_PATH=".:/usr/share/php"
 LOG_TAG=setup-php-build
+# Every php-fpm -t / -m probe that looks for load warnings (pre, the
+# activate test, the PGO pair check).  custom_dan.ini sends error_log to
+# php-error.log, so an "Unable to load" or "already loaded" startup line
+# never reached the captured output and the gates passed it (1.22.60).
+# Kept equal to lib/php-build.sh's PHP_FPM_PROBE_INI (a unit test compares).
+FPM_PROBE_INI=(-d error_log=/dev/stderr -d log_errors=1 -d display_startup_errors=1)
+# Startup lines dropped before the warning check (pre-recipe-6 PGO builds
+# print it and serve normally; lib/php-build.sh PHP_FPM_PROBE_BENIGN_RE).
+FPM_PROBE_BENIGN_RE='opcache\.huge_code_pages has no affect'
 # Shared download, version, toolchain, lock and CPU code (nginx and Valkey
 # use it too).
 BUILD_COMMON=${PHP_BUILD_COMMON:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/build-common.sh}
@@ -155,7 +164,9 @@ LIB_RECIPE=6
 # Bump BUILD_RECIPE when the build itself changes (flags, layout): `check`
 # reports an older recipe as stale.  1-4: 1.21.68-1.21.71 (FPM only, beside
 # the Sury package).  5: 1.22.0 (FPM + CLI, own layout, per-host set).
-BUILD_RECIPE=5
+# 6: 1.22.60 (-Wno-backend-plugin: every profile-use php-fpm before it was
+# built without HAVE_ATTRIBUTE_ALIGNED, so opcache.huge_code_pages did nothing).
+BUILD_RECIPE=6
 # Libraries php-fpm/php must NOT take from Ubuntu (they are linked statically).
 STATIC_LIBS_RE='^(libssl|libcrypto|libxml2|libpcre2-8|libz|libicu[a-z0-9]*|libcurl|libsodium|libgmp|libjpeg|libpng16|libwebp|libsharpyuv|libzip|libonig|libsystemd|libiconv|libsqlite3|libmimalloc|libMagick(Core|Wand)-[0-9][0-9A-Za-z.]*)\.so'
 # Extensions registered in the CLI only (1.22.58).  They serve the CLI
@@ -445,10 +456,16 @@ pgo_pair_check() { # X.Y STAGE
     if elf_has_prf "$f"; then say "PHP $ver: ${f##*/} of the PGO build carries profile counters (an instrumented binary)"; return 1; fi
   done
   if [[ -f $e/php-fpm.conf && -f $e/php.ini ]]; then
-    out=$(PHP_INI_SCAN_DIR=$e/conf.d "$st/sbin/php-fpm" -t -y "$e/php-fpm.conf" -c "$e/php.ini" 2>&1) || {
+    out=$(PHP_INI_SCAN_DIR=$e/conf.d "$st/sbin/php-fpm" "${FPM_PROBE_INI[@]}" -t -y "$e/php-fpm.conf" -c "$e/php.ini" 2>&1) || {
       say "PHP $ver: the PGO php-fpm rejects the live $e: $(printf '%s' "$out" | grep -iE 'error|warning|unable' | sed -n 1p)"
       return 1
     }
+    out=$(grep -vE "$FPM_PROBE_BENIGN_RE" <<<"$out" || true)
+    # `pre` refuses these at the next start: refuse the pair now.
+    if grep -qiE 'unable to load|already loaded|cannot load|PHP (Warning|Fatal)' <<<"$out"; then
+      say "PHP $ver: the PGO php-fpm prints load warnings with the live $e: $(grep -iE 'unable to load|already loaded|cannot load|PHP (Warning|Fatal)' <<<"$out" | sed -n 1p)"
+      return 1
+    fi
   fi
   return 0
 }
@@ -1023,6 +1040,14 @@ PHP86_ALIASES=(
 # A DL_LOAD line in another form is left alone; the candidate check, which
 # starts each SAPI with opcache.so loaded, still refuses a binary that
 # frees across allocators.
+# 0 when configure kept the probes PHP needs (1.22.60): HAVE_ATTRIBUTE_ALIGNED
+# (ZEND_SET_ALIGNED, OPcache huge code pages).  PHP's probe refuses on any
+# compiler output, so a warning from an extra flag (the profile-use hash
+# mismatch) turned it off silently.  Usage: configure_probes_ok php_config.h
+configure_probes_ok() {
+  [[ -f $1 ]] && grep -qE '^#define HAVE_ATTRIBUTE_ALIGNED 1$' "$1"
+}
+
 # php-fpm's own static module list (1.22.58).  Run in the configured tree,
 # before make.  configure writes main/internal_functions_cli.c, the list
 # both php and php-fpm link through PHP_BINARY_OBJS.  The FPM copy drops the
@@ -1129,7 +1154,14 @@ cmd_build() { # X.Y [exact]
     "") ;;
     gen) pgo_cf=-fprofile-generate; pgo_ld=-fprofile-generate ;;
     use) [[ -s ${PHP_BUILD_PGO_PROFILE:-} ]] || die "PHP $ver: PGO profile-use build without a profile (PHP_BUILD_PGO_PROFILE)"
-         pgo_cf="-fprofile-use=$PHP_BUILD_PGO_PROFILE -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date"
+         # -Wno-backend-plugin (1.22.60): the profile holds PHP's main(),
+         # so every configure test program's main() drew a "hash mismatch"
+         # warning, and PHP's probes that demand silence (variable
+         # attribute aligned, AX_GCC_FUNC_ATTRIBUTE ifunc/target) answered
+         # no: every profile-use php-fpm was built without
+         # HAVE_ATTRIBUTE_ALIGNED, which compiles opcache.huge_code_pages
+         # out ("has no affect as huge page is not supported").
+         pgo_cf="-fprofile-use=$PHP_BUILD_PGO_PROFILE -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-backend-plugin"
          pgo_ld="-fprofile-use=$PHP_BUILD_PGO_PROFILE" ;;
     *) die "internal: PHP_BUILD_PGO_MODE=$pgo_mode (gen or use)" ;;
   esac
@@ -1271,6 +1303,11 @@ cmd_build() { # X.Y [exact]
     --with-external-pcre --with-mysql-sock="$MYSQL_SOCK" \
     "${cfg[@]}" \
     >> "$log" 2>&1 || { log_excerpt "$log" 30; install -m 640 config.log "$LOG_DIR/php-$ver-config-$(date -u +%Y%m%d-%H%M%S).log" 2>/dev/null || true; die "configure failed (log: $log; config.log copied to $LOG_DIR)"; }
+  # A probe silenced by stray compiler output turns features off without a
+  # word (1.22.60: the PGO build lost HAVE_ATTRIBUTE_ALIGNED and with it
+  # OPcache's huge code pages).  clang always supports the attribute.
+  configure_probes_ok main/php_config.h \
+    || die "PHP $ver: configure lost HAVE_ATTRIBUTE_ALIGNED (compiler warnings in its probes; see config.log)"
   # Debian's include_path, compiled in (no php.ini line needed).
   sed -i -E "s|^#define[[:space:]]+PHP_INCLUDE_PATH[[:space:]].*|#define PHP_INCLUDE_PATH \"${INCLUDE_PATH}\"|" main/build-defs.h
   grep -qF "#define PHP_INCLUDE_PATH \"$INCLUDE_PATH\"" main/build-defs.h \
@@ -1545,9 +1582,10 @@ staged_fpm_test() { # X.Y STAGE
       cp -- "$f" "$scan/${f##*/}"
     fi
   done
-  out=$(PHP_INI_SCAN_DIR=$scan "$st/sbin/php-fpm" -t -y "$e/php-fpm.conf" -c "$e/php.ini" 2>&1) \
+  out=$(PHP_INI_SCAN_DIR=$scan "$st/sbin/php-fpm" "${FPM_PROBE_INI[@]}" -t -y "$e/php-fpm.conf" -c "$e/php.ini" 2>&1) \
     || { rm -rf -- "$scan"; say "PHP $ver: $(printf '%s' "$out" | grep -iE 'error|warning|unable' | sed -n 1p)"; return 1; }
-  out+=$'\n'$(PHP_INI_SCAN_DIR=$scan "$st/sbin/php-fpm" -c "$e/php.ini" -m 2>&1 || true)
+  out+=$'\n'$(PHP_INI_SCAN_DIR=$scan "$st/sbin/php-fpm" "${FPM_PROBE_INI[@]}" -c "$e/php.ini" -m 2>&1 || true)
+  out=$(grep -vE "$FPM_PROBE_BENIGN_RE" <<<"$out" || true)
   rm -rf -- "$scan"
   if grep -qiE 'unable to load|already loaded|cannot load|PHP (Warning|Fatal)' <<<"$out"; then
     say "PHP $ver: $(grep -iE 'unable to load|already loaded|cannot load|PHP (Warning|Fatal)' <<<"$out" | sed -n 1p)"
@@ -1861,6 +1899,7 @@ cmd_bolt() {
     5) sed -i 's/^bolt=.*/bolt=noperf/' "$dir/build.info"
        say "PHP $ver: perf cannot sample on this host; BOLT skipped until the next build (bolt=noperf)"
        return 3 ;;
+    6) return 3 ;;
     *) perf_record_die "$work/perf.log" ;;
   esac
   # perf2bolt fails ("Please rename the input binary", after listing the
@@ -1868,7 +1907,7 @@ cmd_bolt() {
   # e.g. the post-domain optimize of a fresh install before any application
   # exists (1.22.0 fresh-install test).  That is too little traffic, not an
   # error.
-  if ! "$p2b" -p "$work/perf.data" -o "$work/php-fpm.fdata" "$base" > "$work/p2b.log" 2>&1; then
+  if ! bolt_run "$p2b" -p "$work/perf.data" -o "$work/php-fpm.fdata" "$base" > "$work/p2b.log" 2>&1; then
     if grep -qE 'Please rename the input binary|no samples|0 out of [0-9]+ functions' "$work/p2b.log"; then
       say "PHP $ver: php-fpm took no samples in ${secs}s: too little traffic, BOLT skipped"
       return 3
@@ -1880,7 +1919,7 @@ cmd_bolt() {
     say "PHP $ver: ${samples:-0} php-fpm functions profiled in ${secs}s (need $BOLT_MIN_FUNCS): too little traffic, BOLT skipped"
     return 3
   fi
-  "$bolt" "$base" -o "$work/php-fpm.bolt" -data="$work/php-fpm.fdata" \
+  bolt_run "$bolt" "$base" -o "$work/php-fpm.bolt" -data="$work/php-fpm.fdata" \
     -reorder-blocks=ext-tsp -reorder-functions=cdsort -split-functions \
     -split-all-cold -split-eh -icf > "$work/bolt.log" 2>&1 \
     || { tail -n 5 "$work/bolt.log" >&2; die "llvm-bolt failed"; }
@@ -2003,7 +2042,8 @@ cmd_rebuild_cpu() {
 #  2. CPU gate: a -march=native build on another CPU may SIGILL.  The unit
 #     stays down (operator rule: no generic fallback) and only the serial
 #     rebuild chain is started.
-#  3. php-fpm -t of the live tree, and no load warnings.
+#  3. php-fpm -t of the live tree, and no load warnings (FPM_PROBE_INI:
+#     startup warnings on the captured stderr, not in php-error.log).
 cmd_pre() {
   local ver=$1 dir built now gold e f out
   local -a tf=()
@@ -2031,9 +2071,10 @@ cmd_pre() {
     [[ -f $f ]] && tf+=("$f")
   done
   if (( ${#tf[@]} )); then systemd-tmpfiles --create "${tf[@]}" >/dev/null 2>&1 || true; fi
-  out=$(PHP_INI_SCAN_DIR=$e/fpm/conf.d "$dir/sbin/php-fpm" -t -y "$e/fpm/php-fpm.conf" -c "$e/fpm/php.ini" 2>&1) \
+  out=$(PHP_INI_SCAN_DIR=$e/fpm/conf.d "$dir/sbin/php-fpm" "${FPM_PROBE_INI[@]}" -t -y "$e/fpm/php-fpm.conf" -c "$e/fpm/php.ini" 2>&1) \
     || { printf '%s\n' "$out" >&2; exit 1; }
-  out+=$'\n'$(PHP_INI_SCAN_DIR=$e/fpm/conf.d "$dir/sbin/php-fpm" -c "$e/fpm/php.ini" -m 2>&1 || true)
+  out+=$'\n'$(PHP_INI_SCAN_DIR=$e/fpm/conf.d "$dir/sbin/php-fpm" "${FPM_PROBE_INI[@]}" -c "$e/fpm/php.ini" -m 2>&1 || true)
+  out=$(grep -vE "$FPM_PROBE_BENIGN_RE" <<<"$out" || true)
   if grep -qiE 'unable to load|already loaded|cannot load|PHP (Warning|Fatal)' <<<"$out"; then
     grep -iE 'unable to load|already loaded|cannot load|PHP (Warning|Fatal)' <<<"$out" | head -n 5 >&2 || true
     say "PHP $ver: php-fpm prints load warnings with $e/fpm; refusing to start (fix conf.d, or run setup.sh --optimize)"

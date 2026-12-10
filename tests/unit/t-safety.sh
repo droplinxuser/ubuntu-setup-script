@@ -232,5 +232,38 @@ check "parity: ... and says which were ignored" has "$out" "SETUP_PHP_WORKERS_PE
 check "parity: the install path calls it before the explicit sizes and the plan" \
   bash -c 'b=$1; r=$(grep -n "tuning_env_reset" <<<"$b" | head -1 | cut -d: -f1); e=$(grep -n "record_explicit_options" <<<"$b" | head -1 | cut -d: -f1); p=$(grep -n "plan_install_budget" <<<"$b" | head -1 | cut -d: -f1); [[ -n $r && -n $e && -n $p ]] && (( r < e && e < p ))' _ "$(declare -f main)"
 
+# 1.22.60: SETUP_UFW_SSH_LIMIT=0 is recorded, so a later plain --optimize
+# (configure_ufw again) keeps the plain ALLOW instead of a limit.
+UF=$TMP/ufw; mkdir -p "$UF"
+ufw_run() { # env-assignment... -> the ufw commands configure_ufw ran
+  : > "$UF/log"
+  env "$@" SETUP_TEST_SOURCE_ONLY=1 SETUP_STATE_DIR="$UF/state" SETUP_TUNING_FILE="$UF/tuning" UFW_LOG="$UF/log" \
+    bash -c 'source "$1/setup.sh" >/dev/null 2>&1; trap - ERR; set +eE
+      step() { :; }; info() { :; }; warn() { :; }
+      sshd_listen_ports() { printf "22\n"; }; ufw_align_sysctl() { :; }; ufw_ledger_update() { :; }
+      ufw() {
+        printf "%s\n" "$*" >> "$UFW_LOG"
+        if [[ "$1 ${2:-}" == "show added" ]]; then printf "ufw allow 22/tcp\n"; fi
+        return 0
+      }
+      configure_ufw >/dev/null 2>&1' _ "$ROOT" || true
+  cat "$UF/log"
+}
+rm -f "$UF/tuning"
+L1=$(ufw_run SETUP_UFW_SSH_LIMIT=0)
+check "ufw: SETUP_UFW_SSH_LIMIT=0 writes a plain ALLOW" has "$L1" "insert 1 allow 22/tcp"
+check "ufw: ... and is recorded as UFW_SSH_LIMIT=0 in the host file" grep -qx 'UFW_SSH_LIMIT=0' "$UF/tuning"
+# A later run sees the host file's value (setup.sh sources the file).
+L2=$(ufw_run "UFW_SSH_LIMIT=$(sed -n 's/^UFW_SSH_LIMIT=//p' "$UF/tuning")")
+check "ufw: a later plain --optimize keeps the ALLOW (no limit inserted)" \
+  bash -c '[[ $1 == *"insert 1 allow 22/tcp"* && $1 != *"insert 1 limit"* ]]' _ "$L2"
+L3=$(ufw_run SETUP_UFW_SSH_LIMIT=1 UFW_SSH_LIMIT=0)
+check "ufw: SETUP_UFW_SSH_LIMIT=1 wins over the host file and is recorded" \
+  bash -c '[[ $1 == *"insert 1 limit 22/tcp"* ]] && grep -qx "UFW_SSH_LIMIT=1" "$2"' _ "$L3" "$UF/tuning"
+rm -f "$UF/tuning"
+L4=$(ufw_run)
+check "ufw: no option and no record -> the limit, nothing recorded" \
+  bash -c '[[ $1 == *"insert 1 limit 22/tcp"* && ! -e $2 ]]' _ "$L4" "$UF/tuning"
+
 printf '\nTOTAL pass=%d fail=%d skip=%d\n' "$PASS" "$FAIL" "$SKIP"
 [[ $FAIL -eq 0 ]]

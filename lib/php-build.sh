@@ -63,6 +63,17 @@ PHP_BUILD_OFF_MARK="; setup-1.22-off: "
 # apt.llvm.org source the tools add (removed with the last build).
 PHP_BUILD_LLVM_FILES=(/etc/apt/sources.list.d/setup-llvm.sources /etc/apt/preferences.d/setup-llvm.pref /etc/apt/keyrings/setup-llvm.asc)
 PHP_BUILD_CHANGED=0
+# Options of every php-fpm probe that reads load warnings from its output
+# (php_fpm_test, php_upgrade_loaded_modules).  custom_dan.ini sends error_log
+# to php-error.log, where startup warnings went unseen (1.22.60).  The same
+# list as tools/php-build.sh FPM_PROBE_INI.
+PHP_FPM_PROBE_INI=(-d error_log=/dev/stderr -d log_errors=1 -d display_startup_errors=1)
+# Startup lines the probes drop before looking for warnings: every PGO php-fpm
+# built before recipe 6 (1.22.60) prints the huge_code_pages one under its
+# managed opcache.huge_code_pages=1 and serves normally; refusing it would
+# keep php-fpm down on a host whose rebuild has not run yet.  The same as
+# tools/php-build.sh FPM_PROBE_BENIGN_RE.
+PHP_FPM_PROBE_BENIGN_RE='opcache\.huge_code_pages has no affect'
 # Set with PHP_BUILD_CHANGED when the unit file or its drop-ins changed:
 # only those need a restart (systemd applies them only to a new process);
 # everything else (a binary, ini, pools) is applied by a reload (1.22.18).
@@ -876,8 +887,9 @@ php_fpm_test() { # X.Y
   local ver=$1 e=$PHP_BUILD_ETC/$1/fpm bin out rc=0
   bin=$(php_fpm_bin "$ver")
   [[ -x $bin ]] || { printf 'no compiled php-fpm for PHP %s (%s)\n' "$ver" "$bin"; return 1; }
-  out=$(PHP_INI_SCAN_DIR=$e/conf.d "$bin" -t -y "$e/php-fpm.conf" -c "$e/php.ini" 2>&1) || rc=$?
-  out+=$'\n'$(PHP_INI_SCAN_DIR=$e/conf.d "$bin" -c "$e/php.ini" -m 2>&1 || true)
+  out=$(PHP_INI_SCAN_DIR=$e/conf.d "$bin" "${PHP_FPM_PROBE_INI[@]}" -t -y "$e/php-fpm.conf" -c "$e/php.ini" 2>&1) || rc=$?
+  out+=$'\n'$(PHP_INI_SCAN_DIR=$e/conf.d "$bin" "${PHP_FPM_PROBE_INI[@]}" -c "$e/php.ini" -m 2>&1 || true)
+  out=$(grep -vE "$PHP_FPM_PROBE_BENIGN_RE" <<<"$out" || true)
   printf '%s\n' "$out"
   (( rc == 0 )) || return 1
   if grep -qiE 'unable to load|already loaded|cannot load|PHP (Warning|Fatal)' <<<"$out"; then return 1; fi

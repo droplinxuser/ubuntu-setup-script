@@ -479,8 +479,12 @@ php_upgrade_loaded_modules() {
     */php-fpm*) ini=/etc/php/${ver}/fpm/php.ini; scan=/etc/php/${ver}/fpm/conf.d ;;
     *)          ini=/etc/php/${ver}/cli/php.ini; scan=/etc/php/${ver}/cli/conf.d ;;
   esac
-  local -a args=(-m)
-  [[ -f $ini ]] && args=(-c "$ini" -m)
+  # Startup warnings go to the discarded stderr, not php-error.log (1.22.60).
+  # display_errors=0: the probe's display_startup_errors=1 would otherwise
+  # print them on stdout under an operator display_errors=On, and the parse
+  # below would read "PHP Warning: ..." as a module name.
+  local -a args=("${PHP_FPM_PROBE_INI[@]}" -d display_errors=0 -m)
+  [[ -f $ini ]] && args=("${PHP_FPM_PROBE_INI[@]}" -d display_errors=0 -c "$ini" -m)
   # The whole output is read first, and only a successful `-m` counts: a
   # failed one may have printed a partial list, which would waive every
   # extension cut off from it.  (No `sed q` on a live pipe either: SIGPIPE
@@ -928,6 +932,28 @@ php_upgrade_queue_retune() { # X.Y
     fi
   done
   info "PHP ${ver}: PGO queued in 5 minutes and BOLT in about an hour (php-build.sh retune; journalctl -u setup-php-retune-pgo)"
+  return 0
+}
+
+# Whether X.Y still lacks a PGO or BOLT pass it can get (B's build.info
+# readers).  The rebuild mode (--upgrade-php=<current series>) activates a
+# plain build (pgo=0 bolt=0) and used to leave it untuned until the daily
+# refresh (1.22.60); a build that already has both queues nothing.
+php_upgrade_retune_due() { # X.Y
+  php_build_pgo_due "$1" && return 0
+  php_build_bolted "$1" && return 1
+  php_build_bolt_due "$1"
+}
+
+# Configuration writes that failed since BASELINE (write_fail_count, the
+# ledger --optimize and run_service read): each kept its previous file, so
+# the run must not end OK (1.22.60; --upgrade-php never looked).  Status 1
+# and a warning naming the files when the ledger grew.
+php_upgrade_writes_failed() { # BASELINE
+  local before=$1 now
+  now=$(write_fail_count)
+  (( now > before )) || return 1
+  warn "Writes: FAILED for $(( now - before )) file(s), each kept as it was: $(tail -n "+$(( before + 1 ))" "$WRITE_FAIL_LOG" 2>/dev/null | paste -sd' ' -)"
   return 0
 }
 
@@ -1503,9 +1529,10 @@ php_upgrade_run() {
 # Mode driver.  A plain return keeps set -e and the ERR trap live inside the
 # helpers; handled_return() marks an explained failure for the EXIT trap.
 run_php_upgrade() {
-  local target=$UPGRADE_PHP cur start rc=0 report log entry reason
+  local target=$UPGRADE_PHP cur start rc=0 report log entry reason wfail_before
   local -a refusals=()
   start=$(date +%s)
+  wfail_before=$(write_fail_count)
   step "PHP upgrade to ${target}"
   php_upgrade_validate_target "$target"
   mapfile -t refusals < <(php_upgrade_refusals)
@@ -1541,7 +1568,14 @@ run_php_upgrade() {
     local ensure_rc=0
     php_upgrade_checked php_build_ensure "$target" full upgrade info || ensure_rc=$?
     if (( ensure_rc == 0 )); then
-      ok "PHP ${target} is active and its build is current"
+      # The upgrade context stops before PGO and BOLT, as in a switch.
+      if php_upgrade_retune_due "$target"; then php_upgrade_queue_retune "$target"; fi
+      if php_upgrade_writes_failed "$wfail_before"; then
+        warn "PHP ${target} is active, but a configuration write failed (see above)"
+        rc=1
+      else
+        ok "PHP ${target} is active and its build is current"
+      fi
     else
       warn "PHP ${target} rebuild failed; the existing build keeps serving"
       rc=1
@@ -1754,6 +1788,7 @@ run_php_upgrade() {
   php_upgrade_single_unit "$target" || units_rc=$?
   if (( units_rc == 0 )); then PHP_UPGRADE_UNITS_OK=yes; else PHP_UPGRADE_UNITS_OK=no; rc=1; fi
   if (( ${#PHP_UPGRADE_SKIPPED[@]} > 0 )); then rc=1; fi
+  if php_upgrade_writes_failed "$wfail_before"; then rc=1; fi
   php_upgrade_lock_release
   php_upgrade_queue_retune "$target"
 

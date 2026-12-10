@@ -599,22 +599,46 @@ mariadb_current_chunk_mb() {
 # example an IPv4 address used by a XenForo instance on another host).
 # Resolve the endpoint the node is configured to use instead of assuming
 # 127.0.0.1:9200.  http.host wins over network.host, matching Elasticsearch.
+# Every address of a host KEY (http.host, network.host) in an
+# elasticsearch.yml, one per line: a scalar, a comma string, a flow list
+# ([a, "b"]) or block items (- a) on the lines below, quotes and comments
+# stripped.  Only the first occurrence of the key counts.
+elasticsearch_yaml_hosts() { # yml key-regex
+  awk -v k="$2" -v q="'" '
+    function emit(v) {
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+      gsub("^[\"" q "]|[\"" q "]$", "", v)
+      if (v != "") print v
+    }
+    function items(v,   n, i, a) {
+      sub(/^\[/, "", v); sub(/\]$/, "", v)
+      n = split(v, a, ",")
+      for (i = 1; i <= n; i++) emit(a[i])
+    }
+    block {
+      if ($0 ~ /^[[:space:]]*(#|$)/) next
+      if ($0 !~ /^[[:space:]]*-[[:space:]]/) exit
+      v = $0; sub(/^[[:space:]]*-[[:space:]]*/, "", v); sub(/[[:space:]]+#.*$/, "", v)
+      emit(v); next
+    }
+    $0 ~ ("^[[:space:]]*" k "[[:space:]]*:") {
+      v = $0; sub("^[[:space:]]*" k "[[:space:]]*:", "", v)
+      sub(/[[:space:]]+#.*$/, "", v); sub(/^[[:space:]]*#.*$/, "", v)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+      if (v == "") { block = 1; next }
+      items(v); exit
+    }
+  ' "$1" 2>/dev/null || true
+}
+
 # shellcheck disable=SC2120  # default argument; callers may pass a path
 elasticsearch_http_url() {
   local yml=${1:-/etc/elasticsearch/elasticsearch.yml}
-  local raw host="" port=""
+  local raw host="" port="" hosts="" item first="" special=""
 
   if [[ -r $yml ]]; then
-    raw=$(sed -nE 's/^[[:space:]]*http\.host[[:space:]]*:[[:space:]]*//p' "$yml" 2>/dev/null | head -n1)
-    host=$(printf '%s' "$raw" | sed -E 's/[[:space:]]+#.*$//; s/^[[:space:]]+//; s/[[:space:]]+$//')
-    host=$(printf '%s' "$host" | sed -E "s/^['\"]//; s/['\"]$//")
-    host=${host%%,*}
-    if [[ -z $host ]]; then
-      raw=$(sed -nE 's/^[[:space:]]*network\.host[[:space:]]*:[[:space:]]*//p' "$yml" 2>/dev/null | head -n1)
-      host=$(printf '%s' "$raw" | sed -E 's/[[:space:]]+#.*$//; s/^[[:space:]]+//; s/[[:space:]]+$//')
-      host=$(printf '%s' "$host" | sed -E "s/^['\"]//; s/['\"]$//")
-      host=${host%%,*}
-    fi
+    hosts=$(elasticsearch_yaml_hosts "$yml" 'http[.]host')
+    [[ -n $hosts ]] || hosts=$(elasticsearch_yaml_hosts "$yml" 'network[.]host')
     raw=$(sed -nE 's/^[[:space:]]*http\.port[[:space:]]*:[[:space:]]*//p' "$yml" 2>/dev/null | head -n1)
     port=$(printf '%s' "$raw" | tr -dc '0-9')
   fi
@@ -623,15 +647,24 @@ elasticsearch_http_url() {
     port=9200
   fi
 
-  case $host in
-    ""|0.0.0.0|localhost|127.0.0.1) host=127.0.0.1 ;;
-    "::"|"[::]"|"::1"|"[::1]") host="[::1]" ;;
-    _local_) host=127.0.0.1 ;;
-    _site_|_global_)
-      host=$(detect_local_ipv4 2>/dev/null || true)
-      [[ -n $host ]] || host=127.0.0.1
-      ;;
-  esac
+  # A list binds every entry: a loopback or wildcard entry is probed on
+  # loopback, else the first concrete address, else a _site_/_global_
+  # address.  Interface names (_eth0_) cannot be resolved here.
+  while IFS= read -r item; do
+    case $item in
+      0.0.0.0|localhost|_local_|_local:ipv4_) host=127.0.0.1; break ;;
+      127.*) host=$item; break ;;
+      "::"|"[::]"|"::1"|"[::1]"|_local:ipv6_) host="[::1]"; break ;;
+      _site_|_global_|_site:*_|_global:*_) [[ -n $special ]] || special=$item ;;
+      _*_|"") ;;
+      *) [[ -n $first ]] || first=$item ;;
+    esac
+  done <<<"$hosts"
+  [[ -n $host ]] || host=$first
+  if [[ -z $host && -n $special ]]; then
+    host=$(detect_local_ipv4 2>/dev/null || true)
+  fi
+  [[ -n $host ]] || host=127.0.0.1
 
   host=${host#\[}
   host=${host%\]}
@@ -906,7 +939,8 @@ plan_memory_budget() {
   # MariaDB target: live data+index plus 5%.  Nothing is added for an empty
   # database beyond a small operational minimum, so spare RAM is not wasted
   # on an idle buffer pool.
-  # The InnoDB full-text caches of XenForo's MySQL search are measured first:
+  # The InnoDB full-text caches (XenForo's MySQL search and any other
+  # FULLTEXT table of 64 MB or more, 1.22.60) are measured first:
   # they are fixed non-pool memory (mariadb_fixed_nonpool_mb, 1.22.50).
   MARIADB_FTS_TABLES=0 MARIADB_FTS_MAX_INDEX_MB=0
   if (( has_maria )); then

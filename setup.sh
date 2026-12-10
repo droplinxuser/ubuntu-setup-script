@@ -42,7 +42,7 @@ umask 022
 export LC_ALL=C.UTF-8
 
 readonly SCRIPT_NAME="${0##*/}"
-readonly SCRIPT_VERSION="1.22.59"
+readonly SCRIPT_VERSION="1.22.60"
 # Congestion control and qdisc for the OS profile.  The profile is
 # hardware-derived on a fresh install and on --optimize alike (1.22.57,
 # tuning_env_reset): a TCP_CC/QDISC line in /etc/default/setup-tuning or
@@ -137,6 +137,16 @@ if [[ -n ${SETUP_CF_SELF_SIGNED+x} ]]; then
 fi
 CF_SELF_SIGNED="${SETUP_CF_SELF_SIGNED:-${CF_SELF_SIGNED:-1}}"
 [[ $CF_SELF_SIGNED == 0 ]] || CF_SELF_SIGNED=1
+# The UFW SSH rule (lib/os.sh configure_ufw): 1 (default) `ufw limit`, 0 a
+# plain ALLOW.  SETUP_UFW_SSH_LIMIT is recorded as UFW_SSH_LIMIT in
+# /etc/default/setup-tuning (1.22.60): a later plain --optimize used to put
+# the limit back and lock the automation host out again.
+UFW_SSH_LIMIT_PERSIST=0
+if [[ -n ${SETUP_UFW_SSH_LIMIT+x} ]]; then
+  UFW_SSH_LIMIT_PERSIST=1
+fi
+UFW_SSH_LIMIT="${SETUP_UFW_SSH_LIMIT:-${UFW_SSH_LIMIT:-1}}"
+[[ $UFW_SSH_LIMIT == 0 ]] || UFW_SSH_LIMIT=1
 # Unknown-SNI rejection on the catch-all HTTPS server (lib/web.sh,
 # tune_default_tls_reject): auto (default) skips it when a vhost trusts a
 # reverse proxy outside Cloudflare, 1 forces it on, 0 off.

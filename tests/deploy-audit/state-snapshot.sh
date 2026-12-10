@@ -22,10 +22,14 @@ for d in /etc/nginx /etc/php /etc/mysql /etc/valkey /etc/redis /etc/elasticsearc
          /etc/systemd/resolved.conf.d /etc/default /etc/logrotate.d /etc/apt/sources.list.d \
          /etc/apt/keyrings /etc/apt/preferences.d /etc/apt/apt.conf.d /etc/cron.d /etc/ssh \
          /etc/modules-load.d /etc/apparmor.d/local /etc/tmpfiles.d /etc/udev/rules.d /etc/ufw /usr/local/bin \
-         /var/lib/setup.sh; do
-  [[ -d $d ]] || continue
+         /var/lib/setup.sh /etc/centrifugo /etc/hosts /etc/mysqlbkup.config /etc/mysqlbkup.cnf \
+         /etc/needrestart/conf.d /root/tools/mysqlbackup-master; do
+  # Single files too (/etc/hosts): setup.sh writes them on both paths.
+  [[ -e $d ]] || continue
+  # secrets.env: only its key names, under centrifugo below.
   find "$d" \( -path /var/lib/setup.sh/backup -o -name '*.keystore' -o -name '*.tmp' \
-              -o -path '/etc/ssh/ssh_host_*' -o -path /etc/elasticsearch/certs \) -prune -o \
+              -o -path '/etc/ssh/ssh_host_*' -o -path /etc/elasticsearch/certs \
+              -o -path /etc/centrifugo/secrets.env \) -prune -o \
        \( -type f -o -type l \) -print0
 done | sort -z | while IFS= read -r -d '' f; do
   if [[ -L $f ]]; then
@@ -71,7 +75,7 @@ swapon --show=NAME,SIZE --noheadings 2>/dev/null
 printf 'hostname=%s timezone=%s\n' "$(hostname)" "$(timedatectl show -p Timezone --value 2>/dev/null)"
 
 sec unit-limits
-for u in nginx mariadb valkey-server redis-server elasticsearch $(systemctl list-units --no-legend --plain 'php*-fpm.service' 2>/dev/null | awk '{print $1}'); do
+for u in nginx mariadb valkey-server redis-server elasticsearch centrifugo $(systemctl list-units --no-legend --plain 'php*-fpm.service' 2>/dev/null | awk '{print $1}'); do
   systemctl cat "$u" >/dev/null 2>&1 || continue
   printf '%s %s\n' "$u" "$(systemctl show "$u" -p LimitNOFILE -p LimitNPROC -p LimitMEMLOCK -p TasksMax -p OOMScoreAdjust -p Nice -p CPUWeight -p IOWeight -p MemoryMax -p MemoryHigh -p Restart -p TimeoutStartUSec -p TimeoutStopUSec 2>/dev/null | tr '\n' ' ')"
 done
@@ -111,6 +115,15 @@ for cli in valkey-cli redis-cli; do
   done
   break
 done
+
+sec centrifugo
+# Key names only: the values are secrets (config.json is digested above).
+if [[ -r /etc/centrifugo/secrets.env ]]; then
+  sed -nE 's/^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=.*/secrets.env \2/p' /etc/centrifugo/secrets.env | sort
+fi
+if [[ -r /etc/centrifugo/config.json ]]; then
+  grep -oE '"[A-Za-z0-9_]+"[[:space:]]*:' /etc/centrifugo/config.json | tr -d '": ' | sort | sed 's/^/config.json /'
+fi
 
 sec elasticsearch
 if systemctl is-active --quiet elasticsearch 2>/dev/null; then

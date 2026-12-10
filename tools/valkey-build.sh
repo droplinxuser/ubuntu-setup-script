@@ -987,7 +987,8 @@ cmd_bolt() {
   done
   (( ok )) || die "the private profiling server ($base) did not answer on $sock"
   say "Valkey: profiling a valkey-benchmark run for BOLT (private server, pid $BOLT_PID; the live server is not touched)"
-  "$perf" record -q -e cycles:u -j any,u -o "$work/perf.data" -p "$BOLT_PID" -- \
+  bolt_space_ok "$work" || { say "Valkey: $BOLT_SKIP_WHY"; kill "$BOLT_PID" 2>/dev/null || true; wait "$BOLT_PID" 2>/dev/null || true; BOLT_PID=""; return 3; }
+  bolt_run "$perf" record -q -e cycles:u -j any,u -o "$work/perf.data" -p "$BOLT_PID" -- \
     "$bench" -s "$sock" --dbnum 9 -c 50 -n 400000 -r 100000 -d 256 -q \
       -t get,set,hset,lpush,mset,incr > "$work/bench.log" 2>&1 || rc=$?
   if (( rc != 0 )); then
@@ -1008,14 +1009,14 @@ cmd_bolt() {
     perf_record_die "$work/bench.log"
   fi
   kill "$BOLT_PID" 2>/dev/null || true; wait "$BOLT_PID" 2>/dev/null || true; BOLT_PID=""
-  "$p2b" -p "$work/perf.data" -o "$work/valkey.fdata" "$base" > "$work/p2b.log" 2>&1 \
+  bolt_run "$p2b" -p "$work/perf.data" -o "$work/valkey.fdata" "$base" > "$work/p2b.log" 2>&1 \
     || { tail -n 5 "$work/p2b.log" >&2; die "perf2bolt failed"; }
   samples=$(awk '/BOLT-INFO: [0-9]+ out of [0-9]+ functions in the binary/ { print $2 }' "$work/p2b.log" | sed -n 1p)
   if [[ ${samples:-0} -lt $BOLT_MIN_FUNCS ]]; then
     say "Valkey: ${samples:-0} functions profiled (need $BOLT_MIN_FUNCS): BOLT skipped"
     return 3
   fi
-  "$bolt" "$base" -o "$work/valkey.bolt" -data="$work/valkey.fdata" \
+  bolt_run "$bolt" "$base" -o "$work/valkey.bolt" -data="$work/valkey.fdata" \
     -reorder-blocks=ext-tsp -reorder-functions=cdsort -split-functions \
     -split-all-cold -split-eh -icf > "$work/bolt.log" 2>&1 \
     || { tail -n 5 "$work/bolt.log" >&2; die "llvm-bolt failed"; }

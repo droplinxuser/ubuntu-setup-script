@@ -63,7 +63,9 @@ anubis_cli_apply() {
 
 anubis_unit_is_ours() { [[ -f /etc/systemd/system/anubis.service ]] && grep -qxF '# setup-anubis-unit 1.22' /etc/systemd/system/anubis.service; }
 anubis_enabled_files() { compgen -G "${ANUBIS_NGINX_DIR}/h5bp/anubis/enabled/*.conf" >/dev/null; }
-anubis_present() { anubis_unit_is_ours || anubis_enabled_files; }
+# The tool alone counts (1.22.60): an install whose build died left it
+# without a unit, and off must still remove it.
+anubis_present() { anubis_unit_is_ours || anubis_enabled_files || [[ -e $ANUBIS_BUILD_TOOL ]]; }
 
 # MB the memory plan books for Anubis: its GOMEMLIMIT (RAM/32 clamped to
 # 64..512 MiB, the same formula as tools/anubis-build.sh); 0 when off.

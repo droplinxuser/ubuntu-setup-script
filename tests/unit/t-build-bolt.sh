@@ -24,6 +24,9 @@ PASS=0
 FAIL=0
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/setup-test-build-bolt.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
+# bolt_record's free-disk floor (1.22.60) is tested on its own below; the
+# other checks must not depend on the test host's disk.
+export SETUP_BOLT_MIN_FREE_MB=0 SETUP_BUILD_MIN_ROOT_MB=0
 
 t_pass() { PASS=$((PASS + 1)); printf 'PASS  %s\n' "$*"; }
 t_fail() {
@@ -98,6 +101,43 @@ check "bolt_record: \"Failure to open any events\" while the probe records stays
 check "bolt_record: a fifth argument (the removed BOLT_NOLBR=1) changes nothing" \
   test "$(FAKE_PERF=nolbr FAKE_PERF_LOG=$TMP/calls-x bash -c '. "$1/tools/build-common.sh"; set +eE; trap - ERR; say() { :; }
     rc=0; bolt_record "$2" "$3/d" "$3/l" 1 1 nolbr || rc=$?; echo "$rc"' _ "$ROOT" "$TMP/perf" "$TMP")" = 4
+
+# 1.22.60: BOLT steps run deprioritised (nice 19, idle IO, OOM score 900,
+# the build's file-size cap) and are skipped below a free-disk floor.
+pre=$(bash -c '. "$1/tools/build-common.sh"; set +eE; trap - ERR; bolt_prefix' _ "$ROOT" | tr '\n' ' ')
+check "bolt_prefix: nice 19 first" bash -c '[[ $1 == "nice -n 19 "* ]]' _ "$pre"
+check "bolt_prefix: the OOM score step execs the command last (900)" \
+  bash -c '[[ $1 == *"sh -c "*"/proc/self/oom_score_adj"*"exec \"\$@\" 900 " ]]' _ "$pre"
+check "bolt_prefix: idle IO only when ionice works here" \
+  bash -c 'if ionice -c 3 true >/dev/null 2>&1; then [[ $1 == *"ionice -c 3 "* ]]; else [[ $1 != *ionice* ]]; fi' _ "$pre"
+if [[ -r /proc/self/oom_score_adj ]]; then
+  got=$(bash -c '. "$1/tools/build-common.sh"; set +eE; trap - ERR
+    bolt_run bash -c "printf \"%s %s %s\" \"\$(cat /proc/self/oom_score_adj)\" \"\$(nice)\" \"\$(ulimit -f)\""' _ "$ROOT")
+  check "bolt_run: the step runs at OOM score 900, nice 19, with the 20 GB file cap" test "$got" = "900 19 $(( 20 * 1024 * 1024 ))"
+fi
+check "bolt_run: the command's status comes back" \
+  test "$(bash -c '. "$1/tools/build-common.sh"; set +eE; trap - ERR; bolt_run sh -c "exit 7"; echo $?' _ "$ROOT")" = 7
+# free_mb stub: MB free per path (the profile's directory, then /).
+sp() { # dir-MB root-MB floor -> bolt_record rc|perf calls|log
+  : > "$TMP/calls-sp"
+  SETUP_BOLT_MIN_FREE_MB=$3 SETUP_BUILD_MIN_ROOT_MB=2048 FAKE_PERF=ok FAKE_PERF_LOG=$TMP/calls-sp \
+    bash -c '. "$1/tools/build-common.sh"; set +eE; trap - ERR; say() { :; }
+      stub_dir_mb=$3 stub_root_mb=$4
+      free_mb() { if [[ $1 == / ]]; then echo "$stub_root_mb"; else echo "$stub_dir_mb"; fi; }
+      rc=0; bolt_record "$2" "$5/d" "$5/l-sp" 1 || rc=$?
+      printf "%s|%s|%s" "$rc" "$(wc -l < "$5/calls-sp" | tr -d " ")" "$(cat "$5/l-sp" 2>/dev/null)"' _ "$ROOT" "$TMP/perf" "$1" "$2" "$TMP"
+}
+out=$(sp 100 50000 4096)
+check "bolt_record: below the floor on the profile's filesystem returns 6 and never starts perf" \
+  bash -c '[[ $1 == "6|0|"* ]]' _ "$out"
+check "bolt_record: ... with a clear 'BOLT skipped: low disk' reason in the log" \
+  bash -c '[[ $1 == *"BOLT skipped: low disk (100 MB free"* ]]' _ "$out"
+out=$(sp 50000 100 4096)
+check "bolt_record: too little free on / is skipped too" bash -c '[[ $1 == "6|0|"*"MB free on /"* ]]' _ "$out"
+out=$(sp 50000 50000 4096)
+check "bolt_record: enough free disk records as before" bash -c '[[ $1 == "0|1|"* ]]' _ "$out"
+out=$(sp x 50000 4096)
+check "bolt_record: an unreadable df never blocks" bash -c '[[ $1 == "0|1|"* ]]' _ "$out"
 
 rd() { bash -c '. "$1/tools/build-common.sh"; set +eE; trap - ERR; bolt_retry_due "$2" "$3"' _ "$ROOT" "$1" "${2:-}"; }
 check "bolt_retry_due: bolt=0 is due" rd 0

@@ -1,11 +1,35 @@
 # Full-stack stress test reports
 
 One section per audit cycle, newest first, from 1.22.0 on.  The current
-cycle report is `AUDIT-20261210-1.22.58.md`.  Older cycle reports and the
+cycle report is `AUDIT-20261210-1.22.60.md`.  Older cycle reports and the
 1.21.x sections of this file were removed from the tree;
 every one is still in git history, for example
 `git show b066be9:tests/stress-site/RESULTS.md` (sections back to 1.19.1)
 or `git show b066be9:tests/stress-site/AUDIT-20261130-1.22.36.md`.
+
+## 1.22.60 TLS, PGO huge pages and release A/B — Xeon E-2236 + AMD EPYC 7401P (2026-12-10)
+
+Same forum and method as 1.22.58 (seeded XenForo 2.3.14, PHP 8.5 PGO +
+BOLT, clock 3.6 GHz, `mitigations=off`, loopback HTTPS, 3 rounds rotated
+on the Xeon, 6 on AMD, bodies confirmed).  Full method in
+`AUDIT-20261210-1.22.60.md`.
+
+| Change | Result | Decision |
+|---|---|---|
+| ECDSA P-256 vs RSA-2048 certificate | full handshakes/s +25 % (Xeon, p99 3.6 vs 30 ms), 2.1x (AMD) | every generated pair (operator decision) |
+| `ssl_session_tickets on` | TLS 1.3 resumes only with tickets (AWS-LC); +15 % (Xeon) / +28 % (AMD) on top of ECDSA | on (operator decision) |
+| `ssl_prefer_server_ciphers on` (AES-128) | AWS-LC keeps the client's TLS 1.3 order | closed |
+| `huge_code_pages` working on PGO builds (recipe 6) | AMD +3.0 to +4.7 %, ranges apart; Xeon (BOLT) neutral | shipped |
+| nginx tree 1.22.59 vs 1.22.60 (map/if merges, cache split) | AMD cached +6.3 / +4.5 %; Xeon -0.7 to +0.6 % | shipped |
+| Anubis T1-T3, tree 1.22.59 vs 1.22.60 | within noise | — |
+| 16 FPM workers (12) | -1.9 to 0 % | unchanged |
+| JIT `aggressive` thresholds | 0 to +1.2 % | not adopted |
+| `innodb_log_file_size = 1G` | -1.3 to +0.8 % (both hosts) | not adopted |
+| `innodb_adaptive_hash_index = ON` | updates +9.7 % (AMD) / +13.7 % (Xeon) time | not adopted |
+
+Uncached tiers after the release (Xeon, req/s): guest home 420-423,
+guest thread 316-320, member home 372-377, member thread 245-248; cached
+guest home ~145k, guest thread ~105k.
 
 ## 1.22.58 sweeps and release A/B — Xeon E-2236 (2026-12-10)
 

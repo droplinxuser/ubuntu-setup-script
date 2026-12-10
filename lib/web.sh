@@ -159,6 +159,47 @@ nginx_active_http_files() {
   done < <(grep -hE '^[[:space:]]*include[[:space:]]+' "$conf" 2>/dev/null || true)
 }
 
+# Cache zones the loaded configuration stores into (`fastcgi_cache NAME;` /
+# `proxy_cache NAME;`), one per line (a zone chosen by a variable is printed
+# as the $variable): nginx.conf and every file it includes,
+# globs expanded, a few levels deep.  The repository ships all five standard
+# cache paths on every host, so a zone being defined says nothing about a
+# vhost using it.  h5bp/anubis is skipped: its gate copies repeat the cache
+# locations of every app (the WordPress gate names fastcgicache_chev), and
+# those only fire through the app's own include, which is walked anyway.
+nginx_used_cache_zones() {
+  local target=$1 f g inc zone depth=0
+  local -a queue=() next=() globbed=()
+  local -A seen=() zones=()
+  queue=("$target/nginx.conf")
+  while (( ${#queue[@]} > 0 && depth < 8 )); do
+    next=()
+    for f in "${queue[@]}"; do
+      [[ -f $f && -z ${seen[$f]:-} ]] || continue
+      seen[$f]=1
+      case $f in "$target"/h5bp/anubis/*) continue ;; esac
+      while IFS= read -r zone; do
+        [[ -z $zone ]] || zones[$zone]=1
+      done < <(sed -E 's/#.*//' "$f" | tr ';{}' '\n\n\n' \
+                 | sed -nE 's/^[[:space:]]*(fastcgi|proxy)_cache[[:space:]]+"?([$]?[A-Za-z0-9_]+)"?[[:space:]]*$/\2/p' || true)
+      while IFS= read -r inc; do
+        [[ $inc == /* ]] || inc="$target/$inc"
+        # Intended pathname expansion (include globs); nullglob keeps an
+        # unmatched pattern out.
+        mapfile -t globbed < <(shopt -s nullglob; for g in $inc; do printf '%s\n' "$g"; done)
+        next+=("${globbed[@]}")
+      done < <(sed -E 's/#.*//' "$f" | tr ';{}' '\n\n\n' \
+                 | sed -nE 's/^[[:space:]]*include[[:space:]]+"?([^"[:space:]]+)"?[[:space:]]*$/\1/p' || true)
+    done
+    queue=("${next[@]}")
+    depth=$(( depth + 1 ))
+  done
+  for zone in "${!zones[@]}"; do
+    [[ $zone == off ]] || printf '%s\n' "$zone"
+  done
+  return 0
+}
+
 tune_active_file() {
   local pattern=$1 file
   for file in "${TUNE_ACTIVE_HTTP[@]}"; do    [[ -f $file ]] || continue
@@ -2154,18 +2195,55 @@ tune_nginx_configs() {
   (( have_proxy )) && active_weight=$(( active_weight + 5 ))
   (( have_cdn )) && active_weight=$(( active_weight + 5 ))
 
-  fcgi_mb=0; chev_mb=0; xf_mb=0; proxy_mb=0; cdn_mb=0
-  if (( active_weight > 0 )); then
-    (( have_fcgi )) && fcgi_mb=$(( cache_total_mb * 50 / active_weight ))
-    (( have_chev )) && chev_mb=$(( cache_total_mb * 25 / active_weight ))
-    (( have_xf )) && xf_mb=$(( cache_total_mb * 15 / active_weight ))
-    (( have_proxy )) && proxy_mb=$(( cache_total_mb * 5 / active_weight ))
-    (( have_cdn )) && cdn_mb=$(( cache_total_mb * 5 / active_weight ))
-    # A proxy file containing only one of the standard paths must not rewrite
-    # the other path to max_size=0.
-    (( have_proxy && !have_cdn )) && cdn_mb=$proxy_mb
-    (( have_cdn && !have_proxy )) && proxy_mb=$cdn_mb
+  # Split the budget only across the zones a vhost stores into: an XF or WP
+  # host gave half of it to Chevereto/proxy caches that never got an entry.
+  # Defined but unused zones keep a minimal path (nginx -t still needs every
+  # zone some include names).  No vhost using any of them (a fresh tree, an
+  # operator setup we cannot read): every defined zone shares, as before.
+  local use_fcgi=$have_fcgi use_chev=$have_chev use_xf=$have_xf
+  local use_proxy=$have_proxy use_cdn=$have_cdn split_weight=$active_weight
+  local -A used_zone=()
+  local zone_name u_fcgi=0 u_chev=0 u_xf=0 u_proxy=0 u_cdn=0 u_var=0
+  while IFS= read -r zone_name; do
+    [[ -z $zone_name ]] && continue
+    # `fastcgi_cache $zone;` can pick any zone at run time: no split.
+    [[ $zone_name == \$* ]] && u_var=1
+    used_zone[$zone_name]=1
+  done < <(nginx_used_cache_zones "$target")
+  [[ -n ${used_zone[fastcgicache]:-} ]] && u_fcgi=1
+  [[ -n ${used_zone[fastcgicache_chev]:-} ]] && u_chev=1
+  [[ -n ${used_zone[xfproxycache]:-} ]] && u_xf=1
+  [[ -n ${used_zone[proxy_cache]:-} ]] && u_proxy=1
+  [[ -n ${used_zone[proxy_cdn]:-}${used_zone[cdn_proxy]:-} ]] && u_cdn=1
+  if (( !u_var && ((have_fcgi && u_fcgi) || (have_chev && u_chev) || (have_xf && u_xf) \
+        || (have_proxy && u_proxy) || (have_cdn && u_cdn)) )); then
+    use_fcgi=$(( have_fcgi && u_fcgi ))
+    use_chev=$(( have_chev && u_chev ))
+    use_xf=$(( have_xf && u_xf ))
+    use_proxy=$(( have_proxy && u_proxy ))
+    use_cdn=$(( have_cdn && u_cdn ))
+    split_weight=$(( use_fcgi * 50 + use_chev * 25 + use_xf * 15 + use_proxy * 5 + use_cdn * 5 ))
   fi
+
+  fcgi_mb=0; chev_mb=0; xf_mb=0; proxy_mb=0; cdn_mb=0
+  if (( split_weight > 0 )); then
+    (( use_fcgi )) && fcgi_mb=$(( cache_total_mb * 50 / split_weight ))
+    (( use_chev )) && chev_mb=$(( cache_total_mb * 25 / split_weight ))
+    (( use_xf )) && xf_mb=$(( cache_total_mb * 15 / split_weight ))
+    (( use_proxy )) && proxy_mb=$(( cache_total_mb * 5 / split_weight ))
+    (( use_cdn )) && cdn_mb=$(( cache_total_mb * 5 / split_weight ))
+  fi
+  # 64 MB: enough for the odd request an unread include sends there, and
+  # nothing worth evicting the live caches for.
+  (( have_fcgi && !use_fcgi )) && fcgi_mb=64
+  (( have_chev && !use_chev )) && chev_mb=64
+  (( have_xf && !use_xf )) && xf_mb=64
+  (( have_proxy && !use_proxy )) && proxy_mb=64
+  (( have_cdn && !use_cdn )) && cdn_mb=64
+  # A proxy file containing only one of the standard paths must not rewrite
+  # the other path to max_size=0.
+  (( have_proxy && !have_cdn )) && cdn_mb=$proxy_mb
+  (( have_cdn && !have_proxy )) && proxy_mb=$cdn_mb
   (( have_fcgi && fcgi_mb < 64 )) && fcgi_mb=64
   (( have_chev && chev_mb < 32 )) && chev_mb=32
   (( have_xf && xf_mb < 32 )) && xf_mb=32
@@ -2207,6 +2285,22 @@ tune_nginx_configs() {
   xf_zone=$(tune_clamp $(( cache_total_mb / 8 )) 8 256)
   proxy_zone=$(tune_clamp $(( cache_total_mb / 16 )) 8 128)
   cdn_zone=$(tune_clamp $(( cache_total_mb / 16 )) 8 128)
+  # An unused zone's shared memory is mapped by every worker for nothing.
+  # One whose max_size live usage kept above 64M does hold objects (a vhost
+  # the walk cannot read): its keys need the normal zone.
+  (( use_fcgi || fcgi_mb > 64 )) || fcgi_zone=8
+  (( use_chev || chev_mb > 64 )) || chev_zone=8
+  (( use_xf || xf_mb > 64 )) || xf_zone=8
+  (( use_proxy || proxy_mb > 64 )) || proxy_zone=8
+  (( use_cdn || cdn_mb > 64 )) || cdn_zone=8
+  # The report says why those caches are small.
+  local unused_list=""
+  (( have_fcgi && !use_fcgi && fcgi_mb <= 64 )) && unused_list+=" fastcgicache"
+  (( have_chev && !use_chev && chev_mb <= 64 )) && unused_list+=" fastcgicache_chev"
+  (( have_xf && !use_xf && xf_mb <= 64 )) && unused_list+=" xfproxycache"
+  (( have_proxy && !use_proxy && proxy_mb <= 64 )) && unused_list+=" proxy_cache"
+  (( have_cdn && !use_cdn && cdn_mb <= 64 )) && unused_list+=" proxy_cdn"
+  [[ -z $unused_list ]] || tune_summary "http.d: no vhost uses${unused_list}; 8m zone / 64M max each, the cache budget goes to the zones in use"
 
   fcgi_size=$(tune_size_value "$fcgi_mb")
   chev_size=$(tune_size_value "$chev_mb")
@@ -3674,6 +3768,114 @@ default_cert_names_host() { # cert
   return 1
 }
 
+# Every certificate this script generates (the catch-all / Cloudflare origin
+# pair and the per-domain self-signed pairs) is ECDSA P-256 (1.22.60,
+# operator decision: every site is behind Cloudflare).  P-256 is the
+# smallest and fastest key that Cloudflare, browsers and every TLS client
+# accept (Ed25519 certificates are not widely accepted); on the Xeon test
+# host it gave 25 % more full handshakes/s than RSA-2048, p99 3.6 ms vs
+# 30 ms.  There is no RSA option.
+origin_cert_key_type() { printf 'ec'; }
+
+# Writes a self-signed ECDSA P-256 pair (fullchain.pem, privkey.pem) for CN
+# with SAN into DIR: beside the old pair and renamed over it, so a failed
+# openssl leaves the old pair in place.  0 on success, 1 on failure.
+self_signed_pair_write() { # dir cn san
+  local dir=$1
+  install -d -m 700 "$dir"
+  if (umask 077; openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        -sha256 -days 397 -subj "/CN=$2" -addext "subjectAltName=$3" \
+        -keyout "$dir/privkey.pem.new" -out "$dir/fullchain.pem.new" >/dev/null 2>&1); then
+    chmod 600 "$dir/privkey.pem.new"
+    chmod 644 "$dir/fullchain.pem.new"
+    mv -f "$dir/privkey.pem.new" "$dir/privkey.pem"
+    mv -f "$dir/fullchain.pem.new" "$dir/fullchain.pem"
+    return 0
+  fi
+  rm -f "$dir/privkey.pem.new" "$dir/fullchain.pem.new"
+  return 1
+}
+
+# The per-domain self-signed pairs create_domains wrote before 1.22.60 are
+# RSA-2048: each one (self-signed, CN = its directory's name under
+# TARGET/ssl) is replaced once by an ECDSA pair with the same names.  A
+# CA-issued or Cloudflare Origin CA certificate, one with another CN, a
+# symlink and the catch-all (default/) are never touched.
+nginx_domain_certs_ensure() { # ssl dir (TARGET/ssl)
+  local d name subj issuer
+  command -v openssl >/dev/null 2>&1 || return 0
+  for d in "$1"/*/; do
+    d=${d%/}; name=${d##*/}
+    [[ $name == default || -L $d || -L $d/fullchain.pem || -L $d/privkey.pem ]] && continue
+    [[ -s $d/fullchain.pem && -s $d/privkey.pem ]] || continue
+    subj=$(openssl x509 -noout -subject -nameopt RFC2253 -in "$d/fullchain.pem" 2>/dev/null) || continue
+    issuer=$(openssl x509 -noout -issuer -nameopt RFC2253 -in "$d/fullchain.pem" 2>/dev/null) || continue
+    [[ ${subj#subject=} == "${issuer#issuer=}" ]] || continue
+    [[ $subj =~ ^subject=[[:space:]]*CN=(.+)$ && ${BASH_REMATCH[1]} == "$name" ]] || continue
+    [[ $(cert_key_type "$d/fullchain.pem") == rsa ]] || continue
+    if self_signed_pair_write "$d" "$name" "DNS:${name},DNS:www.${name}"; then
+      info "nginx: self-signed certificate of ${name} changed from RSA to ECDSA P-256"
+    else
+      warn "nginx: could not regenerate the self-signed certificate of ${name} (openssl failed); the RSA pair stays"
+    fi
+  done
+  return 0
+}
+
+# rsa, ec or nothing (unreadable, another algorithm) for CERT's public key.
+cert_key_type() { # cert
+  local text
+  text=$(openssl x509 -noout -text -in "$1" 2>/dev/null) || return 0
+  case $text in
+    *rsaEncryption*) printf 'rsa' ;;
+    *id-ecPublicKey*) printf 'ec' ;;
+  esac
+  return 0
+}
+
+# 0 when CERT is the self-signed CN=origin certificate this script makes
+# (1.22.58+).  An operator certificate (another name, or issued by a CA) is
+# never replaced.  LibreSSL prints "subject= CN=..." with a space.
+origin_cert_is_ours() { # cert
+  local subj issuer
+  command -v openssl >/dev/null 2>&1 || return 1
+  subj=$(openssl x509 -noout -subject -nameopt RFC2253 -in "$1" 2>/dev/null) || return 1
+  issuer=$(openssl x509 -noout -issuer -nameopt RFC2253 -in "$1" 2>/dev/null) || return 1
+  [[ ${subj#subject=} == "${issuer#issuer=}" ]] || return 1
+  [[ $subj =~ ^subject=[[:space:]]*CN=origin$ ]]
+}
+
+# The catch-all 443 server needs a unique local certificate.  The repository
+# ships no private key; generate one per host instead.  Its name is the
+# neutral "origin" (1.22.58): it named the server's hostname, which a scan
+# without SNI read whenever the handshake rejection is off, linking the
+# address to the host.  A certificate this function made with the hostname
+# is replaced once, and so is one of ours with an RSA key (every pair
+# before 1.22.60; origin_cert_key_type).  self_signed_pair_write keeps the
+# old pair if openssl fails; the caller's reload picks the new one up.
+nginx_origin_cert_ensure() { # dir (TARGET/ssl/default)
+  local dir=$1 regen=0 want have=""
+  want=$(origin_cert_key_type)
+  if [[ ! -s "$dir/fullchain.pem" || ! -s "$dir/privkey.pem" ]]; then
+    regen=1
+  elif default_cert_names_host "$dir/fullchain.pem"; then
+    regen=2
+  elif origin_cert_is_ours "$dir/fullchain.pem"; then
+    have=$(cert_key_type "$dir/fullchain.pem")
+    if [[ -n $have && $have != "$want" ]]; then regen=3; fi
+  fi
+  (( regen )) || return 0
+  if self_signed_pair_write "$dir" origin "DNS:origin"; then
+    case $regen in
+      2) info "nginx: catch-all certificate renamed to CN=origin (it named this host)" ;;
+      3) info "nginx: origin certificate key changed from ${have^^} to ECDSA P-256" ;;
+    esac
+  else
+    warn "nginx: could not generate the catch-all certificate (openssl failed)"
+  fi
+  return 0
+}
+
 deploy_nginx_tree() {
   local target=/etc/nginx
   local log_dir="${LOG_ROOT}/nginx"
@@ -3790,37 +3992,9 @@ deploy_nginx_tree() {
        -type f -exec chmod 644 {} + 2>/dev/null || true
   chmod 755 "$target"/scripts/*.sh 2>/dev/null || true
 
-  # The catch-all 443 server needs a unique local certificate.  The repository
-  # ships no private key; generate one per host instead.  Its name is the
-  # neutral "origin" (1.22.58): it named the server's hostname, which a
-  # scan without SNI read whenever the handshake rejection is off, linking
-  # the address to the host.  A certificate this function made with the
-  # hostname is replaced once.
-  # The new pair is written beside the old one and renamed over it, so the
-  # old pair stays in place if openssl fails.
-  local cert_regen=0
-  if [[ ! -s "$target/ssl/default/fullchain.pem" \
-        || ! -s "$target/ssl/default/privkey.pem" ]]; then
-    cert_regen=1
-  elif default_cert_names_host "$target/ssl/default/fullchain.pem"; then
-    cert_regen=2
-  fi
-  if (( cert_regen )); then
-    install -d -m 700 "$target/ssl/default"
-    if (umask 077; openssl req -x509 -nodes -newkey rsa:2048 -days 397 \
-          -subj "/CN=origin" \
-          -addext "subjectAltName=DNS:origin" \
-          -keyout "$target/ssl/default/privkey.pem.new" \
-          -out "$target/ssl/default/fullchain.pem.new" >/dev/null 2>&1); then
-      chmod 600 "$target/ssl/default/privkey.pem.new"
-      chmod 644 "$target/ssl/default/fullchain.pem.new"
-      mv -f "$target/ssl/default/privkey.pem.new" "$target/ssl/default/privkey.pem"
-      mv -f "$target/ssl/default/fullchain.pem.new" "$target/ssl/default/fullchain.pem"
-      (( cert_regen == 2 )) && info "nginx: catch-all certificate renamed to CN=origin (it named this host)"
-    else
-      warn "nginx: could not generate the catch-all certificate (openssl failed)"
-    fi
-  fi
+  # The catch-all / Cloudflare origin certificate (nginx_origin_cert_ensure).
+  nginx_origin_cert_ensure "$target/ssl/default"
+  nginx_domain_certs_ensure "$target/ssl"
 
   # Central log and cache directories.  All service logs live under
   # /var/www/logs so they can be collected as one tree.

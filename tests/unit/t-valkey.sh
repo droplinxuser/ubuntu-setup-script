@@ -99,6 +99,35 @@ printf 'appendonly yes\nsave 900 1\nstop-writes-on-bgsave-error yes\n' > "$vf"
 valkey_apply_config "$vf" valkey 512 allkeys-lru /run/valkey/valkey.sock adopt socket
 check "V1: an operator AOF setup is still kept as it is" \
   bash -c 'grep -qx "appendonly yes" "$1" && grep -qx "save 900 1" "$1" && grep -qx "stop-writes-on-bgsave-error yes" "$1" && ! grep -qx "save 300 1" "$1"' _ "$vf"
+# 1.22.60: the new file is staged whole and swapped in once; a failed
+# write keeps the old file (maxmemory, bind, socket) and reports failure.
+vf=$TMP/v1-full.conf
+printf 'port 6379\nmaxmemory 256mb\nbind 127.0.0.1\nunixsocket /run/valkey/valkey.sock\nunixsocketperm 770\n' > "$vf"
+cp "$vf" "$vf.orig"
+stub_wf_log=$TMP/v1-full.failed
+rc=0
+( tmp_file() { printf '/dev/full\n'; }
+  write_failed() { printf '%s\n' "$1" >> "$stub_wf_log"; }
+  valkey_apply_config "$vf" valkey 512 allkeys-lru /run/valkey/valkey.sock adopt socket ) >/dev/null 2>&1 || rc=$?
+check "V1 full disk: a staging write that fails returns 1" test "$rc" = 1
+check "V1 full disk: the old file is untouched (maxmemory, bind, socket kept)" cmp -s "$vf" "$vf.orig"
+check "V1 full disk: the failure is recorded" line_in "$stub_wf_log" "$vf"
+rc=0
+( atomic_replace() { printf '%s\n' "$1" >> "$stub_wf_log"; return 2; }
+  valkey_apply_config "$vf" valkey 512 allkeys-lru /run/valkey/valkey.sock adopt socket ) >/dev/null 2>&1 || rc=$?
+check "V1 full disk: a swap that fails returns 1" test "$rc" = 1
+check "V1 full disk: ... and the old file is untouched" cmp -s "$vf" "$vf.orig"
+rc=0
+valkey_apply_config "$vf" valkey 512 allkeys-lru /run/valkey/valkey.sock adopt socket || rc=$?
+check "V1 full disk: a good write returns 0 and writes the block" \
+  bash -c '[[ $1 == 0 ]] && grep -qx "maxmemory 512mb" "$2" && grep -qx "port 0" "$2" && [[ $(grep -c "^maxmemory " "$2") == 1 ]]' _ "$rc" "$vf"
+rc=0
+valkey_apply_config "$vf" valkey 512 allkeys-lru /run/valkey/valkey.sock adopt socket || rc=$?
+check "V1 full disk: an unchanged file returns 0" test "$rc" = 0
+check "V1 full disk: install_valkey stops before the restart when the write fails" \
+  bash -c '[[ $1 == *"valkey_apply_config "*"no restart"*"return 1"*"systemctl restart valkey-server"* ]]' _ "$(declare -f install_valkey)"
+check "V1 full disk: --optimize reports FAILED and returns before the restart" \
+  bash -c '[[ $1 == *"if ! valkey_apply_config "*"FAILED: could not write"*"return 1"*"conf_after=\$(file_md5"* ]]' _ "$(declare -f optimize_valkey_tune)"
 out=$(valkey_persist_runtime_settings)
 check "V1: the online snapshot settings never touch appendonly" lacks "$out" "appendonly"
 check "V1: the online snapshot settings carry save 300 1" has "$out" "save 300 1"

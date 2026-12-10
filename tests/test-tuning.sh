@@ -1880,6 +1880,126 @@ check "PHP-only host gives the whole nginx+PHP budget to fastcgicache" \
   grep -q "max_size=$(tune_size_value "$expected_cache_php")" \
   "$TMP/fcgionly/http.d/fastcgi_cache.conf"
 
+# All five shipped cache paths stay defined (the repository tree carries
+# them on every host); the budget follows the zones the vhosts store into.
+cache_vhost_tree() { # dir, then the h5bp includes the vhost loads
+  local dir=$1 inc
+  shift
+  mkdir -p "$dir"
+  cp -a "$FIXTURES/." "$dir/"
+  mkdir -p "$dir/conf.d" "$dir/h5bp/anubis/enabled"
+  printf 'fastcgi_cache           fastcgicache;\n' > "$dir/h5bp/php_xf.conf"
+  printf 'fastcgi_cache           fastcgicache_chev;\n' > "$dir/h5bp/php_chev_cache.conf"
+  # The Anubis gate copies name other apps' zones; they must not count.
+  printf 'location @x {\n    fastcgi_cache fastcgicache_chev;\n    proxy_cache proxy_cdn;\n}\n' \
+    > "$dir/h5bp/anubis/enabled/server.conf"
+  printf 'server {\n  listen 80 default_server;\n  return 444;\n}\n' \
+    > "$dir/conf.d/1.http.default.conf"
+  {
+    printf 'server {\n  server_name site-a.example;\n'
+    printf '  include h5bp/anubis/enabled/server*.conf;\n'
+    for inc in "$@"; do printf '  include %s;\n' "$inc"; done
+    printf '}\n'
+  } > "$dir/conf.d/site-a.example.conf"
+  if (( $# == 0 )); then rm -f "$dir/conf.d/site-a.example.conf"; fi
+  return 0
+}
+cache_max_mb() { # file zone -> max_size in MB
+  local v
+  v=$(awk -v z="keys_zone=$2:" 'index($0, z) { f = 1 } f && match($0, /max_size=[0-9]+[mMgG]/) { print substr($0, RSTART + 9, RLENGTH - 9); exit }' "$1")
+  case $v in
+    *[gG]) printf '%s' $(( ${v%?} * 1024 )) ;;
+    *[mM]) printf '%s' "${v%?}" ;;
+    *) printf '0' ;;
+  esac
+}
+cache_zone_mb() { # file zone -> keys_zone size in MB
+  local v
+  v=$(grep -oE "keys_zone=$2:[0-9]+m" "$1" | head -n1 || true)
+  v=${v##*:}
+  printf '%s' "${v%m}"
+}
+OPT_PHP_SOCKET=""
+OPT_DETECTED=(nginx php:8.3)
+
+cache_vhost_tree "$TMP/xfvhost" h5bp/php_xf.conf
+stub_used=$(nginx_used_cache_zones "$TMP/xfvhost")
+check "nginx_used_cache_zones finds the XF vhost's fastcgicache" \
+  test "$stub_used" = fastcgicache
+tune_reset_changes
+tune_nginx_configs "$TMP/xfvhost"
+check "XF vhost, all five cache paths defined: fastcgicache gets the whole budget" \
+  grep -q "keys_zone=fastcgicache:[0-9]*m max_size=$(tune_size_value "$expected_cache_php") " \
+  "$TMP/xfvhost/http.d/fastcgi_cache.conf"
+check "XF vhost: unused fastcgicache_chev is cut to 64M" \
+  test "$(cache_max_mb "$TMP/xfvhost/http.d/fastcgi_cache_chev.conf" fastcgicache_chev)" -eq 64
+check "XF vhost: unused fastcgicache_chev keys_zone is 8m" \
+  test "$(cache_zone_mb "$TMP/xfvhost/http.d/fastcgi_cache_chev.conf" fastcgicache_chev)" -eq 8
+check "XF vhost: unused xfproxycache is cut to 64M" \
+  test "$(cache_max_mb "$TMP/xfvhost/http.d/xf_proxy_cache.conf" xfproxycache)" -eq 64
+check "XF vhost: unused proxy_cache and proxy_cdn are cut to 64M" \
+  test "$(cache_max_mb "$TMP/xfvhost/http.d/proxy_cache.conf" proxy_cache):$(cache_max_mb "$TMP/xfvhost/http.d/proxy_cache.conf" proxy_cdn)" = 64:64
+stub_report=$(printf '%s\n' "${TUNE_CHANGES[@]}")
+check "XF vhost: the report names the unused zones" \
+  cron_contains "$stub_report" 'no vhost uses fastcgicache_chev xfproxycache proxy_cache proxy_cdn;'
+tune_reset_changes
+tune_nginx_configs "$TMP/xfvhost"
+check "XF vhost cache split: a second run is a no-op" test "$TUNE_DIRTY" -eq 0
+
+cache_vhost_tree "$TMP/xfchev" h5bp/php_xf.conf h5bp/php_chev_cache.conf
+tune_reset_changes
+tune_nginx_configs "$TMP/xfchev"
+check "XF+Chevereto vhosts: fastcgicache gets 50/75 of the budget" \
+  grep -q "keys_zone=fastcgicache:[0-9]*m max_size=$(tune_size_value $(( expected_cache_php * 50 / 75 ))) " \
+  "$TMP/xfchev/http.d/fastcgi_cache.conf"
+check "XF+Chevereto vhosts: fastcgicache_chev gets 25/75 of the budget" \
+  grep -q "keys_zone=fastcgicache_chev:[0-9]*m max_size=$(tune_size_value $(( expected_cache_php * 25 / 75 ))) " \
+  "$TMP/xfchev/http.d/fastcgi_cache_chev.conf"
+check "XF+Chevereto vhosts: unused xfproxycache is cut to 64M" \
+  test "$(cache_max_mb "$TMP/xfchev/http.d/xf_proxy_cache.conf" xfproxycache)" -eq 64
+
+# No vhost stores into any zone (a fresh tree): the pre-1.22.60 weighted
+# split over every defined zone, untouched.
+cache_vhost_tree "$TMP/novhost"
+tune_reset_changes
+tune_nginx_configs "$TMP/novhost"
+check "no vhost uses a cache zone: fastcgicache keeps the 50/100 share" \
+  grep -q "keys_zone=fastcgicache:[0-9]*m max_size=$(tune_size_value $(( expected_cache_php * 50 / 100 ))) " \
+  "$TMP/novhost/http.d/fastcgi_cache.conf"
+check "no vhost uses a cache zone: fastcgicache_chev keeps the 25/100 share" \
+  grep -q "keys_zone=fastcgicache_chev:[0-9]*m max_size=$(tune_size_value $(( expected_cache_php * 25 / 100 ))) " \
+  "$TMP/novhost/http.d/fastcgi_cache_chev.conf"
+
+# A zone chosen by a variable can be any of them: no split at all.
+cache_vhost_tree "$TMP/varzone" h5bp/php_xf.conf h5bp/php_var.conf
+printf 'fastcgi_cache $stub_zone;\n' > "$TMP/varzone/h5bp/php_var.conf"
+tune_reset_changes
+tune_nginx_configs "$TMP/varzone"
+check "a \$variable cache zone keeps the 50/100 split" \
+  grep -q "keys_zone=fastcgicache:[0-9]*m max_size=$(tune_size_value $(( expected_cache_php * 50 / 100 ))) " \
+  "$TMP/varzone/http.d/fastcgi_cache.conf"
+
+# An unused zone whose directory already holds objects keeps them: live
+# usage raises its max_size, and its keys_zone is not cut to 8m.
+cache_vhost_tree "$TMP/xflive" h5bp/php_xf.conf
+du() { # only the Chevereto cache directory holds objects (300 MB)
+  case ${*: -1} in
+    */nginx_cache_chev) printf '300\t%s\n' "${*: -1}" ;;
+    *) printf '0\t%s\n' "${*: -1}" ;;
+  esac
+}
+tune_reset_changes
+tune_nginx_configs "$TMP/xflive"
+unset -f du
+check "XF vhost: an unused zone holding objects keeps a max_size above 64M" \
+  test "$(cache_max_mb "$TMP/xflive/http.d/fastcgi_cache_chev.conf" fastcgicache_chev)" -gt 64
+check "XF vhost: an unused zone holding objects keeps its normal keys_zone" \
+  test "$(cache_zone_mb "$TMP/xflive/http.d/fastcgi_cache_chev.conf" fastcgicache_chev)" \
+    -eq "$(tune_clamp $(( expected_cache_php / 8 )) 8 512)"
+stub_report=$(printf '%s\n' "${TUNE_CHANGES[@]}")
+check "XF vhost: a zone holding objects is not reported as unused" \
+  cron_contains "$stub_report" 'no vhost uses xfproxycache proxy_cache proxy_cdn;'
+
 # ---------------------------------------------------------------------------
 # PHP pool helpers
 # ---------------------------------------------------------------------------

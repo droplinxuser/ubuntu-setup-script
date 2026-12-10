@@ -51,6 +51,9 @@ BUILD_LOCK=${SETUP_BUILD_LOCK:-/run/setup-build.lock}
 # filesystem (LLVM, sources, work trees) and /.
 BUILD_MIN_CACHE_MB=${SETUP_BUILD_MIN_CACHE_MB:-6144}
 BUILD_MIN_ROOT_MB=${SETUP_BUILD_MIN_ROOT_MB:-2048}
+# A BOLT pass (perf.data, perf2bolt's fdata, the rewritten binary) needs
+# this much free on its work directory's filesystem, else it is skipped.
+BOLT_MIN_FREE_MB=${SETUP_BOLT_MIN_FREE_MB:-4096}
 # 1 = CPU-change rebuild: no network unless a pinned file is missing, cached
 # archives whose hash is on record are used as they are.
 BUILD_OFFLINE=${SETUP_BUILD_OFFLINE:-0}
@@ -277,13 +280,69 @@ perf_branch_unsupported() { perf_unsupported "${1:-}" "${2:-perf}" -e cycles:u -
 #      bolt=noperf
 #   1  any other failure (transient: the caller dies with perf's reason and
 #      the next refresh retries)
+#   6  too little free disk for the profile (bolt_space_ok): skipped this
+#      run, BOLT_SKIP_WHY and LOG say why; the next run retries
 # A host without branch records keeps its ThinLTO build (no BOLT).
 bolt_record() { # perf data log secs
   local perf=$1 data=$2 log=$3 secs=$4
-  "$perf" record -q -e cycles:u -j any,u -o "$data" -a -- sleep "$secs" > "$log" 2>&1 && return 0
+  if ! bolt_space_ok "$(dirname -- "$data")"; then
+    printf '%s\n' "$BOLT_SKIP_WHY" > "$log"
+    say "$BOLT_SKIP_WHY"
+    return 6
+  fi
+  bolt_run "$perf" record -q -e cycles:u -j any,u -o "$data" -a -- sleep "$secs" > "$log" 2>&1 && return 0
   perf_branch_unsupported "$log" "$perf" || return 1
   perf_unsupported "$log" "$perf" -e cycles:u && return 5
   return 4
+}
+
+# BOLT steps run deprioritised (1.22.60).  --optimize starts cmd_bolt
+# outside the build units (lib/nginx-build.sh: nginx_build_run_tool
+# optimize bolt), so perf record, perf2bolt and llvm-bolt ran at nice 0 and
+# OOM score 0 beside mysqld.  bolt_run gives each step nice 19, idle IO
+# (when ionice works here), OOM score 900 like build_deprioritize (the
+# kernel kills BOLT, never mysqld: R66/R91) and the build's file-size cap.
+BOLT_OOM_SCORE_ADJ=900
+
+# The words bolt_run puts before a BOLT step, one per line.  The sh step
+# sets its own OOM score, then execs the command, which inherits it.
+bolt_prefix() {
+  printf '%s\n' nice -n 19
+  if ionice -c 3 true >/dev/null 2>&1; then printf '%s\n' ionice -c 3; fi
+  # shellcheck disable=SC2016 # expanded by sh, not here
+  printf '%s\n' sh -c 'echo "$0" 2>/dev/null > /proc/self/oom_score_adj || :; exec "$@"' "$BOLT_OOM_SCORE_ADJ"
+}
+
+bolt_run() { # command [args...]
+  local -a bolt_pre=()
+  mapfile -t bolt_pre < <(bolt_prefix)
+  (
+    ulimit -f $(( ${SETUP_BUILD_MAX_FILE_GB:-20} * 1024 * 1024 )) 2>/dev/null || true
+    # A shell function (a test stub) cannot be exec'd through nice/ionice.
+    if declare -F -- "$1" >/dev/null; then "$@"; exit; fi
+    exec "${bolt_pre[@]}" "$@"
+  )
+}
+
+# 0 when DIR's filesystem keeps BOLT_MIN_FREE_MB free and / keeps
+# BUILD_MIN_ROOT_MB; else 1 with the reason in BOLT_SKIP_WHY.  A system-wide
+# perf record on a busy host writes GBs, on the filesystem MariaDB often
+# shares.  An unreadable df never blocks (as build_space_check).
+BOLT_SKIP_WHY=""
+bolt_space_ok() { # dir
+  local c r
+  BOLT_SKIP_WHY=""
+  c=$(free_mb "$1" || true); r=$(free_mb / || true)
+  [[ $c =~ ^[0-9]+$ && $r =~ ^[0-9]+$ ]] || return 0
+  if (( c < BOLT_MIN_FREE_MB )); then
+    BOLT_SKIP_WHY="BOLT skipped: low disk (${c} MB free on the filesystem of $1, need ${BOLT_MIN_FREE_MB} MB); the next run retries"
+    return 1
+  fi
+  if (( r < BUILD_MIN_ROOT_MB )); then
+    BOLT_SKIP_WHY="BOLT skipped: low disk (${r} MB free on /, need ${BUILD_MIN_ROOT_MB} MB); the next run retries"
+    return 1
+  fi
+  return 0
 }
 
 # 0 when a BOLT pass is worth trying for a build whose build.info says
@@ -1056,6 +1115,21 @@ build_records() { # roots...
 # nothing and were deleted after every PHP build, so an offline rebuild
 # after a CPU change (BUILD_OFFLINE=1) failed for want of them.  No record:
 # nothing goes.
+# 1.22.60: only version values count (src_cache_version_value): bolt=1,
+# recipe=9 and series=8.1 used to keep every nginx-1.*, brotli-1.* and
+# valkey-8.1.* archive forever.
+src_cache_version_value() { # key value
+  local k=$1 v=$2
+  [[ $v =~ ^[0-9A-Za-z][0-9A-Za-z._+-]*$ ]] || return 1
+  case $k in
+    ''|series|recipe|bolt|pgo|persists|ci|cpu|cpu_info|cpu_desc|tls_lib|tls_opts|compiler) return 1 ;;
+    log|built|fallback_from|src_check|src_sha256|sha256|exts|libs|opcache|jit|malloc|cflags|data_writer) return 1 ;;
+    src) return 0 ;;
+    llvm) [[ $v =~ ^[0-9]+(\.[0-9]+)*$ ]]; return ;;
+  esac
+  [[ $v =~ ^v?[0-9]+\.[0-9]+ || $v =~ ^[0-9a-f]{7,40}$ ]]
+}
+
 src_cache_prune() { # tool-root
   local f k v u base keep n=0
   local -a vals=() infos=()
@@ -1063,7 +1137,7 @@ src_cache_prune() { # tool-root
   (( ${#infos[@]} )) || return 0
   for f in "${infos[@]}"; do
     while IFS='=' read -r k v; do
-      [[ -n $k && $v =~ ^[0-9A-Za-z][0-9A-Za-z._+-]*$ ]] && vals+=("$v")
+      if src_cache_version_value "$k" "$v"; then vals+=("$v"); fi
     done < "$f"
   done
   (( ${#vals[@]} )) || return 0
@@ -1409,6 +1483,7 @@ BUILD_TOOL_CENTRIFUGO=${SETUP_BUILD_TOOL_CENTRIFUGO:-/usr/local/lib/setup-centri
 # not a software update, and a CPU without the binary's GOAMD64 level needs
 # a rebuild (the commit stays pinned; only setup.sh changes it).
 BUILD_TOOL_ANUBIS=${SETUP_BUILD_TOOL_ANUBIS:-/usr/local/lib/setup-anubis/anubis-build.sh}
+BUILD_ANUBIS_NGINX=${SETUP_BUILD_ANUBIS_NGINX:-/etc/nginx}
 BUILD_PHP_ACTIVE=${SETUP_PHP_ACTIVE_FILE:-/etc/php/setup-active}
 BUILD_UNIT_DIR=${SETUP_BUILD_UNIT_DIR:-/etc/systemd/system}
 BUILD_CPU_ATTEMPTS=${SETUP_BUILD_CPU_ATTEMPTS:-/run/setup-build-cpu.attempts}
@@ -1642,6 +1717,21 @@ build_chain_retune() {
   return 0
 }
 
+# The daily Anubis refresh runs only where the operator turned the gate on
+# and it stands (1.22.60): ANUBIS=1 in the host file, our unit and an
+# enabled gate.  A tool left behind by a failed install, or a host set to
+# anubis=off, used to fetch Go, compile and start Anubis every day; and
+# after a failed --optimize ensure the gate is off, so a pin that failed
+# health is not rebuilt daily either.
+build_anubis_wanted() {
+  local u=$BUILD_UNIT_DIR/anubis.service v
+  v=$(build_tuning_value ANUBIS)
+  case ${v,,} in 1|on|yes|true) ;; *) return 1 ;; esac
+  [[ -f $u ]] || return 1
+  grep -qxF '# setup-anubis-unit 1.22' "$u" || return 1
+  compgen -G "$BUILD_ANUBIS_NGINX/h5bp/anubis/enabled/*.conf" >/dev/null
+}
+
 # setup-build-refresh.service (daily timer, always enabled while a compiled
 # build exists).  With AUTO_UPDATES=1 in the host file each tool's `refresh`
 # checks for newer upstream releases, rebuilds in the background and swaps
@@ -1660,7 +1750,11 @@ build_chain_refresh() {
   # day's run picks the refresh up.
   if setup_run_active; then say "refresh skipped: a setup.sh run is in progress ($BUILD_RUN_LOCK)"; return 0; fi
   if [[ -f $BUILD_TOOL_ANUBIS ]]; then
-    bash "$BUILD_TOOL_ANUBIS" refresh || say "refresh: anubis-build.sh refresh failed (status $?); the running Anubis keeps serving"
+    if build_anubis_wanted; then
+      bash "$BUILD_TOOL_ANUBIS" refresh || say "refresh: anubis-build.sh refresh failed (status $?); the running Anubis keeps serving"
+    else
+      say "refresh: Anubis skipped (not ANUBIS=1 in $BUILD_TUNING_FILE, or no unit or enabled gate; setup.sh --optimize anubis=on sets it up)"
+    fi
   fi
   if [[ $(build_auto_updates) != 1 ]]; then
     say "refresh: automatic updates are off (AUTO_UPDATES in $BUILD_TUNING_FILE); only a failed CPU-change rebuild and missing PGO/BOLT passes are retried"

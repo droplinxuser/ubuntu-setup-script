@@ -136,6 +136,28 @@ check "prune: recorded ICU (76_1-src, 78.1-sources) and SQLite (number form) arc
   test "$left" = "icu4c-76_1-src.tgz icu4c-78.1-sources.tgz sqlite-autoconf-3470200.tar.gz sqlite-autoconf-3501000.tar.gz "
 check "prune: build-arm never prunes the shared cache" \
   bash -c 'sed -n "/^cmd_build_arm()/,/^}/p" "$1" | grep -q "SETUP_BUILD_PRUNE=0 bash \"\$SELF\" build"' _ "$ROOT/tools/nginx-build.sh"
+# 1.22.60: bolt=1, recipe=9, series=8.1, persists=1 are no versions.
+mkdir -p "$P/r4/build" "$P/r4/8.1" "$P/r4/vk" "$P/c4/src" "$P/c4/sums"
+printf 'recipe=9\nnginx=1.29.4\nllvm=21\naws-lc=1.61.0\nbrotli=1.2.0\nngx-brotli=a71f931\ntls_opts=%s\ncpu=abc1234\nbolt=1\n' \
+  "$(sha 'aws-lc')" > "$P/r4/build/build.info"
+printf 'recipe=9\nversion=8.1.33\nseries=8.1\nphp=8.1.33\nbolt=1\npgo=0\n' > "$P/r4/8.1/build.info"
+printf 'recipe=3\nvalkey=8.1.4\nsrc=valkey-8.1.4.tar.gz\npersists=1\nseries=8.1\nbolt=1\n' > "$P/r4/vk/build.info"
+for f in nginx-1.29.4.tar.gz nginx-1.29.4.tar.gz.asc nginx-1.29.3.tar.gz nginx-1.29.3.tar.gz.asc aws-lc-1.61.0.tar.gz \
+         aws-lc-1.60.0.tar.gz brotli-1.2.0.tar.gz brotli-1.1.0.tar.gz ngx_brotli-a71f931.tar.gz LLVM-21.1.8-Linux-X64.tar.xz \
+         php-8.1.33.tar.xz php-8.1.30.tar.xz valkey-8.1.4.tar.gz valkey-8.1.2.tar.gz pcre2-9.1.tar.gz; do
+  : > "$P/c4/src/$f"; : > "$P/c4/sums/$f"
+done
+run "$P/c4" "src_cache_prune '$P/r4'" > "$P/out4"
+left=$(cd "$P/c4/src" && ls | LC_ALL=C sort | tr '\n' ' ')
+check "prune: bolt=1, recipe=9, series=8.1 and persists=1 keep nothing; superseded nginx, AWS-LC, Brotli, PHP and Valkey archives go" \
+  test "$left" = "LLVM-21.1.8-Linux-X64.tar.xz aws-lc-1.61.0.tar.gz brotli-1.2.0.tar.gz nginx-1.29.4.tar.gz nginx-1.29.4.tar.gz.asc ngx_brotli-a71f931.tar.gz php-8.1.33.tar.xz valkey-8.1.4.tar.gz "
+check "prune: ... and their sums records with them" test ! -e "$P/c4/sums/nginx-1.29.3.tar.gz"
+vv() { run "$TMP/vv" "src_cache_version_value '$1' '$2' && echo y || echo n" | sed -n 1p; }
+check "prune values: versions, a commit, an archive name and an LLVM major count" \
+  test "$(vv nginx 1.29.4)$(vv ngx-brotli a71f931)$(vv src valkey-8.1.4.tar.gz)$(vv llvm 21)$(vv aws-lc v1.61.0)" = yyyyy
+check "prune values: bolt, recipe, series, pgo, a bare number and a path do not" \
+  test "$(vv bolt 1)$(vv recipe 9)$(vv series 8.1)$(vv pgo 0)$(vv redis 6)$(vv log /var/log/x)" = nnnnnn
+
 mkdir -p "$P/empty" "$P/c2/src"; : > "$P/c2/src/php-8.5.0.tar.xz"
 run "$P/c2" "src_cache_prune '$P/empty'" >/dev/null
 check "prune: no record -> nothing removed" test -e "$P/c2/src/php-8.5.0.tar.xz"

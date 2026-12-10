@@ -8,8 +8,11 @@
 #   SETUP_SH   path to setup.sh; when given, `--purge all` runs first so the
 #              recorded original settings (sysctl, limits, governor, hostname,
 #              timezone, crontab) are put back before the packages go.
-# The script prints a compare-manifest.sh summary at the end; an empty package
-# delta and no changed /etc files means the host is back at the baseline.
+# Packages the run upgraded or removed go back to their baseline versions
+# (SNAPSHOT=1 also tries snapshot.ubuntu.com for versions the archive dropped).
+# The script prints a compare-manifest.sh summary at the end and a
+# "NOT AT BASELINE:" line naming every package still off its baseline version;
+# no such line and no changed /etc files means the host is back at the baseline.
 set -Euo pipefail
 export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 BASE=${1:?baseline manifest}
@@ -54,6 +57,8 @@ ADDED=$(printf '%s\n' "$ADDED" | grep -vxFf <(printf '%s\n' "$BASE_NAMES") || tr
 # during the run carries the linux-generic metapackages with it, and purging
 # it left the host without them (1.21.68).  A newer kernel is upstream drift.
 KERNEL_RE='^linux-(image|modules|modules-extra|main-modules|headers|generic|image-generic|headers-generic)(-|$)'
+# The same names in name=version form.
+KERNEL_PIN_RE=${KERNEL_RE%'(-|$)'}'(-|=)'
 ADDED=$(printf '%s\n' "$ADDED" | grep -vE "$KERNEL_RE" || true)
 echo "added packages: $(printf '%s\n' "$ADDED" | sed '/^$/d' | wc -l)"
 for unit in nginx mariadb valkey-server elasticsearch 'php*-fpm' sysstat smartmontools; do
@@ -86,7 +91,124 @@ rm -f /usr/share/keyrings/nginx-signing.gpg /usr/share/keyrings/elasticsearch-ke
       /etc/apt/keyrings/nodesource* /etc/apt/preferences.d/nginx* \
       /etc/apt/preferences.d/nodejs* /etc/apt/preferences.d/nodesource* \
       /usr/share/keyrings/lst-debian.gpg
+# Before the update and the rollback below, in case --purge did not run: the
+# -1 pin would block a baseline package it lists, and apt.llvm.org would
+# offer versions the baseline never had.
+rm -f /etc/apt/preferences.d/setup-source-builds /etc/apt/sources.list.d/setup-llvm.sources \
+      /etc/apt/preferences.d/setup-llvm.pref /etc/apt/keyrings/setup-llvm.asc
 apt-get update > "$WORK/apt-update.log" 2>&1 || true
+
+echo "== package versions"
+# setup.sh runs dist-upgrade and autoremove --purge first, so libc6, openssl
+# and friends stayed at the upgraded versions and purged auto-installed
+# baseline packages never came back: the next "fresh" audit skipped the
+# upgrade path (1.22.60).  Each baseline package that is missing or at another
+# version is installed at its baseline version: one batch, then one at a
+# time.  A transaction in which apt would remove any package is skipped, so a
+# booted kernel can never go; kernel packages are not rolled back (above).
+# SNAPSHOT=1 retries what the archive no longer has from snapshot.ubuntu.com
+# at the baseline's capture time (SNAPSHOT_ID=YYYYMMDDTHHMMSSZ overrides it).
+APT_INSTALL=(-y --allow-downgrades --no-install-recommends
+             -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+pkg_state() {
+  { echo "== packages =="; dpkg-query -W -f='${Package}\t${Version}\t${Status}\n' 2>/dev/null | sort; } > "$1"
+}
+# name=version of each baseline package missing from or changed in $1.
+baseline_drift() {
+  bash "$HERE/compare-manifest.sh" "$BASE" "$1" 2>/dev/null \
+    | sed -n 's/^- Baseline versions missing or changed: //p' | head -n1 | tr ' ' '\n' \
+    | sed '/^$/d; /^none$/d' | grep -vE "$KERNEL_PIN_RE" || true
+}
+# Install "$@" (name=version) unless apt would remove a package for it.
+rollback_install() {
+  if ! apt-get -s install "${SNAP_ARGS[@]}" "${APT_INSTALL[@]}" "$@" > "$WORK/apt-sim.log" 2>&1; then
+    return 1
+  fi
+  local removes
+  removes=$(awk '$1 == "Remv" { printf "%s ", $2 }' "$WORK/apt-sim.log")
+  if [[ -n $removes ]]; then
+    echo "  skipped $*: apt would remove ${removes% }" >> "$WORK/apt-rollback.log"
+    return 1
+  fi
+  apt-get install "${SNAP_ARGS[@]}" "${APT_INSTALL[@]}" "$@" >> "$WORK/apt-rollback.log" 2>&1
+}
+# Try "$@" as one batch, then one at a time; prints what still failed.
+# Versions the archive no longer has are dropped from the batch first:
+# coupled packages (libc6 and libc-bin, openssl and libssl3) only install
+# together, so one missing version must not send the rest one at a time.
+rollback_round() {
+  local p lookup try=("$@") keep=() missing=() m=()
+  (( $# )) || return 0
+  while (( ${#try[@]} )); do
+    if rollback_install "${try[@]}"; then
+      try=()
+      break
+    fi
+    mapfile -t m < <(sed -nE "s/^E: Version '([^']*)' for '([^']*)' was not found.*/\2=\1/p" "$WORK/apt-sim.log")
+    (( ${#m[@]} )) || break
+    lookup=" ${m[*]} " keep=()
+    for p in "${try[@]}"; do
+      if [[ $lookup == *" $p "* ]]; then missing+=("$p"); else keep+=("$p"); fi
+    done
+    (( ${#keep[@]} < ${#try[@]} )) || break
+    try=("${keep[@]}")
+  done
+  for p in "${missing[@]}"; do printf '%s\n' "$p"; done
+  for p in "${try[@]}"; do
+    rollback_install "$p" || printf '%s\n' "$p"
+  done
+}
+SNAP_ARGS=()
+pkg_state "$WORK/pkgs-before-rollback.txt"
+mapfile -t WANT < <(baseline_drift "$WORK/pkgs-before-rollback.txt")
+apt-mark showauto 2>/dev/null | sort -u > "$WORK/auto-before-rollback.txt"
+echo "baseline versions to restore: ${#WANT[@]}"
+if (( ${#WANT[@]} )); then
+  mapfile -t LEFT < <(rollback_round "${WANT[@]}")
+  if (( ${#LEFT[@]} )) && [[ ${SNAPSHOT:-0} == 1 ]]; then
+    snap_id=${SNAPSHOT_ID:-}
+    if [[ -z $snap_id ]]; then
+      captured=$(awk '/^== captured ==/ { getline; print; exit }' "$BASE")
+      snap_id=$(date -u -d "$captured" +%Y%m%dT%H%M%SZ 2>/dev/null || true)
+    fi
+    if [[ -n $snap_id ]] && apt-get update --snapshot "$snap_id" >> "$WORK/apt-update.log" 2>&1; then
+      echo "retrying ${#LEFT[@]} from snapshot $snap_id"
+      SNAP_ARGS=(--snapshot "$snap_id")
+      mapfile -t LEFT < <(rollback_round "${LEFT[@]}")
+      SNAP_ARGS=()
+    else
+      echo "snapshot ${snap_id:-(no capture time in the baseline)} not usable (see $WORK/apt-update.log)"
+    fi
+    # Back to the live archive lists.
+    apt-get update >> "$WORK/apt-update.log" 2>&1 || true
+  fi
+  echo "restored: $(( ${#WANT[@]} - ${#LEFT[@]} )), not restored: ${#LEFT[@]} (see $WORK/apt-rollback.log)"
+fi
+# install name=version marks a package manual.  Baseline manifests with an
+# "apt-mark auto" section (1.22.60) get every baseline package's mark back;
+# older ones get the marks the rolled-back packages had before.  Kernel
+# packages keep theirs.
+apt-mark showauto 2>/dev/null | sort -u > "$WORK/auto-now.txt"
+pkg_state "$WORK/pkgs-after-rollback.txt"
+awk -F'\t' 'NR > 1 && $3 ~ /ok installed$/ { print $1 }' "$WORK/pkgs-after-rollback.txt" | sort -u > "$WORK/installed-now.txt"
+if grep -q '^== apt-mark auto ==' "$BASE"; then
+  awk '/^== apt-mark auto ==/ { f = 1; next } /^== / { f = 0 } f && NF { print $1 }' "$BASE" | sort -u > "$WORK/auto-want.txt"
+  awk -F'\t' '/^== packages ==/ { p = 1; next } /^== / { p = 0 } p && $3 ~ /ok installed$/ { print $1 }' "$BASE" \
+    | sort -u > "$WORK/marks-scope.txt"
+else
+  cp "$WORK/auto-before-rollback.txt" "$WORK/auto-want.txt"
+  printf '%s\n' "${WANT[@]%%=*}" | sed '/^$/d' | sort -u > "$WORK/marks-scope.txt"
+fi
+comm -12 "$WORK/marks-scope.txt" "$WORK/installed-now.txt" | grep -vE "$KERNEL_RE" > "$WORK/marks-in-scope.txt" || true
+mark_auto=$(comm -12 "$WORK/marks-in-scope.txt" "$WORK/auto-want.txt" | comm -23 - "$WORK/auto-now.txt")
+mark_manual=$(comm -23 "$WORK/marks-in-scope.txt" "$WORK/auto-want.txt" | comm -12 - "$WORK/auto-now.txt")
+if [[ -n $mark_auto ]]; then
+  printf '%s\n' "$mark_auto" | xargs apt-mark auto >> "$WORK/apt-rollback.log" 2>&1 || echo "apt-mark auto reported an error"
+fi
+if [[ -n $mark_manual ]]; then
+  printf '%s\n' "$mark_manual" | xargs apt-mark manual >> "$WORK/apt-rollback.log" 2>&1 || echo "apt-mark manual reported an error"
+fi
+echo "marks restored: $(printf '%s\n' "$mark_auto" | sed '/^$/d' | wc -l) auto, $(printf '%s\n' "$mark_manual" | sed '/^$/d' | wc -l) manual"
 apt-get clean
 
 echo "== service trees, data and state"
@@ -188,10 +310,12 @@ rm -rf /root/.debug /usr/local/bin/oha /usr/local/bin/wrk
 for h in /root /home/*; do rmdir "$h/.config/procps" "$h/.config" 2>/dev/null || true; done
 rm -rf /var/lib/mysql-files
 rm -rf /tmp/php-config.* /tmp/php-install.* /tmp/hsperfdata_root /tmp/node-compile-cache
-find /tmp -maxdepth 1 \( -name 'sess_*' -o -name 'setup-optimize*' -o -name 'nginx-*' -o-name 'php-upgrade*' \) \
-  -exec rm -rf {} + 2>/dev/null || true
+# Errors go to the log: a typo in this expression ('-o-name', up to 1.22.59)
+# made find exit before deleting anything, and 2>/dev/null hid it.
+find /tmp -maxdepth 1 \( -name 'sess_*' -o -name 'setup-optimize*' -o -name 'nginx-*' -o -name 'php-upgrade*' \) \
+  -exec rm -rf {} + 2>> "$WORK/tmp-cleanup.log" || echo "/tmp cleanup reported an error (see $WORK/tmp-cleanup.log)"
 sed -i '/# audit$/d' /etc/hosts
-# `--basic swap=` creates /swapfile and `--purge` keeps it on purpose (turning
+# The /swapfile setup.sh manages is kept by `--purge` on purpose (turning
 # swap off can OOM a live host).  The disposable audit host gets it removed
 # when the baseline host had no /swapfile: swapoff, the fstab line, the file.
 if [[ -f /swapfile ]] && ! awk '/^== swap/{f=1; next} /^== /{f=0} f' "$BASE" | grep -q '/swapfile'; then
@@ -263,4 +387,16 @@ ldconfig
 echo "== result"
 bash "$HERE/host-manifest.sh" > "$WORK/after.txt" 2>&1
 bash "$HERE/compare-manifest.sh" "$BASE" "$WORK/after.txt" | tee "$WORK/after-delta.md" | sed -n '1,/^## Managed trees/p'
+# One line to grep for: every non-kernel package that is not at its
+# baseline version, plus anything the run added that is still installed.
+drift=$(sed -n 's/^- Baseline versions missing or changed: //p' "$WORK/after-delta.md" | head -n1 \
+          | tr ' ' '\n' | sed '/^$/d; /^none$/d' | grep -vE "$KERNEL_PIN_RE" || true)
+extra=$(sed -n 's/^- Added: //p' "$WORK/after-delta.md" | head -n1 | tr ' ' '\n' \
+          | sed '/^$/d; /^none$/d' | grep -vxFf <(printf '%s\n' "$BASE_NAMES") | grep -vE "$KERNEL_RE" \
+          | sed 's/$/(added)/' || true)
+if [[ -n $drift || -n $extra ]]; then
+  echo "NOT AT BASELINE: $(printf '%s\n' "$drift" "$extra" | sed '/^$/d' | paste -sd' ' -)"
+else
+  echo "packages at baseline (kernel packages excepted)"
+fi
 echo "work files: $WORK"

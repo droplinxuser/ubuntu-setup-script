@@ -1457,12 +1457,13 @@ cmd_bolt() {
     5) info_put "$STATE/build.info" bolt noperf
        say "nginx: perf cannot sample on this host; BOLT skipped until the next build (bolt=noperf)"
        return 3 ;;
+    6) return 3 ;;
     *) perf_record_die "$work/perf.log" ;;
   esac
   # No nginx samples at all (an idle server, e.g. a fresh install with no
   # site yet): perf2bolt fails with "Please rename the input binary".  That
   # is too little traffic, not an error (1.22.0 fresh-install test).
-  if ! "$p2b" -p "$work/perf.data" -o "$work/nginx.fdata" "$base" > "$work/p2b.log" 2>&1; then
+  if ! bolt_run "$p2b" -p "$work/perf.data" -o "$work/nginx.fdata" "$base" > "$work/p2b.log" 2>&1; then
     cat "$work/p2b.log" >> "$LOG_FILE"
     if grep -qE 'Please rename the input binary|no samples|0 out of [0-9]+ functions' "$work/p2b.log"; then
       say "nginx: no samples in ${secs}s: too little traffic, BOLT skipped"
@@ -1478,7 +1479,7 @@ cmd_bolt() {
   fi
   # No -use-gnu-stack: it turned PT_GNU_STACK into the new code segment
   # (executable stack); bolt_stack_check refuses such an output.
-  "$bolt" "$base" -o "$work/nginx.bolt" -data="$work/nginx.fdata" \
+  bolt_run "$bolt" "$base" -o "$work/nginx.bolt" -data="$work/nginx.fdata" \
     -reorder-blocks=ext-tsp -reorder-functions=cdsort -split-functions \
     -split-all-cold -split-eh -icf >> "$LOG_FILE" 2>&1 \
     || { log_excerpt "$LOG_FILE" 5; die "llvm-bolt failed"; }

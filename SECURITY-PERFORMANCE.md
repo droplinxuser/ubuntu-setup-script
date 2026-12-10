@@ -122,10 +122,11 @@ binary upgrade (no restart); PHP and Valkey restart.
 ## 3. What is left to the operator (priority order)
 
 1. **Certificates.** The compiled nginx has no ACME module. Behind
-   Cloudflare in Full mode, vhosts use the host's self-signed origin
-   certificate. For Full (strict), or for a vhost that clients reach
-   directly, install a CA-signed certificate (a CDN origin certificate or an
-   ACME client of your choice) and automate renewal.
+   Cloudflare in Full mode, vhosts use the host's self-signed ECDSA P-256
+   origin certificate (the only key type setup.sh generates, 1.22.60).
+   For Full (strict), or for a vhost that clients reach directly, install
+   a CA-signed certificate (a CDN origin certificate or an ACME client of
+   your choice) and automate renewal.
 2. **SSH and brute force.** Keys only, no root/password login, fail2ban or
    provider protection; the script only rate-limits SSH in UFW and reports
    password authentication.  Key-only access matters more since 1.22.5:
