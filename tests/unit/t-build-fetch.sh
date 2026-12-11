@@ -196,5 +196,14 @@ check "backoff: wired into the nginx, PHP and Valkey refresh" \
 check "tar: every extraction keeps root's ownership out (--no-same-owner)" \
   test -z "$(grep -nE 'tar [^|]*-x' "$ROOT"/tools/*.sh "$ROOT"/lib/*.sh | grep -v -- '--no-same-owner' || true)"
 
+# Apport reports of configure probes (1.22.65): removed on every build exit,
+# other crash reports kept.
+CD=$TMP/crash; mkdir -p "$CD"
+: > "$CD/_var_cache_setup-php-build_build-8.5.AbC123_src-libsodium_conftest.0.crash"
+: > "$CD/_usr_sbin_mariadbd.0.crash"
+SETUP_CRASH_DIR=$CD bash -c '. "$1/tools/build-common.sh"; set +eE; trap - ERR; build_log_keep "$2/nolog" php-' _ "$ROOT" "$TMP" >/dev/null 2>&1 || true
+check "build exit: a configure probe's apport report is removed" test ! -e "$CD/_var_cache_setup-php-build_build-8.5.AbC123_src-libsodium_conftest.0.crash"
+check "build exit: any other crash report is kept" test -e "$CD/_usr_sbin_mariadbd.0.crash"
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

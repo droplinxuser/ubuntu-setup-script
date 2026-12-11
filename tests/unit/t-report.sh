@@ -552,5 +552,102 @@ check "test warnings: verify_optimized_services keeps nginx -t output" \
   has "$(declare -f verify_optimized_services)" 'opt_test_warnings nginx "$out"'
 check "log warnings: run_optimize marks the logs at the start" has "$(declare -f run_optimize)" "opt_log_mark"
 
+# ---------------------------------------------------------------------------
+# 1.22.65: routine nginx buffering notices, the refreshed "upgraded library"
+# line, restarts during the run, failed units, logrotate errors, web ports on
+# hosts without a web server, the version in the report header
+# ---------------------------------------------------------------------------
+LW=$TMP/lw.log
+: > "$LW"
+OPT_LOG_OFFSET=([$LW]=0)
+printf '%s\n' \
+  '2026/12/10 01:00:00 [warn] 1#1: *1 a client request body is buffered to a temporary file /var/cache/x, client: 192.0.2.1' \
+  '2026/12/10 01:00:01 [warn] 1#1: *2 an upstream response is buffered to a temporary file /var/cache/y' \
+  '2026/12/10 01:00:02 [warn] 1#1: conflicting server name "site-a.example"' >> "$LW"
+out=$( OPT_REPORT=(); opt_log_warnings "$LW" nginx '\[(emerg|alert|crit|warn)\]' 'an? (client request body|upstream response) is buffered to a temporary file'; printf '%s\n' "${OPT_REPORT[@]}" )
+check "log warnings: buffering notices are counted on one informational line" has "$out" "nginx: 2 routine buffering notice(s)"
+check "log warnings: only the other warning marks the run for review" has "$out" "nginx: 1 warning/error line(s)"
+check "log warnings: the review list does not quote a buffering notice" lacks "$out" "buffered to a temporary file /var"
+out=$( OPT_REPORT=(); : > "$LW"; printf '%s\n' '2026/12/10 [warn] a client request body is buffered to a temporary file' >> "$LW"; opt_log_warnings "$LW" nginx '\[warn\]' 'is buffered to a temporary file'; printf '%s\n' "${OPT_REPORT[@]}" )
+check "log warnings: buffering alone writes no review line" lacks "$out" "(review)"
+check "log warnings: verify passes the buffering exclusion for nginx" \
+  has "$(declare -f verify_optimized_services)" 'is buffered to a temporary file'
+
+out=$(
+  OPT_REPORT=("- apt line" "- Services still running an upgraded library (not restarted by this run): mariadb.service cron.service; restart them in a quiet moment (setup.sh --restart-all) or reboot")
+  OPT_OUTDATED_IDX=1
+  needrestart() { printf 'NEEDRESTART-VER: 3.6\nNEEDRESTART-SVC: cron.service\n'; }
+  systemctl() { [[ $1 == is-active ]]; }
+  opt_report_outdated_refresh; printf '%s\n' "${OPT_REPORT[@]}" )
+check "outdated: a unit the run restarted later is dropped from the list" \
+  has "$out" "(not restarted by this run): cron.service; restart them"
+check "outdated: and named as restarted later" has "$out" "(restarted later in this run: mariadb.service)"
+out=$(
+  OPT_REPORT=("- Services still running an upgraded library (not restarted by this run): mariadb.service; restart them in a quiet moment (setup.sh --restart-all) or reboot")
+  OPT_OUTDATED_IDX=0
+  needrestart() { printf 'NEEDRESTART-VER: 3.6\n'; }
+  systemctl() { [[ $1 == is-active ]]; }
+  opt_report_outdated_refresh; printf '%s\n' "${OPT_REPORT[@]}" )
+check "outdated: all restarted later gives a plain line" has "$out" "- Services on an upgraded library: all restarted later in this run (mariadb.service)"
+out=$(
+  OPT_REPORT=("- Services still running an upgraded library (not restarted by this run): mariadb.service; restart them in a quiet moment (setup.sh --restart-all) or reboot")
+  OPT_OUTDATED_IDX=0
+  needrestart() { printf 'NEEDRESTART-SVC: mariadb.service\n'; }
+  opt_report_outdated_refresh; printf '%s\n' "${OPT_REPORT[@]}" )
+check "outdated: an unchanged list is left as written" has "$out" "(not restarted by this run): mariadb.service; restart them in a quiet moment (setup.sh --restart-all) or reboot"
+out=$(
+  OPT_REPORT=("- Services still running an upgraded library (not restarted by this run): mariadb.service; restart them in a quiet moment (setup.sh --restart-all) or reboot")
+  OPT_OUTDATED_IDX=0
+  needrestart() { return 1; }
+  systemctl() { [[ $1 == is-active ]]; }
+  opt_report_outdated_refresh; printf '%s\n' "${OPT_REPORT[@]}" )
+check "outdated: no answer from needrestart keeps the line as apt left it" has "$out" "(not restarted by this run): mariadb.service; restart them in a quiet moment (setup.sh --restart-all) or reboot"
+out=$(
+  OPT_REPORT=("- Services still running an upgraded library (not restarted by this run): mariadb.service cron.service; restart them in a quiet moment (setup.sh --restart-all) or reboot")
+  OPT_OUTDATED_IDX=0
+  needrestart() { printf 'NEEDRESTART-VER: 3.6\n'; }
+  systemctl() { [[ $1 == is-active && $3 == cron.service ]]; }
+  opt_report_outdated_refresh; printf '%s\n' "${OPT_REPORT[@]}" )
+check "outdated: a unit that is no longer running is not called restarted" \
+  bash -c '[[ $1 == *"(not restarted by this run): mariadb.service; restart"* && $1 == *"(restarted later in this run: cron.service)"* ]]' _ "$out"
+check "outdated: the apt step records the line's index" has "$(declare -f system_packages_update)" 'OPT_OUTDATED_IDX=${#OPT_REPORT[@]}'
+
+out=$(
+  OPT_REPORT=()
+  declare -A OPT_UNIT_START=([mariadb.service]=1000 [nginx.service]=2000 [valkey-server.service]=0)
+  opt_report_outdated_refresh() { :; }
+  systemctl() {
+    case "$*" in
+      *ActiveEnterTimestamp*mariadb.service*) printf 'ActiveEnterTimestampMonotonic=5000\nActiveEnterTimestamp=Thu 2026-12-10 01:07:53 UTC\n' ;;
+      *ActiveEnterTimestamp*nginx.service*) printf 'ActiveEnterTimestampMonotonic=2000\nActiveEnterTimestamp=Thu 2026-12-10 00:00:00 UTC\n' ;;
+      *ActiveEnterTimestamp*) printf 'ActiveEnterTimestampMonotonic=9000\nActiveEnterTimestamp=x\n' ;;
+      --failed*) printf '● logrotate.service loaded failed failed Rotate log files\n' ;;
+    esac
+  }
+  opt_logrotate_dry() { printf 'reading config file /etc/logrotate.conf\nerror: cloud-init-base:1 duplicate log entry for /var/log/cloud-init-output.log\nerror: cloud-init-base:1 duplicate log entry for /var/log/cloud-init-output.log\n'; }
+  opt_report_system_health; printf '%s\n' "${OPT_REPORT[@]}" )
+check "health: a unit restarted during the run is named with its start time" \
+  has "$out" "- Restarted during this run: mariadb (Thu 2026-12-10 01:07:53 UTC)"
+check "health: an unchanged unit and one that was not active at the start are not" \
+  bash -c '[[ $1 != *"nginx ("* && $1 != *"valkey-server ("* ]]' _ "$out"
+check "health: failed systemd units are listed" has "$out" "- systemd: failed unit(s): \`logrotate.service\`"
+check "health: logrotate dry-run errors are counted once each and quoted" \
+  bash -c '[[ $1 == *"- logrotate: 1 error(s) in a dry run"* && $1 == *"duplicate log entry for /var/log/cloud-init-output.log"* ]]' _ "$out"
+check "health: run_optimize marks the units and reports after the service checks" \
+  bash -c '[[ $1 == *opt_unit_mark* && $1 == *"verify_optimized_services || rc=1"*opt_report_system_health* ]]' _ "$(declare -f run_optimize)"
+
+out=$( systemctl() { return 1; }; opt_nginx_bin() { printf '%s' "$TMP/no-nginx"; }; ss() { :; }; host_web_server_present && echo yes || echo no )
+check "web server: a host with no web unit, binary or 80/443 listener has none" test "$out" = no
+out=$( systemctl() { [[ $* == "cat mariadb.service" || $* == "cat nginx.service" ]]; }; opt_nginx_bin() { printf '%s' "$TMP/no-nginx"; }; ss() { :; }; host_web_server_present && echo yes || echo no )
+check "web server: an nginx unit counts" test "$out" = yes
+out=$( systemctl() { return 1; }; opt_nginx_bin() { printf '%s' "$TMP/no-nginx"; }; ss() { printf 'LISTEN 0 511 0.0.0.0:443 0.0.0.0:*\n'; }; host_web_server_present && echo yes || echo no )
+check "web server: a listener on 443 counts" test "$out" = yes
+check "ufw: --optimize opens 80/443 only where a web server is present" \
+  bash -c 'b=$(sed -n "/^configure_ufw()/,/^}/p" "$1"); grep -q "host_web_server_present && web_open=0" <<<"$b" && grep -q "(( web_open )) && { ufw allow" <<<"$b"' _ "$ROOT/lib/os.sh"
+check "ufw: the CDN advice is replaced by the leftover-rule note on a host without a web server" \
+  bash -c 'grep -q "runs no web server; remove the rules if it never will" "$1"' _ "$ROOT/lib/security.sh"
+
+check "report header: the setup.sh version is written" has "$(declare -f write_optimize_report)" '- setup.sh: ${SCRIPT_VERSION:-unknown}'
+
 printf '\nTOTAL pass=%d fail=%d skip=%d\n' "$PASS" "$FAIL" "$SKIP"
 [[ $FAIL -eq 0 ]]

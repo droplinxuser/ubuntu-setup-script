@@ -8,6 +8,80 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.65 (2026-12-11)
+
+Fixes from a read-only review of the logs on 20 live hosts.
+
+- **PHP PGO: WordPress sites are trained again.**  The check that keeps
+  sites closed to guests out of PGO training cut every nginx line at its
+  first `#`.  The WordPress hardening location (server-configs-nginx) holds
+  `#` inside its quoted regex, so its `deny all` was read as server-wide and
+  every WordPress site counted as closed: a host with five WordPress sites
+  and real traffic was skipped as `noapp`.  The parser now reads tokens as
+  nginx does: `#` starts a comment, and a quote a string, only at the start
+  of a token, and braces or semicolons inside a string do not end a
+  statement.  A regex location now counts as a gate only when its pattern
+  matches the front controller `/index.php` (tested with `grep -P`, the
+  PCRE nginx uses), so hardening locations that name `.php` without
+  matching it (`xmlrpc.php`, `wp-config`, PHP under uploads) no longer
+  close a site; the pattern is unescaped as nginx does first, and one
+  `grep` cannot test still closes the site.  On the live
+  hosts every site trained before is still trained; the WordPress sites and
+  one Chevereto site join them.  When no site qualifies, the skip reason
+  now names up to three vhosts closed by auth or `deny all`.
+- **PHP PGO: skip reasons keep their brackets.**  `pgo_why` turned `(`,
+  `)` and `;` into spaces, so the `noapp` reason read as if other PHP sites
+  were trained.  build.info is read only by awk; these characters are kept.
+- **Valkey: a near-full cache that evicted nothing is sized like any
+  other.**  The "full" rule (data at 83-102 % of `maxmemory`: keep the
+  size, an LRU cache fills any size) also held a cache of mostly
+  session keys without a TTL at its limit when it had evicted nothing.
+  `INFO evicted_keys` is now read: a cache up for a day or more with 0
+  evictions gets data+20 %.  A younger one keeps the rule (the counter
+  restarts at 0 and a full cache reloads its snapshot at the limit), and a
+  real LRU cache that fills the new size starts evicting and is kept from
+  the next run on, so the size cannot ratchet.
+- **Report: the "still running an upgraded library" line is refreshed at
+  the end of the run.**  It was taken right after apt, so a unit the
+  tuners restarted later (MariaDB after a configuration change) was still
+  listed as not restarted.  needrestart is asked again after the service
+  checks; units restarted meanwhile (and running) are named as such; when
+  needrestart gives no answer the line stays as apt left it.
+- **Report: restarts, failed units and logrotate errors.**  After the
+  service checks the report names every web or data unit (nginx, MariaDB,
+  Valkey, Elasticsearch, PHP-FPM, Anubis, Centrifugo) whose service
+  restarted during the run, with its start time; lists failed systemd
+  units; and quotes the errors of a `logrotate -d` dry run.  One host's
+  `logrotate.service` had failed daily on a leftover `cloud-init` rule
+  (a duplicate of `cloud-init-base` after a release upgrade) with nothing in
+  the report.  Report only: nothing is changed.
+- **Report: the setup.sh version is in the header.**
+- **Report: nginx buffering notices no longer mark a run for review.**
+  "a client request body is buffered to a temporary file" and the upstream
+  response variant are counted on one informational line; other warnings
+  are quoted as before.
+- **Elasticsearch: the GC log moves beside the other logs, bounded.**  The
+  package's `jvm.options` keeps writing up to 32 x 64 MB of GC log to
+  `/var/log/elasticsearch` after `path.logs` moved (0.6-1 GB on three
+  hosts).  `zz-setup-optimize.options` now turns it off and logs GC to
+  `${LOG_ROOT}/elasticsearch/gc/gc.log` (8 x 16 MB, rotated by the JVM; its
+  own directory keeps the `setup-logs` copytruncate glob off it).  A JVM
+  option needs a restart, so the change is written only to a new file or
+  together with a restart `--optimize` makes anyway (or for a stopped
+  node); the log alone never restarts a live search node.  Old files in
+  `/var/log/elasticsearch` (50 MB or more) are reported with their size,
+  never deleted.
+- **Firewall: no web ports on hosts without a web server.**  `--optimize`
+  opened TCP 80/443 on database-only and backup hosts, and the report then
+  advised restricting them to the CDN.  `--optimize` now opens them only
+  where a web server unit, setup.sh's nginx or a listener on 80/443
+  exists; rules an earlier install left are reported as removable, never
+  removed.  `--basic` is unchanged.
+- **Builds: configure-probe crash reports are removed.**  libsodium's
+  configure runs test programs meant to crash, and apport kept a report of
+  each in `/var/crash`.  Every build's exit, and `--optimize`, removes those
+  (`_var_cache_setup-*-build_*conftest*.crash`) and nothing else.
+
 ## 1.22.64 (2026-12-11)
 
 - **Anubis: a CDN check before the gate is trusted.**  On a live forum a

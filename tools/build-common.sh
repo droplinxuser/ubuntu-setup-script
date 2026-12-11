@@ -452,7 +452,19 @@ build_thinlto_flag() { # [jobs]
 
 # Keep the newest 5 DIR/PREFIX*.log files (R79: logs live outside the work
 # directory, which is deleted on exit, so a failed build's log stays).
+# Apport reports of configure probes: libsodium's configure runs test
+# programs that are meant to crash, and apport files each one in /var/crash
+# (named after the build directory under /var/cache/setup-*-build), where
+# they stay forever (1.22.65).  Only those are removed; a crash of anything
+# else is left for the operator.  Called from every build's exit trap.
+build_crash_cleanup() {
+  local d=${SETUP_CRASH_DIR:-/var/crash}
+  [[ -d $d ]] || return 0
+  rm -f "$d"/_var_cache_setup-*-build_*conftest*.crash 2>/dev/null || true
+}
+
 build_log_keep() { # dir prefix
+  build_crash_cleanup
   local d=$1 p=$2 f n=0
   [[ -d $d ]] || return 0
   while IFS= read -r f; do

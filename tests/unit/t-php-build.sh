@@ -1741,6 +1741,26 @@ check "pgo targets: per-path denies (dotfiles, xmlrpc.php) and an auth_basic on 
   has "$(sed -n '/^==$/q;p' <<<"$out")" "wordpress	$TR/www/wp-open	e.site-r.example"
 check "pgo targets: PHP_BUILD_PGO_GENERIC=1 adds the open generic PHP site, still none of the restricted ones" \
   test "$(sed -n '/^==$/,$p' <<<"$out" | sed 1d | cut -f3 | paste -sd, -)" = "e.site-r.example,f.site-r.example"
+# Hardening locations that name .php but never match /index.php are not
+# gates (1.22.65): a quoted regex holding "#" (WordPress) and a bare one
+# with (?:#.*#|...) (XenForo); a regex .php location that does match the
+# front controller still is.
+TH=$TMP/pgo-harden
+out=$( sandbox "$TH"; w=$PHP_BUILD_WWW c=$PHP_BUILD_NGINX/conf.d
+  mk_wp "$w/wp-h"; mk_xf "$w/xf-h"; mk_wp "$w/wp-gate"
+  mkdir -p "$c"
+  printf 'server {\n    server_name h1.site-h.example;\n    root %s;\n    location ~* "(?s)^(?:.*?(?:/wp-config[^/]*$|/(?:xmlrpc|wp-trackback)\\.php$)|.*?(?<nf>(?-i:\\.php/)|#.*#$|~$))" {\n        if ($nf) { return 404; }\n        deny all;\n    }\n    location ~ \\.(?!php$)[Pp][Hh][Pp]$ { deny all; }\n    location ~ [^/]\\.php$ { fastcgi_pass unix:/run/php/php-fpm.sock; }\n}\n' "$w/wp-h" > "$c/h1.conf"
+  printf 'server {\n    server_name h2.site-h.example;\n    root %s;\n    location ~* (?:#.*#|\\.(?:bak|conf|sql)|~)$ {\n      deny all;\n    }\n    location ~* \\.php[^/]+$ { deny all; }\n    location ~ [^/]\\.php(/|$) { fastcgi_pass unix:/run/php/php-fpm.sock; }\n}\n' "$w/xf-h" > "$c/h2.conf"
+  printf 'server {\n    server_name h3.site-h.example;\n    root %s;\n    location ~* \\.php$ { satisfy any; deny all; fastcgi_pass unix:/run/php/php-fpm.sock; }\n}\n' "$w/wp-gate" > "$c/h3.conf"
+  mk_xf "$w/xf-esc"
+  printf 'server {\n    server_name h4.site-h.example;\n    root %s;\n    location ~ "[^/]\\\\.php$" { auth_basic "Staff"; fastcgi_pass unix:/run/php/php-fpm.sock; }\n}\n' "$w/xf-esc" > "$c/h4.conf"
+  php_build_pgo_targets 8.4 ) || true
+check "pgo targets: hardening regexes with # (quoted and bare) that never match /index.php keep the site trained" \
+  test "$(cut -f3 <<<"$out" | sort | paste -sd, -)" = "h1.site-h.example,h2.site-h.example"
+check "pgo targets: a deny-all regex location that matches /index.php still keeps a site out" \
+  bash -c '[[ $1 != *h3.site-h.example* ]]' _ "$out"
+check "pgo targets: a quoted regex is unescaped as nginx does (\"\\\\.php$\" gates /index.php)" \
+  bash -c '[[ $1 != *h4.site-h.example* ]]' _ "$out"
 out=$( sandbox "$TMP/pgo-none"; php_build_pgo_targets 8.4 ) || true
 check "pgo targets: a host without vhosts has none" test -z "$out"
 out=$( sandbox "$TMP/pgo-nopool"; mk_xf "$PHP_BUILD_WWW/xf"; mkdir -p "$PHP_BUILD_NGINX/conf.d"

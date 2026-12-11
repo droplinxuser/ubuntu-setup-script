@@ -569,7 +569,8 @@ profile recorded on this host:
 - Sites: XenForo, then WordPress and Chevereto; other PHP vhosts only with
   `PHP_BUILD_PGO_GENERIC=1`.  Never a site the live nginx guards with
   `auth_basic`, `auth_request`, `deny all` or `satisfy` on its home page or
-  PHP.  GET only; no cookies, forms, login, admin, account, cart, checkout,
+  PHP (a regex location counts only when it matches `/index.php`, so
+  hardening denies for `xmlrpc.php` or `wp-config` do not).  GET only; no cookies, forms, login, admin, account, cart, checkout,
   install, search, token or action URLs.  It touches the live database like
   any guest (view counters, online list).
 - Live URLs (guest cache keys, and opted-in vhost access logs' 2xx GETs) are
@@ -808,7 +809,8 @@ Hardware profile (`99-setup-optimize.cnf`):
 
 Auto `ram=`: data is the larger of `used_memory` and its peak.  It shrinks
 online when more than 10% too large, except: an `allkeys-*` cache 83-102% full
-keeps its size; a `volatile-*` cache that has evicted keys is treated the same;
+that has evicted keys since it started keeps its size (one up a day or
+more that evicted nothing gets data+20%); a `volatile-*` cache that has evicted keys is treated the same;
 a stopped cache or one up less than a day never shrinks.  With no maxmemory
 in force on such a cache, the floor is RAM/64 clamped to 128 MB..1 GB.
 
@@ -1059,7 +1061,8 @@ touches swap. A host in a 1.21 state is refused (see
 [Upgrading from 1.21.x](#upgrading-from-121x)).
 
 - Resolver and UFW converge only where `--basic` set them up (drifted
-  resolver drop-in restored; missing SSH-limit or TCP 80/443 rule re-added).
+  resolver drop-in restored; missing SSH-limit or TCP 80/443 rule re-added; 80/443 only on a host with a
+  web server).
 - Packages added: the OS upgrade (step 0) and build prerequisites
   (compilers, autotools, cmake, ninja, nasm, git, gpgv, `linux-tools` perf,
   the apt.llvm.org toolchain). Removed: what `apt-get autoremove --purge`

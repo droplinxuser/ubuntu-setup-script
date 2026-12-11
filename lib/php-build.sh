@@ -341,33 +341,92 @@ _pb_nginx_expand() { # file [level]
 # in a regex location for .php that is not tied to one path (`~ \.php$`,
 # not `~ ^/xmlrpc\.php`); includes are read too.  Such a site is never
 # trained: the temporary nginx would serve it to the crawl without them.
+# A regex location counts only when its pattern matches the front
+# controller /index.php (grep -P, the PCRE nginx uses): the hardening
+# locations of h5bp/wordpress.conf deny dotfiles, wp-config, xmlrpc.php and
+# uploads PHP with long regexes that name .php but never match /index.php,
+# and counting them skipped every WordPress site (1.22.65).  A pattern grep
+# cannot test still counts.
 _pb_vhost_restricted() { # file root
-  _pb_nginx_expand "$1" | awk -v r="$2" -v q="'" '
+  local kind ci rx
+  while IFS=$'\t' read -r kind ci rx; do
+    case $kind in
+      G) return 0 ;;
+      R)
+        local rc=0
+        printf '/index.php\n' | grep -qP"${ci/-/}" -- "$rx" 2>/dev/null || rc=$?
+        (( rc == 1 )) || return 0 ;;
+    esac
+  done < <(_pb_nginx_expand "$1" | awk -v r="$2" -v q="'" '
     function gate(s,   a, n) {
       n = split(s, a, /[[:space:]]+/)
       if (a[1] == "auth_basic" || a[1] == "auth_request") { v = tolower(a[2]); gsub(/"/, "", v); gsub(q, "", v); return v != "off" }
       if (a[1] == "deny" && a[2] == "all") return 1
       return a[1] == "satisfy"
     }
+    # 1 for the home page location, 2 for a regex location naming .php that
+    # is not tied to one path (its pattern is tested by the caller), else 0.
     function home_or_php(s,   a, n) {
       n = split(s, a, /[[:space:]]+/)
       if (a[1] != "location") return 0
       if (n == 2 && a[2] == "/") return 1
       if (n == 3 && (a[2] == "=" || a[2] == "^~") && a[3] == "/") return 1
-      return n >= 3 && (a[2] == "~" || a[2] == "~*") && index(a[3], "\\.php") > 0 && substr(a[3], 1, 2) != "^/"
+      return (n >= 3 && (a[2] == "~" || a[2] == "~*") && index(s, "\\.php") > 0 && substr(a[3], 1, 2) != "^/") ? 2 : 0
     }
-    { l = $0; sub(/#.*/, "", l); buf = buf " " l
+    # Tokens as nginx reads them: # starts a comment, and a quote a string,
+    # only at the start of a token; inside a string { } ; do not end a
+    # statement.  The hardening regexes hold "#.*#$" (quoted, WordPress) and
+    # (?:#.*#|...) (bare, XenForo): cutting at any # read their `deny all` as
+    # server-wide.  Quoted braces and semicolons travel as \001 \002 \003
+    # and are put back by unq.
+    function unq(s) { gsub(/\001/, "{", s); gsub(/\002/, "}", s); gsub(/\003/, ";", s); return s }
+    # nginx unescapes every token (ngx_conf_read_token): a backslash before
+    # a backslash or a quote is dropped, so a doubled backslash before .php
+    # compiles to one.  grep -P must test the pattern nginx compiles, or a
+    # gated site reads as open.
+    function unesc(s,   o, i, c, d) {
+      o = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1); d = substr(s, i + 1, 1)
+        if (c == "\\" && (d == "\\" || d == "\"" || d == q)) { o = o d; i++ } else o = o c
+      }
+      return o
+    }
+    { l = ""; n = length($0); ts = 1
+      for (i = 1; i <= n; i++) {
+        c = substr($0, i, 1)
+        if (qc != "") {
+          if (c == "\\" && i < n) { l = l c substr($0, i + 1, 1); i++; continue }
+          if (c == qc) qc = ""
+          else if (c == "{") c = "\001"; else if (c == "}") c = "\002"; else if (c == ";") c = "\003"
+        } else {
+          if (c == "#" && ts) break
+          if ((c == "\"" || c == q) && ts) qc = c
+          ts = (c ~ /[[:space:];{}]/)
+        }
+        l = l c
+      }
+      buf = buf " " l
       while (match(buf, /[{};]/)) {
         st = substr(buf, 1, RSTART - 1); ch = substr(buf, RSTART, 1); buf = substr(buf, RSTART + 1)
         gsub(/^[[:space:]]+|[[:space:]]+$/, "", st)
         if (ch == "{") {
           d++
-          if (d == 1 && st == "server") { srv = 1; root = ""; hit = 0 }
-          chk[d] = (srv && d == 2 && home_or_php(st))
+          if (d == 1 && st == "server") { srv = 1; root = ""; hit = 0; out = "" }
+          chk[d] = (srv && d == 2) ? home_or_php(st) : 0
+          if (chk[d] == 2) {
+            v = st; ci[d] = (v ~ /^location[[:space:]]+~\*/) ? "i" : "-"
+            sub(/^location[[:space:]]+~\*?[[:space:]]+/, "", v)
+            if (v ~ /^".*"$/ || v ~ ("^" q ".*" q "$")) v = substr(v, 2, length(v) - 2)
+            rx[d] = unesc(unq(v)); done[d] = 0
+          }
           continue
         }
         if (ch == "}") {
-          if (d == 1 && srv) { if (root == r && hit) { found = 1 } srv = 0 }
+          if (d == 1 && srv) {
+            if (root == r) { if (hit) found = 1; else if (out != "") { printf "%s", out } }
+            srv = 0
+          }
           if (d > 0) d--
           continue
         }
@@ -375,10 +434,13 @@ _pb_vhost_restricted() { # file root
         if (d == 1 && root == "" && st ~ /^root[[:space:]]/) {
           v = st; sub(/^root[[:space:]]+/, "", v); gsub(/"/, "", v); gsub(q, "", v); sub(/\/$/, "", v); root = v
         }
-        if ((d == 1 || (d == 2 && chk[2])) && gate(st)) hit = 1
+        if (!gate(st)) continue
+        if (d == 1 || (d == 2 && chk[2] == 1)) hit = 1
+        else if (d == 2 && chk[2] == 2 && !done[2]) { out = out "R\t" ci[2] "\t" rx[2] "\n"; done[2] = 1 }
       }
     }
-    END { exit found ? 0 : 1 }'
+    END { if (found) print "G" }')
+  return 1
 }
 
 # The sites a PGO pass trains on, one per line:
@@ -448,6 +510,25 @@ php_build_pgo_targets() { # [X.Y]
     count=$((count + 1))
   done
   return 0
+}
+
+# The vhost files (names without .conf) of XenForo, WordPress and Chevereto
+# roots that php_build_pgo_targets leaves out because the live nginx keeps
+# guests from their home page or PHP (_pb_vhost_restricted), at most three
+# and "and N more" for the rest; empty when there is none.  For the PGO noapp
+# reason, so a skip names the vhosts and the rule to check.  Read-only.
+php_build_pgo_closed() {
+  local t=${PHP_BUILD_NGINX:-/etc/nginx} file root n=0 out=""
+  for file in "$t"/conf.d/*.conf; do
+    [[ -f $file ]] || continue
+    root=$(_pb_vhost_root "$file"); root=${root%/}
+    [[ -n $root && -d $root && -n $(_pb_app_type "$root") ]] || continue
+    _pb_vhost_restricted "$file" "$root" || continue
+    n=$((n + 1))
+    (( n <= 3 )) && out+="${out:+, }$(basename "$file" .conf)"
+  done
+  (( n > 3 )) && out+=" and $((n - 3)) more"
+  printf '%s' "$out"
 }
 
 # redis (+ igbinary) a configured site cannot run without: XenForo's own

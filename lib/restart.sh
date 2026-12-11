@@ -341,6 +341,11 @@ run_optimize() {
   OPT_REPORT_STARTED=1
   OPT_START_TS=$(date -Is)
   OPT_START_EPOCH=$(date +%s)
+  OPT_OUTDATED_IDX=""
+  opt_unit_mark
+  # Apport reports left by configure probes of earlier builds
+  # (build_crash_cleanup in tools/build-common.sh removes new ones).
+  rm -f /var/crash/_var_cache_setup-*-build_*conftest*.crash 2>/dev/null || true
   # Where each service log ends now: the verification reports only what
   # this run added (opt_log_mark, 1.22.52).
   opt_log_mark
@@ -496,6 +501,7 @@ run_optimize() {
   fi
 
   verify_optimized_services || rc=1
+  opt_report_system_health
   # A configuration write that failed (disk full, read-only /etc) kept the
   # previous file; the run must not end OK (write_failed, 1.22.53).
   local wfail

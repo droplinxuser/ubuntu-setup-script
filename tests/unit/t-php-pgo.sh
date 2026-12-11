@@ -143,6 +143,7 @@ pgo_targets() {
   echo "targets $1" >> "$CALLS"
   if [[ -n ${FAKE_TARGETS+x} ]]; then printf '%s' "$FAKE_TARGETS"; else printf 'xenforo\t/srv/a\tsite-a.example\t-\twww\t\n'; fi
 }
+pgo_closed() { printf '%s' "${FAKE_CLOSED:-}"; }
 pgo_train() { # ver instr targets out
   echo "train $1 $2" >> "$CALLS"
   mkdir -p "$4/prof/1"
@@ -733,7 +734,7 @@ check "activate-pgo: a stop is deferred across the four swaps and honoured after
 check "pgo failure (train): the reason is the harness's" \
   bash -c 'grep -qx "pgo_why=the temporary nginx did not start" "$1"' _ "$O/f-train/root/8.4/build.info"
 check "pgo failure (thin-funcs): the reason counts the functions" \
-  bash -c 'grep -q "^pgo_why=10 of 11 php-fpm functions profiled need 1000" "$1"' _ "$O/f-thin-funcs/root/8.4/build.info"
+  bash -c 'grep -qF "pgo_why=10 of 11 php-fpm functions profiled (need 1000)" "$1"' _ "$O/f-thin-funcs/root/8.4/build.info"
 check "pgo failure (restart): php-fpm was rolled back and restarted on the previous build" \
   bash -c '[[ $(grep -c "^restart 8.4" "$1/calls") == 2 ]] && grep -q PLAIN-FPM "$1/root/8.4/sbin/php-fpm"' _ "$O/f-restart"
 check "pgo failure: a failure counts one try" test "$(info_of "$O/f-merge/root/8.4/build.info" pgo_tries)" = 1
@@ -765,6 +766,10 @@ out=$(orch noapp 8.4 'export FAKE_TARGETS=""')
 check "pgo noapp: skipped:noapp, status 3" bash -c '[[ $1 == *rc=3* ]] && grep -qx pgo=skipped:noapp "$2/root/8.4/build.info"' _ "$out" "$O/noapp"
 check "pgo noapp: no build, no toolchain install, no try counted" \
   bash -c '! grep -qE "^(pgo-build|llvm_install|probe)" "$1/calls" && ! grep -q "^pgo_tries=" "$1/root/8.4/build.info"' _ "$O/noapp"
+check "pgo noapp: without closed vhosts the reason points at --domain" grep -q "^pgo_why=.*the next --optimize after --domain trains" "$O/noapp/root/8.4/build.info"
+out=$(orch noapp 8.4 'export FAKE_TARGETS="" FAKE_CLOSED="site-a, site-b and 2 more"')
+check "pgo noapp: closed application vhosts are named in the reason (brackets kept)" \
+  grep -qx "pgo_why=no XenForo/WordPress/Chevereto vhost open to guests (auth or deny all on home page or PHP): site-a, site-b and 2 more" "$O/noapp/root/8.4/build.info"
 out=$(MEM_KB=800000 orch memory 8.4)
 check "pgo memory: skipped:memory below PHP_BUILD_PGO_MIN_MEM_MB" \
   bash -c '[[ $1 == *rc=3* ]] && grep -qx pgo=skipped:memory "$2/root/8.4/build.info" && ! grep -q "^pgo-build" "$2/calls"' _ "$out" "$O/memory"

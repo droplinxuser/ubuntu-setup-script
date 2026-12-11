@@ -3194,6 +3194,7 @@ check "application notices are added before the report is written" \
 # Elasticsearch heap file
 # ---------------------------------------------------------------------------
 mkdir -p "$TMP/esopt"
+export SETUP_ES_GC_DIR=$TMP/esgc
 write_es_jvm_options 2048 "$TMP/esopt"
 check "write_es_jvm_options writes the managed heap file" \
   grep -qx -- '-Xmx2048m' "$TMP/esopt/zz-setup-optimize.options"
@@ -3201,6 +3202,17 @@ printf -- '-Xms1g\n-Xmx1g\n' > "$TMP/esopt/jvm.options"
 write_es_jvm_options 2048 "$TMP/esopt"
 check "write_es_jvm_options preserves an operator heap file" \
   test -f "$TMP/esopt/jvm.options"
+check "es gc log: a new options file moves the GC log to the bounded gc/ directory" \
+  bash -c 'grep -qx -- "-Xlog:disable" "$1" && grep -qxF -- "-Xlog:gc*,gc+age=trace,safepoint:file=$2/gc.log:utctime,level,pid,tags:filecount=8,filesize=16m" "$1" && test -d "$2"' _ "$TMP/esopt/zz-setup-optimize.options" "$TMP/esgc"
+printf -- '-Xms1g\n-Xmx1g\n' > "$TMP/esopt/zz-setup-optimize.options"
+write_es_jvm_options 2048 "$TMP/esopt"
+check "es gc log: an existing file without it is not changed to add it (no restart for the log alone)" \
+  bash -c 'grep -qx -- "-Xmx2048m" "$1" && ! grep -q -- "-Xlog" "$1"' _ "$TMP/esopt/zz-setup-optimize.options"
+write_es_jvm_options 2048 "$TMP/esopt" 1
+check "es gc log: GC=1 (a restart that happens anyway) adds it" grep -qx -- "-Xlog:disable" "$TMP/esopt/zz-setup-optimize.options"
+write_es_jvm_options 2048 "$TMP/esopt"
+check "es gc log: once there it stays" grep -qx -- "-Xlog:disable" "$TMP/esopt/zz-setup-optimize.options"
+unset SETUP_ES_GC_DIR
 
 # ---------------------------------------------------------------------------
 # sysctl duplicate keys
@@ -4658,6 +4670,14 @@ check "cache guard: an unlimited or unknown maxmemory follows live data" \
   test "$(valkey_guard_maxmemory_mb 434 3000 0 22249 1)" = "3600 raised"
 check "cache guard: a half-empty cache is sized to live data, not kept" \
   test "$(valkey_guard_maxmemory_mb 434 1000 2000 22249 1)" = "1200 raised"
+check "cache guard: a near-full cache that evicted nothing is sized to data+20%" \
+  test "$(valkey_guard_maxmemory_mb 216 212 216 22249 1 1 0)" = "254 raised"
+check "cache guard: a near-full cache that has evicted keeps its size" \
+  test "$(valkey_guard_maxmemory_mb 216 212 216 22249 1 1 5)" = "216 full"
+check "cache guard: unknown evictions keep the full rule" \
+  test "$(valkey_guard_maxmemory_mb 216 212 216 22249 1 1 -1)" = "216 full"
+check "cache guard: a full cache that evicted nothing on the second pass is sized too" \
+  test "$(valkey_guard_maxmemory_mb 434 512 512 22249 1 0 0)" = "614 raised"
 check "cache guard: live data beyond the host is capped" \
   test "$(valkey_guard_maxmemory_mb 434 30000 0 22249 0)" = "22249 capped"
 check "cache guard: a maxmemory above the hard cap is not kept" \
@@ -4747,6 +4767,7 @@ valkey_data_size_mb() { printf '0'; }
 valkey_live_used_mb() { printf '512'; }
 valkey_current_maxmemory_mb() { printf '512'; }
 valkey_live_uptime_s() { printf '86400'; }
+valkey_live_evicted_keys() { printf '5'; }
 valkey_live_peak_mb() { printf '0'; }
 valkey_policy_evicts() { printf '1'; }
 OPT_DETECTED=(nginx php:8.4 mariadb valkey elastic)
@@ -4756,6 +4777,17 @@ check "plan: a full 512 MB cache keeps 512 MB instead of growing to 614" \
   test "$OPT_VALKEY_BUDGET_MB" -eq 512 -a "$OPT_VALKEY_GUARD" = full
 plan_memory_budget
 check "plan: a second run changes nothing" test "$OPT_VALKEY_BUDGET_MB" -eq 512
+
+valkey_live_evicted_keys() { printf '0'; }
+plan_memory_budget
+check "plan: a 512 MB cache at its limit that evicted nothing gets data+20% (614 MB)" \
+  test "$OPT_VALKEY_BUDGET_MB" -eq 614
+valkey_live_uptime_s() { printf '600'; }
+plan_memory_budget
+check "plan: a cache restarted 10 minutes ago at its limit keeps 512 MB (evicted_keys restarts at 0 with it)" \
+  test "$OPT_VALKEY_BUDGET_MB" -eq 512
+valkey_live_uptime_s() { printf '86400'; }
+valkey_live_evicted_keys() { printf '5'; }
 
 valkey_policy_evicts() { printf '0'; }
 plan_memory_budget
@@ -4773,12 +4805,14 @@ plan_memory_budget
 check "plan: a half-empty 900 MB cache shrinks to 400 MB + 20% = 480 MB" \
   test "$OPT_VALKEY_BUDGET_MB:$OPT_VALKEY_GUARD:$OPT_VALKEY_PREV_MB" = 480:shrunk:900
 valkey_live_uptime_s() { printf '600'; }
+valkey_live_evicted_keys() { printf '5'; }
 plan_memory_budget
 check "plan: a cache restarted 10 minutes ago keeps its 900 MB (cold, not small)" \
   test "$OPT_VALKEY_BUDGET_MB" -eq 900
 check "plan: the kept size of a young cache is reported as young, not as data+20%" \
   test "$OPT_VALKEY_GUARD" = young
 valkey_live_uptime_s() { printf '86400'; }
+valkey_live_evicted_keys() { printf '5'; }
 valkey_live_used_mb() { return 1; }
 plan_memory_budget
 check "plan: a stopped cache keeps its configured 900 MB (no RAM-floor flip)" \
@@ -4822,10 +4856,12 @@ plan_memory_budget
 check "plan: a running but empty cache gets the 128 MB minimum" \
   test "$OPT_VALKEY_BUDGET_MB" -eq 128
 valkey_live_uptime_s() { printf '600'; }
+valkey_live_evicted_keys() { printf '5'; }
 plan_memory_budget
 check "plan: a just-restarted cache with no maxmemory gets the RAM floor, not 128 MB" \
   test "$OPT_VALKEY_BUDGET_MB" -eq 434
 valkey_live_uptime_s() { printf '86400'; }
+valkey_live_evicted_keys() { printf '5'; }
 valkey_live_used_mb() { return 1; }
 plan_memory_budget
 check "plan: a cache with nothing to measure keeps the RAM floor" \

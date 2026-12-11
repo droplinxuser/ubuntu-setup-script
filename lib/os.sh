@@ -334,6 +334,11 @@ system_packages_update() { # install|optimize
     opt_report "- apt-get update, upgrade, dist-upgrade, autoremove --purge, autoclean, clean; systemctl daemon-reload: ${n} package(s) installed or upgraded"
   fi
   if (( ${#outdated[@]} )); then
+    # opt_report_outdated_refresh rewrites this line at the end of the run:
+    # the tuners may restart a unit apt left (MariaDB after a config
+    # change), and the list must not name it then (1.22.65).
+    # shellcheck disable=SC2034 # read by opt_report_outdated_refresh
+    OPT_OUTDATED_IDX=${#OPT_REPORT[@]}
     opt_report "- Services still running an upgraded library (not restarted by this run): ${outdated[*]}; restart them in a quiet moment (setup.sh --restart-all) or reboot"
   fi
   if [[ $ksta == 2 || $ksta == 3 || -f ${SETUP_REBOOT_REQUIRED_FILE:-/var/run/reboot-required} ]]; then
@@ -1949,10 +1954,13 @@ configure_ufw() {
   # TCP only (1.22.47): nginx is built without HTTP/3, so nothing serves UDP
   # 80/443.  The any-protocol rules older releases added (`ufw allow 80`,
   # `ufw allow 443`, which also opened UDP) are replaced by the TCP ones.
-  local web_port
+  # --optimize on a host without a web server (database-only, backup) opens
+  # none (1.22.65); rules already there are reported, never removed.
+  local web_port web_open=1
+  (( ${OPTIMIZE:-0} )) && ! host_web_server_present && web_open=0
   for web_port in 80 443; do
-    ufw allow "${web_port}/tcp" || true
-    if ufw status 2>/dev/null | grep -qE "^${web_port}( \(v6\))?[[:space:]]+ALLOW"; then
+    (( web_open )) && { ufw allow "${web_port}/tcp" || true; }
+    if (( web_open )) && ufw status 2>/dev/null | grep -qE "^${web_port}( \(v6\))?[[:space:]]+ALLOW"; then
       ufw delete allow "$web_port" >/dev/null 2>&1 || true
     fi
   done
@@ -2050,4 +2058,18 @@ host_serves_traffic() {
         nginx.service mariadb.service valkey-server.service elasticsearch.service \
         'php*-fpm.service' centrifugo.service anubis.service 2>/dev/null | grep -c . || true)
   (( ${n:-0} > 0 ))
+}
+
+# 0 when the host runs or has a web server: a unit file for nginx (the
+# compiled one or a package), Angie, Apache or Caddy, or any listener on TCP
+# 80/443.  A database-only or backup host has none (1.22.65): --optimize
+# then opens no web ports there (configure_ufw) and the report names the
+# rules an earlier install left instead of giving CDN advice.
+host_web_server_present() {
+  local u
+  for u in nginx angie apache2 caddy; do
+    systemctl cat "${u}.service" >/dev/null 2>&1 && return 0
+  done
+  [[ -x $(opt_nginx_bin 2>/dev/null) ]] && return 0
+  [[ -n $(ss -H -ltn '( sport = :80 or sport = :443 )' 2>/dev/null) ]]
 }

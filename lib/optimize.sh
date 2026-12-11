@@ -9,6 +9,11 @@ OPT_BACKUP_DIR=""
 OPT_REPORT=()
 OPT_DETECTED=()
 OPT_START_TS=""
+# The OPT_REPORT index of the "still running an upgraded library" line
+# (system_packages_update), and each watched unit's ActiveEnterTimestamp
+# when the run started (opt_unit_mark), for opt_report_system_health.
+OPT_OUTDATED_IDX=""
+declare -gA OPT_UNIT_START=()
 OPT_REPORT_STARTED=0
 OPT_REPORT_WRITTEN=0
 # Set when any service actually reloaded/restarted during this run.  Cache
@@ -823,7 +828,7 @@ plan_memory_budget() {
   local maria_alloc=0 valkey_alloc=0 es_alloc=0
   local maria_fixed=0 valkey_fixed=0 es_fixed=0
   local data="" current_pool=0 kept_pool=0 maria_capped=0
-  local cache_used="" cache_current=0 cache_evicts=1 cache_cap=0 cache_plan="" cache_keep_mb=0
+  local cache_used="" cache_current=0 cache_evicts=1 cache_evicted=-1 cache_cap=0 cache_plan="" cache_keep_mb=0
   local es_store="" es_kept=0 current_heap=0 es_cap=0
   local remaining data_pool targets_sum alloc_total excess dec
   local explicit=""
@@ -1062,7 +1067,12 @@ plan_memory_budget() {
           cache_peak=$(valkey_live_peak_mb 2>/dev/null || true)
           [[ $cache_peak =~ ^[0-9]+$ ]] && (( cache_peak > cache_used )) && cache_used=$cache_peak
           cache_uptime=$(valkey_live_uptime_s 2>/dev/null || true)
+          cache_evicted=$(valkey_live_evicted_keys 2>/dev/null || true)
+          [[ $cache_evicted =~ ^[0-9]+$ ]] || cache_evicted=-1
           [[ $cache_uptime =~ ^[0-9]+$ ]] && (( cache_uptime < 86400 )) && cache_young=1
+          # INFO evicted_keys counts from the last start, and a full cache
+          # reloads its RDB at the limit: 0 means "not full" only after a day.
+          if (( cache_young )); then cache_evicted=-1; fi
         fi
       fi
       # A stopped cache falls back to its snapshot.  dump.rdb is compressed
@@ -1096,7 +1106,7 @@ plan_memory_budget() {
           floor_mb=$(valkey_floor_mb "$total")
         fi
       fi
-      cache_plan=$(valkey_guard_maxmemory_mb "$floor_mb" "$cache_used" "$cache_current" "$cache_cap" "$cache_evicts")
+      cache_plan=$(valkey_guard_maxmemory_mb "$floor_mb" "$cache_used" "$cache_current" "$cache_cap" "$cache_evicts" 1 "$cache_evicted")
       valkey_target=${cache_plan%% *}
       OPT_VALKEY_GUARD=${cache_plan##* }
       # Above the floor, live + 20% is the ordinary target, not a rescue.
@@ -1295,7 +1305,7 @@ plan_memory_budget() {
     # its reading cannot justify a cut, whatever the split took.
     local second_floor=$valkey_alloc
     (( cache_keep_mb > second_floor )) && second_floor=$cache_keep_mb
-    cache_plan=$(valkey_guard_maxmemory_mb "$second_floor" "$cache_used" "$cache_current" "$cache_cap" "$cache_evicts" 0)
+    cache_plan=$(valkey_guard_maxmemory_mb "$second_floor" "$cache_used" "$cache_current" "$cache_cap" "$cache_evicts" 0 "$cache_evicted")
     valkey_alloc=${cache_plan%% *}
     OPT_VALKEY_GUARD=${cache_plan##* }
     excess=$(( maria_alloc + valkey_alloc + es_alloc + es_book - data_pool ))

@@ -305,11 +305,11 @@ pgo_retry_due() { # state tries
   esac
 }
 
-# One line for build.info pgo_why: no control characters, no shell
-# metacharacters, at most 160 characters.
+# One line for build.info pgo_why (read only by awk): no control characters,
+# quotes, $, backticks, redirections or pipes; at most 160 characters.
 pgo_sanitize() { # text
   local w
-  w=$(printf '%s' "$1" | tr -c 'A-Za-z0-9 ._:/=,-' ' ' | tr -s ' ')
+  w=$(printf '%s' "$1" | tr -c 'A-Za-z0-9 ._:/=,();-' ' ' | tr -s ' ')
   w=${w# }; w=${w% }
   printf '%s' "${w:0:160}"
 }
@@ -418,6 +418,13 @@ pgo_covered() { # profdata
 pgo_targets() { # X.Y
   [[ -f $LIB ]] || return 0
   PHP_BUILD_ROOT=$ROOT PHP_BUILD_ETC=$PHP_ETC bash -c '. "$1"; php_build_pgo_targets "$2"' _ "$LIB" "$1" 2>/dev/null || true
+}
+
+# The application vhosts a PGO pass leaves out as closed to guests (lib
+# php_build_pgo_closed), for the noapp reason.
+pgo_closed() {
+  [[ -f $LIB ]] || return 0
+  bash -c '. "$1"; php_build_pgo_closed' _ "$LIB" 2>/dev/null || true
 }
 
 # Drop KEYs from a build.info.
@@ -1762,7 +1769,7 @@ pgo_interrupted() { # timeout-pid status
 # pgo-run: everything up to ROOT/X.Y/staging-pgo.  Nothing under ROOT/X.Y
 # changes here but build.info's pgo fields (pgo_note) and the stage.
 cmd_pgo_run() { # X.Y
-  local ver=$1 dir P log n targets mem out rc funcs total st
+  local ver=$1 dir P log n targets closed mem out rc funcs total st
   need_root
   PGO_VER=$ver; dir=$(vdir "$ver")
   [[ -f $dir/build.info && -x $dir/sbin/php-fpm && -x $dir/bin/php ]] || die "no build for PHP $ver"
@@ -1780,7 +1787,11 @@ cmd_pgo_run() { # X.Y
   pgo_cleanup_stale
   # The cheap gates first: nothing is built for a host that cannot train.
   targets=$(pgo_targets "$ver")
-  [[ -n $targets ]] || pgo_skip noapp "no XenForo, WordPress or Chevereto vhost open to guests yet (the next --optimize after --domain trains; other PHP sites: PHP_BUILD_PGO_GENERIC=1)"
+  if [[ -z $targets ]]; then
+    closed=$(pgo_closed)
+    [[ -z $closed ]] || pgo_skip noapp "no XenForo/WordPress/Chevereto vhost open to guests (auth or deny all on home page or PHP): $closed"
+    pgo_skip noapp "no XenForo, WordPress or Chevereto vhost open to guests yet (the next --optimize after --domain trains; other PHP sites: PHP_BUILD_PGO_GENERIC=1)"
+  fi
   [[ -x $NGINX_BIN ]] || pgo_skip nonginx "setup.sh's nginx ($NGINX_BIN) is not installed"
   mem=$(awk '/^MemAvailable:/ { print int($2 / 1024); exit }' "${SETUP_MEMINFO:-/proc/meminfo}" 2>/dev/null) || mem=""
   [[ $mem =~ ^[0-9]+$ ]] || mem=0

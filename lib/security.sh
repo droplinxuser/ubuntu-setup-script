@@ -949,9 +949,15 @@ harden_system() {
     harden_warn "- SSH: password authentication is enabled; switch to keys-only access once key login is confirmed"
   fi
   if ufw status 2>/dev/null | grep -qE '^(80|443)(/tcp)?[[:space:]]+ALLOW[[:space:]]+Anywhere'; then
-    # configure_ufw opens 80/443 on purpose (a public web server); this is
-    # advice for CDN-fronted origins, not a fault, so it is not a warning.
-    harden_note "- Firewall: 80/443 are open to the internet; restrict them to your CDN/proxy ranges if the origin is not meant to be reached directly"
+    if ! host_web_server_present; then
+      # Left by an earlier install on a host that serves no web traffic
+      # (database-only, backup): configure_ufw no longer adds them there.
+      harden_note "- Firewall: 80/443 are allowed but this host runs no web server; remove the rules if it never will (\`ufw delete allow 80/tcp\`, \`ufw delete allow 443/tcp\`)"
+    else
+      # configure_ufw opens 80/443 on purpose (a public web server); this is
+      # advice for CDN-fronted origins, not a fault, so it is not a warning.
+      harden_note "- Firewall: 80/443 are open to the internet; restrict them to your CDN/proxy ranges if the origin is not meant to be reached directly"
+    fi
   fi
   if systemctl is-active --quiet elasticsearch 2>/dev/null; then
     # The installer writes network.host: "localhost" (quoted); ::1 and the

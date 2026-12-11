@@ -1306,6 +1306,17 @@ valkey_live_uptime_s() {
   printf '%s' "$up"
 }
 
+# INFO stats evicted_keys since the running cache started; fails when it
+# does not answer.
+valkey_live_evicted_keys() {
+  local ev
+  ev=$(valkey_live_cli info stats || true)
+  ev=$(printf '%s\n' "$ev" \
+    | awk -F: '/^evicted_keys:/{gsub(/\r/, "", $2); print int($2); exit}')
+  [[ $ev =~ ^[0-9]+$ ]] || return 1
+  printf '%s' "$ev"
+}
+
 # The managed cache configuration, when there is one.
 valkey_active_conf() {
   [[ -f /etc/valkey/valkey.conf ]] && printf '/etc/valkey/valkey.conf'
@@ -1393,12 +1404,21 @@ valkey_policy_evicts() {
 #   EVICTS    1 when the policy evicts any key (allkeys-*)
 #   BAND      0 turns the keep band off (the second pass on a scaled-down
 #             share must not hand back what the split took); default 1
+#   EVICTED   INFO evicted_keys of the running cache; -1 (default) = unknown
 # The target is data+20% (needed), never below PLANNED.  Prints "MB REASON":
 #   full    an evicting cache whose data reaches 83..102% of CURRENT.  Such a
 #           cache fills any size it is given, so its used_memory says how big
 #           it is, not how big it needs to be: CURRENT is kept, never raised
 #           (512 -> 614 -> 736 ... every run) and never cut;
 #           `--valkey ram=` grows it.  Below PLANNED it takes PLANNED.
+#           A cache that has evicted nothing since it started (EVICTED 0)
+#           is not full: its data fits under the limit, so it is sized like
+#           any other cache (data+20%).  A real LRU cache that then fills the
+#           larger size starts evicting and is kept from the next run on, so
+#           this cannot ratchet; it only stops a near-full cache of data
+#           without a TTL (sessions) from being held at the limit.
+#           The plan passes -1 for a cache up less than a day: the counter
+#           restarts with it, and a full cache reloads its RDB at the limit.
 #   plan    PLANNED already covers data+20%
 #   raised  data+20% above PLANNED (a non-evicting cache follows its data
 #           both ways, a full one included: its keys cannot be evicted, so
@@ -1408,9 +1428,10 @@ valkey_policy_evicts() {
 # plan/raised reason, so drift either way does not rewrite maxmemory on
 # every run: data may grow until only 10% headroom is left.
 valkey_guard_maxmemory_mb() {
-  local planned=$1 used=${2:-0} current=${3:-0} hard_cap=${4:-0} evicts=${5:-1} band=${6:-1}
+  local planned=$1 used=${2:-0} current=${3:-0} hard_cap=${4:-0} evicts=${5:-1} band=${6:-1} evicted=${7:--1}
+  [[ $evicted =~ ^-?[0-9]+$ ]] || evicted=-1
   local needed=$(( used * 120 / 100 )) want reason lo
-  if (( evicts && current > 0 && used * 100 >= current * 83 \
+  if (( evicts && evicted != 0 && current > 0 && used * 100 >= current * 83 \
         && used * 100 <= current * 102 )); then
     if (( current > hard_cap )); then
       printf '%s capped' "$hard_cap"
@@ -2844,11 +2865,41 @@ optimize_valkey_tune() {
 # and the JVM keeps the last -Xms/-Xmx: zz-setup-optimize.options sorts last.
 readonly ES_JVM_OPTIONS="/etc/elasticsearch/jvm.options.d/zz-setup-optimize.options"
 
+
+# Logs the package wrote to /var/log/elasticsearch before path.logs moved to
+# ${LOG_ROOT}/elasticsearch (and its GC log until the GC line above takes
+# effect): reported with their size, never deleted (1.22.65).
+elasticsearch_old_logs_note() {
+  local d=/var/log/elasticsearch mb
+  [[ -d $d && $d != "${LOG_ROOT}/elasticsearch" ]] || return 0
+  mb=$(du -sm "$d" 2>/dev/null | awk '{print $1}')
+  [[ $mb =~ ^[0-9]+$ ]] && (( mb >= 50 )) || return 0
+  opt_report "- Old logs: \`${d}\` holds ${mb} MB written before the logs moved to \`${LOG_ROOT}/elasticsearch\`; not rotated by setup.sh, delete what you do not need by hand"
+}
 write_es_jvm_options() {
-  local heap_mb=$1 dir=${2:-/etc/elasticsearch/jvm.options.d}
+  local heap_mb=$1 dir=${2:-/etc/elasticsearch/jvm.options.d} gc=${3:-auto}
   local jvm="${dir}/zz-setup-optimize.options"
   local legacy="${dir}/jvm.options"
-  cat > "$jvm" <<EOF
+  local gcdir=${SETUP_ES_GC_DIR:-${LOG_ROOT}/elasticsearch/gc}
+  # The GC log (1.22.65): the package's jvm.options writes 32 x 64 MB to
+  # /var/log/elasticsearch even after path.logs moved to ${LOG_ROOT}; ours
+  # turns that off and keeps 8 x 16 MB beside the other ES logs, in its own
+  # gc/ directory so the setup-logs copytruncate glob (*/*.log) never
+  # touches a file the JVM rotates itself.  A JVM option takes effect only
+  # at a restart, so GC=auto adds it to a new file or one that already has
+  # it, and the --optimize caller passes 1 only when it restarts anyway:
+  # the change alone never restarts a live search node.
+  if [[ $gc == auto ]]; then
+    gc=0
+    { [[ ! -f $jvm ]] || grep -q '^-Xlog:disable$' "$jvm"; } && gc=1
+  fi
+  if (( gc )); then
+    mkdir -p "$gcdir"
+    chown elasticsearch:elasticsearch "$gcdir" 2>/dev/null || true
+    chmod 750 "$gcdir" 2>/dev/null || true
+  fi
+  {
+    cat <<EOF
 -Xms${heap_mb}m
 -Xmx${heap_mb}m
 -XX:+UseG1GC
@@ -2856,6 +2907,14 @@ write_es_jvm_options() {
 -XX:+HeapDumpOnOutOfMemoryError
 -Dlog4j2.formatMsgNoLookups=true
 EOF
+    if (( gc )); then
+      cat <<EOF
+-Xlog:disable
+-Xlog:all=warning:stderr:utctime,level,tags
+-Xlog:gc*,gc+age=trace,safepoint:file=${gcdir}/gc.log:utctime,level,pid,tags:filecount=8,filesize=16m
+EOF
+    fi
+  } > "$jvm"
   chmod 644 "$jvm"
   chown root:elasticsearch "$jvm" 2>/dev/null || true
   # An operator jvm.options is never touched; ours sorts last and wins.
@@ -3083,6 +3142,19 @@ optimize_elastic() {
   unit_after=$(file_md5 "$unit")
   [[ $es_before != "$es_after" || $jvm_before != "$jvm_after" \
      || $unit_before != "$unit_after" ]] && changed=1
+  # The GC log moves with a restart that happens anyway (or a stopped node
+  # that picks it up at its next start): write_es_jvm_options.
+  if (( changed || ! active )) && ! grep -q '^-Xlog:disable$' "$jvm" 2>/dev/null; then
+    write_es_jvm_options "$heap_mb" "${jvm%/*}" 1
+    jvm_after=$(file_md5 "$jvm")
+    [[ $jvm_before != "$jvm_after" ]] && changed=1
+  fi
+  if grep -q '^-Xlog:disable$' "$jvm" 2>/dev/null; then
+    opt_report "- GC log: \`${LOG_ROOT}/elasticsearch/gc/gc.log\` (8 x 16 MB)$( (( active )) || printf ', from the next start')"
+  else
+    opt_report "- GC log: still the package default (up to 32 x 64 MB in /var/log/elasticsearch); it moves to \`${LOG_ROOT}/elasticsearch/gc/\` with the next --optimize that restarts Elasticsearch"
+  fi
+  elasticsearch_old_logs_note
   if (( changed )); then
     opt_report "- Heap=${heap_mb}m; bootstrap.memory_lock=true; performance block written"
   else
@@ -3188,10 +3260,18 @@ opt_log_new_lines() {
   tail -c +"$(( start + 1 ))" "$f" 2>/dev/null || true
 }
 # Report LABEL's new warning/error lines in FILE matching ERE (at most 3,
-# with the count).
+# with the count).  Lines matching the optional SKIP ERE are routine (nginx
+# buffering an upload or a large response to a temporary file): they are
+# counted on one informational line and do not mark the run for review
+# (1.22.65).
 opt_log_warnings() {
-  local f=$1 label=$2 ere=$3 hits n line
+  local f=$1 label=$2 ere=$3 skip=${4:-} hits n line skipped=0
   hits=$(opt_log_new_lines "$f" | grep -E -- "$ere" || true)
+  if [[ -n $skip && -n $hits ]]; then
+    skipped=$(grep -cE -- "$skip" <<<"$hits" || true)
+    hits=$(grep -vE -- "$skip" <<<"$hits" || true)
+    (( skipped > 0 )) && opt_report "- ${label}: ${skipped} routine buffering notice(s) in \`${f}\` since start (a request or response body larger than its buffer went to a temporary file)"
+  fi
   [[ -n $hits ]] || return 0
   n=$(grep -c . <<<"$hits")
   opt_report "- ${label}: ${n} warning/error line(s) in \`${f}\` since start (review):"
@@ -3236,7 +3316,8 @@ verify_optimized_services() {
     opt_log_errors nginx nginx
     # Runtime warnings only: an upstream timeout or a client error is a
     # request's problem, not the configuration's.
-    opt_log_warnings "${LOG_ROOT}/nginx/error.log" nginx '\[(emerg|alert|crit|warn)\]'
+    opt_log_warnings "${LOG_ROOT}/nginx/error.log" nginx '\[(emerg|alert|crit|warn)\]' \
+      'an? (client request body|upstream response) is buffered to a temporary file'
   fi
   if [[ " ${OPT_DETECTED[*]} " == *" php:"* ]]; then
     (( ${OPT_PHP_OK:-0} )) || opt_report "- PHP: no primary pool was optimized; nginx upstream left unchanged"
@@ -3304,6 +3385,110 @@ verify_optimized_services() {
   return "$rc"
 }
 
+
+# The units whose restarts the report names (1.22.65): the web and data
+# tier.  A restart shows as a new ActiveEnterTimestampMonotonic; a reload
+# (nginx, PHP-FPM) keeps it.
+opt_watched_units() {
+  local u
+  for u in nginx mariadb valkey-server elasticsearch anubis centrifugo; do
+    printf '%s.service\n' "$u"
+  done
+  systemctl list-units --type=service --all --no-legend --plain 'php*-fpm.service' 2>/dev/null \
+    | awk '{print $1}'
+}
+# "MONOTONIC<TAB>WALLCLOCK" of UNIT's last activation; 0 when it is not active.
+opt_unit_active_since() {
+  systemctl show -p ActiveEnterTimestampMonotonic -p ActiveEnterTimestamp "$1" 2>/dev/null \
+    | awk -F= '$1 == "ActiveEnterTimestampMonotonic" { m = $2 } $1 == "ActiveEnterTimestamp" { w = $2 }
+      END { printf "%s\t%s", (m ~ /^[0-9]+$/ ? m : 0), w }' || true
+}
+opt_unit_mark() {
+  local u
+  OPT_UNIT_START=()
+  command -v systemctl >/dev/null 2>&1 || return 0
+  while IFS= read -r u; do
+    [[ -n $u ]] || continue
+    OPT_UNIT_START[$u]=$(opt_unit_active_since "$u")
+    OPT_UNIT_START[$u]=${OPT_UNIT_START[$u]%%$'\t'*}
+  done < <(opt_watched_units)
+}
+
+# Rewrite the "still running an upgraded library" line the apt step wrote
+# with what needrestart says now: units the run restarted later (a MariaDB
+# config restart, a Valkey build swap) are no longer named (1.22.65).
+opt_report_outdated_refresh() {
+  local idx=${OPT_OUTDATED_IDX:-} line u answered=0
+  local -a now=() gone=()
+  [[ $idx =~ ^[0-9]+$ && -n ${OPT_REPORT[$idx]:-} ]] || return 0
+  command -v needrestart >/dev/null 2>&1 || return 0
+  while IFS= read -r line; do
+    case $line in
+      NEEDRESTART-VER:*) answered=1 ;;
+      NEEDRESTART-SVC:*) now+=("${line#NEEDRESTART-SVC: }") ;;
+    esac
+  done < <(unset NEEDRESTART_SUSPEND; needrestart -b -r l 2>/dev/null || true)
+  # No answer (needrestart broken by the upgrade, a timeout): the line as
+  # apt left it is the best there is.
+  (( answered )) || return 0
+  line=${OPT_REPORT[$idx]#*: }
+  line=${line%%; restart them*}
+  # Gone from the list only counts as restarted for a unit that is running
+  # now; one that stopped or failed stays listed.
+  for u in $line; do
+    if [[ " ${now[*]} " != *" $u "* ]] && systemctl is-active --quiet "$u" 2>/dev/null; then
+      gone+=("$u")
+    else
+      [[ " ${now[*]} " == *" $u "* ]] || now+=("$u")
+    fi
+  done
+  (( ${#gone[@]} )) || return 0
+  if (( ${#now[@]} )); then
+    OPT_REPORT[idx]="- Services still running an upgraded library (not restarted by this run): ${now[*]}; restart them in a quiet moment (setup.sh --restart-all) or reboot (restarted later in this run: ${gone[*]})"
+  else
+    OPT_REPORT[idx]="- Services on an upgraded library: all restarted later in this run (${gone[*]})"
+  fi
+}
+
+# Read-only checks of the host as a whole, after the service checks
+# (1.22.65): which web/data units restarted during the run, failed systemd
+# units, and logrotate rules that error (a failing rule stops logrotate.service
+# every day and its logs grow unrotated).  Report only; never fails the run.
+# A logrotate dry run (-d): no log is rotated and the state file is not
+# written; its output, errors included, on stdout.
+opt_logrotate_dry() { timeout 60 logrotate -d /etc/logrotate.conf 2>&1 || true; }
+opt_report_system_health() {
+  local u was now failed out n line
+  opt_report_outdated_refresh
+  command -v systemctl >/dev/null 2>&1 || return 0
+  local -a restarted=()
+  for u in "${!OPT_UNIT_START[@]}"; do
+    was=${OPT_UNIT_START[$u]}
+    now=$(opt_unit_active_since "$u")
+    [[ $was =~ ^[1-9][0-9]*$ && ${now%%$'\t'*} =~ ^[1-9][0-9]*$ ]] || continue
+    (( ${now%%$'\t'*} != was )) || continue
+    restarted+=("${u%.service} (${now#*$'\t'})")
+  done
+  if (( ${#restarted[@]} )); then
+    opt_report "- Restarted during this run: $(printf '%s\n' "${restarted[@]}" | sort | paste -sd';' - | sed 's/;/; /g')"
+  fi
+  failed=$(systemctl --failed --no-legend --no-pager 2>/dev/null | failed_unit_names || true)
+  if [[ -n $failed ]]; then
+    opt_report "- systemd: failed unit(s): \`${failed//,/ }\` (review: \`systemctl status <unit>\`, \`journalctl -u <unit>\`)"
+  fi
+  if command -v logrotate >/dev/null 2>&1 && [[ -r /etc/logrotate.conf ]]; then
+    out=$(opt_logrotate_dry | grep -E '^error:' | sort -u || true)
+    if [[ -n $out ]]; then
+      n=$(grep -c . <<<"$out")
+      opt_report "- logrotate: ${n} error(s) in a dry run of /etc/logrotate.conf; each stops its rule from rotating (review):"
+      while IFS= read -r line; do
+        line=$(printf '%s' "$line" | tr '`' "'" | cut -c1-300)
+        opt_report "  \`${line}\`"
+      done < <(head -n 3 <<<"$out")
+    fi
+  fi
+  return 0
+}
 write_optimize_report() {
   local file line
   # Nanoseconds keep two runs in the same second from overwriting each other.
@@ -3312,6 +3497,7 @@ write_optimize_report() {
     echo "# setup.sh --optimize report"
     echo
     echo "- Generated: $(date -Is)"
+    echo "- setup.sh: ${SCRIPT_VERSION:-unknown}"
     echo "- Host: $(hostname 2>/dev/null || echo unknown)"
     echo "- OS: $(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-unknown}")"
     echo "- CPU: $(nproc) threads"
