@@ -324,7 +324,9 @@ check "build_reason_line: the serving line drops its own prefix and the extensio
   test "$(brl "PHP 8.5" "PHP 8.5: build 8.5.13 (clang 23), bolt=1, exts=ctype,curl" "stale: redis none -> 6.3.0")" = "PHP 8.5: rebuilding (now: build 8.5.13 (clang 23), bolt=1) because redis none -> 6.3.0"
 
 # 1.22.41: the heartbeat prints while a long step runs, stops at once, and a
-# caller inside $(...) does not wait for it.
+# caller inside $(...) does not wait for it.  The first tick may read 1-3 s: the
+# elapsed time is whole seconds from `date +%s`, and a busy CI runner adds
+# its own delay (1.22.66 CI).
 hb() {
   bash -c '_timestamp() { :; }; C_BLUE=; C_RESET=
     eval "$(sed -n "/^info() /p" "$1/lib/common.sh")"
@@ -335,7 +337,7 @@ hb() {
 }
 out=$(hb)
 check "heartbeat: prints the label, elapsed seconds and log while running" \
-  bash -c '[[ $1 == *"PHP 8.5: build: still running (1 s; log: /x.log)"* ]]' _ "$out"
+  bash -c '[[ $1 == *"PHP 8.5: build: still running ("[1-3]" s; log: /x.log)"* ]]' _ "$out"
 check "heartbeat: a caller in \$(...) returns its own output" bash -c '[[ $1 == *"x=captured"* ]]' _ "$out"
 check "heartbeat: stop returns at once" bash -c '[[ $1 == *"stop=0"* ]]' _ "$out"
 check "--optimize passes the live reporter to the three build ensures" \
