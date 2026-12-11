@@ -459,19 +459,30 @@ in front of uncached PHP pages.  Off by default; recorded as `ANUBIS` in
   gate, only the XenForo gate is enabled and the report says why (`Anubis: on
   (XenForo only: ...)`); the next `--optimize` retries all four.
 
-| Request | Counted | Challenged |
-|---|---|---|
-| static files, guest-cache hits, WebSockets, `/job.php`, `/.within.website/` | never | never |
-| loopback, search-engine crawler ranges (Google, Bing, Apple, DuckDuckGo published lists, refreshed daily; User-Agent alone never trusted) | never | never |
-| other uncached PHP (cache miss, member page, POST, XHR) | 4 a minute per address (IPv6 per /64) | the 5th within the minute |
-| valid pass cookie | no | no (login/search POSTs still meet the credential limit) |
+| Request (no pass cookie) | Challenged |
+|---|---|
+| static files, guest-cache hits, WebSockets, `/job.php`, `/.within.website/` | never |
+| loopback, search-engine crawler ranges (Google, Bing, Apple, DuckDuckGo published lists, refreshed daily; User-Agent alone never trusted) | never |
+| login, register, password reset, search and contact POSTs | never (credential limit: 20 a minute after a burst of 10, then 429, pass holders included) |
+| the app's own resources: XenForo attachments, XFMG full media, RSS (forums, featured, search forums, XFMG), `oembed.php`, `embed.php`, service worker, payment callbacks; WordPress feeds, sitemaps (core and SEO plugins), post embeds, WooCommerce `wc-api`; Chevereto oEmbed (never with a route override such as `_xfRoute`) | never |
+| AJAX (`X-Requested-With: XMLHttpRequest`), API routes (`/api/`, `/rest/vN/`, `/wp-json/`, `?rest_route=`, `admin-ajax.php`, `wc-ajax`, CORS preflights) and form POSTs (any POST, PUT, PATCH, DELETE) | after the limit: reads 30 a minute after a burst of 60, POSTs 60 a minute after 200, per address (IPv6 per /64) |
+| any other uncached PHP page (cache miss, member page, admin page) | the first one (1.22.63; before, 4 a minute passed) |
+
+With a valid pass cookie nothing is challenged; login/search POSTs still
+meet the credential limit.  Link-preview bots (Facebook, X, Discord, Slack)
+get the challenge on pages not in the guest cache, so their cards show the
+"Bot Check" title for those pages.  Short links of Polr or Shlink (generic PHP)
+are pages too: a visitor without a pass cookie solves the challenge before
+the redirect, and a client without JavaScript cannot follow them.  With
+Anubis down, pages are served unchecked (2 a second after a burst of 30 per
+address) and a request over a limit gets 429.
 
 - The challenge page (about 6 KB, `429`, `no-store`) solves a SHA-256 proof of
   work (difficulty 4) and reloads.  It is neutral: it says "Bot Check", links
   nowhere, and has a card layout with dark mode.  The pass cookie
   `uss_pass-auth` is signed with the host's ed25519 key, bound to the
   address (IPv6: /64), valid 7 days.
-  Members count until they pass once; browsers without JavaScript cannot pass.
+  Members are challenged once too; browsers without JavaScript cannot pass.
 - Built per host from
   [`droplinxuser/anubis-compiled`](https://github.com/droplinxuser/anubis-compiled)
   branch `uss` (upstream 1.29.0-pre1, a pre-release, stripped of branding,

@@ -444,6 +444,9 @@ purge_run() ( # FUNC [PHP_VER]
   nginx_build_purge() { :; }
   valkey_build_purge() { :; }
   php_build_purge() { :; }
+  # 1.22.63: the real one ran tools/anubis-build.sh remove and deleted
+  # /etc/nginx/h5bp/anubis/enabled on the host running the suite.
+  anubis_purge() { printf 'anubis_purge\n' >> "$PIN_DIR/calls"; }
   setup_build_remove_shared_units_if_last() { printf 'shared %s\n' "$1" >> "$PIN_DIR/calls"; }
   cron_remove_line() { :; }
   systemctl() { return 1; }
@@ -458,6 +461,7 @@ check "purge nginx drops the nginx and Angie patterns" \
 check "purge keeps the pin header" grep -qxF "$PIN_HEAD" "$PIN"
 check "purge keeps the Pin-Priority line" grep -qx 'Pin-Priority: -1' "$PIN"
 check "purge nginx stops nginx" grep -qx 'stop nginx' "$PIN_DIR/calls"
+check "purge nginx removes the Anubis gate (stubbed here)" grep -qx 'anubis_purge' "$PIN_DIR/calls"
 purge_run purge_valkey || true
 check "purge valkey drops valkey-server and valkey-tools" \
   test "$(pin_pkgs)" = 'libapache2-mod-php* php-* php[0-9]*'

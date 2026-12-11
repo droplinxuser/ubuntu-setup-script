@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Anubis for the optional nginx challenge gate (setup.sh --nginx anubis=on,
-# --optimize anubis=on; 1.22.51).  Uncached PHP pages count 4 a minute per
-# address; the 5th gets Anubis's proof-of-work page instead (nginx side:
+# --optimize anubis=on; 1.22.51).  An uncached PHP page without a pass cookie
+# gets Anubis's proof-of-work page instead (1.22.63; nginx side:
 # server-configs-nginx h5bp/anubis).  This tool compiles, installs and runs
 # the binary and keeps the search-engine crawler list nginx exempts.
 #

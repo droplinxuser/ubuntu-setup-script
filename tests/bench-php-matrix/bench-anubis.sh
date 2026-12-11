@@ -1,25 +1,34 @@
 #!/usr/bin/env bash
 # A/B of the Anubis gate (setup.sh --nginx anubis=on, 1.22.51) on the
 # XenForo audit vhost: the same nginx, PHP and Anubis, with the gate's nginx
-# includes present (on) or removed (off), rounds interleaved (off/on, then
-# on/off).  Anubis keeps running in both arms; only nginx's path changes.
+# includes present (on), removed (off) or taken from another set (ARMS),
+# the arm order rotated every round.  Anubis keeps running in every arm;
+# only nginx's path changes.
 #
 #   T1 guest cached /        loopback; a HIT is served before the gate
-#   T2 guest uncached /      loopback (exempt: empty limiter key), so the
-#                            gate's maps and limit_req run but never count
+#   T2 guest uncached /      loopback (trusted: never challenged), so the
+#                            gate's maps and limit_req run but never limit
 #   T3 pass holder uncached  loopback with a solved uss_pass-auth cookie: one
 #                            auth_request to Anubis per page, the path of
 #                            every visitor who passed the challenge (the
-#                            cookie is routed to the gate before any counter)
-#   (T4, the check URL requested directly, is gone: since 1.22.52 the
-#   location is internal and answers 404 outside the auth_request; T3
-#   carries the subrequest's cost.  The script checks the 404 once.)
+#                            cookie is routed to the gate before any limit;
+#                            the check URL itself is internal: 404 outside
+#                            the auth_request, checked once)
 # Each tier: gate (status and marker), warm-up, wrk -t4 -c<C> -d<S>s
 # --latency.  Output: OUTDIR/results-STAMP.tsv (arm round tier rps p50 p99
 # non2xx) and the per-arm medians on stdout.
 #
+#   T4 member + pass       loopback, a logged-in member (MEMBER_COOKIE:
+#                            xf_user/xf_session from a real login) with the
+#                            pass cookie: the gate path of a member
+#   T5 member, no pass     the same member without the pass cookie
+#                            (loopback: exempt, so maps only)
+# ARMS (default "off on"): "on" copies available/, "off" empties enabled/,
+# any other NAME copies available-NAME/ (e.g. the previous release's gate
+# files for an old-vs-new A/B).  The arm order rotates every round.
+#
 # Usage (root, on the bench host; wrk installed; PLAIN=1 deploy-xf.sh):
-#   ROUNDS=5 CONNS=100 SECS=10 bench-anubis.sh
+#   ROUNDS=5 CONNS=100 SECS=10 [ARMS="off old on"] [MEMBER_COOKIE=...] bench-anubis.sh
 set -Eeuo pipefail
 export LC_ALL=C
 (( EUID == 0 )) || { echo "run as root" >&2; exit 1; }
@@ -28,6 +37,8 @@ XF=${XF_DOMAIN:-xf.test.local}
 ROUNDS=${ROUNDS:-5}
 CONNS=${CONNS:-100}
 SECS=${SECS:-10}
+ARMS=${ARMS:-off on}
+MEMBER_COOKIE=${MEMBER_COOKIE:-}
 OUTDIR=${OUTDIR:-/root/audit/bench-anubis}
 NGINX_DIR=${NGINX_DIR:-/etc/nginx}
 NGINX=${NGINX:-nginx}
@@ -45,9 +56,14 @@ restore() {
   if (( WAS_ON )); then arm on; else arm off; fi
   rm -rf "$T"
 }
-arm() { # on|off
-  if [[ $1 == on ]]; then install -d "$D/enabled"; cp "$D"/available/*.conf "$D/enabled/"
-  else rm -f "$D"/enabled/*.conf; fi
+arm() { # on|off|NAME (available-NAME/)
+  rm -f "$D"/enabled/*.conf
+  case $1 in
+    off) ;;
+    on) install -d "$D/enabled"; cp "$D"/available/*.conf "$D/enabled/" ;;
+    *) [[ -d $D/available-$1 ]] || { echo "no $D/available-$1" >&2; exit 1; }
+       install -d "$D/enabled"; cp "$D/available-$1"/*.conf "$D/enabled/" ;;
+  esac
   "$NGINX" -t -q && "$NGINX" -s reload; sleep 2
 }
 trap restore EXIT
@@ -80,6 +96,10 @@ TIERS=(
   "T2|https://$XF/|data-logged-in=\"false\"|127.0.0.1|Cookie: xf_session=bench-bypass"
   "T3|https://$XF/|data-logged-in=\"false\"|127.0.0.1|Cookie: xf_session=bench-bypass; uss_pass-auth=$PASS"
 )
+if [[ -n $MEMBER_COOKIE ]]; then
+  TIERS+=("T4|https://$XF/|data-logged-in=\"true\"|127.0.0.1|Cookie: $MEMBER_COOKIE; uss_pass-auth=$PASS"
+          "T5|https://$XF/|data-logged-in=\"true\"|127.0.0.1|Cookie: $MEMBER_COOKIE")
+fi
 # wrk connects to the URL's host: T2/T3 use the address with a Host header.
 run_tier() { # arm round spec
   local a=$1 r=$2 label url marker conn hdr code out wurl rps p50 p99 non2xx
@@ -102,8 +122,9 @@ run_tier() { # arm round spec
 }
 printf 'arm\tround\ttier\trps\tp50\tp99\tnon2xx\n' > "$RES"
 for (( r = 1; r <= ROUNDS; r++ )); do
-  order="off on"; (( r % 2 == 0 )) && order="on off"
-  for a in $order; do
+  read -ra al <<<"$ARMS"; order=()
+  for (( i = 0; i < ${#al[@]}; i++ )); do order+=("${al[(i + r - 1) % ${#al[@]}]}"); done
+  for a in "${order[@]}"; do
     arm "$a"
     for spec in "${TIERS[@]}"; do run_tier "$a" "$r" "$spec"; done
   done

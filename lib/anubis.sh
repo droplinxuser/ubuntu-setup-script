@@ -5,11 +5,12 @@
 #   ANUBIS=1 in /etc/default/setup-tuning (SETUP_ANUBIS for one run).
 #
 # Off by default.  On, every uncached PHP page of a XenForo, WordPress,
-# Chevereto or generic PHP site (h5bp/php.conf; 1.22.56) counts 4 a minute
-# per address and the 5th gets Anubis's proof-of-work page in its place (429); solving it
-# sets a signed pass cookie (7 days, bound to the address) that skips the
-# counter.  Guest-cache hits, static files, WebSockets, loopback and the
-# search engines' published crawler ranges never count.  The nginx side is
+# Chevereto or generic PHP site (h5bp/php.conf; 1.22.56) gets Anubis's
+# proof-of-work page in its place (429) at once (1.22.63; no per-minute
+# counter); solving it sets a signed pass cookie (7 days, bound to the
+# address).  Guest-cache hits, static files, WebSockets, loopback, the search
+# engines' published crawler ranges, credential POSTs and resource routes
+# never see it; AJAX, API routes and form POSTs are limited instead.  The nginx side is
 # server-configs-nginx h5bp/anubis (available/ -> enabled/ here); the binary,
 # unit, key and crawler list are tools/anubis-build.sh's.  Needs nginx with
 # auth_request (recipe 9, 1.22.51).  Anubis down: nginx serves every page
@@ -243,7 +244,7 @@ anubis_purge() {
 # The dry-run plan line.
 anubis_plan_text() {
   if [[ ${ANUBIS:-0} == 1 ]]; then
-    printf 'Anubis challenge on (uncached PHP pages of XenForo, WordPress, Chevereto and generic PHP sites, 4 a minute per address; compiled on this host with a temporary Go toolchain)'
+    printf 'Anubis challenge on (uncached PHP pages of XenForo, WordPress, Chevereto and generic PHP sites, challenged on the first uncached page; compiled on this host with a temporary Go toolchain)'
   elif anubis_present; then
     printf 'Anubis challenge off (gate, unit and binary removed)'
   else

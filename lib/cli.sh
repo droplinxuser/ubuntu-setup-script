@@ -77,11 +77,13 @@ Services (optional; only the ones listed are installed):
       configuration tree (server-configs-nginx layout under /etc/nginx).
       anubis=on (off by default; recorded as ANUBIS in
       /etc/default/setup-tuning, SETUP_ANUBIS=0|1 for one run) adds a
-      proof-of-work challenge to uncached PHP pages only: 4 a minute per
-      address, the 5th gets the challenge (429) in place of the page, and a
-      solved challenge sets a signed 7-day pass cookie bound to the address.
-      Guest-cache hits, static files, WebSockets, loopback and the search
-      engines' published crawler ranges (refreshed daily) never count.
+      proof-of-work challenge to uncached PHP pages only: the first one a
+      visitor without a pass cookie opens gets the challenge (429) in place
+      of the page, and a solved challenge sets a signed 7-day pass cookie
+      bound to the address.  Guest-cache hits, static files, WebSockets,
+      loopback, the search engines' published crawler ranges (refreshed
+      daily), login/register/search POSTs, attachments, feeds and oEmbed
+      never see it; AJAX, API routes and form POSTs are limited per address.
       Anubis is compiled on the host from the project's fork with a
       temporary Go toolchain; if it stops, pages are served without the
       check.  off removes the gate, its unit, binary, key and verdict cache.

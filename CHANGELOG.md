@@ -8,6 +8,41 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.63 (2026-12-11)
+
+- **Anubis: the challenge on the first uncached page (server-configs-nginx
+  1.7.20).**  `anubis=on` no longer lets 4 uncached PHP pages a minute
+  through: a visitor without a pass cookie gets the challenge on the first
+  page that reaches PHP, on XenForo, WordPress, Chevereto and generic PHP
+  sites, with the same nginx rule per app.  Guest-cache hits and static
+  files never see it, so cached guest pages keep their speed.
+  An expired cached page is served as is to a visitor without a pass
+  cookie (the challenge only when there is no cached copy at all); pass
+  holders, loopback and crawlers refresh it.
+  - Never challenged: loopback, verified search-engine crawlers,
+    login/register/search/contact POSTs (the credential limit still answers
+    429, pass holders included), and each app's resources: XenForo
+    attachments, XFMG full media, RSS, oEmbed, embeds, the service worker,
+    payment callbacks; WordPress feeds, sitemaps (core and SEO plugins),
+    post embeds, WooCommerce `wc-api`; Chevereto oEmbed; robots.txt,
+    favicon.ico and `/.well-known/` on every site.
+  - AJAX, API routes (including Shlink's `/rest/` and CORS preflights) and
+    form POSTs cannot show a challenge without losing the request (a guest
+    who only read cached pages has no pass cookie), so without one they are
+    limited instead: AJAX and API reads to 30 a minute after a burst of 60
+    per address, POSTs and uploads to 60 a minute after 200; over it, the
+    challenge.
+  - With Anubis down, a request over a limit gets 429 instead of being
+    served unchecked.
+  - `anubis-probe.sh` and `anubis-probe-apps.sh` test the new rule, its
+    exemptions, route-override and cross-app look-alikes, and the
+    credential limit, expired cache entries; `bench-anubis.sh` takes `ARMS` (e.g. old vs new gate
+    files) and logged-in member tiers.
+- **Tests: the unit suite no longer removes a real Anubis install.**
+  `t-glue.sh` stubbed the nginx, PHP and Valkey purges but not
+  `anubis_purge` (called by `purge_nginx` since 1.22.51), so running the
+  suite on a host with `anubis=on` stopped and removed the gate.
+
 ## 1.22.62 (2026-12-11)
 
 Pair: server-configs-nginx 1.7.19.  Every live host has run 1.22.61

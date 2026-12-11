@@ -217,7 +217,7 @@ ANUBIS_NGINX_DIR=$TMP/ng
 check "refresh: deploy_nginx_tree refreshes after the rsync and before nginx -t" \
   bash -c 'b=$(sed -n "/^deploy_nginx_tree()/,/^}/p" "$1"); r=$(grep -n "^  rsync -a" <<<"$b" | cut -d: -f1); a=$(grep -n "anubis_includes_refresh \"\$target\"" <<<"$b" | cut -d: -f1); t=$(grep -n "if ! nginx_test_tree" <<<"$b" | cut -d: -f1); [[ -n $r && -n $a && -n $t ]] && (( r < a && a < t ))' _ "$ROOT/lib/web.sh"
 
-check "plan: on names the 4-a-minute rule" has "$( ANUBIS=1; anubis_plan_text )" "4 a minute"
+check "plan: on names the first-page rule" has "$( ANUBIS=1; anubis_plan_text )" "challenged on the first uncached page"
 check "plan: off on a host without it says off" test "$( ANUBIS=0; anubis_present() { return 1; }; anubis_plan_text )" = "Anubis challenge off"
 check "apply: refuses an nginx without auth_request and leaves the gate off" \
   bash -c 'grep -q -- "--with-http_auth_request_module" "$1/lib/anubis.sh" && grep -q -- "--with-http_auth_request_module" "$1/tools/nginx-build.sh"' _ "$ROOT"
