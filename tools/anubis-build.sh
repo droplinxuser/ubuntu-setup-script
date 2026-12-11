@@ -14,6 +14,7 @@
 #   /etc/systemd/system/anubis.service   our unit (marker line)
 #   /run/anubis/anubis.sock              0660 in an anubis 0750 directory; www-data
 #                                        is in group anubis (nginx only)
+#   /run/anubis/metrics.sock             Prometheus metrics, same mode (1.22.67)
 #   NGINX/h5bp/anubis/seo-bots.geo       search-engine crawler ranges (daily)
 #   /var/cache/setup-anubis/seo/         the last good list of each engine
 #
@@ -138,6 +139,11 @@ RuntimeDirectory=anubis
 RuntimeDirectoryMode=0750
 ExecStart=$CURRENT
 Environment=SOCKET_MODE=0660 GOMAXPROCS=$procs GOMEMLIMIT=${mem}MiB GOGC=200
+# Prometheus metrics (1.22.67) on a second socket in the same directory and
+# mode; nginx serves them behind basic auth (/setup-anubis-metrics).  The
+# counters exist either way; this only adds the listener.  No pprof: that
+# needs the policy's metrics debug switch, which the gate never sets.
+Environment=METRICS_BIND=$RUN_DIR/metrics.sock METRICS_BIND_NETWORK=unix
 Restart=always
 RestartSec=2
 LimitNOFILE=65536

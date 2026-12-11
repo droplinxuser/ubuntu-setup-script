@@ -515,8 +515,18 @@ rule (it cannot be tested from the server).
   `GOAMD64` v3/v2/v1 from the CPU flags) stays.
 - Unit: `GOMAXPROCS` half the CPUs (1-4), `GOMEMLIMIT` RAM/32 (64-512 MiB, in
   the memory plan), `MemoryMax` twice that; listens only on
-  `/run/anubis/anubis.sock` (group `anubis`, which nginx's user joins); no
-  network (`RestrictAddressFamilies=AF_UNIX`).
+  `/run/anubis/anubis.sock` and the metrics socket `/run/anubis/metrics.sock`
+  (group `anubis`, which nginx's user joins); no network
+  (`RestrictAddressFamilies=AF_UNIX`).
+- Metrics (1.22.67): every gated site answers `GET /setup-anubis-metrics`
+  with Anubis's Prometheus counters (challenges issued and passed, policy
+  verdicts, Go runtime), behind basic auth.  The login is made on the first
+  run with `anubis=on` and kept: user `metrics`, password in
+  `/root/anubis-metrics.txt` (0600), SHA-512 hash in
+  `/etc/nginx/htpasswd/anubis-metrics` (0640, nginx's group).  Delete both
+  files and run `--optimize` for a new password.  Never cached, never
+  challenged, not logged, GET/HEAD only, 60 a minute per address after 30.
+  Behind Cloudflare the URL works as is (the response is `no-store`).
 - `setup-build-refresh.timer` refreshes the crawler list daily and rebuilds
   when the pinned commit or CPU level changed.
 - Anubis down: nginx fails open (2 s timeouts), 2 requests a second after a
@@ -525,9 +535,9 @@ rule (it cannot be tested from the server).
 - nginx caches a "valid" verdict 5 minutes per cookie and address
   (`/home/anubis_cache`, 4 MB zone); refusals are never stored.
 - `anubis=off` (or `--purge nginx`) removes the gate, unit, binary, key,
-  crawler list and verdict cache.
+  crawler list, verdict cache and metrics login.
 - Requires nginx with `auth_request` (build recipe 9) and nginx tree 1.7.10
-  (1.7.11 for the limits above).
+  (1.7.11 for the limits above, 1.7.23 for the metrics page).
 
 ### PHP (`--php`)
 

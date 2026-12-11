@@ -8,6 +8,38 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.67 (2026-12-11)
+
+Anubis's metrics, readable in a browser.
+
+- **`/setup-anubis-metrics` on every site with the Anubis gate.**  The
+  unit starts Anubis's Prometheus listener on a second Unix socket,
+  `/run/anubis/metrics.sock` (`METRICS_BIND`, `METRICS_BIND_NETWORK=unix`;
+  same 0660 mode and 0750 directory as the gate's socket, still no network
+  family in the sandbox), and server-configs-nginx 1.7.23 serves it at
+  `GET /setup-anubis-metrics` behind basic auth: challenges issued and
+  passed, policy verdicts and the Go runtime, the numbers the 1.22.65 log
+  review could not give (nginx access logs are off).  The first run with
+  `anubis=on` makes the login and later runs keep it: user `metrics`, a
+  random 24-character password in `/root/anubis-metrics.txt` (0600), its
+  SHA-512 crypt hash in `/etc/nginx/htpasswd/anubis-metrics` (0640 root:
+  nginx's group, so the deploy's normaliser keeps it private).  A lost hash
+  file is rebuilt from the kept password; delete both files and run
+  `--optimize` for a new one.  `anubis=off` and `--purge nginx` remove both.
+  The page is never cached (`no-store`, `X-Accel-Expires: 0` for a front
+  proxy's cache), never challenged, not logged, GET/HEAD only, 60 a minute
+  per address after 30.  The counters start at zero when Anubis restarts.
+  The run's Anubis line names the page and the credentials file; when the
+  login cannot be made it says so, and the page refuses every login (403).
+- **Measured, no change in speed.**  Xeon E-2236 test host, XenForo with the
+  gate on, 11-12 interleaved rounds per arm (wrk, 100 connections, 10 s),
+  metrics listener off vs on, medians: guest cached 44,800 vs 45,372 req/s
+  (p99 2.53 vs 2.47 ms); guest uncached 505.6 vs 511.5; pass holder (one
+  Anubis check per page) 484.8 vs 486.2 (p99 238.7 vs 219.5 ms); member with
+  pass 405.4 vs 403.9 (p99 277 vs 283 ms, inside its round-to-round spread
+  of 263-292 ms); member without pass 404.0 vs 404.5.  0 errors.  The
+  listener waits on its socket and does no work until the page is opened.
+
 ## 1.22.66 (2026-12-11)
 
 The follow-ups of the 1.22.65 fleet review: cpufrequtils removed, three

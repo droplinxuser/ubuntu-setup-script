@@ -24,12 +24,15 @@ ANUBIS_NGINX_DIR=/etc/nginx
 # The verdict cache of the nginx tree (proxy_cache_path in
 # h5bp/anubis/available/http.conf); nginx creates it, off removes it.
 ANUBIS_CACHE_DIR=/home/anubis_cache
+# The metrics login (1.22.67): user and password, root only.
+ANUBIS_METRICS_CRED=/root/anubis-metrics.txt
 # Only the unit tests may point these elsewhere: a stray export in an
 # operator shell must never steer the rm -rf of the off path (1.22.52).
 if [[ ${SETUP_TEST_SOURCE_ONLY:-0} == 1 ]]; then
   ANUBIS_BUILD_ROOT=${SETUP_TEST_ANUBIS_BUILD_ROOT:-$ANUBIS_BUILD_ROOT}
   ANUBIS_NGINX_DIR=${SETUP_TEST_ANUBIS_NGINX_DIR:-$ANUBIS_NGINX_DIR}
   ANUBIS_CACHE_DIR=${SETUP_TEST_ANUBIS_CACHE_DIR:-$ANUBIS_CACHE_DIR}
+  ANUBIS_METRICS_CRED=${SETUP_TEST_ANUBIS_METRICS_CRED:-$ANUBIS_METRICS_CRED}
 fi
 ANUBIS_BUILD_TOOL=$ANUBIS_BUILD_ROOT/anubis-build.sh
 ANUBIS_CLI=""
@@ -285,6 +288,55 @@ anubis_cdn_check() { # all|xf
 # The rule that fixes a dropped pass cookie, for the report.
 ANUBIS_CDN_RULE='a Cloudflare Cache Rule "URI Path starts with /.within.website/x/cmd/anubis/api/" set to Bypass cache'
 
+# Anubis's Prometheus metrics (1.22.67): the unit serves them on
+# /run/anubis/metrics.sock (tools/anubis-build.sh) and every gated site
+# answers GET /setup-anubis-metrics behind basic auth (server-configs-nginx
+# h5bp/anubis/locations.conf).  The password is made once and kept: a
+# root-only credentials file holds it, the nginx password file only its
+# SHA-512 crypt hash (0640 root:<worker group>, nginx_secure_auth_files).
+anubis_metrics_cred_file() { printf '%s' "$ANUBIS_METRICS_CRED"; }
+anubis_metrics_htpasswd() { printf '%s' "${ANUBIS_NGINX_DIR}/htpasswd/anubis-metrics"; }
+anubis_metrics_auth_ensure() {
+  local cred htp pw hash group tmp
+  cred=$(anubis_metrics_cred_file); htp=$(anubis_metrics_htpasswd)
+  pw=""
+  # A missing file is the first run, not an error (callers may run errexit).
+  if [[ -f $cred && ! -L $cred ]]; then pw=$(sed -n 's/^password=//p' "$cred" | head -n 1 || true); fi
+  if [[ ! $pw =~ ^[A-Za-z0-9]{20,}$ ]]; then
+    pw=$(openssl rand -base64 48 2>/dev/null | tr -dc 'A-Za-z0-9' | cut -c1-24 || true)
+    [[ ${#pw} -eq 24 ]] || { warn "Anubis metrics: could not make a password (openssl)"; return 1; }
+    rm -f -- "$cred"
+    if ! ( umask 077
+           printf '%s\n' "# Anubis metrics (setup.sh): GET https://<gated site>/setup-anubis-metrics" \
+             "user=metrics" "password=${pw}" > "$cred.new" && mv -f "$cred.new" "$cred" ); then
+      rm -f -- "$cred.new"; warn "Anubis metrics: could not write $cred"; return 1
+    fi
+  fi
+  chmod 600 "$cred" || return 1
+  # Kept when it already holds this password (same salt, same hash).
+  local cur="" salt=""
+  [[ -f $htp ]] && cur=$(sed -n 's/^metrics://p' "$htp" | head -n 1)
+  salt=$(sed -n 's/^\$6\$\([^$]*\)\$.*/\1/p' <<< "$cur")
+  if [[ -n $salt && $(printf '%s' "$pw" | openssl passwd -6 -salt "$salt" -stdin 2>/dev/null) == "$cur" ]]; then
+    return 0
+  fi
+  hash=$(printf '%s' "$pw" | openssl passwd -6 -stdin 2>/dev/null) || { warn "Anubis metrics: openssl passwd failed"; return 1; }
+  [[ $hash == \$6\$* ]] || { warn "Anubis metrics: unexpected password hash"; return 1; }
+  group=$(nginx_auth_group "$ANUBIS_NGINX_DIR" 2>/dev/null || echo www-data)
+  install -d -m 755 "${htp%/*}" || return 1
+  tmp=$(mktemp "${htp}.XXXXXX") || return 1
+  # Every step checked: a short write (full disk) or a file nginx's workers
+  # cannot read must never replace a working password file.
+  if printf 'metrics:%s\n' "$hash" > "$tmp" && chown "root:${group}" "$tmp" \
+     && chmod 640 "$tmp" && mv -f "$tmp" "$htp"; then
+    return 0
+  fi
+  rm -f -- "$tmp"
+  warn "Anubis metrics: could not write $htp"
+  return 1
+}
+anubis_metrics_auth_remove() { rm -f -- "$(anubis_metrics_htpasswd)" "$(anubis_metrics_cred_file)"; }
+
 # Converge the host to ANUBIS.  REPORT is a function taking one line (info,
 # opt_report_live).  A failure leaves the gate off and nginx serving.
 anubis_apply() { # report-fn
@@ -294,8 +346,8 @@ anubis_apply() { # report-fn
     anubis_present || { ANUBIS_SUMMARY="off"; return 0; }
     if anubis_includes_sync off; then anubis_reload_nginx "$out" || rc=1; fi
     [[ -x $ANUBIS_BUILD_TOOL ]] && bash "$ANUBIS_BUILD_TOOL" remove >/dev/null 2>&1 || true
-    if (( rc == 0 )); then rm -rf -- "$ANUBIS_CACHE_DIR"; fi
-    ANUBIS_SUMMARY="off (gate, unit, binary, key and verdict cache removed)"
+    if (( rc == 0 )); then rm -rf -- "$ANUBIS_CACHE_DIR"; anubis_metrics_auth_remove; fi
+    ANUBIS_SUMMARY="off (gate, unit, binary, key, verdict cache and metrics login removed)"
     "$out" "Anubis: ${ANUBIS_SUMMARY}"
     return "$rc"
   fi
@@ -313,6 +365,11 @@ anubis_apply() { # report-fn
     anubis_includes_sync off && anubis_reload_nginx "$out" || true
     "$out" "Anubis: ${ANUBIS_SUMMARY}"; return 1
   fi
+  # Before the gate's includes reach nginx: its metrics location reads the
+  # password file per request.  Without it the page refuses every login
+  # (403): it fails closed.
+  local metrics="; metrics: GET /setup-anubis-metrics on a gated site (user and password in $(anubis_metrics_cred_file))"
+  anubis_metrics_auth_ensure || metrics="; **metrics login not created** (log above): /setup-anubis-metrics refuses every login (403)"
   local geo=${ANUBIS_NGINX_DIR}/h5bp/anubis/seo-bots.geo g0 g1
   g0=$(cksum 2>/dev/null < "$geo" || true)
   ANUBIS_SEO_NO_RELOAD=1 bash "$ANUBIS_BUILD_TOOL" seo || true
@@ -355,7 +412,7 @@ anubis_apply() { # report-fn
   [[ -z $ANUBIS_CDN_LOCAL ]] || cdn+="; CDN not checked for ${ANUBIS_CDN_LOCAL}: the name resolves to this server here (an /etc/hosts entry?)"
   (( ANUBIS_CDN_NOTREADY == 0 )) || cdn+="; **CDN check not run**: nginx did not serve the new configuration within 10 s; run --optimize again to check"
   (( ANUBIS_CDN_SKIPPED == 0 )) || cdn+="; ${ANUBIS_CDN_SKIPPED} more names not checked (16 per run)"
-  ANUBIS_SUMMARY="on ($apps): $(bash "$ANUBIS_BUILD_TOOL" status 2>/dev/null)${cdn}"
+  ANUBIS_SUMMARY="on ($apps): $(bash "$ANUBIS_BUILD_TOOL" status 2>/dev/null)${cdn}${metrics}"
   "$out" "Anubis: ${ANUBIS_SUMMARY}"
   return 0
 }
@@ -364,6 +421,7 @@ anubis_apply() { # report-fn
 anubis_purge() {
   [[ -x $ANUBIS_BUILD_TOOL ]] && bash "$ANUBIS_BUILD_TOOL" remove || true
   rm -rf "${ANUBIS_NGINX_DIR}/h5bp/anubis/enabled" "${ANUBIS_NGINX_DIR}/h5bp/anubis/seo-bots.geo" "$ANUBIS_CACHE_DIR"
+  anubis_metrics_auth_remove
 }
 
 # The dry-run plan line.

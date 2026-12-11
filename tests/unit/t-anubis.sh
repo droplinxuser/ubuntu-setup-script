@@ -71,6 +71,8 @@ for l in User=anubis RuntimeDirectory=anubis RuntimeDirectoryMode=0750 RestrictA
          SystemCallFilter=@system-service SystemCallFilter=~@privileged SystemCallErrorNumber=EPERM; do
   check "unit: $l" line "$U" "$l"
 done
+check "unit: metrics on a Unix socket next to the gate's (1.22.67)" \
+  line "$U" "Environment=METRICS_BIND=/run/anubis/metrics.sock METRICS_BIND_NETWORK=unix"
 check "unit: no network family, no writable path, no capability" \
   bash -c '! grep -qE "AF_INET|ReadWritePaths|AmbientCapabilities=.+|CapabilityBoundingSet=.+" <<<"$1"' _ "$U"
 
@@ -115,6 +117,7 @@ check "ensure: a rollback restores the previous build.info with the binary" \
 
 # ------------------------------------------------------------ lib/anubis.sh
 export SETUP_TEST_SOURCE_ONLY=1 SETUP_STATE_DIR=$TMP/state SETUP_TUNING_FILE=$TMP/setup-tuning
+export SETUP_TEST_ANUBIS_METRICS_CRED=$TMP/anubis-metrics.txt
 unset ANUBIS SETUP_ANUBIS ANUBIS_CLI
 source "$ROOT/setup.sh"
 trap - ERR
@@ -346,6 +349,71 @@ wait_case() { # curl-headers
 check "cdn wait: the probe already served -> 0 at once" test "$(wait_case "${P302}x-uss-cdn-probe: 1\r\n")" = "rc=0 sleeps=0"
 check "cdn wait: nginx answers without the probe for 10 s -> 1" test "$(wait_case 'HTTP/2 404\r\n')" = "rc=1 sleeps=40"
 check "cdn wait: not served on loopback -> 0 after one short sleep" test "$(wait_case '')" = "rc=0 sleeps=1"
+
+# ------------------------------------------------------------ metrics (1.22.67)
+mtest() { # runs the login helpers against a private nginx dir and cred file
+  ( ANUBIS_NGINX_DIR=$TMP/mx/nginx ANUBIS_METRICS_CRED=$TMP/mx/cred
+    nginx_auth_group() { printf '%s' "$(id -gn)"; }
+    chown() { [[ ${MX_CHOWN_FAIL:-0} == 0 ]]; }   # root: is not ours to give here
+    warn() { printf 'WARN %s\n' "$*"; }
+    "$@" )
+}
+mkdir -p "$TMP/mx/nginx"
+mtest anubis_metrics_auth_ensure
+MX_PW=$(sed -n 's/^password=//p' "$TMP/mx/cred")
+MX_H=$(cat "$TMP/mx/nginx/htpasswd/anubis-metrics" 2>/dev/null)
+check "metrics: a 24-character password in a 0600 credentials file" \
+  bash -c '[[ $1 =~ ^[A-Za-z0-9]{24}$ ]] && [[ $(stat -c %a "$2") == 600 ]] && grep -qx "user=metrics" "$2"' _ "$MX_PW" "$TMP/mx/cred"
+check "metrics: the password file holds only a SHA-512 crypt hash, mode 0640" \
+  bash -c '[[ $1 == metrics:\$6\$* && $1 != *"$2"* ]] && [[ $(stat -c %a "$3") == 640 ]]' _ "$MX_H" "$MX_PW" "$TMP/mx/nginx/htpasswd/anubis-metrics"
+check "metrics: the hash matches the password" \
+  bash -c 's=$(sed -n "s/^metrics:\\\$6\\\$\\([^\$]*\\)\\\$.*/\\1/p" <<<"$1"); [[ "metrics:$(printf %s "$2" | openssl passwd -6 -salt "$s" -stdin)" == "$1" ]]' _ "$MX_H" "$MX_PW"
+mtest anubis_metrics_auth_ensure
+check "metrics: a second run keeps password and hash (no churn)" \
+  test "$(sed -n 's/^password=//p' "$TMP/mx/cred")|$(cat "$TMP/mx/nginx/htpasswd/anubis-metrics")" = "$MX_PW|$MX_H"
+rm -f "$TMP/mx/nginx/htpasswd/anubis-metrics"; mtest anubis_metrics_auth_ensure
+check "metrics: a lost password file is rebuilt from the kept password" \
+  bash -c 'h=$(cat "$1"); s=$(sed -n "s/^metrics:\\\$6\\\$\\([^\$]*\\)\\\$.*/\\1/p" <<<"$h"); [[ $(sed -n "s/^password=//p" "$2") == "$3" && "metrics:$(printf %s "$3" | openssl passwd -6 -salt "$s" -stdin)" == "$h" ]]' _ "$TMP/mx/nginx/htpasswd/anubis-metrics" "$TMP/mx/cred" "$MX_PW"
+printf 'metrics:$6$x$stale\n' > "$TMP/mx/nginx/htpasswd/anubis-metrics"; mtest anubis_metrics_auth_ensure
+check "metrics: a password file that does not match the password is rewritten" \
+  bash -c '! grep -q stale "$1"' _ "$TMP/mx/nginx/htpasswd/anubis-metrics"
+MX_GOOD=$(cat "$TMP/mx/nginx/htpasswd/anubis-metrics")
+sed -i 's/^password=.*/password=AAAAAAAAAAAAAAAAAAAAAAAA/' "$TMP/mx/cred"
+MX_OUT=$(MX_CHOWN_FAIL=1 mtest anubis_metrics_auth_ensure 2>&1; printf 'rc=%s' "$?")
+check "metrics: a failed write (chown) keeps the working password file and reports it" \
+  bash -c '[[ $1 == *"could not write"*"rc=1" ]]' _ "$MX_OUT"
+MX_FAILED_KEEP=$(cat "$TMP/mx/nginx/htpasswd/anubis-metrics")
+check "metrics: ... and no temporary file is left" \
+  bash -c '[[ $1 == "$2" ]] && ! compgen -G "$3/htpasswd/anubis-metrics.*" >/dev/null' _ "$MX_FAILED_KEEP" "$MX_GOOD" "$TMP/mx/nginx"
+mtest anubis_metrics_auth_remove
+check "metrics: off removes the password file and the credentials" \
+  bash -c '[[ ! -e $1 && ! -e $2 ]]' _ "$TMP/mx/nginx/htpasswd/anubis-metrics" "$TMP/mx/cred"
+check "metrics: off and --purge nginx both remove the login" \
+  bash -c '[[ $(grep -c "anubis_metrics_auth_remove" "$1") -ge 3 ]]' _ "$ROOT/lib/anubis.sh"
+check "metrics: the login exists before the gate reaches nginx" \
+  bash -c 'a=$(grep -n "anubis_metrics_auth_ensure ||" "$1" | cut -d: -f1); b=$(grep -n "anubis_includes_sync on \"\$scope\"" "$1" | cut -d: -f1); (( a > 0 && b > a ))' _ "$ROOT/lib/anubis.sh"
+rm -rf "$TMP/mx"; mkdir -p "$TMP/mx/nginx"
+check "metrics: a first run under errexit + pipefail completes (no credentials file yet)" \
+  test "$( set -Eeuo pipefail; mtest anubis_metrics_auth_ensure >/dev/null 2>&1; printf ok )" = ok
+check "env: an exported SETUP_TEST_ANUBIS_METRICS_CRED is ignored outside the tests" \
+  test "$(SETUP_TEST_ANUBIS_METRICS_CRED=/bogus bash -c "SETUP_TEST_SOURCE_ONLY=0; source '$ROOT/lib/anubis.sh'; printf %s \"\$ANUBIS_METRICS_CRED\"")" = /root/anubis-metrics.txt
+if [[ -n ${NGINX_TREE:-} ]]; then SCN_T=$NGINX_TREE
+elif [[ -d $ROOT/server-configs-nginx/h5bp ]]; then SCN_T=$ROOT/server-configs-nginx
+else SCN_T=$ROOT/../server-configs-nginx; fi
+SCN_LOC=$SCN_T/h5bp/anubis/locations.conf
+if [[ -f $SCN_LOC ]]; then
+  ML=$(awk '/^location = \/setup-anubis-metrics \{/,/^\}/' "$SCN_LOC")
+  for l in "limit_except GET { deny all; }" "auth_basic_user_file htpasswd/anubis-metrics;" "access_log off;" \
+           "proxy_set_header Authorization \"\";" "proxy_pass http://unix:/run/anubis/metrics.sock:/metrics;" \
+           "limit_req zone=limit_req_health burst=30 nodelay;" "add_header Cache-Control \"no-store\" always;" \
+           "add_header X-Accel-Expires 0 always;" \
+           "expires off;" "include h5bp/security/strict-transport-security.conf;" \
+           "include h5bp/security/x-content-type-options.conf;" "include h5bp/security/x-frame-options.conf;"; do
+    check "nginx metrics location: $l" bash -c 'grep -qF -- "$2" <<<"$1"' _ "$ML" "    $l"
+  done
+  check "nginx metrics location: the XenForo proxy cache skips it" \
+    grep -q "setup-anubis-metrics" "$SCN_T/http.d/fastcgi_cache.conf"
+fi
 
 printf -- '---------------- t-anubis: %s passed, %s failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))
