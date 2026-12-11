@@ -231,6 +231,15 @@ vs_probe() (
   host_is_vps() { return "${VS_VPS:-1}"; }
   effective_cpus() { echo "${VS_CPUS:-8}"; }
   systemctl() { echo "${VS_IRQ:-inactive}"; }
+  diag_nic_queues() {
+    printf '%s\n' "--- eth0: 4 rx / 4 tx queues" \
+      "IRQ 40 eth0-TxRx-0: 10 interrupts, CPUs ${VS_Q0:-0}" \
+      "IRQ 41 eth0-TxRx-1: 10 interrupts, CPUs ${VS_Q1:-1}" \
+      "IRQ 42 eth0-TxRx-2: 10 interrupts, CPUs ${VS_Q2:-2}" \
+      "--- eth1: 1 rx / 1 tx queues" \
+      "IRQ 50 eth1: 10 interrupts, CPUs 3" \
+      "irqbalance: ${VS_IRQ:-inactive}"
+  }
   verify_summary_lines
 )
 out=$(vs_probe)
@@ -238,13 +247,19 @@ check "Verify: nginx line" has "$out" "nginx: 1.29.0; built with OpenSSL"
 check "Verify: no kTLS line" lacks "$out" "kTLS"
 check "Verify: PHP JIT line" has "$out" "PHP 8.5.1 JIT on"
 check "Verify: Valkey line" has "$out" "Valkey 8.1.4"
-check "Verify: irqbalance note on a dedicated 8-CPU host" has "$out" "irqbalance is not active"
-out=$(VS_IRQ=active vs_probe)
-check "Verify: no irqbalance note when active" lacks "$out" "irqbalance"
-out=$(VS_CPUS=2 vs_probe)
-check "Verify: no irqbalance note under 4 CPUs" lacks "$out" "irqbalance"
-out=$(VS_VPS=0 vs_probe)
-check "Verify: no irqbalance note on a VPS" lacks "$out" "irqbalance"
+check "Verify: no IRQ note when the NIC queues spread over CPUs (1.22.66)" lacks "$out" "queue interrupts"
+check "Verify: irqbalance is no longer suggested (1.22.66)" lacks "$out" "irqbalance"
+out=$(VS_Q0=5 VS_Q1=5 VS_Q2=5 vs_probe)
+check "Verify: IRQ note when every queue of a multi-queue NIC is on one CPU" has "$out" "eth0: all 3 queue interrupts are pinned to CPU 5"
+check "Verify: a single-queue NIC gets no IRQ note" lacks "$out" "eth1:"
+out=$(VS_Q0=0-7 VS_Q1=0-7 VS_Q2=0-7 vs_probe)
+check "Verify: no IRQ note for a wide shared mask (kernel spreads it)" lacks "$out" "queue interrupts"
+out=$(VS_Q0=5 VS_Q1=5 VS_Q2=5 VS_IRQ=active vs_probe)
+check "Verify: no IRQ note when irqbalance is active" lacks "$out" "queue interrupts"
+out=$(VS_Q0=5 VS_Q1=5 VS_Q2=5 VS_CPUS=2 vs_probe)
+check "Verify: no IRQ note under 4 CPUs" lacks "$out" "queue interrupts"
+out=$(VS_Q0=5 VS_Q1=5 VS_Q2=5 VS_VPS=0 vs_probe)
+check "Verify: no IRQ note on a VPS" lacks "$out" "queue interrupts"
 out=$(PHP_OPCACHE_VALIDATE=0 vs_probe)
 check "Verify: the removed validate_timestamps=0 option prints no deploy note" lacks "$out" "validate_timestamps=0"
 check "Verify: --optimize report calls the block" grep -q "opt_report_verify" "$ROOT/lib/restart.sh"
@@ -649,5 +664,101 @@ check "ufw: the CDN advice is replaced by the leftover-rule note on a host witho
 
 check "report header: the setup.sh version is written" has "$(declare -f write_optimize_report)" '- setup.sh: ${SCRIPT_VERSION:-unknown}'
 
+
+# ---------------------------------------------------------------------------
+# cpufrequtils retirement (1.22.66)
+# ---------------------------------------------------------------------------
+CF=$TMP/cpuf; mkdir -p "$CF"
+# cpuf_run PKGS CONF-BODY MARKER(0/1) UNIT-ENABLED(0/1) RECORD(none|absent|present:BODY) [COLLATERAL] [AUTO-LIB(0/1)] [MAX-FREQ-AFTER-PURGE: the purge also sets cpu1 to powersave]
+cpuf_run() {
+  (
+    OPTIMIZE=1; OPT_REPORT=()
+    export SETUP_CPUFREQ_DEFAULT=$CF/default SETUP_CPUFREQ_SYS=$CF/sys
+    rm -rf "$CF/sys" "$CF/apt.log" "$SETUP_CPUFREQ_DEFAULT"
+    mkdir -p "$CF/sys/cpu0/cpufreq" "$CF/sys/cpu1/cpufreq" "$STATE_DIR" "$BACKUP_DIR"
+    printf 'performance\n' | tee "$CF/sys/cpu0/cpufreq/scaling_governor" > "$CF/sys/cpu1/cpufreq/scaling_governor"
+    printf '4000000\n' > "$CF/sys/cpu1/cpufreq/scaling_max_freq"
+    rm -f "$STATE_DIR/cpufrequtils-installed" "$BACKUP_DIR/cpufrequtils-default" "$BACKUP_DIR/cpufrequtils-default.recorded"
+    [[ -n $2 ]] && printf '%s\n' "$2" > "$SETUP_CPUFREQ_DEFAULT"
+    if (( $3 )); then touch "$STATE_DIR/cpufrequtils-installed"; fi
+    case $5 in
+      absent) printf 'absent\n' > "$BACKUP_DIR/cpufrequtils-default.recorded" ;;
+      present:*) printf 'present\n' > "$BACKUP_DIR/cpufrequtils-default.recorded"; printf '%s\n' "${5#present:}" > "$BACKUP_DIR/cpufrequtils-default" ;;
+    esac
+    stub_pkgs=$1 stub_en=$4 stub_coll=${6:-} stub_auto=${7:-1} stub_gov=${8:-}
+    pkg_ok() { [[ " $stub_pkgs " == *" $1 "* ]]; }
+    systemctl() { if [[ $1 == is-enabled ]]; then (( stub_en )); return; fi; return 0; }
+    apt-mark() { if (( stub_auto )); then printf 'libcpufreq0\n'; fi; }
+    apt-get() {
+      printf '%s\n' "$*" >> "$CF/apt.log"
+      if [[ $1 == -s ]]; then
+        local p; for p in "${@:3}"; do printf 'Purg %s [1]\n' "$p"; done
+        if [[ -n $stub_coll && $* == *libcpufreq0* ]]; then printf 'Purg %s [1]\n' "$stub_coll"; fi
+      elif [[ -n $stub_gov ]]; then
+        printf 'powersave\n' > "$CF/sys/cpu1/cpufreq/scaling_governor"; printf '%s\n' "$stub_gov" > "$CF/sys/cpu1/cpufreq/scaling_max_freq"
+      fi
+      return 0
+    }
+    info() { :; }; warn() { printf 'WARN %s\n' "$*"; }
+    cpufreq_retire_legacy
+    printf '%s\n' "${OPT_REPORT[@]}"
+    printf 'APT:%s\n' "$(grep -v '^-s ' "$CF/apt.log" 2>/dev/null | tr '\n' ';' || true)"
+    printf 'CONF:%s MARK:%s GOV:%s\n' "$( [[ -f $SETUP_CPUFREQ_DEFAULT ]] && echo yes || echo no)" \
+      "$( [[ -f $STATE_DIR/cpufrequtils-installed ]] && echo yes || echo no)" "$(cat "$CF/sys/cpu1/cpufreq/scaling_governor")"
+  )
+}
+T='GOVERNOR="performance"'
+out=$(cpuf_run "" "$T" 1 1 absent)
+check "cpufrequtils: nothing happens when the package is not installed" \
+  bash -c '[[ $1 == *"APT:"$'"'"'\n'"'"'* && $1 != *"CPU governor"* ]]' _ "$out"
+out=$(cpuf_run "cpufrequtils libcpufreq0" "$T" 1 0 absent)
+check "cpufrequtils: left alone while setup-cpu-governor.service is not enabled" \
+  bash -c '[[ $1 == *"APT:"$'"'"'\n'"'"'* && $1 == *"CONF:yes"* ]]' _ "$out"
+out=$(cpuf_run "cpufrequtils libcpufreq0" $'# setup\nGOVERNOR="performance"\n' 1 1 absent)
+check "cpufrequtils: the template with the install marker goes, with libcpufreq0, file and marker" \
+  bash -c '[[ $1 == *"APT:-o DPkg::Lock::Timeout=900 purge -y cpufrequtils libcpufreq0;"* && $1 == *"removed cpufrequtils libcpufreq0 "*"settings unchanged"* && $1 == *"CONF:no MARK:no GOV:performance"* ]]' _ "$out"
+out=$(cpuf_run "cpufrequtils libcpufreq0" "$T" 0 1 "present:$T")
+check "cpufrequtils: a pre-existing package whose recorded original was the same template goes too" \
+  bash -c '[[ $1 == *"purge -y cpufrequtils libcpufreq0;"* && $1 == *"CONF:no"* ]]' _ "$out"
+out=$(cpuf_run "cpufrequtils libcpufreq0" "$T" 0 1 $'present:GOVERNOR="ondemand"\nMIN_SPEED=800000')
+check "cpufrequtils: an operator original (recorded before setup.sh) keeps the package" \
+  bash -c '[[ $1 == *"APT:"$'"'"'\n'"'"'* && $1 == *"left installed (the "*"it had before setup.sh set more than"*"(review)"* && $1 == *"CONF:yes"* ]]' _ "$out"
+out=$(cpuf_run "cpufrequtils libcpufreq0" "$T" 0 1 none)
+check "cpufrequtils: no marker and no recorded original keeps the package" \
+  bash -c '[[ $1 == *"APT:"$'"'"'\n'"'"'* && $1 == *"no record of how it was configured"* ]]' _ "$out"
+out=$(cpuf_run "cpufrequtils libcpufreq0" $'GOVERNOR="performance"\nMAX_SPEED=2000000' 1 1 absent)
+check "cpufrequtils: an edited file keeps the package even with the install marker (its MAX_SPEED would stop at boot)" \
+  bash -c '[[ $1 == *"APT:"$'"'"'\n'"'"'* && $1 == *"sets more than GOVERNOR"* && $1 == *"CONF:yes MARK:yes"* ]]' _ "$out"
+out=$(cpuf_run "cpufrequtils libcpufreq0" "$T" 1 1 absent linux-tools-x)
+check "cpufrequtils: libcpufreq0 stays when its purge would take another package" \
+  bash -c '[[ $1 == *"APT:-o DPkg::Lock::Timeout=900 purge -y cpufrequtils;"* && $1 == *"removed cpufrequtils (SysV"* ]]' _ "$out"
+out=$(cpuf_run "cpufrequtils libcpufreq0" "$T" 1 1 absent "" 0)
+check "cpufrequtils: a manually installed libcpufreq0 stays" \
+  bash -c '[[ $1 == *"purge -y cpufrequtils;"* && $1 != *"-y cpufrequtils libcpufreq0"* ]]' _ "$out"
+out=$(cpuf_run "cpufrequtils libcpufreq0" "$T" 1 1 absent "" 1 2000000)
+check "cpufrequtils: the governor is written back and a speed limit that changed with the purge is reported" \
+  bash -c '[[ $1 == *"settings in sysfs changed with it"*"(review:"* && $1 == *"GOV:performance"* ]]' _ "$out"
+check "cpufrequtils: configure_cpu_governor retires the package after the native unit starts" \
+  bash -c '[[ $1 == *"setup-cpu-governor.service"*cpufreq_retire_legacy* ]]' _ "$(declare -f configure_cpu_governor)"
+
+# The service-watchdog line follows units the run added or removed (1.22.66)
+out=$(
+  OPT_REPORT=("- a" "- Service watchdog: on for anubis.service nginx.service (restart ...)" "- b")
+  OPT_WATCHDOG_IDX=1 OPT_WATCHDOG_UNITS="anubis.service nginx.service "
+  wd_units() { printf 'nginx.service\n'; }
+  watchdog_ensure() { "$1" "${2}Service watchdog: on for nginx.service (restart ...)"; }
+  opt_report_watchdog_refresh; printf '%s\n' "${OPT_REPORT[@]}" )
+check "watchdog line: a unit removed later in the run (anubis=off) is dropped from the line" \
+  bash -c '[[ $1 == $'"'"'- a\n- Service watchdog: on for nginx.service (restart ...)\n- b'"'"' ]]' _ "$out"
+out=$(
+  OPT_REPORT=("- Service watchdog: on for nginx.service (x)")
+  OPT_WATCHDOG_IDX=0 OPT_WATCHDOG_UNITS="nginx.service "
+  wd_units() { printf 'nginx.service\n'; }
+  watchdog_ensure() { echo CALLED; }
+  opt_report_watchdog_refresh; printf '%s\n' "${OPT_REPORT[@]}" )
+check "watchdog line: an unchanged unit set leaves the line and does not re-run the watchdog" \
+  test "$out" = "- Service watchdog: on for nginx.service (x)"
+check "watchdog line: run_optimize records the line index before watchdog_ensure" \
+  bash -c '[[ $1 == *"OPT_WATCHDOG_IDX=\${#OPT_REPORT[@]}"*"watchdog_ensure opt_report"* ]]' _ "$(declare -f run_optimize)"
 printf '\nTOTAL pass=%d fail=%d skip=%d\n' "$PASS" "$FAIL" "$SKIP"
 [[ $FAIL -eq 0 ]]

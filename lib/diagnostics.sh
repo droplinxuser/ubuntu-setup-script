@@ -802,15 +802,36 @@ verify_summary_lines() {
   fi
   verify_valkey_lines
   diag_mariadb_installed 2>/dev/null && diag_mariadb_collations short
+  # Only a multi-queue NIC whose queue interrupts all sit on one CPU is
+  # reported.  irqbalance itself is not recommended: on a host whose queues
+  # already spread one per CPU it only reshuffled them, and p99 got worse
+  # (1.22.66, Xeon E-2236: cached guest home 0.90 -> 1.56 ms, member tiers
+  # 9-10 %).
   if ! host_is_vps 2>/dev/null; then
     cpus=$(effective_cpus 2>/dev/null || nproc 2>/dev/null || echo 1)
     irq=$(systemctl is-active irqbalance 2>/dev/null || true)
     if [[ $cpus =~ ^[0-9]+$ ]] && (( cpus >= 4 )) && [[ $irq != active ]]; then
-      printf 'irqbalance is not active (%s) on this %s-CPU dedicated host: NIC interrupts may sit on few CPUs (see --diagnostics "NIC queues and IRQs"); report only, nothing was changed\n' \
-        "${irq:-unknown}" "$cpus"
+      diag_nic_queues 2>/dev/null | nic_irq_one_cpu_lines
     fi
   fi
   return 0
+}
+
+# Reads diag_nic_queues output; prints a note for each NIC with at least two
+# queue IRQs that are all pinned to the same single CPU.
+nic_irq_one_cpu_lines() {
+  awk '
+    function flush() {
+      if (dev != "" && n >= 2 && same && one ~ /^[0-9]+$/)
+        printf "%s: all %d queue interrupts are pinned to CPU %s (see --diagnostics \"NIC queues and IRQs\"); spreading them, one per CPU, is worth testing; report only, nothing was changed\n", dev, n, one
+    }
+    /^--- / { flush(); dev = $2; sub(/:$/, "", dev); n = 0; same = 1; one = ""; next }
+    /^IRQ / {
+      cpu = $NF; n++
+      if (n == 1) one = cpu
+      else if (cpu != one) same = 0
+    }
+    END { flush() }'
 }
 
 # Certificate expiry of every enabled vhost (report only).  For each

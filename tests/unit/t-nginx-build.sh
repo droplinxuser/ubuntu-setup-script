@@ -192,7 +192,9 @@ tnb_app404_case() ( # variant -> "rc=N markers=N order=0|1 unchanged=0|1 msg=0|1
         # and every condition of the rule present
         if [[ $body == *'ngx_setup_app_404(ngx_http_request_t *r, ngx_http_upstream_t *u)'*'static ngx_int_t'$'\n''ngx_http_upstream_intercept_errors(ngx_http_request_t *r,'*'if (ngx_setup_app_404(r, u)) {'*'r->cache->error = NGX_HTTP_NOT_FOUND;'*'u->conf->intercept_404) {'* \
               && $body == *'"fastcgi"'* && $body == *'"text/html"'* && $body == *'NGX_HTTP_GET|NGX_HTTP_HEAD'* \
-              && $body == *'ngx_string("setup_app_404")'* && $body == *'err_page[i].status == NGX_HTTP_NOT_FOUND'* \
+              && $body == *'ngx_string("setup_app_404")'* && $body == *'err_page[i].status != NGX_HTTP_NOT_FOUND'* \
+              && $(tr -s ' \n' '  ' <<<"$body") == *'for (i = 0; i < clcf->error_pages->nelts; i++) { if (err_page[i].status != NGX_HTTP_NOT_FOUND) { continue; } if (err_page[i].value.value.len == sizeof("@limit_req_404") - 1 && ngx_strncmp(err_page[i].value.value.data, "@limit_req_404", sizeof("@limit_req_404") - 1) == 0) { continue; } return 0; }'* \
+              && $(tr -s ' \n' '  ' <<<"$body") == *'#endif r->error_page = 1; ngx_http_upstream_finalize_request(r, u, NGX_HTTP_NOT_FOUND); return NGX_OK; }'* \
               && $body == *'hide_headers_hash'* ]]; then order=1; fi ;;
     anchor) grep -q 'has 0 intercept_404 tests' "$NB/err" && msg=1 ;;
   esac
@@ -200,7 +202,7 @@ tnb_app404_case() ( # variant -> "rc=N markers=N order=0|1 unchanged=0|1 msg=0|1
     "$(grep -c 'setup-nginx-build: neutral page for application 404s' "$f" || true)" "$order" \
     "$(diff -r "$NB/before" "$d" >/dev/null 2>&1 && echo 1 || echo 0)" "$msg"
 )
-check "app404_patch: helper before ngx_http_upstream_intercept_errors, hook ahead of intercept_404 with the cache marker, FastCGI/GET-HEAD/text-html/error_page/opt-out/cookie rules" \
+check "app404_patch: helper before ngx_http_upstream_intercept_errors, hook ahead of intercept_404 with the cache marker, FastCGI/GET-HEAD/text-html/error_page/opt-out/cookie rules; the limiter's @limit_req_404 alone is skipped (any other 404 entry keeps the app page), and the page is sent past error_page" \
   test "$(tnb_app404_case ok)" = "rc=0 markers=2 order=1 unchanged=0 msg=1"
 check "app404_patch: a moved intercept_404 test is refused before any file changes" \
   test "$(tnb_app404_case anchor)" = "rc=1 markers=0 order=0 unchanged=1 msg=1"
@@ -387,8 +389,8 @@ tnb_res_ok() {
 check "directive classes: limit_conn/ssi/gzip_static/brotli_static droppable, secure_link blocks, auth_request/auth_basic/limit_req/brotli/gzip are built in" tnb_res_ok
 check "the tool's droppable list includes gzip_static, brotli_static and the HTTP/3 directives" \
   bash -c 'v=$(sed -n "s/^DROPPABLE_RE='"'"'\(.*\)'"'"'\$/\1/p" "$1" | sed -n 1p); [[ gzip_static =~ $v && brotli_static =~ $v && http3 =~ $v && http3_hq =~ $v && quic_gso =~ $v ]]' _ "$TNB_REPO/tools/nginx-build.sh"
-check "build recipe 9 (1.22.51): a host built with recipe 8 is stale and rebuilds with auth_request" \
-  grep -qx 'BUILD_RECIPE=9' "$TNB_REPO/tools/nginx-build.sh"
+check "build recipe 10 (1.22.66): a host built with recipe 9 is stale and rebuilds (application 404s past the limiter's error_page)" \
+  grep -qx 'BUILD_RECIPE=10' "$TNB_REPO/tools/nginx-build.sh"
 
 # ---------------------------------------------------------------------------
 # nginx.service and tmpfiles.d (lib/nginx-build.sh)

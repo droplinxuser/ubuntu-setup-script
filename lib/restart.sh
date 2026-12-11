@@ -341,7 +341,7 @@ run_optimize() {
   OPT_REPORT_STARTED=1
   OPT_START_TS=$(date -Is)
   OPT_START_EPOCH=$(date +%s)
-  OPT_OUTDATED_IDX=""
+  OPT_OUTDATED_IDX="" OPT_WATCHDOG_IDX="" OPT_WATCHDOG_UNITS=""
   opt_unit_mark
   # Apport reports left by configure probes of earlier builds
   # (build_crash_cleanup in tools/build-common.sh removes new ones).
@@ -438,6 +438,10 @@ run_optimize() {
   opt_report "- CPU governor, PAM limits and kernel/network/memory sysctls tuned for ${OPT_MEM_TOTAL_MB}MB RAM / $(effective_cpus) CPUs"
   # Crash-restart drop-ins + the 30 s down-check timer (lib/watchdog.sh);
   # it skips while this run holds the run lock.  One report line.
+  # Units added or removed later in this run (the Anubis gate) are picked up
+  # by opt_report_watchdog_refresh at the end.
+  OPT_WATCHDOG_IDX=${#OPT_REPORT[@]}
+  OPT_WATCHDOG_UNITS=$(wd_units 2>/dev/null | tr '\n' ' ' || true)
   watchdog_ensure opt_report "- " || true
   step "Optimizing installed services"
   if (( ${#OPT_DETECTED[@]} == 0 )); then

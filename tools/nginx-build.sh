@@ -120,7 +120,9 @@ BUILD_COMMON=${NGINX_BUILD_COMMON:-$(dirname "$SELF")/build-common.sh}
 # 8 = 1.22.47: no HTTP/3 (--with-http_v3_module left out).
 # 9 = 1.22.51: auth_request (--with-http_auth_request_module) for the
 # optional Anubis gate (h5bp/anubis); idle unless a location names it.
-BUILD_RECIPE=9
+# 10 = 1.22.66: application 404s get the page again where the 404 limiter's
+# inherited `error_page 404 = @limit_req_404` had turned it off.
+BUILD_RECIPE=10
 NGINX_FALLBACK_DEFAULT=1.31.10
 if [[ $CI == 1 ]]; then
   COMPONENTS=(nginx aws-lc pcre2 zlib-ng brotli ngx-brotli)
@@ -673,8 +675,19 @@ error_page_patch() { # dir
 #   * the response is text/html: JSON, XML and anything else pass through
 #     (XenForo AJAX and API, the WordPress REST API, sitemaps, Chevereto's
 #     JSON API keep their own error bodies);
-#   * the location has no `error_page 404` of its own (an operator's routing
-#     404 keeps the application's page);
+#   * the location has no `error_page 404` (an operator's routing 404 keeps
+#     the application's page).  The 403/404 limiter's server-wide
+#     `error_page 404 = @limit_req_404` (server-configs-nginx 1.7.9,
+#     h5bp/errors/limit_req_errors.conf) does not count: every location
+#     without an error_page list of its own inherits it, which turned the
+#     page off on every XenForo site without the Anubis gate (1.22.66).  The
+#     page is then sent directly (r->error_page set, so the inherited line
+#     is not followed): an application 404 is not counted by the limiter,
+#     which counts the 403s and 404s nginx itself produces.  A repeat
+#     answered from a guest cache's 404 marker (XenForo, Flarum,
+#     Chevereto) is not counted either: those caches are reached through
+#     `error_page 418`, which already set r->error_page (WordPress's cache
+#     stores no 404s);
 #   * the vhost did not opt out with `set $setup_app_404 off;`.
 # Set-Cookie headers of that response are kept (unless the location hides
 # them, as the guest caches do), so a session or CSRF cookie is not lost.  A
@@ -718,9 +731,19 @@ ngx_setup_app_404(ngx_http_request_t *r, ngx_http_upstream_t *u)
     if (clcf->error_pages) {
         err_page = clcf->error_pages->elts;
         for (i = 0; i < clcf->error_pages->nelts; i++) {
-            if (err_page[i].status == NGX_HTTP_NOT_FOUND) {
-                return 0;
+            if (err_page[i].status != NGX_HTTP_NOT_FOUND) {
+                continue;
             }
+
+            if (err_page[i].value.value.len == sizeof("@limit_req_404") - 1
+                && ngx_strncmp(err_page[i].value.value.data,
+                               "@limit_req_404",
+                               sizeof("@limit_req_404") - 1) == 0)
+            {
+                continue;
+            }
+
+            return 0;
         }
     }
 
@@ -791,6 +814,7 @@ app404_hook_c() {
             ngx_http_file_cache_free(r->cache, u->pipe->temp_file);
         }
 #endif
+        r->error_page = 1;
         ngx_http_upstream_finalize_request(r, u, NGX_HTTP_NOT_FOUND);
         return NGX_OK;
     }

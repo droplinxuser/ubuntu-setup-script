@@ -8,6 +8,103 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.66 (2026-12-11)
+
+The follow-ups of the 1.22.65 fleet review: cpufrequtils removed, three
+tuning questions benchmarked (query cache, proxy-only
+workers, irqbalance; none changed), the XenForo 404 page restored, a
+health endpoint for uptime monitors, and two report fixes.
+
+- **cpufrequtils is removed where it only repeats setup.sh's governor.**
+  The package ships SysV init scripts only, so systemd logged "lacks a
+  native systemd unit file ... expect removal soon" for `cpufrequtils` and
+  `loadcpufreq` on every `daemon-reload` (2 lines per reload; up to 64 in
+  two days on one live host).  Since 1.20.7 `setup-cpu-governor.service`
+  owns the governor, and on every host the package was found on its whole
+  configuration is `GOVERNOR="performance"`.  The governor step of install
+  and `--optimize` now purges it (and `libcpufreq0` when apt installed that
+  as a dependency and nothing else needs it) when the native unit is
+  enabled, `/etc/default/cpufrequtils` holds nothing but that line, and the
+  original recorded before setup.sh's first write was absent or the same
+  line (or the install marker shows setup.sh installed it).  A file with
+  `MIN_SPEED`/`MAX_SPEED` or another governor, or no record of the
+  original, keeps the package and gives a review line.  The CPU frequency
+  settings in sysfs (governor, EPP, min/max speed) are compared before and
+  after.  Xeon E-2236 test host, 3 interleaved rounds at a pinned 3.6 GHz:
+  every tier within +-1 % (noise), the sysfs state byte-identical, 0 SysV
+  warnings after a reboot and the governor still `performance`.  This is
+  the one change here that `--optimize` cannot undo (a removed package);
+  the operator approved it on 2026-12-11.
+- **Anubis: a vhost that reads the wrong client address is a warning.**
+  The Cloudflare-ranges check already reported a server block that reads
+  `X-Forwarded-For` with `real_ip_recursive on`, or a header Cloudflare
+  passes through.  With `ANUBIS=1` that is no longer cosmetic: every
+  visitor behind one Cloudflare edge shares one challenge and spends it for
+  the others ("double spend prevented", found on a live XenForo origin).
+  Those two cases are now a warning and a review line in the report.
+- **XenForo 404s get the neutral error page again** (nginx build recipe
+  10, so every host rebuilds nginx on its next `--optimize`).  The 403/404
+  limiter (server-configs-nginx 1.7.9, 2026-12-08) puts
+  `error_page 404 = @limit_req_404` at the server level; nginx copies it
+  into every location without an `error_page` list of its own, and the
+  application-404 patch (1.22.46) reads any `error_page 404` as an
+  operator's routing page and keeps the application's.  On a XenForo site
+  without the Anubis gate (whose locations carry their own lists) that was
+  every PHP location, so a missing thread showed XenForo's "Oops! We ran
+  into some problems." page again.  The patch now ignores the limiter's
+  line and sends the page directly, so an application 404 is still not
+  counted by the limiter, which keeps counting the 403s and 404s nginx
+  itself produces.  A repeat answered from the guest cache's 404 marker
+  is not counted either (that cache is reached through `error_page 418`).
+  Test host, Anubis off: missing threads
+  and unknown routes (guest, cached repeat, member, gzip) get the page;
+  JSON, POST and `set $setup_app_404 off;` keep XenForo's response; 30
+  distinct XenForo 404s from one outside address stay 404, 30 nginx 404s
+  reach 429 after 19.  Speed, old against new binary: Xeon E-2236 (8 rounds, full
+  XenForo tiers) cached and member tiers within noise, PHP 404s +1.6-2.6 %
+  with about 11x fewer bytes; AMD EPYC 7401P (CI-mode builds, private
+  nginx and PHP-FPM, 5 rounds; static files 9 rounds) PHP 200 equal
+  (46.5k vs 45.5k req/s), static files equal (144.5k vs 143.3k, p99 2.3 vs
+  2.5 ms), PHP 404s +50 % (54k vs 36k req/s, p99 1.5 vs 2.1 ms).
+- **`/setup-health.php` for uptime monitors** (server-configs-nginx
+  1.7.22).  Every XenForo, WordPress, Chevereto (guest-cache include; a
+  site on `php_chev.conf` or plain PHP has none) and Flarum site answers
+  `setup-health: OK` (200) when PHP-FPM runs, the site's own database
+  answers `SELECT 1` with the site's own credentials (read from its
+  configuration file; remote databases included) and Valkey answers PING
+  where setup.sh installed it (a missing socket counts as down); `setup-health: FAIL` (503) names the failed check,
+  never a host or error.  Never cached (no guest cache, `no-store`, and the
+  XenForo proxy cache skips it), never challenged by Anubis, GET/HEAD only,
+  60 a minute per address after a burst of 30, not access-logged.  The
+  script ships in the nginx tree, so the location and the script deploy
+  together.  Use keyword `setup-health: OK`; behind Cloudflare the
+  monitor's addresses need a WAF skip rule, or Cloudflare's own challenge
+  answers first.
+- **Measured, left unchanged** (Xeon E-2236 test host, 3.6 GHz pinned):
+  - *MariaDB query cache*, XenForo with a writer posting a reply every
+    0.5 s, 3 rounds: on beats off (random guest threads about +3 %, random
+    member threads +1.5 %, member home about +10 %); 128 MB, 256 MB and a
+    256 KB result limit are within noise of 56 MB, which never filled (no
+    low-memory prunes, about 33 MB free).  The 56 MB default stays.
+  - *nginx workers on a proxy-only host* (proxy on 4 threads, 2 vs 4
+    workers, 5 rounds): equal at light load (10 connections: 21k cached
+    req/s, p99 0.47 ms); saturated, 4 workers serve 55-60 % more cache hits
+    but p99 rises 2.7x (6.4 -> 17 ms), and at 50 connections 2 of 5 rounds
+    were 20 % slower.  Two workers per three CPUs stays; the code comment
+    now gives the proxy-only numbers.
+  - *irqbalance* (not installed by setup.sh; 3 rounds): on this host the NIC and NVMe queues already have one
+    interrupt per CPU, and irqbalance only reshuffled them.  Cached guest
+    thread +3.2 %, cached guest home +1.5 % but p99 0.90 -> 1.56 ms, member
+    tiers equal in req/s with p99 9-10 % worse, uncached equal.  The p99
+    losses fail the no-regression rule, so setup.sh still neither installs
+    nor enables it.  The `--optimize` Verify block no longer suggests it on
+    every dedicated host without it; it now reports only a multi-queue NIC
+    whose queue interrupts are all pinned to one CPU.- **Report: the service-watchdog line follows the run.**  The line is
+  written before the services are optimized, so a run that removed Anubis
+  (`anubis=off`) still listed `anubis.service`, and one that added it left
+  it out.  The watchdog itself finds its units on every tick; the line is
+  now rewritten at the end of the run when the set changed.
+
 ## 1.22.65 (2026-12-11)
 
 Fixes from a read-only review of the logs on 20 live hosts.

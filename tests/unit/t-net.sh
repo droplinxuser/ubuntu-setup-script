@@ -386,9 +386,24 @@ if [[ -f $SCN/http.d/limit_req.conf ]]; then
   check "limit_req raw map: search result page POST /search/123/ is not limited" not_m "$re_raw" 'POST:/search/123/'
   check "limit_req raw map: /search/member is not limited" not_m "$re_raw" 'POST:/search/member?user_id=1'
   check "limit_req raw map: /misc/contact-us is not a match" not_m "$re_raw" 'POST:/misc/contact-us'
-  check "limit_req: the credential zone at 20r/m plus the 403/404 (1.7.9) and GET search (1.7.15) zones" \
-    bash -c '[[ $(grep -cE "^[[:space:]]*limit_req_zone" "$1") -eq 4 ]] && grep -q "zone=limit_req_search:10m rate=20r/m;" "$1" && grep -q "zone=limit_req_login:16m rate=20r/m;" "$1" && grep -q "zone=limit_req_403:10m rate=20r/m;" "$1" && grep -q "zone=limit_req_404:10m rate=20r/m;" "$1"' _ "$LR"
+  check "limit_req: the credential zone at 20r/m plus the 403/404 (1.7.9), GET search (1.7.15) and health endpoint (1.7.22) zones" \
+    bash -c '[[ $(grep -cE "^[[:space:]]*limit_req_zone" "$1") -eq 5 ]] && grep -q "zone=limit_req_search:10m rate=20r/m;" "$1" && grep -q "zone=limit_req_login:16m rate=20r/m;" "$1" && grep -q "zone=limit_req_403:10m rate=20r/m;" "$1" && grep -q "zone=limit_req_404:10m rate=20r/m;" "$1" && grep -q "zone=limit_req_health:1m rate=60r/m;" "$1"' _ "$LR"
   check "limit_req: the uss fixture mirrors server-configs-nginx" cmp -s "$LR" "$ROOT/tests/fixtures/nginx/http.d/limit_req.conf"
+  # 1.7.22: /setup-health.php, an uptime-monitor endpoint in each app's
+  # server-level PHP include (php_chev.conf may sit inside another location,
+  # so Chevereto's lives in php_chev_cache.conf), never stored by the
+  # XenForo proxy cache, and with a script that ships in the same tree.
+  sh_loc() { # file app
+    sed -e 's/#.*//' "$1" | tr '\n' ' ' | tr -s ' ' \
+      | grep -qF "location = /setup-health.php { fastcgi_param SETUP_HEALTH_APP $2; include h5bp/setup-health/location.conf; }"
+  }
+  check "setup-health: the location is in the XenForo, WordPress, Chevereto (cache) and Flarum includes, and not in php_chev.conf or php.conf" \
+    bash -c "$(declare -f sh_loc); sh_loc \"\$1/h5bp/php_xf.conf\" xf && sh_loc \"\$1/h5bp/php_wp.conf\" wp && sh_loc \"\$1/h5bp/php_chev_cache.conf\" chev && sh_loc \"\$1/h5bp/php_flarum.conf\" flarum && ! grep -q setup-health \"\$1/h5bp/php_chev.conf\" \"\$1/h5bp/php.conf\"" _ "$SCN"
+  check "setup-health: GET only, its own limit zone, the script from this tree, no fastcgi.conf (one SCRIPT_FILENAME), cache off (WordPress sets its page cache per server)" \
+    bash -c 'f=$1/h5bp/setup-health/location.conf; grep -qx "limit_except GET { deny all; }" "$f" && grep -qx "limit_req zone=limit_req_health burst=30 nodelay;" "$f" && grep -qE "^fastcgi_param SCRIPT_FILENAME +/etc/nginx/h5bp/setup-health/health.php;" "$f" && [[ $(grep -cE "^[[:space:]]*fastcgi_param[[:space:]]+SCRIPT_FILENAME[[:space:]]" "$f") -eq 1 ]] && grep -qx "fastcgi_cache off;" "$f" && ! grep -qE "^[[:space:]]*include[[:space:]]+fastcgi" "$f" && [[ $(grep -cE "^[[:space:]]*fastcgi_cache[[:space:]]" "$f") -eq 1 ]] && [[ -f $1/h5bp/setup-health/health.php ]]' _ "$SCN"
+  sh_nc=$(sed -n '/^map \$request_uri \$xf_nocache_uri {/,/^}/p' "$SCN/http.d/fastcgi_cache.conf" | sed -n 's/^[[:space:]]*"~\*\(.*\)"[[:space:]]*1;$/\1/p')
+  check "setup-health: \$xf_nocache_uri keeps the XenForo proxy cache away from /setup-health.php (and not from /setup-health.phpx)" \
+    bash -c 'printf "%s\n" /setup-health.php | grep -qiP -- "$1" && ! printf "%s\n" /setup-health.phpx | grep -qiP -- "$1"' _ "$sh_nc"
 
   D=$SCN/conf.d/1.https.default.conf
   # 1.7.7 (ubuntu-setup-script 1.22.47): no HTTP/3 anywhere in the tree.
@@ -847,6 +862,12 @@ check "realip: X-Forwarded-For vhost gets one include and keeps every other line
   bash -c '[[ $(grep -cF "$3" "$1") -eq 1 ]] && diff <(grep -vF "$3" "$1") "$2" >/dev/null' _ "$cfr/conf.d/xff.conf" "$TMP/cfr-before/xff.conf" "$cfr_inc"
 check "realip: X-Forwarded-For with real_ip_recursive on is reported, file unchanged (Worker forgery)" \
   bash -c 'cmp -s "$1" "$2" && grep -q "xffrec.conf: server block 1 reads X-Forwarded-For with real_ip_recursive on" <<<"$3"' _ "$cfr/conf.d/xffrec.conf" "$TMP/cfr-before/xffrec.conf" "$cfr_out"
+cp -a "$cfr" "$TMP/cfr-an"
+cfr_an=$( ANUBIS=1; warn() { printf 'WARN %s\n' "$*"; }; cfr_tune "$TMP/cfr-an" )
+check "realip: with the Anubis gate on the X-Forwarded-For + recursive block is a warning and a review line" \
+  bash -c '[[ $1 == *"WARN xffrec.conf: server block 1 reads X-Forwarded-For"*"share one challenge)"* && $1 == *"(review: if the Anubis gate serves this vhost"* ]]' _ "$cfr_an"
+check "realip: without the gate the same block stays a plain report line" \
+  bash -c '[[ $1 != *"Anubis gate"* ]]' _ "$cfr_out"
 check "realip: no real_ip_header (http-level CF-Connecting-IP) gets it, tab indent kept" \
   cfr_after two.conf "set_real_ip_from 192.0.2.14;" $'\t'
 check "realip: the third block of the same file gets its own include" \

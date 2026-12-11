@@ -3450,6 +3450,27 @@ opt_report_outdated_refresh() {
   fi
 }
 
+# The service-watchdog line is written before the services are optimized
+# (restart.sh), but the Anubis gate adds or removes anubis.service later in
+# the same run, so the line could name a unit that is gone or miss a new one
+# (seen on a live host after anubis=off, 2026-12-11).  The watchdog itself
+# finds its units again on every tick; only the line needs refreshing.  When
+# the set of units changed, run watchdog_ensure again (idempotent) and put
+# its line where the first one was.
+opt_report_watchdog_refresh() {
+  local idx=${OPT_WATCHDOG_IDX:-} now
+  local -a lines=()
+  [[ $idx =~ ^[0-9]+$ && -n ${OPT_REPORT[$idx]:-} ]] || return 0
+  [[ ${OPT_REPORT[$idx]} == "- Service watchdog:"* ]] || return 0
+  now=$(wd_units 2>/dev/null | tr '\n' ' ' || true)
+  [[ $now != "${OPT_WATCHDOG_UNITS:-}" ]] || return 0
+  _wd_refresh_out() { lines+=("$*"); }
+  watchdog_ensure _wd_refresh_out "- " || true
+  unset -f _wd_refresh_out
+  (( ${#lines[@]} )) || return 0
+  OPT_REPORT[idx]=${lines[0]}
+}
+
 # Read-only checks of the host as a whole, after the service checks
 # (1.22.65): which web/data units restarted during the run, failed systemd
 # units, and logrotate rules that error (a failing rule stops logrotate.service
@@ -3460,6 +3481,7 @@ opt_logrotate_dry() { timeout 60 logrotate -d /etc/logrotate.conf 2>&1 || true; 
 opt_report_system_health() {
   local u was now failed out n line
   opt_report_outdated_refresh
+  opt_report_watchdog_refresh
   command -v systemctl >/dev/null 2>&1 || return 0
   local -a restarted=()
   for u in "${!OPT_UNIT_START[@]}"; do

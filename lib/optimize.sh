@@ -14,6 +14,10 @@ OPT_START_TS=""
 # when the run started (opt_unit_mark), for opt_report_system_health.
 OPT_OUTDATED_IDX=""
 declare -gA OPT_UNIT_START=()
+# The OPT_REPORT index of the service-watchdog line and the units it named
+# (opt_report_watchdog_refresh).
+OPT_WATCHDOG_IDX=""
+OPT_WATCHDOG_UNITS=""
 OPT_REPORT_STARTED=0
 OPT_REPORT_WRITTEN=0
 # Set when any service actually reloaded/restarted during this run.  Cache
@@ -1608,6 +1612,13 @@ nginx_worker_limits() {
   # guest hit is TLS termination, and every extra worker competes with PHP
   # and MariaDB for the same cores.  On the 12-thread EPYC audit host this
   # served ~11% more cached req/s than `auto` (= nproc).
+  # Proxy-only hosts (no PHP or MariaDB) keep the same rule (1.22.66,
+  # measured on the Xeon test host: a proxy on 4 threads, 2 vs 4 workers,
+  # 5 rounds).  At 10 connections both served the same 21k cached req/s
+  # at the same p99; saturated, 4 workers served 55-60 % more cache hits
+  # but p99 rose 2.7x (6.4 -> 17 ms at 200 connections); at 50
+  # connections 4 workers were 20 % slower in 2 of 5 rounds.  Below
+  # saturation the extra workers gain nothing.
   NGINX_WORKER_PROCESSES=$(( nproc * 2 / 3 ))
   (( NGINX_WORKER_PROCESSES < 2 )) && NGINX_WORKER_PROCESSES=2
   # A VPS shares its NIC queue and hypervisor with neighbours; the kernel

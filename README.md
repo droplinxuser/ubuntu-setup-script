@@ -384,7 +384,20 @@ page when: FastCGI, GET or HEAD, status 404, `Content-Type: text/html`, no
 application's response; `fastcgi_intercept_errors` stays off.  `Set-Cookie`
 is kept unless the location hides it (guest caches do); guest caches store
 the 404 for their usual 404 time.  To keep an application's own 404 page, add
-`set $setup_app_404 off;` to the server block.
+`set $setup_app_404 off;` to the server block.  The 403/404 limiter's
+inherited `error_page 404 = @limit_req_404` does not count as a routing
+404 (1.22.66): the page is sent directly and an application 404 is not
+counted by the limiter.
+
+**Health endpoint.**  Every XenForo, WordPress, Chevereto (guest-cache
+include) and Flarum site answers `/setup-health.php` (server-configs-nginx
+`h5bp/setup-health`): 200 `setup-health: OK` when PHP-FPM, the site's own
+database (credentials read from its configuration, remote databases
+included) and Valkey (where setup.sh installed it) answer; 503 `setup-health: FAIL` naming the failed check.
+Never cached, never challenged by Anubis, GET/HEAD only, 60 a minute per
+address after a burst of 30, not access-logged.  For an uptime monitor use
+keyword `setup-health: OK`; behind Cloudflare, add a WAF skip rule for the
+monitor's addresses or Cloudflare's own challenge answers first.
 
 Vhost `error_page` lines that route (named location such as `= @backend`,
 `/index.php`, a redirect URL, `=` or `=200`, a variable, other codes such as
@@ -1350,7 +1363,7 @@ directory (NVMe / SSD / HDD), host class (`dedi`/`vps`).
 | Kernel / PHP | with 4 GB+ and PHP: `vm.nr_hugepages = (OPcache MB + JIT MB + 1)/2 + 8` (8..512) and `opcache.huge_code_pages=1`; booked in the memory plan |
 | Kernel | `somaxconn`/SYN backlog `cpus x 4096` (VPS 2048, max 65536); conntrack `RAM_MB x 16` (VPS 8); `tcp_rmem`/`tcp_wmem` default 85 KB <4 GB, 128 KB <16 GB, else 256 KB; `netdev_budget 600/8000 us` (dedicated, 8+ CPUs); `vm.dirty_background_bytes = clamp(RAM/100, 64 MB, 512 MB)`, `vm.dirty_bytes` 4x (less on HDD); `vm.min_free_kbytes` 1% RAM (16 MB floor <4 GB, 256 MB cap); `vm.swappiness` 1 (HDD 10); `kernel.shmmax = min(1 GiB, RAM/4)`; `ip_local_reserved_ports` = 3306, 6379, 9000, 9200, 9300 and the sshd ports (ephemeral 1024-65535); BBR + fq (a NIC not on fq yet is reported and switches at reboot); `tcp_notsent_lowat` 16384; 1M-nofile PAM limits. `ip_forward`/`forwarding = 0` is skipped on forwarding hosts (bridge, Docker/LXD, WireGuard/Tailscale); IPv6 `autoconf`/`accept_ra = 0` on hosts using router advertisements |
 | File descriptors | each unit's `LimitNOFILE` is sized with the service's own limit: nginx `worker_connections x 2 + open_file_cache + 64` (≥ `worker_rlimit_nofile`), PHP `rlimit_files 524288`, Valkey `maxclients + 32`, MariaDB `open_files_limit` as `mariadbd` computes it (min 524288), Elasticsearch 65535; rounded up to a power of two, floor 524288 (nginx, PHP, Valkey) / 1048576 (MariaDB, Elasticsearch), capped at `fs.nr_open` when above the floor. `fs.file-max` = RAM_MB x 1024 (1M..10M) or the units' sum if larger; `fs.nr_open` the same, ≥ 2x the largest unit. Not written when the system value is already higher (stock Ubuntu). Verify block lists each unit |
-| Host | swap RAM/2, 1..8 GiB (VPS 4); CPU governor on dedicated hardware only (previous one kept for `--purge`); THP `madvise`; `fstrim.timer` on flash; per-disk scheduler/readahead: NVMe `none`, flash `mq-deadline`/128k, HDD `mq-deadline`/1024k; flash md/dm arrays readahead 128k; HDD arrays, loop and zram untouched; rules re-triggered only for non-empty whole disks |
+| Host | swap RAM/2, 1..8 GiB (VPS 4); CPU governor on dedicated hardware only (previous one kept for `--purge`; a leftover `cpufrequtils` package whose whole configuration is `GOVERNOR="performance"` is removed, any other configuration keeps it); THP `madvise`; `fstrim.timer` on flash; per-disk scheduler/readahead: NVMe `none`, flash `mq-deadline`/128k, HDD `mq-deadline`/1024k; flash md/dm arrays readahead 128k; HDD arrays, loop and zram untouched; rules re-triggered only for non-empty whole disks |
 
 ### Environment variables
 
@@ -1436,7 +1449,7 @@ Ignored and reported by install and `--optimize`:
 
 | Command | What it does |
 |---|---|
-| `--diagnostics` | read-only; writes mode-600 `diagnostics.log` beside `setup.sh` (credentials redacted): hardware, network, sysctls, units, service config and stats, `builds` (build.info, CPU match, timers, logs), slow/error logs, ownership, UFW, SSH, cron, packages, effective FPM OPcache/JIT, Valkey `INFO`, CPU driver/EPP/boost, NIC IRQs/irqbalance, `LimitNOFILE` vs service limits, certificate `notAfter`. `--optimize` reports end with a **Verify** block (nginx/TLS library, PHP and JIT, Valkey version/io-threads/maxmemory policy/RDB save/TCP port, the fd plan vs `fs.file-max`, irqbalance note on dedicated 4+ CPU hosts) and a **Certificates** block (warns on certs ending within 21 days, or self-signed, on vhosts not proven behind Cloudflare) |
+| `--diagnostics` | read-only; writes mode-600 `diagnostics.log` beside `setup.sh` (credentials redacted): hardware, network, sysctls, units, service config and stats, `builds` (build.info, CPU match, timers, logs), slow/error logs, ownership, UFW, SSH, cron, packages, effective FPM OPcache/JIT, Valkey `INFO`, CPU driver/EPP/boost, NIC IRQs/irqbalance, `LimitNOFILE` vs service limits, certificate `notAfter`. `--optimize` reports end with a **Verify** block (nginx/TLS library, PHP and JIT, Valkey version/io-threads/maxmemory policy/RDB save/TCP port, the fd plan vs `fs.file-max`, a note when every queue interrupt of a multi-queue NIC is pinned to one CPU on dedicated 4+ CPU hosts) and a **Certificates** block (warns on certs ending within 21 days, or self-signed, on vhosts not proven behind Cloudflare) |
 | `--restart-all [--dry-run]` | fixes `/var/www` log ownership; stops nginx and PHP-FPM; restarts Valkey, Centrifugo (waits `/health`), Elasticsearch (waits HTTP), MariaDB (waits `SELECT 1`); starts PHP-FPM and nginx. Only active units; `--dry-run` prints the plan |
 | `--purge [TARGET...]` | stops/disables services and their cron entries; removes source builds (nginx, PHP, Valkey) and Centrifugo's binary, includes and config.php blocks. Never deletes packages, databases, certificates, config or logs; reports files it cannot restore; no domain purge |
 

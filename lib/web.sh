@@ -1501,7 +1501,19 @@ tune_vhost_cloudflare_ranges() {
       tune_note "${file##*/}: Cloudflare ranges added after its own set_real_ip_from (visitors reaching it directly through Cloudflare keep their address)"
     fi
     while IFS= read -r n; do
-      [[ -n $n ]] && tune_summary "$n"
+      [[ -n $n ]] || continue
+      # With the Anubis gate wanted, a header that yields the wrong client
+      # address is not cosmetic: every visitor behind one Cloudflare edge
+      # shares one challenge and spends it for the others ("double spend
+      # prevented", a live XenForo origin, 2026-12-11).  anubis_apply runs
+      # later and may keep the gate off or scope it to XenForo, so the line
+      # says "if".
+      if [[ ${ANUBIS:-0} == 1 && ( $n == *" reads X-Forwarded-For "* || $n == *" reads real_ip_header "* ) ]]; then
+        warn "$n (if the Anubis gate serves this vhost, visitors behind one Cloudflare address share one challenge)"
+        tune_summary "$n (review: if the Anubis gate serves this vhost, visitors behind one Cloudflare address share one challenge)"
+      else
+        tune_summary "$n"
+      fi
     done < "$report"
   done
   return 0

@@ -7524,8 +7524,8 @@ check "nginx-build: only the modules server-configs-nginx uses (no mail/stream/s
   bash -c 'for w in http_realip_module http_stub_status_module with-threads without-http_ssi_module without-http_grpc_module; do grep -q -- "$w" <<<"$1" || exit 1; done; ! grep -qE -- "--with-(mail|stream|http_dav|http_mp4|http_sub|http_acme|http_gzip_static|http_v3)" <<<"$1"' _ "$nginx_modules"
 check "nginx-build: only the Brotli filter is compiled in statically (--add-module=ngx_brotli/filter, no brotli_static, never a dynamic module)" \
   bash -c 'grep -qF -- "--add-module=\"\$work/ngx_brotli/filter\"" "$1" && ! grep -qF -- "--add-module=\"\$work/ngx_brotli\"" "$1" && ! grep -qE -- "^[^#]*--add-dynamic-module" "$1"' _ "$ROOT/tools/nginx-build.sh"
-check "nginx-build: auth_basic and limit_req compiled in, limit_conn left out; recipe 9" \
-  bash -c '! grep -q -- "--without-http_auth_basic_module" <<<"$1" && ! grep -q -- "--without-http_limit_req_module" <<<"$1" && grep -q -- "--without-http_limit_conn_module" <<<"$1" && grep -q "^BUILD_RECIPE=9" "$2"' \
+check "nginx-build: auth_basic and limit_req compiled in, limit_conn left out; recipe 10" \
+  bash -c '! grep -q -- "--without-http_auth_basic_module" <<<"$1" && ! grep -q -- "--without-http_limit_req_module" <<<"$1" && grep -q -- "--without-http_limit_conn_module" <<<"$1" && grep -q "^BUILD_RECIPE=10" "$2"' \
   _ "$nginx_modules" "$ROOT/tools/nginx-build.sh"
 unset nginx_modules
 # install_stripped under set -euo pipefail with no GitHub toolchain directory
@@ -7611,14 +7611,14 @@ check "valkey_build_purge applies the same last-consumer rule" \
 unset -f pb_sdnotify_ok pb_sdnotify_case bc_strip_ok llvm_case shared_units_case
 
 # ---- 1.21.71: login limiter only, auth_basic, auto-commented directives
-check "server-configs fixture: the credential, 403/404 and GET-search zones only (generic GET/POST zones removed)" \
-  bash -c '[[ $(grep -cE "^[[:space:]]*limit_req_zone" "$1") -eq 4 ]] && grep -qE "zone=limit_req_login:" "$1" && grep -qE "zone=limit_req_search:" "$1" && ! grep -qE "limit_req_post_head|limit_req_get_perip|limit_req_whitelist" "$1"' \
+check "server-configs fixture: the credential, 403/404, GET-search and health-endpoint zones only (generic GET/POST zones removed)" \
+  bash -c '[[ $(grep -cE "^[[:space:]]*limit_req_zone" "$1") -eq 5 ]] && grep -qE "zone=limit_req_login:" "$1" && grep -qE "zone=limit_req_health:1m " "$1" && grep -qE "zone=limit_req_search:" "$1" && ! grep -qE "limit_req_post_head|limit_req_get_perip|limit_req_whitelist" "$1"' \
   _ "$FIXTURES/http.d/limit_req.conf"
 lr_tuned() {
   local T="$TMP/lr71"; rm -rf "$T"; mkdir -p "$T"; cp -a "$FIXTURES/." "$T/"
   tune_reset_changes
   tune_nginx_configs "$T" >/dev/null 2>&1 || true
-  [[ $(grep -cE "^[[:space:]]*limit_req_zone" "$T/http.d/limit_req.conf") -eq 4 ]] \
+  [[ $(grep -cE "^[[:space:]]*limit_req_zone" "$T/http.d/limit_req.conf") -eq 5 ]] && grep -qE "zone=limit_req_health:1m rate=60r/m;" "$T/http.d/limit_req.conf" \
     && grep -qE '^[[:space:]]*limit_req_log_level[[:space:]]+info;' "$T/http.d/limit_req.conf" \
     && ! grep -q 'setup.sh exempt' "$T/http.d/limit_req.conf"
 }

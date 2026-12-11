@@ -601,7 +601,126 @@ EOF
   done
   systemctl start setup-cpu-governor.service \
     || warn "Could not start setup-cpu-governor.service"
+  cpufreq_retire_legacy
   info "CPU governor: $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || printf unknown) (setup-cpu-governor.service)"
+}
+
+# The cpufrequtils package (1.22.66).  Releases up to 1.20.6 installed it,
+# and most fleet hosts had it from their earlier provisioning, always with
+# /etc/default/cpufrequtils = GOVERNOR="performance".  It ships SysV init
+# scripts only, so systemd logs "lacks a native systemd unit file ... expect
+# removal soon" for cpufrequtils and loadcpufreq on every daemon-reload, and
+# at boot it only repeats what setup-cpu-governor.service does.  It is
+# removed when it cannot be doing anything else:
+#   - setup-cpu-governor.service is enabled (the native unit owns the
+#     governor);
+#   - /etc/default/cpufrequtils is absent or holds nothing but
+#     GOVERNOR="performance" (no MIN_SPEED/MAX_SPEED, no other governor);
+#   - the original setup.sh recorded before its first write was absent or the
+#     same one line, or the install marker shows setup.sh installed it.
+# Anything else is an operator configuration: the package stays and the
+# report says why.  libcpufreq0 goes with it only when apt installed it as a
+# dependency (apt-mark showauto) and no other package needs it.  The
+# governor, EPP and min/max speed in sysfs are compared before and after.
+# Measured on the Xeon E-2236 test host, 3 interleaved rounds at a pinned
+# 3.6 GHz: no tier outside noise (the sysfs state is byte-identical).
+cpufreq_sys() { printf '%s' "${SETUP_CPUFREQ_SYS:-/sys/devices/system/cpu}"; }
+
+cpufreq_sysfs_state() {
+  local f sys
+  sys=$(cpufreq_sys)
+  for f in "$sys"/cpu[0-9]*/cpufreq/{scaling_governor,energy_performance_preference,scaling_min_freq,scaling_max_freq}; do
+    [[ -r $f ]] && printf '%s=%s\n' "${f#"$sys"/}" "$(<"$f")"
+  done 2>/dev/null || true
+}
+
+# True when FILE holds nothing but GOVERNOR="performance" (comments and blank
+# lines aside): the template setup.sh wrote, and all it would do at boot.
+cpufreq_legacy_ours_file() {
+  local body
+  [[ -f $1 ]] || return 1
+  body=$(grep -vE '^[[:space:]]*(#|$)' "$1" 2>/dev/null | tr -d '[:space:]' || true)
+  [[ $body == 'GOVERNOR="performance"' || $body == 'GOVERNOR=performance' ]]
+}
+
+# Prints why the package must stay, or nothing when it may go.
+cpufreq_legacy_keep_reason() {
+  local conf=${SETUP_CPUFREQ_DEFAULT:-/etc/default/cpufrequtils} rec
+  if [[ -e $conf ]] && ! cpufreq_legacy_ours_file "$conf"; then
+    printf '%s sets more than GOVERNOR="performance"' "$conf"
+    return 0
+  fi
+  [[ -f "${STATE_DIR}/cpufrequtils-installed" ]] && return 0
+  rec=$(cat "${BACKUP_DIR}/cpufrequtils-default.recorded" 2>/dev/null || true)
+  case $rec in
+    absent) return 0 ;;
+    present)
+      cpufreq_legacy_ours_file "${BACKUP_DIR}/cpufrequtils-default" && return 0
+      printf 'the %s it had before setup.sh set more than GOVERNOR="performance"' "$conf"
+      return 0 ;;
+  esac
+  printf 'no record of how it was configured before setup.sh'
+}
+
+cpufreq_note() {
+  info "${1#- }"
+  if (( ${OPTIMIZE:-0} )); then opt_report "$1"; fi
+}
+
+cpufreq_retire_legacy() {
+  local conf=${SETUP_CPUFREQ_DEFAULT:-/etc/default/cpufrequtils} before after sim gov_file why sys
+  local -a pkgs=(cpufrequtils) collateral=()
+  pkg_ok cpufrequtils || return 0
+  if ! systemctl is-enabled --quiet setup-cpu-governor.service 2>/dev/null; then
+    return 0
+  fi
+  why=$(cpufreq_legacy_keep_reason)
+  if [[ -n $why ]]; then
+    cpufreq_note "- CPU governor: cpufrequtils left installed (${why}); its SysV scripts keep logging a warning on every daemon-reload (review)"
+    return 0
+  fi
+  if pkg_ok libcpufreq0 && [[ $(apt-mark showauto libcpufreq0 2>/dev/null || true) == libcpufreq0 ]]; then
+    pkgs+=(libcpufreq0)
+  fi
+  sim=$(apt-get -s purge "${pkgs[@]}" 2>&1) || { warn "cpufrequtils: apt cannot purge ${pkgs[*]}; left installed"; return 0; }
+  mapfile -t collateral < <(printf '%s\n' "$sim" | awk '/^(Remv|Purg) / { sub(/:.*/, "", $2); print $2 }' \
+    | grep -vxF -f <(printf '%s\n' "${pkgs[@]}") | sort -u || true)
+  if (( ${#collateral[@]} )) && (( ${#pkgs[@]} > 1 )); then
+    # libcpufreq0 serves something else: keep it and try the tool alone.
+    pkgs=(cpufrequtils)
+    sim=$(apt-get -s purge cpufrequtils 2>&1) || { warn "cpufrequtils: apt cannot purge it; left installed"; return 0; }
+    mapfile -t collateral < <(printf '%s\n' "$sim" | awk '/^(Remv|Purg) / { sub(/:.*/, "", $2); print $2 }' \
+      | grep -vxF cpufrequtils | sort -u || true)
+  fi
+  if (( ${#collateral[@]} )); then
+    cpufreq_note "- CPU governor: purging cpufrequtils would also remove ${collateral[*]}; left installed (review)"
+    return 0
+  fi
+  before=$(cpufreq_sysfs_state)
+  # The purge removes the SysV scripts and their rc links itself; nothing is
+  # disabled beforehand, so a failed purge leaves the package as it was.
+  if ! NEEDRESTART_SUSPEND=1 apt-get -o DPkg::Lock::Timeout=900 purge -y "${pkgs[@]}" >/dev/null 2>&1; then
+    warn "cpufrequtils: apt-get purge ${pkgs[*]} failed; left installed"
+    return 0
+  fi
+  # /etc/default/cpufrequtils is not a package conffile: purge leaves it.  It
+  # holds only the template here (checked above); --purge restores the
+  # recorded original from the backup.
+  if [[ -f $conf ]]; then rm -f "$conf"; fi
+  rm -f "${STATE_DIR}/cpufrequtils-installed"
+  systemctl daemon-reload 2>/dev/null || true
+  sys=$(cpufreq_sys)
+  for gov_file in "$sys"/cpu[0-9]*/cpufreq/scaling_governor; do
+    [[ -w $gov_file ]] && printf 'performance\n' > "$gov_file" 2>/dev/null || true
+  done
+  after=$(cpufreq_sysfs_state)
+  if [[ $before == "$after" ]]; then
+    cpufreq_note "- CPU governor: removed ${pkgs[*]} (SysV scripts that logged a warning on every daemon-reload and only repeated GOVERNOR=\"performance\"); setup-cpu-governor.service owns the governor, CPU frequency settings unchanged"
+  else
+    systemctl restart setup-cpu-governor.service 2>/dev/null || true
+    cpufreq_note "- CPU governor: removed ${pkgs[*]}; the CPU frequency settings in sysfs changed with it, setup-cpu-governor.service was re-run (review: \`grep . $(cpufreq_sys)/cpu0/cpufreq/scaling_*\`)"
+  fi
+  return 0
 }
 
 # Set the 127.0.1.1 line of a hosts file in place: the first such line is
