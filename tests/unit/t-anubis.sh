@@ -407,7 +407,7 @@ if [[ -f $SCN_LOC ]]; then
   MC=$(cat "$SCN_T/h5bp/anubis/metrics-common.conf" 2>/dev/null)
   MUI=$SCN_T/h5bp/anubis/metrics-ui.html
   for l in "limit_except GET { deny all; }" "auth_basic_user_file htpasswd/anubis-metrics;" "auth_basic \"Anubis monitor\";" "access_log off;" \
-           "limit_req zone=limit_req_health burst=30 nodelay;" "add_header Cache-Control \"no-store\" always;" \
+           "limit_req zone=limit_req_health burst=30 nodelay;" "add_header Cache-Control \"no-store, no-transform\" always;" \
            "add_header X-Accel-Expires 0 always;" "expires off;" \
            "include h5bp/security/strict-transport-security.conf;" \
            "include h5bp/security/x-content-type-options.conf;" "include h5bp/security/x-frame-options.conf;"; do
@@ -423,13 +423,13 @@ if [[ -f $SCN_LOC ]]; then
     bash -c 'grep -qxF "    proxy_pass http://unix:/run/anubis/metrics.sock:/metrics;" <<<"$1" && grep -qxF "    proxy_set_header Authorization \"\";" <<<"$1" && grep -qxF "    proxy_set_header Cookie \"\";" <<<"$1"' _ "$MD"
   # The CSP pins the page's inline style and script by SHA-256: an edit to
   # either without new hashes would leave the page unstyled or dead.
-  mhash() { perl -0ne 'print $1 if /<'"$1"'>(.*?)<\/'"$1"'>/s' "$MUI" | openssl dgst -sha256 -binary | openssl base64 -A; }
+  mhash() { perl -0ne 'print $1 if /<'"$1"'(?:\s[^>]*)?>(.*?)<\/'"$1"'>/s' "$MUI" | openssl dgst -sha256 -binary | openssl base64 -A; }
   check "nginx monitor: the CSP hash of the page's style matches metrics-ui.html" \
     bash -c 'grep -qF "style-src '"'"'sha256-$2'"'"';" <<<"$1"' _ "$MP" "$(mhash style)"
   check "nginx monitor: the CSP hash of the page's script matches metrics-ui.html" \
     bash -c 'grep -qF "script-src '"'"'sha256-$2'"'"';" <<<"$1"' _ "$MP" "$(mhash script)"
-  check "nginx monitor: the page has exactly one style and one script block, no inline handlers or styles" \
-    bash -c '[[ $(grep -c "<style>" "$1") == 1 && $(grep -c "<script>" "$1") == 1 ]] && ! grep -qE " on[a-z]+=| style=\"|<script src|<link " "$1"' _ "$MUI"
+  check "nginx monitor: one style and one script block (opted out of Rocket Loader), no inline handlers or styles" \
+    bash -c '[[ $(grep -c "<style" "$1") == 1 && $(grep -c "<script" "$1") == 1 ]] && grep -qx "<script data-cfasync=\"false\">" "$1" && ! grep -qE " on[a-z]+=| style=\"|<script src|<link " "$1"' _ "$MUI"
   check "nginx monitor: the page loads nothing from another site" \
     bash -c '! grep -qE "(src|href)=\"(https?:)?//" "$1"' _ "$MUI"
   check "nginx monitor: the XenForo proxy cache skips both URLs" \

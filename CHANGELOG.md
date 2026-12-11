@@ -8,6 +8,15 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.69 (2026-12-12)
+
+- **The Anubis dashboard works behind Cloudflare's Rocket Loader.**  On a
+  zone with Rocket Loader on, Cloudflare renamed the page's script type and
+  added its own loader, which the page's CSP blocks, so the dashboard
+  stayed at "Loading".  With server-configs-nginx 1.7.25 the script is
+  marked `data-cfasync="false"` and both monitor URLs send
+  `Cache-Control: no-store, no-transform`.  The unit tests check both.
+
 ## 1.22.68 (2026-12-12)
 
 - **The Anubis page is a dashboard.**  With server-configs-nginx 1.7.24,
