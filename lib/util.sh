@@ -127,7 +127,85 @@ EOF
   if grep -qiE '^error:' <<<"$lr_out"; then
     warn "logrotate reported an issue: $(grep -iE '^error:' <<<"$lr_out" | head -n1)"
   fi
+  LOGROTATE_FPM_SLOW=$(logrotate_fpm_slow_write /etc/logrotate.d /etc/logrotate.conf /etc/php/*/fpm/pool.d/*.conf)
+  [[ -z $LOGROTATE_FPM_SLOW ]] || info "Log rotation: PHP-FPM slow log(s) outside /var/www/logs: ${LOGROTATE_FPM_SLOW}"
   ok "Log rotation configured"
+}
+
+# 1.22.64: a pool keeps its own slowlog path (a pool from an older package
+# writes /var/log/php-fpm/www-slow.log), which setup-logs does not cover: a
+# live forum's had grown untouched for five weeks.  Prints, one per line, the
+# absolute slowlog paths of the POOL files' sections that setup-logs does not
+# rotate and that exist (a file not written yet is picked up by a later run;
+# only an existing file shows a glob rule elsewhere as a duplicate).  $pool
+# expands to its own section's [name]; any other variable is skipped.
+logrotate_fpm_slow_paths() { # POOL...
+  local f p
+  for f in "$@"; do
+    [[ -f $f ]] || continue
+    while IFS= read -r p; do
+      [[ $p == /* && $p != *'$'* && $p != *[[:space:]]* ]] || continue
+      # setup-logs: /var/www/logs/*/*.log (one directory level)
+      [[ $p == /var/www/logs/*/*.log && $p != /var/www/logs/*/*/* ]] && continue
+      [[ -f $p ]] || continue
+      printf '%s\n' "$p"
+    done < <(awk '
+      /^[[:space:]]*\[[^]]+\][[:space:]]*$/ { s = $0; gsub(/^[[:space:]]*\[|\][[:space:]]*$/, "", s); next }
+      /^[[:space:]]*slowlog[[:space:]]*=/ {
+        v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]+$/, "", v)
+        gsub(/^"|"$/, "", v); gsub(/\$pool/, s, v); print v
+      }' "$f")
+  done | sort -u
+  return 0
+}
+
+# Write (or remove) DIR/setup-php-fpm-slow for those paths, one block each.
+# `logrotate -d` on CONF (the main configuration, which includes DIR) then
+# vets every path: one another rule already rotates is left to it (logrotate
+# refuses a duplicate entry and then skips the whole rule); one in a
+# directory writable by others gets `su` with that directory's owner and
+# group; one logrotate still refuses (or reports any other error for) is
+# dropped.  Prints the paths kept,
+# space-separated.
+logrotate_fpm_slow_write() { # DIR CONF POOL...
+  local dir=$1 conf=$2 f out p q round changed
+  local -a kept=() next=()
+  local -A su=()
+  shift 2
+  f=$dir/setup-php-fpm-slow
+  mapfile -t kept < <(logrotate_fpm_slow_paths "$@")
+  for (( round = 0; round < 64; round++ )); do
+    if (( ${#kept[@]} == 0 )); then rm -f "$f"; return 0; fi
+    {
+      printf '# Managed by setup.sh: PHP-FPM slow logs outside /var/www/logs\n'
+      printf '# (each pool'"'"'s own slowlog path; see setup-logs for the rest).\n'
+      for p in "${kept[@]}"; do
+        printf '%s {\n' "$p"
+        [[ -z ${su[$p]:-} ]] || printf '    su %s\n' "${su[$p]}"
+        printf '    weekly\n    maxsize 100M\n    rotate 8\n    missingok\n    notifempty\n    compress\n    delaycompress\n    copytruncate\n}\n'
+      done
+    } > "$f"
+    chmod 644 "$f"
+    out=$(logrotate -d "$conf" 2>&1 || true)
+    next=() changed=0
+    for p in "${kept[@]}"; do
+      q=${p//./\\.}
+      if grep -qiE "^error:.*duplicate log entry for ${q}\$" <<<"$out"; then
+        changed=1; continue
+      elif grep -qiE "^error:.*skipping \"${q}\" because parent directory has insecure permissions" <<<"$out"; then
+        changed=1
+        [[ -z ${su[$p]:-} ]] || continue
+        su[$p]=$(stat -c '%U %G' "${p%/*}" 2>/dev/null) || true
+        [[ -n ${su[$p]} ]] || continue
+      elif grep -qiE "^error:.*${q}([^[:alnum:]._-]|\$)" <<<"$out"; then
+        changed=1; continue
+      fi
+      next+=("$p")
+    done
+    (( changed )) || break
+    kept=("${next[@]}")
+  done
+  printf '%s' "${kept[*]}"
 }
 
 record_original() {

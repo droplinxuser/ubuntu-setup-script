@@ -264,5 +264,88 @@ OFF=$( anubis_unit_is_ours() { return 1; }; ANUBIS=0 ANUBIS_PERSIST=0 ANUBIS_NGI
 check "off: a tool left without a unit is removed (anubis-build.sh remove ran)" test -e "$TMP/to/removed"
 check "off: ... and reported" has "$OFF" "removed"
 
+# 1.22.64: the CDN check (a CDN that drops the pass cookie loops visitors).
+CD=$TMP/cdn; mkdir -p "$CD/conf.d"
+printf 'server {\n  server_name forum.example.com www.forum.example.com;\n  include h5bp/php_xf.conf;\n}\nserver {\n  server_name _;\n  return 444;\n}\n' > "$CD/conf.d/xf.conf"
+printf 'server {\n  server_name  WP.example.org *.wp.example.org;\n  # server_name hidden.example.com;\n  include h5bp/php_wp.conf;\n}\n' > "$CD/conf.d/wp.conf"
+printf 'server {\n  server_name proxy.example.net;\n  include h5bp/proxy_pass.conf;\n}\n' > "$CD/conf.d/proxy.conf"
+printf 'server {\n  server_name xf.test.local localhost 192.0.2.1 ~^re\\.example\\.com$ example.com;\n  include h5bp/php.conf;\n}\n' > "$CD/conf.d/t.conf"
+check "cdn names: every gated vhost's public names; wildcards, regexes, IPs, test domains, comments and ungated vhosts left out" \
+  test "$(ANUBIS_NGINX_DIR=$CD anubis_gated_names all | tr '\n' ' ')" = "forum.example.com wp.example.org www.forum.example.com "
+check "cdn names: XenForo only -> XenForo's vhosts only" \
+  test "$(ANUBIS_NGINX_DIR=$CD anubis_gated_names xf | tr '\n' ' ')" = "forum.example.com www.forum.example.com "
+check "cdn names: no conf.d -> nothing, status 0" \
+  test "$(ANUBIS_NGINX_DIR=$TMP/none anubis_gated_names all; echo "rc=$?")" = "rc=0"
+probe() { # getent-out curl-headers [own-address]
+  ( G=$1 H=$2 O=${3:-}
+    anubis_resolve() { [[ -n $G ]] && printf '%s STREAM x\n' $G; return 0; }
+    ip() { [[ -n $O ]] && printf '2: eno1    inet6 %s/64 scope global\n' "$O"; return 0; }
+    curl() { printf '%b' "$H"; }
+    anubis_cdn_probe forum.example.com )
+}
+P302='HTTP/2 302\r\ncache-control: no-store\r\n'
+check "cdn probe: marker and cookie -> ok" test "$(probe 203.0.113.5 "${P302}Set-Cookie: uss_cdn_probe=1; Path=/x\r\nX-Uss-Cdn-Probe: 1\r\n")" = ok
+check "cdn probe: marker without the cookie -> dropped" test "$(probe 203.0.113.5 "${P302}x-uss-cdn-probe: 1\r\ncf-cache-status: MISS\r\n")" = dropped
+check "cdn probe: another cookie is not the probe's -> dropped" test "$(probe 203.0.113.5 "${P302}set-cookie: __cf_bm=a\r\nx-uss-cdn-probe: 1\r\n")" = dropped
+check "cdn probe: Cloudflare challenge -> challenged" test "$(probe 203.0.113.5 'HTTP/2 403\r\ncf-mitigated: challenge\r\nserver: cloudflare\r\n')" = challenged
+check "cdn probe: a name resolving to loopback only -> local (nothing in front tested)" test "$(probe '127.0.0.1 ::1' "${P302}x-uss-cdn-probe: 1\r\n")" = local
+check "cdn probe: 127.0.1.1 (the hostname line) -> local" test "$(probe 127.0.1.1 "${P302}x-uss-cdn-probe: 1\r\n")" = local
+check "cdn probe: a name pinned to this server's own address (/etc/hosts) -> local, not a false pass" \
+  test "$(probe '203.0.113.5 2001:db8::5' "${P302}Set-Cookie: uss_cdn_probe=1\r\nX-Uss-Cdn-Probe: 1\r\n" 2001:db8::5)" = local
+check "cdn probe: no DNS -> none" test "$(probe '' "${P302}x-uss-cdn-probe: 1\r\n")" = none
+check "cdn probe: an answer without the marker (no gate, a redirect host) -> none" test "$(probe 203.0.113.5 'HTTP/2 301\r\nlocation: https://www.example.com/\r\n')" = none
+check "cdn probe: no answer at all -> none" test "$(probe 203.0.113.5 '')" = none
+AGG=$( ANUBIS_NGINX_DIR=$CD; anubis_cdn_wait() { return 0; }
+       anubis_cdn_probe() { case $1 in forum.*) echo dropped ;; wp.*) echo challenged ;; www.*) echo local ;; *) echo ok ;; esac; }
+       anubis_cdn_check all; printf '%s|%s|%s|%s|%s' "$ANUBIS_CDN_DROPPED" "$ANUBIS_CDN_CHALLENGED" "$ANUBIS_CDN_OK" "$ANUBIS_CDN_LOCAL" "$ANUBIS_CDN_SKIPPED" )
+check "cdn check: names sorted into dropped, challenged, passed and local" test "$AGG" = "forum.example.com|wp.example.org||www.forum.example.com|0"
+SK=$( anubis_cdn_wait() { return 0; }; anubis_gated_names() { seq -f 'h%g.example.com' 1 20; }
+      anubis_cdn_probe() { echo ok; }
+      anubis_cdn_check all; printf '%s %s' "$(wc -w <<<"$ANUBIS_CDN_OK" | tr -d ' ')" "$ANUBIS_CDN_SKIPPED" )
+check "cdn check: 16 names per run, the rest counted as not checked" test "$SK" = "16 4"
+# The whole apply with a CDN that drops the cookie: the gate goes off again,
+# the run is not failed (no /etc/nginx rollback) and the report names the rule.
+AP=$TMP/ap; mkdir -p "$AP/ng/h5bp/anubis/available" "$AP/ng/conf.d" "$AP/bin"
+cp "$CD/conf.d/xf.conf" "$AP/ng/conf.d/"
+for f in http.conf xf_server.conf xf_page_limit.conf; do printf '%s\n' "$f" > "$AP/ng/h5bp/anubis/available/$f"; done
+printf '#!/bin/sh\n[ "$1" = -V ] && echo "--with-http_auth_request_module"\nexit 0\n' > "$AP/bin/nginx"
+printf '#!/bin/sh\n[ "$1" = status ] && echo "anubis: stub"\nexit 0\n' > "$AP/bin/anubis-build.sh"
+chmod 755 "$AP/bin/nginx" "$AP/bin/anubis-build.sh"
+apply_cdn() { # probe-result
+  ( R=$1; ANUBIS=1 ANUBIS_PERSIST=0 ANUBIS_NGINX_DIR=$AP/ng NGINX_BIN=$AP/bin/nginx ANUBIS_BUILD_TOOL=$AP/bin/anubis-build.sh
+    anubis_install_support() { return 0; }; systemctl() { return 1; }
+    anubis_cdn_probe() { echo "$R"; }; anubis_cdn_wait() { [[ $R != notready ]]; }
+    anubis_apply echo; echo "rc=$? enabled=$(ls "$AP/ng/h5bp/anubis/enabled" 2>/dev/null | wc -l | tr -d ' ')" )
+}
+A1=$(apply_cdn dropped)
+check "apply: a CDN that drops the cookie -> gate off again, run not failed" has "$A1" "rc=0 enabled=0"
+check "apply: ... the report names the sites and the Cloudflare rule" \
+  bash -c '[[ $1 == *"off: the CDN in front of forum.example.com www.forum.example.com drops the pass cookie"* && $1 == *"URI Path starts with /.within.website/x/cmd/anubis/api/"* ]]' _ "$A1"
+A2=$(apply_cdn challenged)
+check "apply: Cloudflare challenges the server -> gate on, the report asks to check the rule" \
+  bash -c '[[ $1 == *"rc=0 enabled=3"* && $1 == *"CDN check not possible for forum.example.com"* ]]' _ "$A2"
+A3=$(apply_cdn ok)
+check "apply: the cookie arrives -> gate on, sites listed as passed" \
+  bash -c '[[ $1 == *"rc=0 enabled=3"* && $1 == *"CDN check passed: forum.example.com www.forum.example.com"* ]]' _ "$A3"
+A4=$(apply_cdn none)
+check "apply: nothing answered (no public DNS yet) -> gate on, no CDN note" \
+  bash -c '[[ $1 == *"rc=0 enabled=3"* && $1 != *"CDN check"* ]]' _ "$A4"
+A5=$(apply_cdn local)
+check "apply: names pinned to this server -> gate on, reported as not checked" \
+  bash -c '[[ $1 == *"rc=0 enabled=3"* && $1 == *"CDN not checked for forum.example.com www.forum.example.com: the name resolves to this server"* ]]' _ "$A5"
+A6=$(apply_cdn notready)
+check "apply: the reload never served the probe -> gate on, check reported as not run" \
+  bash -c '[[ $1 == *"rc=0 enabled=3"* && $1 == *"CDN check not run"* ]]' _ "$A6"
+# The reload wait: a loopback answer with the marker ends it at once; answers
+# without it for 10 s -> 1 (old workers); no loopback answer -> 0 after 2 s.
+wait_case() { # curl-headers
+  ( H=$1; SL=0
+    curl() { printf '%b' "$H"; }; sleep() { SL=$((SL + 1)); }
+    anubis_cdn_wait forum.example.com; printf 'rc=%s sleeps=%s' "$?" "$SL" )
+}
+check "cdn wait: the probe already served -> 0 at once" test "$(wait_case "${P302}x-uss-cdn-probe: 1\r\n")" = "rc=0 sleeps=0"
+check "cdn wait: nginx answers without the probe for 10 s -> 1" test "$(wait_case 'HTTP/2 404\r\n')" = "rc=1 sleeps=40"
+check "cdn wait: not served on loopback -> 0 after one short sleep" test "$(wait_case '')" = "rc=0 sleeps=1"
+
 printf -- '---------------- t-anubis: %s passed, %s failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

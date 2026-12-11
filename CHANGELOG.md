@@ -8,6 +8,48 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.64 (2026-12-11)
+
+- **Anubis: a CDN check before the gate is trusted.**  On a live forum a
+  Cloudflare cache rule that ignored `no-store` stored the challenge's pass
+  redirect and stripped its cookie, so every visitor solved the challenge
+  and got it again, without end.  `anubis=on` now fetches a probe
+  (server-configs-nginx 1.7.21: `/.within.website/x/cmd/anubis/api/uss-cdn-probe`,
+  answering like a solved challenge) through the public name of each gated
+  site, Cloudflare and proxies included, 16 names at most:
+  - the cookie arrives: the gate stays on, and the report lists the sites
+    that passed;
+  - the cookie is lost: the gate goes off again, the report names the sites
+    and the Cloudflare Cache Rule to add (URI Path starts with
+    `/.within.website/x/cmd/anubis/api/`, Bypass cache); ANUBIS=1 stays, so
+    the next `--optimize` checks again.  Not a failed run: `--optimize`
+    would otherwise roll /etc/nginx back, the old gate included;
+  - Cloudflare challenges the server's own request (a zone with bot
+    protection): the gate stays on and the report says the rule cannot be
+    tested from the server and must be checked.
+  The check first waits (10 s at most) until the reloaded nginx serves the
+  probe: the old workers keep answering for a moment after a reload, and on
+  a first enable they have no probe, so the check would see nothing; if it
+  never does, the report says the check did not run.  A name that resolves
+  here to loopback or to this server's own address (an `/etc/hosts` pin
+  bypasses the CDN) is listed as not checked instead of passing; wildcards
+  and test domains are not probed, and a lookup takes 5 s at most.
+- **Log rotation: each PHP-FPM pool's own slow log.**  A pool keeps the
+  `slowlog` path it already had (an older package's
+  `/var/log/php-fpm/www-slow.log`), but `setup-logs` rotates only
+  `/var/www/logs/*/*.log`: on a live forum that slow log had grown untouched
+  for five weeks.  Such paths now get their own rule,
+  `/etc/logrotate.d/setup-php-fpm-slow`, one block per path (weekly, 8 kept,
+  compressed, copytruncate; `$pool` expanded per pool section), once the file
+  exists.  `logrotate -d` vets each path: one another rule already rotates,
+  globs included, is left to that rule (logrotate skips a whole rule that
+  repeats a path); one in a folder writable by others gets `su` with the
+  folder's owner and group, and one logrotate still refuses is dropped.  The
+  file goes when no pool needs it, and with `--purge`.
+- **Tests: the Anubis probes send gzip like a browser.**  Anubis denies one
+  in 64 challenged clients that do not accept gzip (a bot heuristic), which
+  made about 2 % of the probes' fresh-address checks fail with a 403.
+
 ## 1.22.63 (2026-12-11)
 
 - **Anubis: the challenge on the first uncached page (server-configs-nginx

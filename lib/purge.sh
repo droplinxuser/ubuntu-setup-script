@@ -216,6 +216,7 @@ purge_basic() {
   restore_original /etc/sysctl.d/90-setup-network.conf sysctl.d-90-setup-network.conf
   restore_original /etc/modules-load.d/setup-network.conf modules-load-setup-network.conf
   restore_original /etc/logrotate.d/setup-logs logrotate-setup-logs
+  rm -f /etc/logrotate.d/setup-php-fpm-slow  # 1.22.64, ours only (never an original)
   # Disable the oneshots before moving their unit files out of the live
   # location; one daemon-reload after both so systemd forgets them.
   systemctl disable --now setup-network-tuning.service 2>/dev/null || true

@@ -176,6 +176,115 @@ anubis_reload_nginx() { # report-fn
   return 0
 }
 
+# 1.22.64: the public names of the gated vhosts, one per line: every
+# server_name of a conf.d vhost that includes a gated PHP file (XenForo's
+# only when SCOPE is xf).  Wildcards, regexes, bare words, IP literals and
+# the reserved test domains are left out: they have no public path to test.
+anubis_gated_names() { # all|xf
+  local f body re='include[[:space:]]+h5bp/php_xf\.conf[[:space:]]*;'
+  [[ $1 == xf ]] || re='include[[:space:]]+h5bp/php(_xf|_wp|_chev|_chev_cache)?\.conf[[:space:]]*;'
+  for f in "${ANUBIS_NGINX_DIR}"/conf.d/*.conf; do
+    [[ -f $f ]] || continue
+    body=$(sed -e 's/#.*//' "$f")
+    grep -qE "$re" <<<"$body" || continue
+    tr '\n' ' ' <<<"$body" | grep -oE '(^|[;{[:space:]])server_name[[:space:]][^;]*' \
+      | sed -E 's/^[;{[:space:]]*server_name[[:space:]]+//' | tr -s ' \t' '\n'
+  done | tr 'A-Z' 'a-z' | grep -E '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$' \
+    | grep -vE '^[0-9.]+$|(^|\.)(localhost|local|test|example|invalid|internal|lan|home\.arpa)$|^example\.(com|net|org)$' \
+    | sort -u || true
+  return 0
+}
+
+# One probe of NAME through its public path (DNS, any CDN and proxies in
+# front): ok (the probe's cookie arrived), dropped (its marker without the
+# cookie: whatever is in front would drop the pass cookie too), challenged
+# (Cloudflare challenged this server's own request), local (the name
+# resolves here to loopback or to one of this server's own addresses, e.g.
+# an /etc/hosts pin, so nothing in front is tested) or none (no answer from
+# the probe: no gate on that name, DNS not here yet).
+anubis_cdn_probe() { # NAME
+  local n=$1 h addrs own
+  addrs=$(anubis_resolve "$n" | awk '{print $1}' | sort -u) || true
+  [[ -n $addrs ]] || { printf 'none\n'; return 0; }
+  own=$(anubis_own_addrs)
+  if grep -qE '^127\.' <<<"$addrs" || grep -qxF -f <(printf '%s\n' "$own") <<<"$addrs"; then
+    printf 'local\n'; return 0
+  fi
+  h=$(curl -sS --proto '=https' --connect-timeout 4 --max-time 8 -o /dev/null -D - \
+        -A 'ubuntu-setup-script anubis-cdn-check' \
+        "https://${n}/.within.website/x/cmd/anubis/api/uss-cdn-probe?r=${RANDOM}${RANDOM}" 2>/dev/null | tr -d '\r') || true
+  if grep -qiE '^x-uss-cdn-probe:' <<<"$h"; then
+    if grep -qiE '^set-cookie:[[:space:]]*uss_cdn_probe=' <<<"$h"; then printf 'ok\n'; else printf 'dropped\n'; fi
+  elif grep -qiE '^cf-mitigated:[[:space:]]*challenge' <<<"$h"; then
+    printf 'challenged\n'
+  else
+    printf 'none\n'
+  fi
+}
+
+# NAME's addresses as getent ahosts lists them (5 s at most: a broken
+# resolver must not hold the run).
+anubis_resolve() { # NAME
+  timeout 5 getent ahosts "$1" 2>/dev/null || true
+}
+
+# This server's own addresses, one per line: loopback and every interface
+# address (no prefix length).
+anubis_own_addrs() {
+  printf '127.0.0.1\n::1\n'
+  ip -o addr show 2>/dev/null | awk '{ sub(/\/.*/, "", $4); print $4 }'
+  return 0
+}
+
+# A reload returns once nginx has the signal; the old workers keep serving
+# until the master has read the new tree, and they have no probe location on
+# a first enable.  Wait (up to 10 s) until NAME's probe answers over
+# loopback.  Returns 1 when nginx answered without it all that time (the
+# check cannot run yet); a name not served on loopback at all waits 2 s.
+anubis_cdn_wait() { # NAME
+  local n=$1 i h answered=0 a
+  for (( i = 0; i < 40; i++ )); do
+    for a in 127.0.0.1 '[::1]'; do
+      h=$(curl -sSk --max-time 2 -o /dev/null -D - --resolve "${n}:443:${a}" \
+            "https://${n}/.within.website/x/cmd/anubis/api/uss-cdn-probe" 2>/dev/null | tr -d '\r') || true
+      [[ -n $h ]] || continue
+      answered=1
+      grep -qiE '^x-uss-cdn-probe:' <<<"$h" && return 0
+    done
+    (( answered )) || { sleep 2; return 0; }
+    sleep 0.25
+  done
+  return 1
+}
+
+# Probe every gated name (the gate must be on: the probe is its location).
+# Sets ANUBIS_CDN_DROPPED, ANUBIS_CDN_CHALLENGED, ANUBIS_CDN_OK and
+# ANUBIS_CDN_LOCAL (space-separated names), ANUBIS_CDN_SKIPPED (names past
+# the first 16) and ANUBIS_CDN_NOTREADY (1: nginx never served the probe).
+anubis_cdn_check() { # all|xf
+  local n r i=0 names
+  ANUBIS_CDN_DROPPED="" ANUBIS_CDN_CHALLENGED="" ANUBIS_CDN_OK="" ANUBIS_CDN_LOCAL="" ANUBIS_CDN_SKIPPED=0 ANUBIS_CDN_NOTREADY=0
+  names=$(anubis_gated_names "$1")
+  [[ -n $names ]] || return 0
+  if ! anubis_cdn_wait "$(head -n 1 <<<"$names")"; then ANUBIS_CDN_NOTREADY=1; return 0; fi
+  while IFS= read -r n; do
+    [[ -n $n ]] || continue
+    if (( ++i > 16 )); then ANUBIS_CDN_SKIPPED=$((ANUBIS_CDN_SKIPPED + 1)); continue; fi
+    r=$(anubis_cdn_probe "$n")
+    case $r in
+      dropped) ANUBIS_CDN_DROPPED+="$n " ;;
+      challenged) ANUBIS_CDN_CHALLENGED+="$n " ;;
+      ok) ANUBIS_CDN_OK+="$n " ;;
+      local) ANUBIS_CDN_LOCAL+="$n " ;;
+    esac
+  done <<<"$names"
+  ANUBIS_CDN_DROPPED=${ANUBIS_CDN_DROPPED% } ANUBIS_CDN_CHALLENGED=${ANUBIS_CDN_CHALLENGED% } ANUBIS_CDN_OK=${ANUBIS_CDN_OK% } ANUBIS_CDN_LOCAL=${ANUBIS_CDN_LOCAL% }
+  return 0
+}
+
+# The rule that fixes a dropped pass cookie, for the report.
+ANUBIS_CDN_RULE='a Cloudflare Cache Rule "URI Path starts with /.within.website/x/cmd/anubis/api/" set to Bypass cache'
+
 # Converge the host to ANUBIS.  REPORT is a function taking one line (info,
 # opt_report_live).  A failure leaves the gate off and nginx serving.
 anubis_apply() { # report-fn
@@ -228,9 +337,25 @@ anubis_apply() { # report-fn
       fi
     fi
   fi
-  local apps="XenForo, WordPress, Chevereto and PHP sites"
+  # 1.22.64: a CDN that drops the pass cookie makes every visitor loop on
+  # the challenge, so the gate goes off again (unit kept, ANUBIS=1 kept: the
+  # next run checks again).  Not a failure of the run: --optimize would roll
+  # /etc/nginx back to its snapshot, the old gate included.
+  anubis_cdn_check "$scope"
+  if [[ -n $ANUBIS_CDN_DROPPED ]]; then
+    anubis_includes_sync off && anubis_reload_nginx "$out" || true
+    ANUBIS_SUMMARY="**off: the CDN in front of ${ANUBIS_CDN_DROPPED} drops the pass cookie** (a cache rule stores the challenge's redirect), so every visitor would loop on the challenge; add ${ANUBIS_CDN_RULE}, then run --optimize again"
+    "$out" "Anubis: ${ANUBIS_SUMMARY}"
+    return 0
+  fi
+  local apps="XenForo, WordPress, Chevereto and PHP sites" cdn=""
   [[ $scope == all ]] || apps="XenForo only: $why"
-  ANUBIS_SUMMARY="on ($apps): $(bash "$ANUBIS_BUILD_TOOL" status 2>/dev/null)"
+  [[ -z $ANUBIS_CDN_OK ]] || cdn+="; CDN check passed: ${ANUBIS_CDN_OK}"
+  [[ -z $ANUBIS_CDN_CHALLENGED ]] || cdn+="; **CDN check not possible for ${ANUBIS_CDN_CHALLENGED}** (Cloudflare challenged this server): make sure of ${ANUBIS_CDN_RULE}, or the pass cookie may be dropped"
+  [[ -z $ANUBIS_CDN_LOCAL ]] || cdn+="; CDN not checked for ${ANUBIS_CDN_LOCAL}: the name resolves to this server here (an /etc/hosts entry?)"
+  (( ANUBIS_CDN_NOTREADY == 0 )) || cdn+="; **CDN check not run**: nginx did not serve the new configuration within 10 s; run --optimize again to check"
+  (( ANUBIS_CDN_SKIPPED == 0 )) || cdn+="; ${ANUBIS_CDN_SKIPPED} more names not checked (16 per run)"
+  ANUBIS_SUMMARY="on ($apps): $(bash "$ANUBIS_BUILD_TOOL" status 2>/dev/null)${cdn}"
   "$out" "Anubis: ${ANUBIS_SUMMARY}"
   return 0
 }

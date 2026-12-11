@@ -420,6 +420,7 @@ run_optimize() {
   if command -v logrotate >/dev/null 2>&1; then
     configure_logrotate 0
     opt_report "- Log rotation: \`/etc/logrotate.d/setup-logs\` ensured"
+    [[ -z ${LOGROTATE_FPM_SLOW:-} ]] || opt_report "- Log rotation: PHP-FPM slow log(s) outside /var/www/logs rotated weekly by \`/etc/logrotate.d/setup-php-fpm-slow\`: ${LOGROTATE_FPM_SLOW}"
   else
     opt_report "- Log rotation: logrotate is not installed; central logs may grow"
   fi

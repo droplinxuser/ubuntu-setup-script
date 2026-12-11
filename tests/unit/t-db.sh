@@ -983,5 +983,52 @@ check "es url: the scalar forms still work" \
   eq "$(es_url 'network.host: "203.0.113.5" # remote client\nhttp.port: "9201"\n')" "http://203.0.113.5:9201"
 check "es url: no host key -> loopback" eq "$(es_url 'cluster.name: c\n')" "http://127.0.0.1:9200"
 
+# 1.22.64: a pool's own slowlog outside /var/www/logs is rotated too.
+LR=$TMP/lr; mkdir -p "$LR/pool.d" "$LR/rot.d" "$LR/log" "$LR/glob"
+touch "$LR/log/www-slow.log" "$LR/log/forum-slow.log" "$LR/log/second-slow.log" "$LR/log/e-slow.log" "$LR/glob/g-slow.log"
+printf '[www]\nslowlog = %s/log/www-slow.log\n' "$LR" > "$LR/pool.d/www.conf"
+printf '[forum]\nslowlog = "%s/log/$pool-slow.log"\n[second]\nslowlog = %s/log/$pool-slow.log\n' "$LR" "$LR" > "$LR/pool.d/forum.conf"
+printf '[a]\nslowlog = /var/www/logs/php/php-fpm-slow.log\n' > "$LR/pool.d/a.conf"
+printf '[b]\n; slowlog = %s/log/www-slow.log\nslowlog = log/$pool.slow\n' "$LR" > "$LR/pool.d/b.conf"
+printf '[c]\nslowlog = %s/log/$HOSTNAME-slow.log\n' "$LR" > "$LR/pool.d/c.conf"
+printf '[d]\nlisten = /run/x.sock\nslowlog = %s/log/not-yet-written.log\n' "$LR" > "$LR/pool.d/d.conf"
+check "fpm slow logs: existing paths outside /var/www/logs listed, \$pool per section; setup-logs' own, relative, other variables, comments and files not written yet left out" \
+  eq "$(logrotate_fpm_slow_paths "$LR"/pool.d/*.conf | tr '\n' ' ')" "$LR/log/forum-slow.log $LR/log/second-slow.log $LR/log/www-slow.log "
+mkdir -p "$TMP/deep"; touch "$TMP/deep/slow.log"
+check "fpm slow logs: a path outside setup-logs' one-level glob is listed" \
+  eq "$(printf '[x]\nslowlog = %s/deep/slow.log\n' "$TMP" > "$LR/x.conf"; logrotate_fpm_slow_paths "$LR/x.conf")" "$TMP/deep/slow.log"
+if command -v logrotate >/dev/null 2>&1; then
+  printf 'include %s/rot.d\n' "$LR" > "$LR/main.conf"
+  kept=$(logrotate_fpm_slow_write "$LR/rot.d" "$LR/main.conf" "$LR/pool.d/forum.conf")
+  check "fpm slow logs: one block per path is written" eq "$kept" "$LR/log/forum-slow.log $LR/log/second-slow.log"
+  check "fpm slow logs: ... weekly copytruncate blocks logrotate accepts" \
+    bash -c 'grep -qx "$2 {" "$1" && grep -qx "$3 {" "$1" && [[ $(grep -cx "    copytruncate" "$1") == 2 ]] && ! logrotate -d "$4" 2>&1 | grep -qiE "^error:"' \
+    _ "$LR/rot.d/setup-php-fpm-slow" "$LR/log/forum-slow.log" "$LR/log/second-slow.log" "$LR/main.conf"
+  printf '%s/log/*-slow.log {\n    weekly\n    missingok\n}\n' "$LR" > "$LR/rot.d/aaa-operator"
+  kept=$(logrotate_fpm_slow_write "$LR/rot.d" "$LR/main.conf" "$LR/pool.d/forum.conf")
+  check "fpm slow logs: paths an operator's glob rule rotates are left to it (no duplicate, file removed)" \
+    eq "${kept:-none}|$(test -e "$LR/rot.d/setup-php-fpm-slow" && echo present || echo absent)" "none|absent"
+  check "fpm slow logs: ... and logrotate reports no error" bash -c '! logrotate -d "$1" 2>&1 | grep -qiE "^error:"' _ "$LR/main.conf"
+  rm -f "$LR/rot.d/aaa-operator"
+  printf '[e]\nslowlog = %s/log/e-slow.log\n' "$LR" > "$LR/pool.d/e.conf"
+  printf '%s/log/e-slow.log {\n    missingok\n}\n' "$LR" > "$LR/rot.d/zzz-operator"
+  kept=$(logrotate_fpm_slow_write "$LR/rot.d" "$LR/main.conf" "$LR/pool.d/www.conf" "$LR/pool.d/e.conf")
+  check "fpm slow logs: of two paths only the duplicated one is dropped" eq "$kept" "$LR/log/www-slow.log"
+  rm -f "$LR/rot.d/zzz-operator"
+  if [[ $(id -u) == 0 ]] && getent passwd nobody >/dev/null; then
+    mkdir -p "$LR/gw"; chmod 775 "$LR/gw"; chgrp nogroup "$LR/gw" 2>/dev/null || chgrp nobody "$LR/gw"
+    touch "$LR/gw/g-slow.log"; chown nobody "$LR/gw/g-slow.log"
+    printf '[g]\nslowlog = %s/gw/g-slow.log\n' "$LR" > "$LR/pool.d/g.conf"
+    kept=$(logrotate_fpm_slow_write "$LR/rot.d" "$LR/main.conf" "$LR/pool.d/g.conf")
+    check "fpm slow logs: a group-writable folder gets su with the folder's owner and group, and logrotate accepts it" \
+      bash -c '[[ $3 == "$4" ]] && grep -qE "^    su root (nogroup|nobody)$" "$1" && ! logrotate -d "$2" 2>&1 | grep -qiE "^error:"' \
+      _ "$LR/rot.d/setup-php-fpm-slow" "$LR/main.conf" "$kept" "$LR/gw/g-slow.log"
+  fi
+  kept=$(logrotate_fpm_slow_write "$LR/rot.d" "$LR/main.conf" "$LR/pool.d/a.conf")
+  check "fpm slow logs: nothing outside /var/www/logs -> the managed file is removed" \
+    eq "${kept:-none}|$(test -e "$LR/rot.d/setup-php-fpm-slow" && echo present || echo absent)" "none|absent"
+fi
+check "fpm slow logs: configure_logrotate writes the extra rule for the PHP pools" \
+  has "$(declare -f configure_logrotate)" 'logrotate_fpm_slow_write /etc/logrotate.d /etc/logrotate.conf /etc/php/*/fpm/pool.d/*.conf'
 printf '\nTOTAL: %d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

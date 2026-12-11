@@ -477,6 +477,16 @@ the redirect, and a client without JavaScript cannot follow them.  With
 Anubis down, pages are served unchecked (2 a second after a burst of 30 per
 address) and a request over a limit gets 429.
 
+Behind Cloudflare or another CDN, the cache must not store the challenge's
+answers: a Cache Rule "URI Path starts with
+`/.within.website/x/cmd/anubis/api/`" set to Bypass cache.  A rule that
+stores the pass redirect strips its cookie and every visitor loops on the
+challenge.  Each run with `anubis=on` fetches a probe through each gated
+site's public name (16 names at most): if the cookie is lost there, the
+gate stays off and the report names the rule; if Cloudflare challenges the
+server's own request, the gate stays on and the report asks you to check the
+rule (it cannot be tested from the server).
+
 - The challenge page (about 6 KB, `429`, `no-store`) solves a SHA-256 proof of
   work (difficulty 4) and reloads.  It is neutral: it says "Bot Check", links
   nowhere, and has a card layout with dark mode.  The pass cookie
@@ -1568,7 +1578,7 @@ missing or denied URLs.
 | `/etc/elasticsearch/elasticsearch.yml`, `jvm.options.d/zz-setup-optimize.options` | Elasticsearch |
 | `/etc/systemd/system/<unit>.service.d/limits.conf` | fd/memlock drop-ins (MariaDB, Elasticsearch) |
 | `/etc/sysctl.d/90-setup-network.conf`, `/etc/security/limits.d/99-setup.conf`, `/etc/udev/rules.d/60-setup-io.rules`, `setup-io-tuning.service` | OS profile |
-| `/var/www/logs/<service>/` | all service logs (`/etc/logrotate.d/setup-logs`) |
+| `/var/www/logs/<service>/` | all service logs (`/etc/logrotate.d/setup-logs`); a PHP-FPM pool's own slow log elsewhere: `/etc/logrotate.d/setup-php-fpm-slow` |
 | `/usr/local/bin/mysqlbkup.sh`, `/etc/mysqlbkup.cnf`, `/root/mysqltuner.pl` | cron helpers, tools |
 | `/var/log/setup-optimize-*.md`, `/var/log/setup-php-upgrade-*.md`, `diagnostics.log`, `setup_*.log` | reports and logs |
 

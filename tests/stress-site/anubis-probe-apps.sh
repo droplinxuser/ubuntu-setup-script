@@ -51,10 +51,14 @@ src() { N=$((N + 1)); SRC=$NET:$(printf %x "$N")::1; ip -6 addr add "$SRC/128" d
 sleep 1
 
 # req HOST SRC PATH [curl args...] -> status code; body in $T/body
+# --compressed everywhere: like a browser.  Anubis denies 1 in 64 challenged
+# clients that do not accept gzip (randomChance(64) in its RenderIndex), a
+# 403 test flake; the guest cache key holds the encoding, so warm-ups must
+# ask the same way as the checks.
 req() {
   local h=$1 s=$2 p=$3; shift 3
   [[ $p == @BUST ]] && p="${BUST:-/}?probe=$RANDOM$RANDOM"
-  curl -sk --max-time 20 --path-as-is --interface "$s" --resolve "$h:443:[$DST]" \
+  curl -sk --compressed --max-time 20 --path-as-is --interface "$s" --resolve "$h:443:[$DST]" \
        -o "$T/body" -D "$T/hdr" -w '%{http_code}' "$@" "https://$h$p"
 }
 codes() {
@@ -121,7 +125,7 @@ probe_app() {
   src; s=$SRC
   c=$(req "$h" "$s" / "${U[@]}" -H 'Cookie: uss_pass-auth=eyJhbGciOiJFZERTQSJ9.e30.AAAA')
   [[ $c == 429 ]] && is_challenge && ok "$label: a forged cookie gets the challenge at once" || bad "$label: forged cookie" "got $c"
-  c=$(for i in 1 2 3 4 5 6 7 8; do curl -sk -o /dev/null -w '%{http_code} ' --resolve "$h:443:127.0.0.1" "${U[@]}" "https://$h/"; done)
+  c=$(for i in 1 2 3 4 5 6 7 8; do curl -sk --compressed -o /dev/null -w '%{http_code} ' --resolve "$h:443:127.0.0.1" "${U[@]}" "https://$h/"; done)
   [[ $c != *429* ]] && ok "$label: loopback is never challenged" || bad "$label: loopback limited" "$c"
 }
 
@@ -133,7 +137,7 @@ probe_cache() {
   if [[ $c == 429 ]] && is_challenge; then ok "$label: the first guest MISS answers the challenge"; else bad "$label: first guest MISS" "got $c"; fi
   # warmed from loopback (never challenged)
   local w="${BUST}?warm=$RANDOM$RANDOM"
-  for i in 1 2 3 4; do curl -sk -o /dev/null --resolve "$h:443:127.0.0.1" "https://$h$w"; done
+  for i in 1 2 3 4; do curl -sk --compressed -o /dev/null --resolve "$h:443:127.0.0.1" "https://$h$w"; done
   c=$(codes "$h" "$s" 8 "$w")
   if [[ $c == "200 200 200 200 200 200 200 200" && $(x_cache) == HIT ]]; then ok "$label: 8 cache HITs pass without a pass cookie"
   else bad "$label: cache HITs without a pass cookie" "$c (X-Cache-Status $(x_cache))"; fi
@@ -143,7 +147,7 @@ probe_cache() {
     src; s=$SRC; c=$(req "$h" "$s" "$w")
     if [[ $c == 200 && $(x_cache) == STALE ]] && ! is_challenge; then ok "$label: an expired entry is served (STALE) instead of the challenge"
     else bad "$label: expired entry" "$c (X-Cache-Status $(x_cache))"; fi
-    curl -sk -o /dev/null --resolve "$h:443:127.0.0.1" "https://$h$w"; sleep 1
+    curl -sk --compressed -o /dev/null --resolve "$h:443:127.0.0.1" "https://$h$w"; sleep 1
     c=$(req "$h" "$s" "$w")
     [[ $c == 200 && $(x_cache) == HIT ]] && ok "$label: a loopback visit refreshes it (HIT again)" || bad "$label: refresh after expiry" "$c (X-Cache-Status $(x_cache))"
   else bad "$label: no cache file found for $w"; fi

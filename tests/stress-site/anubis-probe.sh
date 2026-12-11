@@ -51,11 +51,15 @@ src() { local a; a=$NET:$(printf %x "$1")::1; ip -6 addr add "$a/128" dev lo nod
 sleep 1
 
 # req SRC PATH [curl args...] -> prints the status code; body in $T/body
+# --compressed everywhere: like a browser.  Anubis denies 1 in 64 challenged
+# clients that do not accept gzip (randomChance(64) in its RenderIndex), a
+# 403 test flake; the guest cache key holds the encoding, so warm-ups must
+# ask the same way as the checks.
 req() {
   local s=$1 p=$2; shift 2
   # @BUST: a new cache-busting query string per request (a guest MISS)
   [[ $p == @BUST ]] && p="/?probe=$RANDOM$RANDOM"
-  curl -sk --max-time 20 --interface "$s" --resolve "$XF:443:[$DST]" \
+  curl -sk --compressed --max-time 20 --interface "$s" --resolve "$XF:443:[$DST]" \
        -o "$T/body" -D "$T/hdr" -w '%{http_code}' "$@" "https://$XF$p"
 }
 is_challenge() { grep -q 'id="anubis_challenge"' "$T/body"; }
@@ -106,7 +110,7 @@ s=$(src 3); c=$(req "$s" @BUST)
 if [[ $c == 429 ]] && is_challenge; then ok "first guest MISS answers the challenge"; else bad "first guest MISS" "got $c"; fi
 # Warm a page from loopback (exempt), then read it from the challenged one.
 w="/?warm=$RANDOM$RANDOM"
-for i in 1 2 3 4; do curl -sk -o /dev/null --resolve "$XF:443:127.0.0.1" "https://$XF$w"; done
+for i in 1 2 3 4; do curl -sk --compressed -o /dev/null --resolve "$XF:443:127.0.0.1" "https://$XF$w"; done
 c=$(codes "$s" 8 "$w")
 if [[ $c == "200 200 200 200 200 200 200 200" && $(x_cache) == HIT ]]; then ok "8 cache HITs pass without a pass cookie"
 else bad "cache HITs challenged" "$c  (X-Cache-Status $(x_cache))"; fi
@@ -116,7 +120,7 @@ if expire "${w#/}"; then
   s=$(src 22); c=$(req "$s" "$w")
   if [[ $c == 200 && $(x_cache) == STALE ]] && ! is_challenge; then ok "an expired entry is served (STALE) instead of the challenge"
   else bad "expired entry" "$c (X-Cache-Status $(x_cache))"; fi
-  curl -sk -o /dev/null --resolve "$XF:443:127.0.0.1" "https://$XF$w"; sleep 1
+  curl -sk --compressed -o /dev/null --resolve "$XF:443:127.0.0.1" "https://$XF$w"; sleep 1
   c=$(req "$s" "$w")
   [[ $c == 200 && $(x_cache) == HIT ]] && ok "a loopback visit refreshes it (HIT again)" || bad "refresh after expiry" "$c (X-Cache-Status $(x_cache))"
 else bad "no cache file found for $w"; fi
@@ -215,8 +219,16 @@ c=$(codes "$s" 8 / "${MEMBER[@]}")
 [[ $c != *429* ]] && ok "SEO-listed address is never challenged" || bad "SEO address limited" "$c"
 rm -f "$NGINX_DIR/h5bp/anubis/seo-bots-probe.geo"; "$NGINX" -s reload
 
+# 10b. The CDN probe (1.22.64, setup.sh's Cloudflare check) answers like a
+# solved challenge for any address: 302, no-store, its cookie, its marker.
+s=$(src 23); c=$(req "$s" "/.within.website/x/cmd/anubis/api/uss-cdn-probe?r=$RANDOM")
+h=$(tr -d '\r' < "$T/hdr")
+if [[ $c == 302 ]] && grep -qi '^cache-control: no-store' <<<"$h" && grep -qi '^set-cookie: uss_cdn_probe=1;' <<<"$h" && grep -qi '^x-uss-cdn-probe: 1' <<<"$h"; then
+  ok "CDN probe: 302, no-store, its cookie and marker"
+else bad "CDN probe answer" "$c $(grep -ciE '^(cache-control|set-cookie|x-uss-cdn-probe):' <<<"$h") of 3 headers"; fi
+
 # 11. Loopback is exempt (local health checks).
-c=$(for i in $(seq 8); do curl -sk -o /dev/null -w '%{http_code} ' --resolve "$XF:443:127.0.0.1" -H 'Cookie: xf_session=probe' "https://$XF/"; done)
+c=$(for i in $(seq 8); do curl -sk --compressed -o /dev/null -w '%{http_code} ' --resolve "$XF:443:127.0.0.1" -H 'Cookie: xf_session=probe' "https://$XF/"; done)
 [[ $c != *429* ]] && ok "loopback is never challenged" || bad "loopback limited" "$c"
 
 # 12. The check location serves only the auth_request (1.22.52: internal).
