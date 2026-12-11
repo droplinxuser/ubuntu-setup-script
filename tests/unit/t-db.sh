@@ -1002,13 +1002,13 @@ if command -v logrotate >/dev/null 2>&1; then
   kept=$(logrotate_fpm_slow_write "$LR/rot.d" "$LR/main.conf" "$LR/pool.d/forum.conf")
   check "fpm slow logs: one block per path is written" eq "$kept" "$LR/log/forum-slow.log $LR/log/second-slow.log"
   check "fpm slow logs: ... weekly copytruncate blocks logrotate accepts" \
-    bash -c 'grep -qx "$2 {" "$1" && grep -qx "$3 {" "$1" && [[ $(grep -cx "    copytruncate" "$1") == 2 ]] && ! logrotate -d "$4" 2>&1 | grep -qiE "^error:"' \
+    bash -c 'grep -qx "$2 {" "$1" && grep -qx "$3 {" "$1" && [[ $(grep -cx "    copytruncate" "$1") == 2 ]] && ! logrotate -s "$4.state" -d "$4" 2>&1 | grep -qiE "^error:"' \
     _ "$LR/rot.d/setup-php-fpm-slow" "$LR/log/forum-slow.log" "$LR/log/second-slow.log" "$LR/main.conf"
   printf '%s/log/*-slow.log {\n    weekly\n    missingok\n}\n' "$LR" > "$LR/rot.d/aaa-operator"
   kept=$(logrotate_fpm_slow_write "$LR/rot.d" "$LR/main.conf" "$LR/pool.d/forum.conf")
   check "fpm slow logs: paths an operator's glob rule rotates are left to it (no duplicate, file removed)" \
     eq "${kept:-none}|$(test -e "$LR/rot.d/setup-php-fpm-slow" && echo present || echo absent)" "none|absent"
-  check "fpm slow logs: ... and logrotate reports no error" bash -c '! logrotate -d "$1" 2>&1 | grep -qiE "^error:"' _ "$LR/main.conf"
+  check "fpm slow logs: ... and logrotate reports no error" bash -c '! logrotate -s "$1.state" -d "$1" 2>&1 | grep -qiE "^error:"' _ "$LR/main.conf"
   rm -f "$LR/rot.d/aaa-operator"
   printf '[e]\nslowlog = %s/log/e-slow.log\n' "$LR" > "$LR/pool.d/e.conf"
   printf '%s/log/e-slow.log {\n    missingok\n}\n' "$LR" > "$LR/rot.d/zzz-operator"
@@ -1021,7 +1021,7 @@ if command -v logrotate >/dev/null 2>&1; then
     printf '[g]\nslowlog = %s/gw/g-slow.log\n' "$LR" > "$LR/pool.d/g.conf"
     kept=$(logrotate_fpm_slow_write "$LR/rot.d" "$LR/main.conf" "$LR/pool.d/g.conf")
     check "fpm slow logs: a group-writable folder gets su with the folder's owner and group, and logrotate accepts it" \
-      bash -c '[[ $3 == "$4" ]] && grep -qE "^    su root (nogroup|nobody)$" "$1" && ! logrotate -d "$2" 2>&1 | grep -qiE "^error:"' \
+      bash -c '[[ $3 == "$4" ]] && grep -qE "^    su root (nogroup|nobody)$" "$1" && ! logrotate -s "$2.state" -d "$2" 2>&1 | grep -qiE "^error:"' \
       _ "$LR/rot.d/setup-php-fpm-slow" "$LR/main.conf" "$kept" "$LR/gw/g-slow.log"
   fi
   kept=$(logrotate_fpm_slow_write "$LR/rot.d" "$LR/main.conf" "$LR/pool.d/a.conf")

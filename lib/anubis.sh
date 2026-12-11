@@ -368,7 +368,8 @@ anubis_apply() { # report-fn
   # Before the gate's includes reach nginx: its metrics location reads the
   # password file per request.  Without it the page refuses every login
   # (403): it fails closed.
-  local metrics="; metrics: GET /setup-anubis-metrics on a gated site (user and password in $(anubis_metrics_cred_file))"
+  local metrics
+  metrics="; metrics: GET /setup-anubis-metrics on a gated site (user and password in $(anubis_metrics_cred_file))"
   anubis_metrics_auth_ensure || metrics="; **metrics login not created** (log above): /setup-anubis-metrics refuses every login (403)"
   local geo=${ANUBIS_NGINX_DIR}/h5bp/anubis/seo-bots.geo g0 g1
   g0=$(cksum 2>/dev/null < "$geo" || true)

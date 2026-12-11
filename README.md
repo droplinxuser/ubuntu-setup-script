@@ -518,15 +518,17 @@ rule (it cannot be tested from the server).
   `/run/anubis/anubis.sock` and the metrics socket `/run/anubis/metrics.sock`
   (group `anubis`, which nginx's user joins); no network
   (`RestrictAddressFamilies=AF_UNIX`).
-- Metrics (1.22.67): every gated site answers `GET /setup-anubis-metrics`
-  with Anubis's Prometheus counters (challenges issued and passed, policy
-  verdicts, Go runtime), behind basic auth.  The login is made on the first
+- Monitor (1.22.67; a dashboard since 1.22.68): every gated site answers
+  `GET /setup-anubis-metrics` with a dashboard of Anubis's counters
+  (challenges issued and solved, solve rate and time, gate decisions, CPU
+  and memory, charted while the page is open), behind basic auth.  The login is made on the first
   run with `anubis=on` and kept: user `metrics`, password in
   `/root/anubis-metrics.txt` (0600), SHA-512 hash in
   `/etc/nginx/htpasswd/anubis-metrics` (0640, nginx's group).  Delete both
   files and run `--optimize` for a new password.  Never cached, never
   challenged, not logged, GET/HEAD only, 60 a minute per address after 30.
-  Behind Cloudflare the URL works as is (the response is `no-store`).
+  Behind Cloudflare the URL works as is (the response is `no-store`); a
+  Cloudflare browser check may come first.
 - `setup-build-refresh.timer` refreshes the crawler list daily and rebuilds
   when the pinned commit or CPU level changed.
 - Anubis down: nginx fails open (2 s timeouts), 2 requests a second after a

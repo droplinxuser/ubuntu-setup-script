@@ -8,6 +8,25 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.68 (2026-12-12)
+
+- **The Anubis page is a dashboard.**  With server-configs-nginx 1.7.24,
+  `/setup-anubis-metrics` shows a monitor-style page (light and dark) in
+  place of raw Prometheus text: totals with per-minute rates, the solve
+  rate, memory against Anubis's limit, charts of challenges, gate
+  decisions, CPU, memory and goroutines, the time-to-solve histogram and
+  the decisions by rule.  Same login, same protections.  The page reads
+  its numbers from `/setup-anubis-metrics/data`; raw counters are no
+  longer offered as a page.  The unit tests check the page's two CSP
+  hashes against the file, that it loads nothing from elsewhere, and both
+  locations.
+- **CI fix for 1.22.67.**  ShellCheck SC2155 (`local` with a command
+  substitution) in the Anubis summary line failed the 1.22.67 run; no
+  change in behaviour.  The `limit_req.conf` fixture follows
+  server-configs-nginx again, and the PHP-FPM slow-log tests give
+  `logrotate -d` its own state file, so they no longer fail on a host
+  whose `/var/lib/logrotate/status` an unprivileged test user cannot read.
+
 ## 1.22.67 (2026-12-11)
 
 Anubis's metrics, readable in a browser.

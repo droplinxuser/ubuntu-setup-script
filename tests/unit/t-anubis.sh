@@ -402,16 +402,37 @@ elif [[ -d $ROOT/server-configs-nginx/h5bp ]]; then SCN_T=$ROOT/server-configs-n
 else SCN_T=$ROOT/../server-configs-nginx; fi
 SCN_LOC=$SCN_T/h5bp/anubis/locations.conf
 if [[ -f $SCN_LOC ]]; then
-  ML=$(awk '/^location = \/setup-anubis-metrics \{/,/^\}/' "$SCN_LOC")
-  for l in "limit_except GET { deny all; }" "auth_basic_user_file htpasswd/anubis-metrics;" "access_log off;" \
-           "proxy_set_header Authorization \"\";" "proxy_pass http://unix:/run/anubis/metrics.sock:/metrics;" \
+  MP=$(awk '/^location = \/setup-anubis-metrics \{/,/^\}/' "$SCN_LOC")
+  MD=$(awk '/^location = \/setup-anubis-metrics\/data \{/,/^\}/' "$SCN_LOC")
+  MC=$(cat "$SCN_T/h5bp/anubis/metrics-common.conf" 2>/dev/null)
+  MUI=$SCN_T/h5bp/anubis/metrics-ui.html
+  for l in "limit_except GET { deny all; }" "auth_basic_user_file htpasswd/anubis-metrics;" "auth_basic \"Anubis monitor\";" "access_log off;" \
            "limit_req zone=limit_req_health burst=30 nodelay;" "add_header Cache-Control \"no-store\" always;" \
-           "add_header X-Accel-Expires 0 always;" \
-           "expires off;" "include h5bp/security/strict-transport-security.conf;" \
+           "add_header X-Accel-Expires 0 always;" "expires off;" \
+           "include h5bp/security/strict-transport-security.conf;" \
            "include h5bp/security/x-content-type-options.conf;" "include h5bp/security/x-frame-options.conf;"; do
-    check "nginx metrics location: $l" bash -c 'grep -qF -- "$2" <<<"$1"' _ "$ML" "    $l"
+    check "nginx monitor (shared): $l" bash -c 'grep -qxF -- "$2" <<<"$1"' _ "$MC" "$l"
   done
-  check "nginx metrics location: the XenForo proxy cache skips it" \
+  for b in "$MP" "$MD"; do
+    check "nginx monitor: $(head -1 <<<"$b" | cut -d" " -f3) includes the shared login and headers" \
+      bash -c 'grep -qxF "    include h5bp/anubis/metrics-common.conf;" <<<"$1"' _ "$b"
+  done
+  check "nginx monitor: the page is the dashboard file, as HTML" \
+    bash -c 'grep -qxF "    alias /etc/nginx/h5bp/anubis/metrics-ui.html;" <<<"$1" && grep -qxF "    default_type text/html;" <<<"$1" && ! grep -q proxy_pass <<<"$1"' _ "$MP"
+  check "nginx monitor: the data comes from Anubis's metrics socket, without the visitor's credentials or cookies" \
+    bash -c 'grep -qxF "    proxy_pass http://unix:/run/anubis/metrics.sock:/metrics;" <<<"$1" && grep -qxF "    proxy_set_header Authorization \"\";" <<<"$1" && grep -qxF "    proxy_set_header Cookie \"\";" <<<"$1"' _ "$MD"
+  # The CSP pins the page's inline style and script by SHA-256: an edit to
+  # either without new hashes would leave the page unstyled or dead.
+  mhash() { perl -0ne 'print $1 if /<'"$1"'>(.*?)<\/'"$1"'>/s' "$MUI" | openssl dgst -sha256 -binary | openssl base64 -A; }
+  check "nginx monitor: the CSP hash of the page's style matches metrics-ui.html" \
+    bash -c 'grep -qF "style-src '"'"'sha256-$2'"'"';" <<<"$1"' _ "$MP" "$(mhash style)"
+  check "nginx monitor: the CSP hash of the page's script matches metrics-ui.html" \
+    bash -c 'grep -qF "script-src '"'"'sha256-$2'"'"';" <<<"$1"' _ "$MP" "$(mhash script)"
+  check "nginx monitor: the page has exactly one style and one script block, no inline handlers or styles" \
+    bash -c '[[ $(grep -c "<style>" "$1") == 1 && $(grep -c "<script>" "$1") == 1 ]] && ! grep -qE " on[a-z]+=| style=\"|<script src|<link " "$1"' _ "$MUI"
+  check "nginx monitor: the page loads nothing from another site" \
+    bash -c '! grep -qE "(src|href)=\"(https?:)?//" "$1"' _ "$MUI"
+  check "nginx monitor: the XenForo proxy cache skips both URLs" \
     grep -q "setup-anubis-metrics" "$SCN_T/http.d/fastcgi_cache.conf"
 fi
 
