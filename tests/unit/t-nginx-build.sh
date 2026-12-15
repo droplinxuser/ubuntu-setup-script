@@ -389,8 +389,8 @@ tnb_res_ok() {
 check "directive classes: limit_conn/ssi/gzip_static/brotli_static droppable, secure_link blocks, auth_request/auth_basic/limit_req/brotli/gzip are built in" tnb_res_ok
 check "the tool's droppable list includes gzip_static, brotli_static and the HTTP/3 directives" \
   bash -c 'v=$(sed -n "s/^DROPPABLE_RE='"'"'\(.*\)'"'"'\$/\1/p" "$1" | sed -n 1p); [[ gzip_static =~ $v && brotli_static =~ $v && http3 =~ $v && http3_hq =~ $v && quic_gso =~ $v ]]' _ "$TNB_REPO/tools/nginx-build.sh"
-check "build recipe 11 (1.22.70): a host built with recipe 10 is stale and rebuilds (error pages in the brand palette)" \
-  grep -qx 'BUILD_RECIPE=11' "$TNB_REPO/tools/nginx-build.sh"
+check "build recipe 12 (1.22.71): a host built with recipe 11 is stale and rebuilds (error pages in the Facebook palette)" \
+  grep -qx 'BUILD_RECIPE=12' "$TNB_REPO/tools/nginx-build.sh"
 
 # ---------------------------------------------------------------------------
 # nginx.service and tmpfiles.d (lib/nginx-build.sh)

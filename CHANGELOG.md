@@ -8,6 +8,22 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.71 (2026-12-15)
+
+The error pages, the Anubis pages and the dashboard move to the Facebook
+palette.  Pair: server-configs-nginx 1.7.27.
+
+- **One palette, after Facebook's.**  nginx's 401/403/404/500/502/503/504
+  pages, the Anubis challenge and error pages, and the Anubis dashboard
+  share blue `#1877F2` (`#2D88FF` in dark mode), grey `#F0F2F5`, text
+  `#1C1E21` / `#65676B` and dark `#18191A` / `#242526`, in a white card
+  with a soft shadow and the system font stack.  Buttons are `#166FE5`
+  and links `#166FE5` / `#4599FF`, so white text on blue and link text
+  meet WCAG AA (4.5:1); Facebook's own `#1877F2` reaches 4.2:1.
+- **What a fleet host rebuilds at its next `--optimize`:** nginx once
+  (recipe 12; the pages are compiled in) and, where the gate is on,
+  Anubis (fork commit ea08104, the same 1.29.0 with new colours).
+
 ## 1.22.70 (2026-12-15)
 
 Supply-chain pinning, Anubis fixes for real browsers, one palette, and a
