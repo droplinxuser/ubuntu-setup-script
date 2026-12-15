@@ -889,6 +889,25 @@ check "verify: a candidate of another series is refused" has "$out" "not a PHP 8
 out=$(VC_WARN='PHP Warning:  Module "curl" is already loaded in Unknown on line 0' \
   vc 8.4 "$C84 cgi-fcgi curl" "$C84 curl phar pcntl" "$SET") || true
 check "verify: a start-up warning is refused" has "$out" "fpm candidate starts with warnings"
+# 1.22.72: PHP prints "Failed loading" (no "warning") when opcache.so cannot
+# resolve a symbol; that is refused as a start-up problem, not a missing module.
+out=$(VC_WARN='Failed loading /x/8.4/lib/opcache.so:  /x/8.4/lib/opcache.so: undefined symbol: pcre2_compile_8' \
+  vc 8.4 "$C84 cgi-fcgi curl" "$C84 curl phar pcntl" "$SET") || true
+check "verify: an extension that fails to load is refused as a start-up problem" has "$out" "fpm candidate starts with warnings"
+
+# opcache_symbols_ok (1.22.72): before 8.5 a php-fpm that does not export the
+# pcre2_* symbols its opcache.so imports is stale (PCRE2 10.50 hid them).
+osk() { # NEED HAVE -> rc of opcache_symbols_ok 8.3 under a stub nm
+  local r; r=$(mktemp -d "$TMP/osk.XXXXXX")
+  mkdir -p "$r/8.3/lib" "$r/8.3/sbin"; : > "$r/8.3/lib/opcache.so"; : > "$r/8.3/sbin/php-fpm"
+  tool_run "ROOT='$r'
+    nm() { case \"\$2\" in --undefined-only) for s in $1; do echo \"                 U \$s\"; done;;
+                          --defined-only) for s in $2; do echo \"0000000000001000 T \$s\"; done;; esac; }
+    if opcache_symbols_ok 8.3; then echo rc=0; else echo rc=1; fi"
+}
+check "opcache symbols: exported pcre2 symbols are current" has "$(osk 'pcre2_compile_8 pcre2_match_8' 'pcre2_compile_8 pcre2_match_8 pcre2_jit_compile_8')" "rc=0"
+check "opcache symbols: a pcre2 symbol php-fpm does not export is stale" has "$(osk 'pcre2_compile_8 pcre2_match_8' 'pcre2_match_8')" "rc=1"
+check "opcache symbols: an opcache.so without pcre2 imports is current" has "$(osk 'zend_hash_find' '')" "rc=0"
 
 
 # ensure_packages (1.22.21): apt-daily's `apt-get update` holds the lists

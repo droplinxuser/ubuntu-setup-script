@@ -8,6 +8,32 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.72 (2026-12-15)
+
+PHP before 8.5 builds again with PCRE2 10.50.
+
+- **PCRE2 10.50 broke OPcache on PHP 8.1-8.4.**  10.50 (released
+  2026-12-15) gives a static build's public symbols hidden visibility, so
+  php-fpm stopped exporting `pcre2_compile_8` and the rest, which the
+  shared `opcache.so` of PHP before 8.5 imports.  A PHP 8.3 rebuild failed
+  its own verification on every 8.3 host and nothing was changed (the
+  running PHP kept serving); an 8.1 build linked without `BIND_NOW` passed
+  and went live with OPcache loaded lazily, working until anything made it
+  call PCRE2 (an `opcache.blacklist_filename`).  PCRE2 is now built with
+  its symbols visible (`VISIBILITY_CFLAGS=`), and the library cache key
+  moves (`LIB_RECIPE` 7) so no host reuses a hidden-symbol build.  PHP 8.5
+  and later carry OPcache in php-fpm and were not affected.
+- **Such a build is stale.**  `php-build.sh check` reports a PHP before 8.5
+  whose php-fpm lacks a `pcre2_*` symbol its `opcache.so` imports, so the
+  next `--optimize` rebuilds it (the 8.1 hosts built today).
+- **A module that fails to load is reported as such.**  PHP prints
+  "Failed loading" without "warning" when `opcache.so` cannot resolve a
+  symbol; verification now names that instead of "lacks the opcache
+  module".
+- Tested on the Xeon E-2236 test host: a fresh PHP 8.3.37 build with
+  PCRE2 10.50 exports its 68 `pcre2_*` symbols and loads OPcache with
+  `BIND_NOW`.
+
 ## 1.22.71 (2026-12-15)
 
 The error pages, the Anubis pages and the dashboard move to the Facebook

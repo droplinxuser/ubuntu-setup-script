@@ -138,8 +138,8 @@ check "php libs_for: PHP_BUILD_MALLOC=glibc still builds mimalloc" \
   bash -c 'l=$(tail -n 1 <<<"$1"); [[ $l == "zlib-ng openssl pcre2 libxml2 mimalloc " ]]' _ "$out"
 # The library cache key of the default set (libs_for: mimalloc included), so
 # a glibc host's cache (no mimalloc line) is never reused for it.
-check "php: the library cache key of a default set is pinned (3ad749cd04b2a9e9)" \
-  test "$(pt glibc 'BASE_FLAGS=-O3; n=20; mapfile -t LIBS < <(libs_for ctype); declare -A VERS=([zlib-ng]=2.2.5 [openssl]=3.6.0 [pcre2]=10.46 [libxml2]=2.15.1 [mimalloc]=3.1.5); lib_cache_key abc' | tail -n 1)" = 3ad749cd04b2a9e9
+check "php: the library cache key of a default set is pinned (7c0975256025d676; LIB_RECIPE 7)" \
+  test "$(pt glibc 'BASE_FLAGS=-O3; n=20; mapfile -t LIBS < <(libs_for ctype); declare -A VERS=([zlib-ng]=2.2.5 [openssl]=3.6.0 [pcre2]=10.46 [libxml2]=2.15.1 [mimalloc]=3.1.5); lib_cache_key abc' | tail -n 1)" = 7c0975256025d676
 check "php: ... and differs from the 1.22.4 glibc key (02907f906fb7881f)" \
   test "$(pt "" 'BASE_FLAGS=-O3; n=20; mapfile -t LIBS < <(libs_for ctype); declare -A VERS=([zlib-ng]=2.2.5 [openssl]=3.6.0 [pcre2]=10.46 [libxml2]=2.15.1 [mimalloc]=3.1.5); lib_cache_key abc')" != 02907f906fb7881f
 check "php: no recorded_malloc left; cmd_build and cmd_bolt never change the allocator" \

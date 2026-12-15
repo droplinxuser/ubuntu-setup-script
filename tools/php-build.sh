@@ -157,7 +157,9 @@ MALLOC_IMPL=mimalloc
 # the library cache key.  6: 1.22 (SQLite, ICU; the CPU fingerprint joined
 # the key: 1.21 reused libraries compiled -march=native for the previous CPU
 # after a hardware change).
-LIB_RECIPE=6
+# 7: 1.22.72 (PCRE2 keeps its public symbols visible: 10.50 hid them in
+# static builds, and opcache.so before 8.5 could no longer load).
+LIB_RECIPE=7
 # Bump BUILD_RECIPE when the build itself changes (flags, layout): `check`
 # reports an older recipe as stale.  1-4: 1.21.68-1.21.71 (FPM only, beside
 # the Sury package).  5: 1.22.0 (FPM + CLI, own layout, per-host set).
@@ -871,7 +873,10 @@ build_libs() { # deps work jobs log libs...
           autotools_prepare
           CFLAGS=$hot LDFLAGS=$ld_hot ./configure --prefix="$deps" --disable-shared --enable-static \
             --enable-jit --disable-pcre2grep-libz --disable-pcre2grep-libbz2
-          make -j"$j" && make install ;;
+          # VISIBILITY_CFLAGS= : PCRE2 10.50 hides a static build's public
+          # symbols (-fvisibility=hidden), so php-fpm stopped exporting them and
+          # a shared opcache.so (before 8.5) failed to load (pcre2_compile_8).
+          make -j"$j" VISIBILITY_CFLAGS= && make install VISIBILITY_CFLAGS= ;;
         libxml2)
           autotools_prepare
           CFLAGS=$hot LDFLAGS=$ld_hot ./configure --prefix="$deps" --disable-shared --enable-static \
@@ -1465,8 +1470,8 @@ verify_candidates() { # X.Y fpm cli opcache.so set work [lenient]
     cv=$(bin_version "$bin") || die "$sapi candidate does not report a PHP version"
     [[ ${cv%.*} == "$ver" ]] || die "$sapi candidate is PHP $cv, not a PHP $ver release"
     out=$("$bin" -n "${ocd[@]}" -m 2>&1) || die "$sapi candidate fails to start: $(printf '%s' "$out" | sed -n 1p)"
-    if grep -qiE 'warning|error|unable to|already loaded' <<<"$out"; then
-      grep -iE 'warning|error|unable to|already loaded' <<<"$out" | head -n 5 >&2 || true
+    if grep -qiE 'warning|error|unable to|already loaded|failed loading' <<<"$out"; then
+      grep -iE 'warning|error|unable to|already loaded|failed loading' <<<"$out" | head -n 5 >&2 || true
       die "$sapi candidate starts with warnings"
     fi
     got=$(module_names <<<"$out")
@@ -2089,6 +2094,18 @@ cmd_pre() {
   return 0
 }
 
+# 0 when the installed php-fpm exports every pcre2_* symbol its opcache.so
+# imports (or there is nothing to check: no opcache.so, no nm); 1 otherwise.
+opcache_symbols_ok() { # X.Y
+  local d need have
+  d=$(vdir "$1")
+  [[ -f $d/lib/opcache.so && -f $d/sbin/php-fpm ]] && command -v nm >/dev/null 2>&1 || return 0
+  need=$(nm -D --undefined-only "$d/lib/opcache.so" 2>/dev/null | awk '$NF ~ /^pcre2_/ {print $NF}' | sort -u)
+  [[ -n $need ]] || return 0
+  have=$(nm -D --defined-only "$d/sbin/php-fpm" 2>/dev/null | awk '$NF ~ /^pcre2_/ {print $NF}' | sort -u)
+  [[ -z $(comm -23 <(printf '%s\n' "$need") <(printf '%s\n' "$have")) ]]
+}
+
 # 0: current (recipe, CPU, extension set and every resolved version); 10:
 # stale (the differences are printed); 2: a version could not be looked up.
 cmd_check() {
@@ -2108,6 +2125,10 @@ cmd_check() {
   # PGO switched off (PHP_PGO=0) under a PGO build: the plain php-fpm is
   # rebuilt.  Switching it on is no rebuild: the PGO pass is simply due.
   pgo_enabled || [[ $(info_get "$ver" pgo) != 1 ]] || stale+="pgo 1 -> off, "
+  # 1.22.72: before 8.5 opcache.so takes PCRE2 from php-fpm.  A php-fpm that
+  # does not export what opcache.so needs (PCRE2 10.50 hid a static build's
+  # symbols) loads OPcache lazily at best, so it is rebuilt.
+  opcache_shared "$ver" && ! opcache_symbols_ok "$ver" && stale+="opcache.so needs PCRE2 symbols php-fpm does not export, "
   while IFS='=' read -r name want; do
     have=$(info_get "$ver" "$name")
     if [[ $want == "?" ]]; then rc=2; continue; fi
