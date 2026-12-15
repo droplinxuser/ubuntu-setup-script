@@ -8,6 +8,19 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.75 (2026-12-16)
+
+The sign-in page of the Anubis dashboard is styled again.  Pair:
+server-configs-nginx 1.7.29.
+
+- **Error pages at `/setup-anubis-metrics` keep their style.**  The
+  dashboard's Content-Security-Policy, which allows only the dashboard's
+  own inline style and script, was also sent with the 401 and 403
+  answers at that address, so the browser dropped the error page's inline
+  style.  It now goes only with the dashboard itself.  Looks only: the
+  login and the other security headers are unchanged.  The unit tests
+  check it.
+
 ## 1.22.74 (2026-12-16)
 
 The one-release migration of 1.22.73 is gone.

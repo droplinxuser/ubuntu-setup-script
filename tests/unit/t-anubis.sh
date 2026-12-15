@@ -415,6 +415,10 @@ if [[ -f $SCN_LOC ]]; then
     bash -c 'grep -qF "style-src '"'"'sha256-$2'"'"';" <<<"$1"' _ "$MP" "$(mhash style)"
   check "nginx monitor: the CSP hash of the page's script matches metrics-ui.html" \
     bash -c 'grep -qF "script-src '"'"'sha256-$2'"'"';" <<<"$1"' _ "$MP" "$(mhash script)"
+  # 1.22.75: with `always` the policy also went out with nginx's own 401 and
+  # 403 pages and the browser dropped their inline style.
+  check "nginx monitor: the page's CSP is not sent with error answers" \
+    bash -c '[[ $(grep -c "add_header Content-Security-Policy " <<<"$1") == 1 ]] && grep -qE "^    add_header Content-Security-Policy \"[^\"]+\";$" <<<"$1" && ! grep -q "Content-Security-Policy" <<<"$2"' _ "$MP" "$MC"
   check "nginx monitor: one style and one script block (opted out of Rocket Loader), no inline handlers or styles" \
     bash -c '[[ $(grep -c "<style" "$1") == 1 && $(grep -c "<script" "$1") == 1 ]] && grep -qx "<script data-cfasync=\"false\">" "$1" && ! grep -qE " on[a-z]+=| style=\"|<script src|<link " "$1"' _ "$MUI"
   check "nginx monitor: the page loads nothing from another site" \
