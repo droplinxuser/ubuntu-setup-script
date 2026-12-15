@@ -8,6 +8,21 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.74 (2026-12-16)
+
+The one-release migration of 1.22.73 is gone.
+
+- **Migration code removed.**  Every block tagged `MIGRATION 1.22.73` is
+  out: the removal of the old `setup-build-refresh` units and the
+  `AUTO_UPDATES` line, the 404 rewrite of vhosts made from the old PHP and
+  Chevereto templates, and the messages for `auto_updates=` and
+  `SETUP_AUTO_UPDATES`.  `auto_updates=` is now an unknown option like any
+  other and still stops the run; the variable is ignored.
+- **A host that skipped 1.22.73** should run `--optimize` on that release
+  once before this one.  Otherwise its refresh timer stays, and calls a
+  subcommand the build tools no longer have.
+- No other behaviour changes; server-configs-nginx stays at 1.7.28.
+
 ## 1.22.73 (2026-12-16)
 
 Updates are manual, refused paths answer 404, and Centrifugo keeps a short

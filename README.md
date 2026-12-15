@@ -148,8 +148,7 @@ runs `lazy`).
 `setup.sh --optimize`: it upgrades the apt packages and rebuilds each
 compiled component with a newer release (nginx, PHP, Valkey, Centrifugo,
 Anubis), and adds PGO/BOLT passes that are due. Nothing patches a host by
-itself and there is no option for it (`auto_updates=` and
-`SETUP_AUTO_UPDATES` of 1.22.38-1.22.72 are refused).
+itself and there is no option for it.
 
 - Every `--basic`, `--optimize` and `--domain` run switches unattended-upgrades
   off: `/etc/apt/apt.conf.d/20auto-upgrades` gets
@@ -158,8 +157,6 @@ itself and there is no option for it (`auto_updates=` and
   `unattended-upgrades.service` is disabled and stopped (package kept, never
   installed by setup.sh). Ubuntu's `apt-daily` timers are left alone (idle
   with both values 0).
-- The first 1.22.73 run removes the old `setup-build-refresh.timer`/`.service`
-  and the `AUTO_UPDATES` line of `/etc/default/setup-tuning` (one report line).
 - **Trade-off:** nothing patches the host by itself (apt packages or build
   libraries). Run `--optimize` regularly on every server.
 - `setup-build-cpu.service` (rebuild after a CPU change, at boot) is not an
@@ -1406,7 +1403,6 @@ Feature choices:
 | `SETUP_UFW_SSH_LIMIT` | `0\|1` | `1` (default): `ufw limit` on SSH (6 new connections/30 s/address); `0`: plain `ufw allow` |
 | `SETUP_PHP_OPCACHE_FILE_OVERRIDE` | `0\|1` | default `1`: `opcache.enable_file_override = 1`; saved as `PHP_OPCACHE_FILE_OVERRIDE` |
 | `SETUP_MARIADB_QUERY_CACHE` | `0\|off\|no\|false`, `1\|on\|yes\|true` (any case; empty = `1`; else refused) | default `1`: query cache on; `0`: `query_cache_size = 0` / `query_cache_type = 0`; saved as `MARIADB_QUERY_CACHE` |
-| `SETUP_AUTO_UPDATES` | removed in 1.22.73 | refused (there are no automatic updates; update each server with `--optimize`) |
 | `SETUP_ANUBIS` | same as above | default `0`; `1` enables the Anubis challenge; saved as `ANUBIS`; `--nginx anubis=` / `--optimize anubis=` win |
 | `SETUP_OPTIMIZE_APT` | `0` | skip this `--optimize` run's OS package step (update, upgrade, dist-upgrade, autoremove --purge, autoclean, clean); not saved |
 | `SETUP_WP_DB_SPLIT` | `0` | keep a WordPress `DB_USER` with global privileges |

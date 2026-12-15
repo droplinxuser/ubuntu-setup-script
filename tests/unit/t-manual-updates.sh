@@ -1,12 +1,9 @@
 #!/usr/bin/env bash
-# Unit tests for manual-only updates (1.22.73): auto_updates= and
-# SETUP_AUTO_UPDATES are refused, unattended-upgrades is switched off on
-# every --basic and --optimize (never installed), no build refresh timer is
-# written, and the one migration (auto_updates_retire_1_22_73) removes the
-# 1.22.38-1.22.72 setup-build-refresh units and the AUTO_UPDATES host-file
-# line: dry runs change nothing and a second run changes nothing.
+# Unit tests for manual-only updates (1.22.73): there is no automatic-updates
+# option, unattended-upgrades is switched off on every --basic and --optimize
+# (never installed), and no build refresh timer is written.
 # No root, no services and no system changes: systemctl, dpkg and apt are
-# stubs; 20auto-upgrades, the units and the host tuning file live under /tmp.
+# stubs; 20auto-upgrades and the units live under /tmp.
 # Usage: bash tests/unit/t-manual-updates.sh
 # The suites assign globals the sourced helpers read; ShellCheck cannot
 # follow that across the source boundary.  The stubs are called indirectly.
@@ -28,8 +25,7 @@ trap 'rm -rf "$TMP"' EXIT
 
 export SETUP_TEST_SOURCE_ONLY=1
 export SETUP_STATE_DIR="$TMP/state"
-# A runner that still exports the removed variable would fail every check.
-unset SETUP_AUTO_UPDATES AUTO_UPDATES SETUP_TUNING_FILE
+unset AUTO_UPDATES SETUP_TUNING_FILE
 export APT_AUTO_UPGRADES_FILE="$TMP/apt/20auto-upgrades"
 export NGINX_SYSTEMD_DIR="$TMP/units"
 # validate_all runs in full below; the CI runner is no setup.sh 1.21 host.
@@ -62,7 +58,7 @@ ON_TEXT=$'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Up
 OFF_LINE="- OS updates: manual (unattended-upgrades off; update each server with setup.sh --optimize)"
 
 # ---------------------------------------------------------------------------
-# MU1: the removed option and environment variable are refused early
+# MU1: there is no automatic-updates option
 # ---------------------------------------------------------------------------
 refused() { # args... -> "rc|message"
   local rc=0 out
@@ -74,21 +70,7 @@ for args in "--basic auto_updates=on" "--basic host=x.example auto_updates=off" 
   # shellcheck disable=SC2086 # the words are the arguments
   r=$(refused $args)
   check "refuse: '$args' fails" eq "${r%%|*}" 1
-  check "refuse: '$args' says removed in 1.22.73 and names --optimize" \
-    bash -c '[[ $1 == *"was removed in 1.22.73"* && $1 == *"setup.sh --optimize"* ]]' _ "${r#*|}"
-  check "refuse: '$args' is one line" one_line "${r#*|}"
 done
-for v in 0 1 off on ""; do
-  rc=0; out=$( ( SETUP_AUTO_UPDATES=$v; export SETUP_AUTO_UPDATES; parse_args --optimize --dry-run; validate_all ) 2>&1 ) || rc=$?
-  check "refuse: SETUP_AUTO_UPDATES='$v' fails" eq "$rc" 1
-  check "refuse: SETUP_AUTO_UPDATES='$v' names the variable and the manual update" \
-    bash -c '[[ $1 == *"SETUP_AUTO_UPDATES was removed in 1.22.73"* && $1 == *"setup.sh --optimize"* && $1 == *"unset it"* ]]' _ "$out"
-  check "refuse: SETUP_AUTO_UPDATES='$v' is one line" one_line "$out"
-done
-rc=0; out=$( ( SETUP_AUTO_UPDATES=1; export SETUP_AUTO_UPDATES; parse_args --basic --dry-run; validate_all ) 2>&1 ) || rc=$?
-check "refuse: SETUP_AUTO_UPDATES with --basic fails too" eq "$rc" 1
-check "refuse: the refusals carry the migration tag" \
-  bash -c 'grep -B1 "basic:auto_updates)" "$1/lib/cli.sh" | grep -q "MIGRATION 1.22.73" && grep -B3 "SETUP_AUTO_UPDATES+x" "$1/lib/validate.sh" | grep -q "MIGRATION 1.22.73"' _ "$ROOT"
 check "--help no longer documents an automatic-updates option" lacks "$(usage)" "auto_updates"
 # 1.22.52: anubis= and ext= after --dry-run too; --purge refuses install options.
 loose() { ( parse_args "$@" >/dev/null 2>&1 || exit 9; printf '%s|%s' "${ANUBIS_CLI:--}" "${OPT[php.ext]:--}" ); }
@@ -102,8 +84,7 @@ rc=0; out=$( ( parse_args --dry-run --purge --mariadb user=demo pass=x; validate
 check "purge: an install option is refused" eq "$rc:$(has "$out" "--purge --mariadb " && has "$out" "= is not a purge option" && echo y)" "1:y"
 
 # ---------------------------------------------------------------------------
-# MU2: AUTO_UPDATES is no tuning key; an old line is read and reported by
-# nobody but the migration
+# MU2: AUTO_UPDATES is no tuning key
 # ---------------------------------------------------------------------------
 check "keys: AUTO_UPDATES is not a kept pin" lacks " ${RESET_KEEP_PINS[*]} " " AUTO_UPDATES "
 check "keys: AUTO_UPDATES is not read from the host file" lacks "$SETUP_TUNING_KEYS" " AUTO_UPDATES "
@@ -114,8 +95,6 @@ out=$( SETUP_TUNING_REFUSED=""; unset AUTO_UPDATES PHP_PGO; setup_tuning_load "$
        printf '%s|%s|%s' "${SETUP_TUNING_REFUSED:--}" "${AUTO_UPDATES-unset}" "${PHP_PGO-unset}" )
 check "load: an old AUTO_UPDATES line is skipped without a warning (nothing refused, nothing set)" eq "$out" "-|unset|0"
 check "load: ... and never run" test ! -e "$pwned"
-check "reset: the profile reset leaves the line for the migration (tagged)" \
-  bash -c '[[ $1 == *"AUTO_UPDATES ]]"*"kept+="* ]] && grep -B3 "key == AUTO_UPDATES" "$2/lib/overrides.sh" | grep -q "MIGRATION 1.22.73"' _ "$(declare -f reset_operator_overrides)" "$ROOT"
 check "reset: no SETUP_ tuning variable of the old knob is listed" lacks "$(declare -f optimize_ignore_tuning_env)" "AUTO_UPDATES"
 
 # ---------------------------------------------------------------------------
@@ -216,114 +195,18 @@ apt_auto_upgrades_purge_restore >/dev/null 2>&1
 check "purge: a unit that was never enabled is not touched" test ! -s "$SC_LOG"
 
 # ---------------------------------------------------------------------------
-# MU4: the 1.22.73 migration
+# MU4: wiring
 # ---------------------------------------------------------------------------
-export SETUP_TUNING_FILE=$TMP/setup-tuning
-U=$NGINX_SYSTEMD_DIR
-mu_old_host() { # [state lines...]: what 1.22.72 left behind
-  mu_reset "$@"
-  mkdir -p "$U/timers.target.wants" "$U/setup-build-refresh.service.d"
-  printf '[Timer]\nOnCalendar=daily\n' > "$U/setup-build-refresh.timer"
-  printf '[Service]\nExecStart=/bin/true\n' > "$U/setup-build-refresh.service"
-  printf '[Service]\nNice=5\n' > "$U/setup-build-refresh.service.d/override.conf"
-  ln -sfn "$U/setup-build-refresh.timer" "$U/timers.target.wants/setup-build-refresh.timer"
-  printf '[Service]\n' > "$U/setup-build-cpu.service"
-  printf 'PHP_PGO=0\nexport AUTO_UPDATES=1\nANUBIS=1\n  AUTO_UPDATES=0 # was on\n' > "$SETUP_TUNING_FILE"
-}
-mu_left() { # -> what of the old units is left
-  local p l=""
-  for p in setup-build-refresh.timer setup-build-refresh.service setup-build-refresh.service.d timers.target.wants/setup-build-refresh.timer; do
-    if [[ -e $U/$p || -L $U/$p ]]; then l+="$p "; fi
-  done
-  printf '%s' "${l% }"
-}
-
-# Dry runs change nothing.
-mu_old_host enabled:setup-build-refresh.timer active:setup-build-refresh.timer
-before=$(cat "$SETUP_TUNING_FILE")
-plan=$(auto_updates_retire_1_22_73 plan); rc=$?
-check "plan: status 0" eq "$rc" 0
-check "plan: names the units and the host-file line" \
-  has "$plan" "automatic updates retired (1.22.73): would remove setup-build-refresh.timer/.service and the AUTO_UPDATES line of ${SETUP_TUNING_FILE}"
-check "plan: one line" one_line "$plan"
-check "plan: nothing removed, nothing called, nothing reported" \
-  eq "$(mu_left)|$(cat "$SC_LOG")|$(cat "$NOTES")|$(cat "$SETUP_TUNING_FILE")" \
-     "setup-build-refresh.timer setup-build-refresh.service setup-build-refresh.service.d timers.target.wants/setup-build-refresh.timer|||$before"
-( DRY_RUN=1; auto_updates_retire_1_22_73 ) >/dev/null 2>&1; rc=$?
-check "dry run: a run under --dry-run changes nothing either" \
-  eq "$rc|$(mu_left)|$(cat "$SC_LOG")|$(cat "$NOTES")|$(cat "$SETUP_TUNING_FILE")" \
-     "0|setup-build-refresh.timer setup-build-refresh.service setup-build-refresh.service.d timers.target.wants/setup-build-refresh.timer|||$before"
-check "plan wiring: --basic and --optimize previews show it" \
-  bash -c '[[ $1 == *"auto_updates_retire_1_22_73 plan"* && $2 == *"auto_updates_retire_1_22_73 plan"* ]]' _ "$(declare -f print_plan)" "$(declare -f optimize_plan)"
-
-# The real run.
-auto_updates_retire_1_22_73; rc=$?
-check "run: status 0" eq "$rc" 0
-check "run: the timer is disabled and stopped" grep -qx "disable --now setup-build-refresh.timer" "$SC_LOG"
-check "run: both units, the drop-in and the wants link are removed" eq "$(mu_left)" ""
-check "run: the CPU-change unit stays" test -f "$U/setup-build-cpu.service"
-check "run: one daemon-reload" eq "$(grep -c '^daemon-reload$' "$SC_LOG")" 1
-check "run: failed state reset for both units" grep -qx "reset-failed setup-build-refresh.timer setup-build-refresh.service" "$SC_LOG"
-check "run: every AUTO_UPDATES line leaves the host file, the rest stays" eq "$(cat "$SETUP_TUNING_FILE")" $'PHP_PGO=0\nANUBIS=1'
-check "run: one report line" \
-  eq "$(cat "$NOTES")" "- Automatic updates retired (1.22.73): removed setup-build-refresh.timer/.service and the AUTO_UPDATES line of ${SETUP_TUNING_FILE}; update each server with setup.sh --optimize"
-check "run: no write failure recorded" eq "$(write_fail_count)" 0
-# Idempotent: the converted host changes and reports nothing.
-ino=$(mu_inode "$SETUP_TUNING_FILE"); : > "$SC_LOG"; : > "$NOTES"
-auto_updates_retire_1_22_73; rc=$?
-check "again: status 0, no call, no report, the host file untouched" \
-  eq "$rc|$(cat "$SC_LOG")|$(cat "$NOTES")|$(mu_inode "$SETUP_TUNING_FILE")" "0|||$ino"
-check "again: the plan is empty" eq "$(auto_updates_retire_1_22_73 plan)" ""
-
-# Only the host-file line left (units already gone): no systemd call.
-mu_reset
-printf 'AUTO_UPDATES=0\nPHP_PGO=1\n' > "$SETUP_TUNING_FILE"
-auto_updates_retire_1_22_73
-check "line only: removed without touching systemd" eq "$(cat "$SETUP_TUNING_FILE")|$(cat "$SC_LOG")" "PHP_PGO=1|"
-check "line only: the report names only the line" \
-  eq "$(cat "$NOTES")" "- Automatic updates retired (1.22.73): removed the AUTO_UPDATES line of ${SETUP_TUNING_FILE}; update each server with setup.sh --optimize"
-# Units only (no host file at all).
-mu_old_host
-rm -f "$SETUP_TUNING_FILE"
-auto_updates_retire_1_22_73
-check "units only: removed, no host file created" eq "$(mu_left)|$([[ -e $SETUP_TUNING_FILE ]] && echo created)" "|"
-# A refresh run already in progress is not killed.
-mu_old_host enabled:setup-build-refresh.timer active:setup-build-refresh.service
-auto_updates_retire_1_22_73
-check "in progress: the running refresh is not stopped" bash -c '! grep -q "^stop .*setup-build-refresh.service" "$1"' _ "$SC_LOG"
-check "in progress: ... and that is reported" grep -q "already in progress finishes on its own" "$NOTES"
-check "in progress: the unit files are removed all the same" eq "$(mu_left)" ""
-# A failed rewrite of the host file fails the step (write_failed path).
-mu_reset
-printf 'AUTO_UPDATES=1\n' > "$SETUP_TUNING_FILE"
-rc=0; ( commit_if_changed() { return 2; }; auto_updates_retire_1_22_73 ) >/dev/null 2>&1 || rc=$?
-check "write failure: status 1" eq "$rc" 1
-check "write failure: warned, the line is still there for the next run" \
-  bash -c 'grep -q "^WARN - Automatic updates retired (1.22.73): could not remove" "$1" && grep -qx "AUTO_UPDATES=1" "$2"' _ "$NOTES" "$SETUP_TUNING_FILE"
-# Unit tests without SETUP_TUNING_FILE never look at the real host file.
-mu_reset
-check "test hook: without SETUP_TUNING_FILE the real host file is not read" \
-  eq "$( unset SETUP_TUNING_FILE; auto_updates_retire_1_22_73 plan )" ""
-
-# Wiring: one call site, reached by --basic and --optimize alike.
-check "wiring: harden_system runs the migration and keeps its status" \
-  has "$(declare -f harden_system)" "auto_updates_retire_1_22_73 || hrc=1"
-check "wiring: harden_system and run_purge are its only callers in the run paths" \
-  eq "$(grep -rn 'auto_updates_retire_1_22_73' "$ROOT"/lib "$ROOT"/setup.sh | grep -v 'plan)' | grep -vE ':[0-9]+:[[:space:]]*#' | grep -vE 'auto_updates_retire_1_22_73\(\) ' | wc -l | tr -d ' ')" 2
-check "wiring: --purge runs the migration after its steps and counts it" \
-  has "$(declare -f run_purge)" "auto_updates_retire_1_22_73 || rc=1"
 check "wiring: every --purge step's failure is counted" \
   bash -c 'for s in basic nginx php mariadb valkey centrifugo elastic others; do [[ $1 == *"purge_$s || rc=1"* ]] || exit 1; done' _ "$(declare -f run_purge)"
 check "wiring: --optimize runs harden_system (status counted)" has "$(declare -f run_optimize)" "harden_system 0 || rc=1"
 check "wiring: --basic runs harden_system" has "$(declare -f main)" "harden_system 1 ||"
-check "wiring: the function carries the removal tag" \
-  bash -c 'grep -B30 "^auto_updates_retire_1_22_73()" "$1/lib/security.sh" | grep -q "^# MIGRATION 1.22.73 -> remove in 1.22.74 once every host ran --optimize on 1.22.73$"' _ "$ROOT"
-unset SETUP_TUNING_FILE
 
 # ---------------------------------------------------------------------------
 # MU5: no automatic rebuild path is left
 # ---------------------------------------------------------------------------
 mu_reset
+U=$NGINX_SYSTEMD_DIR
 SETUP_BUILD_CPU_UNIT=$U/setup-build-cpu.service
 setup_build_install_shared_units
 check "units: only the CPU-change unit is written" eq "$(ls "$U" | tr '\n' ' ')" "setup-build-cpu.service "

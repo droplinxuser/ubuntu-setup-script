@@ -448,8 +448,6 @@ kv_set() {
   local ctx=$1 key=$2 val=$3
   case "${ctx}:${key}" in
     basic:host|basic:time) ;;
-    # MIGRATION 1.22.73 -> remove in 1.22.74 once every host ran --optimize on 1.22.73
-    basic:auto_updates) auto_updates_removed_1_22_73 "--basic auto_updates=" ;;
     php:ver|php:ext) ;;
     # Removed in 1.22.41: set from the hardware on every run.
     basic:server|basic:swap|basic:mitigations|php:children|php:max_requests)
@@ -633,13 +631,11 @@ parse_args() {
         ;;
       --optimize)
         OPTIMIZE=1; shift
-        while (( $# )) && [[ $1 == mitigations=* || $1 == ext=* || $1 == auto_updates=* || $1 == anubis=* ]]; do
+        while (( $# )) && [[ $1 == mitigations=* || $1 == ext=* || $1 == anubis=* ]]; do
           case $1 in
             # 1.22.13: the PHP extension set on any supported release
             # (--php needs 26.04): same NAME, -NAME and none as --php ext=.
             ext=*)    OPT[php.ext]=${1#*=} ;;
-            # MIGRATION 1.22.73 -> remove in 1.22.74 once every host ran --optimize on 1.22.73
-            auto_updates=*) auto_updates_removed_1_22_73 "--optimize auto_updates=" ;;
             # 1.22.51: the Anubis challenge (lib/anubis.sh).
             anubis=*) ANUBIS_CLI=${1#*=}; ANUBIS_CLI=${ANUBIS_CLI:-(empty)} ;;
             *)        removed_option "--optimize mitigations=" ;;
@@ -676,9 +672,6 @@ parse_args() {
         ;;
       --dry-run|--check) DRY_RUN=1; shift ;;
       mitigations=*) removed_option "mitigations=" ;;
-      # MIGRATION 1.22.73 -> remove in 1.22.74 once every host ran --optimize on 1.22.73
-      # (`--optimize --dry-run auto_updates=off` too: refused, not "Unknown").
-      auto_updates=*) auto_updates_removed_1_22_73 "auto_updates=" ;;
       # 1.22.52: anubis= and ext= after another flag (`--optimize --dry-run
       # anubis=on` died with "Unknown argument"); validate_all checks the flag.
       anubis=*)

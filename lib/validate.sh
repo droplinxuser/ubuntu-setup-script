@@ -731,11 +731,6 @@ validate_all() {
     die "SETUP_PHP_PGO='${PHP_PGO_INVALID}' is invalid (use 0/off/no/false or 1/on/yes/true)"
   fi
 
-  # MIGRATION 1.22.73 -> remove in 1.22.74 once every host ran --optimize on 1.22.73
-  # SETUP_AUTO_UPDATES was removed in 1.22.73 (no automatic updates); a
-  # fleet script that still exports it is told so before anything changes.
-  [[ -z ${SETUP_AUTO_UPDATES+x} ]] || auto_updates_removed_1_22_73 SETUP_AUTO_UPDATES "unset it"
-
   # The Anubis challenge (1.22.51): SETUP_ANUBIS was read while setup.sh was
   # sourced (anubis_opts_load); anubis= of --nginx or --optimize wins.
   if [[ -n ${ANUBIS_INVALID:-} ]]; then

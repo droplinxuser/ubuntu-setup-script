@@ -572,9 +572,6 @@ run_purge() {
       others)  purge_others || rc=1 ;;
     esac
   done
-  # MIGRATION 1.22.73: a host purged before it ever ran 1.22.73 still has
-  # the daily refresh timer, which would start tools the purge removed.
-  auto_updates_retire_1_22_73 || rc=1
   # The service watchdog (lib/watchdog.sh): drop-ins of the purged services;
   # all of it with basic or the last enabled managed service.
   watchdog_purge_targets "${PURGE_ORDER[@]}"

@@ -26,7 +26,7 @@ WP_HELPER=""
 # disabled; the package is never removed.  Ubuntu's apt-daily timers stay as
 # they are: with both Periodic values at 0 they neither refresh lists nor
 # upgrade.  There is no option for it (the opt-in of 1.22.38-1.22.72 was
-# removed in 1.22.73) and no build timer (see the migration below).
+# removed in 1.22.73) and no build timer.
 APT_AUTO_UPGRADES_FILE=${APT_AUTO_UPGRADES_FILE:-/etc/apt/apt.conf.d/20auto-upgrades}
 
 # The dry-run plan line (no package name: see print_plan in lib/runner.sh).
@@ -87,87 +87,6 @@ apt_auto_upgrades_purge_restore() {
     systemctl enable --now unattended-upgrades >/dev/null 2>&1 || true
   fi
   return 0
-}
-
-# ---------------------------------------------------------------------------
-# MIGRATION 1.22.73 -> remove in 1.22.74 once every host ran --optimize on 1.22.73
-# ---------------------------------------------------------------------------
-# 1.22.38-1.22.72 wrote the daily setup-build-refresh.timer/.service (enabled
-# while any compiled build existed; it could install new releases with
-# AUTO_UPDATES=1) and recorded AUTO_UPDATES in /etc/default/setup-tuning.
-# 1.22.73 removed automatic updates.  This converts such a host: the timer
-# is disabled and stopped, both units, their drop-ins and wants links are
-# removed (one daemon-reload, then reset-failed), and every AUTO_UPDATES line
-# leaves the host file.  setup.sh's tuning reader skips that key without a
-# word and the profile reset keeps it for this step (lib/overrides.sh), so
-# the one report line is this function's.  A refresh run already in progress
-# is not killed (it may be swapping a binary): it ends on its own, and
-# nothing starts it again.
-# Called from harden_system, which --basic and --optimize (and --domain) all
-# run, so every path produces the same host, and from run_purge (a host
-# purged before it ran 1.22.73 loses the timer that would start removed tools).  Idempotent: a converted
-# host changes and reports nothing.  `plan` (the dry runs) prints what it
-# would do and changes nothing; a --dry-run never changes anything here.
-# Status 1 when a removal or the host-file rewrite failed (write_failed).
-# The refusals of auto_updates= and SETUP_AUTO_UPDATES (lib/cli.sh,
-# lib/validate.sh) call auto_updates_removed_1_22_73 below.
-auto_updates_retire_1_22_73() { # [plan]
-  local mode=${1:-run} d=${NGINX_SYSTEMD_DIR:-/etc/systemd/system}
-  local f=${SETUP_TUNING_FILE:-/etc/default/setup-tuning}
-  local re='^[[:blank:]]*(export[[:blank:]]+)?AUTO_UPDATES='
-  local u p line=0 rc=0 tmp crc=0 what=""
-  local -a paths=()
-  for u in setup-build-refresh.timer setup-build-refresh.service; do
-    for p in "$d/$u" "$d/$u.d" "$d"/*.wants/"$u"; do
-      if [[ -e $p || -L $p ]]; then paths+=("$p"); fi
-    done
-  done
-  # Unit tests never touch the real host file; SETUP_TUNING_FILE is their hook.
-  if ! [[ ${SETUP_TEST_SOURCE_ONLY:-0} == 1 && -z ${SETUP_TUNING_FILE:-} ]] \
-     && [[ -f $f ]] && grep -qE "$re" "$f" 2>/dev/null; then
-    line=1
-  fi
-  (( ${#paths[@]} || line )) || return 0
-  if (( ${#paths[@]} )); then what="setup-build-refresh.timer/.service"; fi
-  if (( line )); then what+="${what:+ and }the AUTO_UPDATES line of ${f}"; fi
-  if [[ $mode == plan ]]; then
-    printf 'automatic updates retired (1.22.73): would remove %s\n' "$what"
-    return 0
-  fi
-  if (( ${DRY_RUN:-0} )); then return 0; fi
-  if (( ${#paths[@]} )); then
-    systemctl disable --now setup-build-refresh.timer >/dev/null 2>&1 || true
-    if systemctl is-active --quiet setup-build-refresh.service 2>/dev/null; then
-      harden_note "  - a build refresh run already in progress finishes on its own; nothing starts it again"
-    fi
-    for p in "${paths[@]}"; do
-      rm -rf -- "$p" 2>/dev/null || true
-      if [[ -e $p || -L $p ]]; then write_failed "$p" "retired refresh unit"; rc=1; fi
-    done
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl reset-failed setup-build-refresh.timer setup-build-refresh.service >/dev/null 2>&1 || true
-  fi
-  if (( line )); then
-    if tmp=$(tmp_file) && sed -E "/${re}/d" "$f" > "$tmp"; then
-      commit_if_changed "$f" "$tmp" || crc=$?
-      if (( crc == 2 )); then rc=1; else chmod 644 "$f" 2>/dev/null || true; fi
-    else
-      write_failed "$f" "AUTO_UPDATES removal"; rc=1
-    fi
-  fi
-  if (( rc )); then
-    harden_warn "- Automatic updates retired (1.22.73): could not remove all of ${what} (see the FAILED lines); the next run retries"
-  else
-    harden_note "- Automatic updates retired (1.22.73): removed ${what}; update each server with setup.sh --optimize"
-  fi
-  return "$rc"
-}
-
-# MIGRATION 1.22.73 -> remove in 1.22.74 once every host ran --optimize on 1.22.73
-# The refusal of a removed control (lib/cli.sh: auto_updates= of --basic and
-# --optimize; lib/validate.sh: SETUP_AUTO_UPDATES), before anything changes.
-auto_updates_removed_1_22_73() { # what
-  die "${1:-auto_updates=} was removed in 1.22.73: there are no automatic updates; every server is updated by a manual setup.sh --optimize${2:+ ($2)}"
 }
 
 harden_note() {
@@ -835,11 +754,9 @@ harden_wordpress() {
 }
 
 harden_system() {
-  local cfgf sshd_t hrc=0
+  local cfgf sshd_t
   # Updates are manual (1.22.73): unattended-upgrades off on every run.
   apt_auto_upgrades_off
-  # MIGRATION 1.22.73 -> remove in 1.22.74 once every host ran --optimize on 1.22.73
-  auto_updates_retire_1_22_73 || hrc=1
   if [[ -f /etc/mysqlbkup.cnf ]]; then
     # This file holds the MariaDB admin/backup password.  Never make it
     # readable by the PHP user.
@@ -891,7 +808,7 @@ harden_system() {
       esac
     fi
   fi
-  return "$hrc"
+  return 0
 }
 
 # Sources a `ufw status` listing (stdin) admits to TCP port PORT, one per

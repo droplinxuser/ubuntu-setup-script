@@ -168,8 +168,8 @@ setup_build_write() {
 }
 
 # The CPU chain unit, shared by every compiled component.  Status 0.  No
-# update timer is written (1.22.73: builds change only on setup.sh runs;
-# the 1.22.73 migration in lib/security.sh removes the old one).
+# update timer is written (1.22.73: builds change only on setup.sh
+# runs).
 setup_build_install_shared_units() {
   local changed=0
   setup_build_write "$SETUP_BUILD_CPU_UNIT" "$(setup_build_cpu_unit_text)" && changed=1

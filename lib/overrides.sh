@@ -348,10 +348,6 @@ reset_operator_overrides() {
           # An operator's `export KEY=` or indented line names KEY too.
           key=${key#"${key%%[![:space:]]*}"}
           [[ $key =~ ^export[[:space:]]+(.*)$ ]] && key=${BASH_REMATCH[1]}
-          # MIGRATION 1.22.73 -> remove in 1.22.74 once every host ran --optimize on 1.22.73
-          # Kept for auto_updates_retire_1_22_73 (lib/security.sh), which
-          # drops it later in the same run with its own report line.
-          if [[ $key == AUTO_UPDATES ]]; then kept+=("$line"); continue; fi
           if printf '%s\n' "${RESET_KEEP_PINS[@]}" | grep -qxF -- "$key"; then
             kept+=("$line")
           else
