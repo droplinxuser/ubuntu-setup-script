@@ -555,10 +555,14 @@ build_purge_order() {
 
 run_purge() {
   build_purge_order
-  local t
+  local t rc=0
+  # 1.22.70: a step that fails (purge_basic returns 1 when its crontab
+  # restore fails) is counted, not fatal.  Called plainly, set -e ended
+  # run_purge there with a raw [ERR] line, and the later steps, the
+  # watchdog drop-ins and the summary were skipped.
   for t in "${PURGE_ORDER[@]}"; do
     case "$t" in
-      basic)   purge_basic ;;
+      basic)   purge_basic || rc=1 ;;
       nginx)   purge_nginx ;;
       php)     purge_php ;;
       mariadb) purge_mariadb ;;
@@ -572,6 +576,11 @@ run_purge() {
   # all of it with basic or the last enabled managed service.
   watchdog_purge_targets "${PURGE_ORDER[@]}"
 
+  if (( rc != 0 )); then
+    warn "Purge finished with errors (see the lines above); the steps after them still ran"
+    handled_return 1
+    return 1
+  fi
   info "Purge stopped services and removed only the compiled nginx/PHP/Valkey builds and the Centrifugo binary; configuration, data, log and backup files were preserved"
   printf '\n%sPurge complete (configuration, data and logs were kept).%s\n' "$C_GREEN" "$C_RESET"
 }

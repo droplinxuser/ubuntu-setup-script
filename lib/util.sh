@@ -316,8 +316,14 @@ write_mysqlbkup_credentials() {
     /^user=dba$/ { print "user=" quoted(u); next }
     /^password=dba_passwd$/ { print "password=" quoted(p); next }
     { print }
-  ' "$file" > "$tmp" || return 1
-  cat -- "$tmp" > "$file"
+  ' "$file" > "$tmp" || { rm -f -- "$tmp"; return 1; }
+  # 1.22.70: the staged copy holds the administrative password in clear;
+  # it is removed here instead of being left for /tmp to expire (stock
+  # Ubuntu clears /tmp only at boot).
+  local rc=0
+  cat -- "$tmp" > "$file" || rc=1
+  rm -f -- "$tmp"
+  return "$rc"
 }
 
 size_to_mb() {
@@ -429,6 +435,60 @@ app_type_at_root() {
 }
 
 # ---------------------------------------------------------------------------
+# Pinned downloads of the nginx tree and the backup utility (1.22.70)
+# ---------------------------------------------------------------------------
+# Both run as root (the tree's scripts/cloudflare.sh daily, mysqlbkup.sh
+# nightly) and were fetched from a branch head with no hash, so a push to
+# either repository reached every host at its next --optimize.  Each release
+# now names one commit and the SHA-256 of the files it holds
+# (CONFIG_REPO_PIN/CONFIG_TREE_SHA256, MYSQLBACKUP_REPO_PIN/
+# MYSQLBACKUP_TREE_SHA256 in setup.sh, written by tools/pin-trees.sh).  The
+# hash covers the unpacked files, not the archive bytes, which GitHub does
+# not keep stable: every regular file, sorted by path, one
+# "sha256  ./path" line each, hashed again.  A tree that does not match is
+# refused.  An operator who points CONFIG_REPO_REF or MYSQLBACKUP_REPO_REF
+# elsewhere (a test branch) gets that ref unverified, with a warning.
+
+# The content hash of DIR (the same lines tools/pin-trees.sh hashes).
+tree_content_sha256() { # dir
+  ( cd -- "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum ) \
+    | sha256sum | awk '{print $1}'
+}
+
+# A 40-hex commit: GitHub serves archive/<sha>.tar.gz, but `git clone
+# --branch` cannot take one, so the git fallback fetches the commit and
+# exports it with `git archive` (export-ignore applied, as in GitHub's
+# archive) into DEST.
+git_fetch_tree() { # url ref dest
+  local url=$1 ref=$2 dest=$3 g
+  g=$(tmp_dir) || return 1
+  if [[ $ref =~ ^[0-9a-f]{40}$ ]]; then
+    git -C "$g" init -q && git -C "$g" fetch -q --depth 1 "$url" "$ref" || return 1
+    ref=FETCH_HEAD
+  else
+    git clone -q --depth 1 --branch "$ref" "$url" "$g/r" || return 1
+    g=$g/r ref=HEAD
+  fi
+  mkdir -p "$dest" && git -C "$g" archive "$ref" | tar --no-same-owner --no-same-permissions -xf - -C "$dest"
+}
+
+# 0 when SRC may be used: the ref is the release pin and the tree hashes to
+# its SHA-256, or the operator chose another ref or URL (warned once).
+pinned_tree_ok() { # label src ref pin want url default-url
+  local label=$1 src=$2 ref=$3 pin=$4 want=$5 url=$6 durl=$7 got
+  if [[ $ref != "$pin" || $url != "$durl" || -z $want ]]; then
+    warn "${label}: ${url} at ${ref} is not the release pin (${pin:0:12}); its content is not verified"
+    return 0
+  fi
+  got=$(tree_content_sha256 "$src") || got=""
+  if [[ $got != "$want" ]]; then
+    warn "${label}: the download of ${ref:0:12} does not match its pinned SHA-256 (got ${got:-nothing}); refused"
+    return 1
+  fi
+  info "${label}: ${ref:0:12} verified (content SHA-256 ${want:0:12})"
+}
+
+# ---------------------------------------------------------------------------
 # Server configuration repository
 # ---------------------------------------------------------------------------
 # Download/extract server-configs-nginx once for the whole run.  Only the
@@ -465,8 +525,7 @@ fetch_server_configs() {
       return 1
     fi
   elif command -v git >/dev/null 2>&1 \
-       && retry 3 5 git clone --depth 1 --branch "$CONFIG_REPO_REF" \
-            "${CONFIG_REPO_URL}.git" "${CONFIG_TEMP_DIR}/repo" 2>/dev/null; then
+       && retry 3 5 git_fetch_tree "${CONFIG_REPO_URL}.git" "$CONFIG_REPO_REF" "${CONFIG_TEMP_DIR}/repo" 2>/dev/null; then
     src="${CONFIG_TEMP_DIR}/repo"
   else
     # Keep the failed download under /tmp for inspection; it expires on its own.
@@ -481,6 +540,11 @@ fetch_server_configs() {
   fi
   if [[ -z $src || ! -f "${src}/nginx.conf" ]]; then
     warn "Downloaded server configs are missing nginx.conf"
+    CONFIG_TEMP_DIR=""
+    return 1
+  fi
+  if ! pinned_tree_ok "Server configs" "$src" "$CONFIG_REPO_REF" "$CONFIG_REPO_PIN" \
+       "$CONFIG_TREE_SHA256" "$CONFIG_REPO_URL" "$CONFIG_REPO_DEFAULT_URL"; then
     CONFIG_TEMP_DIR=""
     return 1
   fi
@@ -521,11 +585,14 @@ fetch_mysqlbackup() {
       fi
       src=$(find "$tmp" -mindepth 1 -maxdepth 1 -type d -name 'mysqlbackup-*' 2>/dev/null | head -n1 || true)
     elif command -v git >/dev/null 2>&1 \
-         && retry 3 5 git clone --depth 1 --branch "$MYSQLBACKUP_REPO_REF" \
-              "${MYSQLBACKUP_REPO_URL}.git" "${tmp}/repo" 2>/dev/null; then
+         && retry 3 5 git_fetch_tree "${MYSQLBACKUP_REPO_URL}.git" "$MYSQLBACKUP_REPO_REF" "${tmp}/repo" 2>/dev/null; then
       src="${tmp}/repo"
     else
       warn "Could not download the MariaDB backup utility from ${MYSQLBACKUP_REPO_URL} (${MYSQLBACKUP_REPO_REF})"
+      return 1
+    fi
+    if [[ -n $src && -d $src ]] && ! pinned_tree_ok "MariaDB backup utility" "$src" "$MYSQLBACKUP_REPO_REF" \
+         "$MYSQLBACKUP_REPO_PIN" "$MYSQLBACKUP_TREE_SHA256" "$MYSQLBACKUP_REPO_URL" "$MYSQLBACKUP_REPO_DEFAULT_URL"; then
       return 1
     fi
   fi

@@ -42,6 +42,9 @@ RESET_ACTIONS=()
 # ANUBIS (1.22.51) is the operator's --nginx/--optimize anubis= choice: the
 # gate only re-records it when the value came from the command line, so a
 # reset that dropped it switched the gate off on the run after next (1.22.52).
+# UFW_SSH_LIMIT (1.22.60) is recorded only when SETUP_UFW_SSH_LIMIT is given;
+# missing here, the next --optimize cleared it and the one after turned the
+# documented ALLOW workaround back into a limit (1.22.70).
 RESET_KEEP_PINS=(
   XF_JOB_CRON NODE_MAJOR NODE_ALLOW_MAJOR_UPGRADE
   XF_MEMBER_GZIP CF_SELF_SIGNED SSL_REJECT_UNKNOWN_SNI
@@ -52,6 +55,7 @@ RESET_KEEP_PINS=(
   CENTRIFUGO CENTRIFUGO_VERSION CENTRIFUGO_DOMAINS CENTRIFUGO_PREFIXES
   CENTRIFUGO_CONNS CENTRIFUGO_XF CENTRIFUGO_NGINX
   ANUBIS
+  UFW_SSH_LIMIT
 )
 
 # Every sysctl key this host's managed profile actually defines.  A key this

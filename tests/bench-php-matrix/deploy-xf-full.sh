@@ -19,7 +19,7 @@ xf() { runuser -u www-data -- "$PHP" "$ROOT/cmd.php" "$@"; }
 bash "$D/deploy-xf.sh"
 
 echo "== bundled add-ons without the xenforo_addon_ prefix"
-for zip in "$PKG"/SV-StandardLib-*.zip "$PKG"/xfes_*_full.zip "$PKG"/xfmg_*_full.zip; do
+for zip in "$PKG"/SV-StandardLib-*.zip "$PKG"/Hampel-Seeder-*.zip "$PKG"/xfes_*_full.zip "$PKG"/xfmg_*_full.zip; do
   [[ -f $zip ]] || continue
   d="$WORK/$(basename "$zip" .zip)"; mkdir -p "$d"; unzip -q "$zip" -d "$d"
   if [[ -d $d/upload ]]; then cp -a "$d/upload/." "$ROOT/"; else cp -a "$d/." "$ROOT/"; fi

@@ -838,7 +838,6 @@ validate_all() {
   if (( RESTART_ALL )); then
     (( PURGE )) && die "--restart-all cannot be combined with --purge"
     (( OPTIMIZE )) && die "--restart-all cannot be combined with --optimize"
-    (( DIAGNOSTICS )) && die "--restart-all cannot be combined with --diagnostics"
     [[ ${#DOMAINS[@]} -eq 0 ]] || die "--restart-all cannot be combined with --domain"
     [[ ${#ENABLED[@]} -eq 0 ]] || die "--restart-all only restarts installed services and cannot be combined with install flags"
     return 0

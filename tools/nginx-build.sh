@@ -122,7 +122,9 @@ BUILD_COMMON=${NGINX_BUILD_COMMON:-$(dirname "$SELF")/build-common.sh}
 # optional Anubis gate (h5bp/anubis); idle unless a location names it.
 # 10 = 1.22.66: application 404s get the page again where the 404 limiter's
 # inherited `error_page 404 = @limit_req_404` had turned it off.
-BUILD_RECIPE=10
+# 11 = 1.22.70: the error pages take the brand palette of the challenge page
+# and the Anubis monitor (red accent, charcoal, off-white, slate).
+BUILD_RECIPE=11
 NGINX_FALLBACK_DEFAULT=1.31.10
 if [[ $CI == 1 ]]; then
   COMPONENTS=(nginx aws-lc pcre2 zlib-ng brotli ngx-brotli)
@@ -427,15 +429,15 @@ error_page_html() { # code
 <meta name="robots" content="noindex">
 <title>$code $title</title>
 <style>
-:root{color-scheme:light dark;--b:#f6f6f4;--f:#1c1c1e;--m:#5c5f66;--l:#d9dade}
-@media(prefers-color-scheme:dark){:root{--b:#141517;--f:#ececee;--m:#a3a6ad;--l:#3a3c42}}
-body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px 16px;box-sizing:border-box;background:var(--b);color:var(--f);font:16px/1.55 system-ui,sans-serif;text-align:center}
-b{display:block;font-size:clamp(64px,20vw,96px);font-weight:200;line-height:1;color:var(--m)}
-main{max-width:440px}
-h1{margin:20px 0 8px;font-size:22px;font-weight:600}
-p{margin:0 0 32px;color:var(--m)}
-a{display:inline-block;min-width:96px;margin:6px;padding:11px 20px;border:1px solid var(--l);border-radius:99px;color:var(--f);font-weight:500;text-decoration:none}
-a:first-child{background:var(--f);border-color:var(--f);color:var(--b)}
+:root{color-scheme:light dark;--b:#f8f9fa;--c:#fff;--f:#1e1e1e;--m:#4a5568;--l:#e6e8eb;--a:#c0392b}
+@media(prefers-color-scheme:dark){:root{--b:#161616;--c:#222;--f:#f8f9fa;--m:#b4bcc8;--l:#34363a;--a:#e05a4b}}
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px 16px;box-sizing:border-box;background:var(--b);color:var(--f);font:16px/1.55 Inter,system-ui,sans-serif;text-align:center}
+main{max-width:440px;padding:40px 28px 32px;background:var(--c);border:1px solid var(--l);border-top:4px solid #c0392b;border-radius:16px}
+b{display:block;font-size:clamp(64px,20vw,96px);font-weight:700;line-height:1;color:var(--a)}
+h1{margin:20px 0 8px;font-size:22px;font-weight:700}
+p{margin:0 0 28px;color:var(--m)}
+a{display:inline-block;min-width:96px;margin:6px;padding:11px 20px;border:1px solid var(--l);border-radius:12px;color:var(--f);font-weight:600;text-decoration:none}
+a:first-child{background:#c0392b;border-color:#c0392b;color:#fff}
 </style>
 </head>
 <body>

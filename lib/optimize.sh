@@ -1110,6 +1110,19 @@ plan_memory_budget() {
           floor_mb=$(valkey_floor_mb "$total")
         fi
       fi
+      # 1.22.70: an evicting cache that has evicted keys over a full day
+      # gets at least the RAM-proportional floor an install gives it.  The
+      # guard keeps a full cache at its current size, so one sized down to
+      # data+20% on a quiet day and filled later stayed at that size for
+      # good, evicting, unless the operator ran --valkey ram=.  It now
+      # regrows to RAM/64 (128 MB to 1 GB); above that `ram=` still decides.
+      if (( cache_measured && ! cache_young && cache_evicts && cache_evicted > 0 \
+            && cache_current > 0 && cache_used * 100 >= cache_current * 83 )); then
+        local ram_floor
+        ram_floor=$(valkey_floor_mb "$total")
+        (( ram_floor > cache_cap )) && ram_floor=$cache_cap
+        (( ram_floor > floor_mb )) && floor_mb=$ram_floor
+      fi
       cache_plan=$(valkey_guard_maxmemory_mb "$floor_mb" "$cache_used" "$cache_current" "$cache_cap" "$cache_evicts" 1 "$cache_evicted")
       valkey_target=${cache_plan%% *}
       OPT_VALKEY_GUARD=${cache_plan##* }
@@ -1187,7 +1200,11 @@ plan_memory_budget() {
     # target 512 MB back and forth, and every --optimize restarted
     # Elasticsearch for it.  Only a heap at or above the target: one the
     # fit trimmed below it is planned from the target again.
-    if [[ $current_heap =~ ^[0-9]+$ ]] && (( current_heap > 0 )); then
+    # 1.22.70: neither keep rule lifts an automatic heap past the 25% cap:
+    # a 1024 MB heap written before 1.22.58 on a 3.9 GB host (cap 975 MB,
+    # target 512) sat inside the one-step band and was kept for ever.
+    if [[ $current_heap =~ ^[0-9]+$ ]] && (( current_heap > 0 )) \
+       && (( es_fixed || es_cap <= 0 || current_heap <= es_cap || current_heap <= es_target )); then
       if (( current_heap * 100 <= es_target * 102 \
             && current_heap * 100 >= es_target * 98 )) \
          || (( current_heap % 512 == 0 && current_heap >= es_target \
@@ -1629,7 +1646,14 @@ nginx_worker_limits() {
     per_core_fds=4096
   fi
   NGINX_WORKER_RLIMIT=$(tune_clamp $(( nproc * per_core_fds )) 65536 524288)
-  NGINX_WORKER_CONNECTIONS=$(tune_clamp $(( nproc * per_core_conn )) 8192 65535)
+  # 1.22.70: the per-worker table is also held to a 262144-slot total over
+  # all workers.  It grew with the CPU count per worker while the worker
+  # count grew too: 42 workers x 65535 slots on 64 CPUs, 170 x 65535 on
+  # 256, about 0.45 KB each that nginx touches at start (1.2-5 GB nobody
+  # booked).  Hosts up to 12 CPUs (8 workers, 24576 each) are unchanged.
+  local per_conn=$(( nproc * per_core_conn )) total_cap=262144
+  (( per_conn > total_cap / NGINX_WORKER_PROCESSES )) && per_conn=$(( total_cap / NGINX_WORKER_PROCESSES ))
+  NGINX_WORKER_CONNECTIONS=$(tune_clamp "$per_conn" 8192 65535)
   (( NGINX_WORKER_CONNECTIONS > NGINX_WORKER_RLIMIT - 1024 )) && NGINX_WORKER_CONNECTIONS=$(( NGINX_WORKER_RLIMIT - 1024 ))
   (( NGINX_WORKER_CONNECTIONS < 1024 )) && NGINX_WORKER_CONNECTIONS=1024
   # Centrifugo (1.22.48): every member WebSocket holds two nginx connections

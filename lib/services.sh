@@ -899,8 +899,10 @@ mariadb_tmp_table_mb() {
 # query's result set (default 2,000,000,000 bytes, also on a 4 GB host):
 # RAM/16 in 64 MB steps, 64..1907 MB, dynamic.  A board on XFES leaves its table idle: no
 # keys for it, and --optimize no longer moves it to InnoDB.
-MARIADB_FTS_TABLES=${MARIADB_FTS_TABLES:-0}
-MARIADB_FTS_MAX_INDEX_MB=${MARIADB_FTS_MAX_INDEX_MB:-0}
+# Never taken from the environment (1.22.70): a path that writes the
+# drop-in without the plan would have used exported values.
+MARIADB_FTS_TABLES=0
+MARIADB_FTS_MAX_INDEX_MB=0
 
 # 0 when SCHEMA's XenForo searches on Elasticsearch (XFES active and on).
 # An unreadable schema counts as MySQL search: the cache then stays booked.
@@ -1493,7 +1495,6 @@ install_mysqlbackup() {
   tar -C "$MYSQLBACKUP_SOURCE_DIR" --exclude=.git -cf - . \
     | tar --no-same-owner -xf - -C /root/tools/mysqlbackup-master \
     || die "Could not copy the MariaDB backup utility to /root/tools/mysqlbackup-master"
-  chmod +x /root/tools/mysqlbackup-master/install /root/tools/mysqlbackup-master/mysqlbkup.sh
   chmod +x /root/tools/mysqlbackup-master/install /root/tools/mysqlbackup-master/mysqlbkup.sh
   # The upstream installer uses "mkdir" without -p; make it idempotent.
   sed_in_place 's|^mkdir "\$BACKUP_DIR"|mkdir -p "$BACKUP_DIR"|' \
@@ -2769,7 +2770,8 @@ reoptimize_mariadb_after_import() {
   # optimize_mariadb below moves an imported MyISAM/Aria search index to
   # InnoDB, so its full-text cache is booked now (1.22.58), not by the
   # first --optimize, which resized the pool a second time.
-  local MARIADB_FTS_PREDICT=1
+  local MARIADB_FTS_PREDICT=1 MARIADB_FTS_APPLY=1
+  MARIADB_FTS_PENDING=0
   plan_memory_budget
   info "$(memory_plan_summary)"
   OPT_REPORT=()
@@ -2777,6 +2779,23 @@ reoptimize_mariadb_after_import() {
     ok "MariaDB profile re-sized for the imported data (buffer pool ${OPT_MARIADB_BUDGET_MB}MB, data+index ${OPT_DB_SIZE_MB}MB)"
   else
     warn "MariaDB re-optimization reported a problem (see the lines below)"
+  fi
+  # 1.22.70: the full-text cache is read at startup only.  The import just
+  # sized it for the new search index (and moved a MyISAM index to InnoDB),
+  # but nothing restarted, so the board ran on MariaDB's 8 MB default until
+  # some later restart.  The site was being imported, not serving, so
+  # MariaDB restarts once here, with the web tiers paused as --optimize
+  # does for any restart.
+  if (( ${MARIADB_FTS_PENDING:-0} )) && systemctl is-active --quiet mariadb; then
+    systemctl daemon-reload || true
+    opt_pause_web_frontends
+    if opt_restart_service mariadb /etc/mysql mysql mariadb-systemd mariadb_restart_probe; then
+      ok "MariaDB restarted so the full-text cache sized for the imported search index takes effect"
+    else
+      mariadb_wait_ready 30 || true
+      warn "MariaDB restart for the full-text cache failed (see the lines below); the previous configuration is back"
+    fi
+    opt_resume_web_frontends || warn "Web frontends did not all resume after the MariaDB restart; check nginx/PHP-FPM"
   fi
   # The re-plan split the same 80% budget again; a larger buffer pool can
   # only come out of the cache/search shares, so apply those too (both are

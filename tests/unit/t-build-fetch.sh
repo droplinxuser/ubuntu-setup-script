@@ -86,12 +86,28 @@ out=$(run "$TMP/c3" "fetch_first 'https://php.example/php-9.9.9.tar.xz|$TMP/c3/p
 check "a mirror copy with the wrong hash is refused (exit 65)" grep -qx 'rc=65' <<<"$out"
 rm -f "$TMP/www/https___mirror_php_php-9.9.9.tar.xz"
 
-# 4. A download failure (nothing served) still falls through to the next
-#    source, which is pinned on first use as before.
+# 4. 1.22.70: a download failure (nothing served) at a source with a
+#    published hash no longer falls through to an unhashed alternate: the
+#    snapshot is not fetched or pinned, and only the mirror's copy with the
+#    published hash may stand in.
 rm -f "$TMP/www/https___php.example_php-9.9.9.tar.xz"
 out=$(run "$TMP/c4" "fetch_first 'https://php.example/php-9.9.9.tar.xz|$TMP/c4/php-9.9.9.tar.xz|$GOOD' 'https://github.example/php-src-9.9.9.tar.gz|$TMP/c4/php-src-9.9.9.tar.gz|'")
-check "an unreachable first source falls through to the next one" grep -qx 'rc=0' <<<"$out"
-check "the next source is pinned on first use" test "$(cat "$TMP/c4/sums/php-src-9.9.9.tar.gz" 2>/dev/null)" = "$(sha "$snap")"
+check "an unreachable hashed source does not fall through to an unhashed one" grep -qvx 'rc=0' <<<"$out"
+check "the unhashed snapshot is not fetched" test ! -e "$TMP/c4/php-src-9.9.9.tar.gz"
+check "no first-use pin is written for the snapshot" test ! -e "$TMP/c4/sums/php-src-9.9.9.tar.gz"
+check "the skip is reported" grep -q 'skipped https://github.example/php-src-9.9.9.tar.gz: no published hash' <<<"$out"
+serve https://mirror/php/php-9.9.9.tar.xz "$good"
+out=$(run "$TMP/c4b" "fetch_first 'https://php.example/php-9.9.9.tar.xz|$TMP/c4b/php-9.9.9.tar.xz|$GOOD' 'https://github.example/php-src-9.9.9.tar.gz|$TMP/c4b/php-src-9.9.9.tar.gz|'")
+check "the mirror's copy with the published hash stands in" grep -qx 'rc=0' <<<"$out"
+check "...and the snapshot is still not fetched" test ! -e "$TMP/c4b/php-src-9.9.9.tar.gz"
+rm -f "$TMP/www/https___mirror_php_php-9.9.9.tar.xz"
+# An alternate this host pinned earlier is still tried against its pin.
+mkdir -p "$TMP/c4c/sums"; sha "$snap" | tr -d '\n' > "$TMP/c4c/sums/php-src-9.9.9.tar.gz"
+out=$(run "$TMP/c4c" "fetch_first 'https://php.example/php-9.9.9.tar.xz|$TMP/c4c/php-9.9.9.tar.xz|$GOOD' 'https://github.example/php-src-9.9.9.tar.gz|$TMP/c4c/php-src-9.9.9.tar.gz|'")
+check "an alternate pinned earlier is used when it matches its pin" grep -qx 'rc=0' <<<"$out"
+# With no hashed source at all, first use still pins as before.
+out=$(run "$TMP/c4d" "fetch_first 'https://github.example/php-src-9.9.9.tar.gz|$TMP/c4d/php-src-9.9.9.tar.gz|'")
+check "a source list without any hash still pins on first use" test "$(cat "$TMP/c4d/sums/php-src-9.9.9.tar.gz" 2>/dev/null)" = "$(sha "$snap")"
 
 # 5. A pinned (first-use) file that changed upstream stops the build, and
 #    the next upstream source is not tried.

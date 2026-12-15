@@ -265,5 +265,69 @@ L4=$(ufw_run)
 check "ufw: no option and no record -> the limit, nothing recorded" \
   bash -c '[[ $1 == *"insert 1 limit 22/tcp"* && ! -e $2 ]]' _ "$L4" "$UF/tuning"
 
+check "ufw: UFW_SSH_LIMIT survives the profile reset (RESET_KEEP_PINS, 1.22.70)" \
+  bash -c 'printf "%s\n" "${@}" | grep -qx UFW_SSH_LIMIT' _ "${RESET_KEEP_PINS[@]}"
+
+# ---------------------------------------------------------------------------
+# 1.22.70: /etc/default/setup-tuning is parsed, never sourced
+# ---------------------------------------------------------------------------
+check "tuning file: setup.sh no longer sources the host file" \
+  bash -c '! grep -qE "^[[:space:]]*(\.|source)[[:space:]]+/etc/default/setup-tuning" "$1"' _ "$ROOT/setup.sh"
+keys_a=$(printf '%s\n' $SETUP_TUNING_KEYS | sort | tr '\n' ' ')
+keys_b=$(printf '%s\n' "${RESET_KEEP_PINS[@]}" | sort | tr '\n' ' ')
+check "tuning file: the keys read are exactly RESET_KEEP_PINS" test "$keys_a" = "$keys_b"
+TF=$TMP/tuning-parse
+pwned=$TMP/pwned
+v_ext=$(printf '%q' 'redis,imagick')
+v_ovr=$(printf '%q' 'a b"c')
+cat > "$TF" <<EOF
+# comment
+PHP_PGO=0
+export ANUBIS=1
+  XF_JOB_CRON='1'
+CENTRIFUGO_DOMAINS="a.example,b.example"
+PHP_EXT_EXTRA=$v_ext
+PHP_OPCACHE_FILE_OVERRIDE=$v_ovr
+NGINX_ROOT=/etc/nginx
+SETUP_WATCHDOG_SRC=$TMP/evil
+CENTRIFUGO_VERSION=\$(touch $pwned)
+NODE_MAJOR=\`touch $pwned\`
+AUTO_UPDATES="\$(touch $pwned)"
+EOF
+out=$(env -i PATH="$PATH" bash -c '
+  unset PHP_PGO ANUBIS XF_JOB_CRON CENTRIFUGO_DOMAINS PHP_EXT_EXTRA PHP_OPCACHE_FILE_OVERRIDE NGINX_ROOT SETUP_WATCHDOG_SRC CENTRIFUGO_VERSION NODE_MAJOR AUTO_UPDATES
+  eval "$(sed -n "/^SETUP_TUNING_KEYS=/p; /^setup_tuning_load() {/,/^}/p" "$1")"
+  SETUP_TUNING_REFUSED=""
+  setup_tuning_load "$2"
+  printf "%s|" "${PHP_PGO-}" "${ANUBIS-}" "${XF_JOB_CRON-}" "${CENTRIFUGO_DOMAINS-}" "${PHP_EXT_EXTRA-}" "${PHP_OPCACHE_FILE_OVERRIDE-}" "${NGINX_ROOT-unset}" "${SETUP_WATCHDOG_SRC-unset}" "${CENTRIFUGO_VERSION-unset}" "${NODE_MAJOR-unset}" "${AUTO_UPDATES-unset}"
+  printf "refused=%s" "$SETUP_TUNING_REFUSED"' _ "$ROOT/setup.sh" "$TF")
+check "tuning file: plain, export, quoted and %q values are read as data" \
+  has "$out" '0|1|1|a.example,b.example|redis,imagick|a b"c|'
+check "tuning file: path keys (NGINX_ROOT, SETUP_WATCHDOG_SRC) are not read" has "$out" '|unset|unset|'
+check "tuning file: \$(...) and backtick values are refused, not run" test ! -e "$pwned"
+check "tuning file: the refused keys are named" has "$out" 'refused=CENTRIFUGO_VERSION NODE_MAJOR AUTO_UPDATES'
+
+# ---------------------------------------------------------------------------
+# 1.22.70: pinned nginx tree and backup utility
+# ---------------------------------------------------------------------------
+PT=$TMP/pintree; mkdir -p "$PT/a/sub" "$PT/b"
+printf 'one\n' > "$PT/a/x.conf"; printf 'two\n' > "$PT/a/sub/y.sh"
+h1=$(tree_content_sha256 "$PT/a")
+check "tree hash: 64 hex" bash -c '[[ $1 =~ ^[0-9a-f]{64}$ ]]' _ "$h1"
+h_tool=$(bash -c 'source <(sed -n "/^if command -v sha256sum/p; /^tree_hash() {/,/^}/p" "$1"); tree_hash "$2"' _ "$ROOT/tools/pin-trees.sh" "$PT/a")
+check "tree hash: setup.sh and tools/pin-trees.sh agree" test "$h1" = "$h_tool"
+printf 'one!\n' > "$PT/a/x.conf"
+check "tree hash: a changed file changes the hash" test "$(tree_content_sha256 "$PT/a")" != "$h1"
+printf 'one\n' > "$PT/a/x.conf"
+out=$(pinned_tree_ok T "$PT/a" pin1 pin1 "$h1" https://u https://u 2>&1); rc=$?
+check "pin: the pinned ref with the right hash is accepted" test "$rc" = 0
+out=$(pinned_tree_ok T "$PT/a" pin1 pin1 "$(printf '0%.0s' {1..64})" https://u https://u 2>&1) && rc=0 || rc=$?
+check "pin: the pinned ref with another hash is refused" test "$rc" = 1
+check "pin: ... and the refusal says so" has "$out" 'does not match its pinned SHA-256'
+out=$(pinned_tree_ok T "$PT/a" main pin1 "$h1" https://u https://u 2>&1) && rc=0 || rc=$?
+check "pin: an operator ref is used, with an unverified warning" bash -c '[[ $1 == 0 && $2 == *"not the release pin"* ]]' _ "$rc" "$out"
+out=$(pinned_tree_ok T "$PT/a" pin1 pin1 "$h1" https://fork https://u 2>&1) && rc=0 || rc=$?
+check "pin: another URL at the pin is used unverified, with a warning" bash -c '[[ $1 == 0 && $2 == *"not the release pin"* ]]' _ "$rc" "$out"
+
 printf '\nTOTAL pass=%d fail=%d skip=%d\n' "$PASS" "$FAIL" "$SKIP"
 [[ $FAIL -eq 0 ]]

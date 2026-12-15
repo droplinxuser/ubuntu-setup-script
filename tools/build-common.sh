@@ -853,9 +853,25 @@ fetch_first() {
     done
     say "offline rebuild: ${file##*/} is not cached; fetching the pinned version"
   fi
-  local rc
+  local rc hashed=0
+  # 1.22.70: when any source of this file carries a published hash, an
+  # alternate without one is never trusted on first use.  Before, a timeout
+  # or a 404 at the hashed source (php.net, a GitHub release asset) moved on
+  # to the tag snapshot and pinned whatever it served, so an outage, or
+  # anyone able to make the first source fail, turned a verified download
+  # into an unverified one.  An alternate this host already pinned is still
+  # tried: its earlier hash is checked.  Otherwise only the project's mirror
+  # may stand in, and only with the published hash.
   for s in "$@"; do
     IFS='|' read -r urls file sum <<<"$s"
+    [[ -n $sum ]] && hashed=1
+  done
+  for s in "$@"; do
+    IFS='|' read -r urls file sum <<<"$s"
+    if [[ -z $sum ]] && (( hashed )) && [[ ! -s $SRC_CACHE/sums/${file##*/} ]]; then
+      say "skipped ${urls%% *}: no published hash, and another source has one"
+      continue
+    fi
     if ( fetch_to "$urls" "$file" "$sum" ); then printf '%s' "$file"; return 0; else rc=$?; fi
     if (( rc == INTEGRITY_RC )); then
       # A file that downloaded but does not match its checksum is never
@@ -870,6 +886,7 @@ fetch_first() {
   done
   for s in "$@"; do
     IFS='|' read -r urls file sum <<<"$s"
+    [[ -z $sum ]] && (( hashed )) && [[ ! -s $SRC_CACHE/sums/${file##*/} ]] && continue
     if fetch_mirror "$file" "$sum"; then printf '%s' "$file"; return 0; fi
   done
   die "every source failed for ${file##*/}"

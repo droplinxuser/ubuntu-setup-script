@@ -582,6 +582,11 @@ on_exit() {
     rm -f -- "$DIAG_TMP" || true
     DIAG_TMP=""
   fi
+  # The run's write-failure list (1.22.70, mktemp in lib/common.sh), once
+  # the report above has read it; only the driver removes it.
+  if [[ ${BASHPID:-$$} == "$$" && ${WRITE_FAIL_LOG:-} == "${TMP_ROOT}"/setup-write-failures.* ]]; then
+    rm -f -- "$WRITE_FAIL_LOG" || true
+  fi
   release_run_lock
   finish_run_log "$rc"
   return "$rc"
@@ -652,6 +657,8 @@ main() {
   # A dropped SSH session sends HUP; a closed stdout sends PIPE.
   trap 'exit 129' HUP
   trap 'exit 141' PIPE
+  [[ -z ${SETUP_TUNING_REFUSED:-} ]] \
+    || warn "/etc/default/setup-tuning: not read (a value with an unquoted \$, a backtick or \$'...'): ${SETUP_TUNING_REFUSED}; fix the line, or delete it and re-run with the SETUP_ option"
 
   # --help/--version are safe without root.
   local a

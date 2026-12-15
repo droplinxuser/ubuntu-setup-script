@@ -155,6 +155,8 @@ centrifugo_build_plan() {
   if [[ -n $v ]]; then
     if [[ $want == "$v" ]]; then
       printf 'Centrifugo %s installed (verified release binary, /usr/local/lib/setup-centrifugo); stays on it' "$v"
+    elif [[ $want == latest ]]; then
+      printf 'Centrifugo %s installed; the newest 6.x release is looked up and, when newer, fetched and verified (checksums.txt + GitHub digest, cosign if present); the running binary serves until the new one passes checkconfig and /health' "$v"
     else
       printf 'Centrifugo %s installed; %s is fetched and verified (checksums.txt + GitHub digest, cosign if present), the running binary serves until it passes checkconfig and /health' "$v" "${want:-the pinned release}"
     fi

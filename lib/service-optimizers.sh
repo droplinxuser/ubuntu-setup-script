@@ -923,6 +923,9 @@ mariadb_innodb_convert() { # [dry]  dry=1 prints the plan
 MARIADB_QC_ONLINE_TRIED=0
 OPT_MARIADB_QC_LINE=""
 MARIADB_REDO_REPORTED=0
+# 1 after mariadb_deferred_live_check when a full-text cache key waits for a
+# restart (1.22.70).
+MARIADB_FTS_PENDING=0
 
 # Read-only keys against the running server (1.22.53).  The deferred keys
 # (MARIADB_DEFERRED_KEYS) and, before 10.9, the redo log wait for the next
@@ -937,6 +940,7 @@ MARIADB_REDO_REPORTED=0
 mariadb_deferred_live_check() { # cnf
   local cnf=$1 key want live joined
   local -a out=() keys=()
+  MARIADB_FTS_PENDING=0
   [[ -f $cnf ]] || return 0
   IFS='|' read -r -a keys <<<"$MARIADB_DEFERRED_KEYS"
   for key in "${keys[@]}" innodb_log_file_size; do
@@ -958,6 +962,7 @@ mariadb_deferred_live_check() { # cnf
     (( live == want )) && continue
     # The server rounds the pool ceiling up to its allocation extent.
     [[ $key == innodb_buffer_pool_size_max ]] && (( live > want && live - want < 67108864 )) && continue
+    [[ $key == innodb_ft_cache_size || $key == innodb_ft_total_cache_size ]] && MARIADB_FTS_PENDING=1
     # Counts and sub-MB sizes (innodb_open_files, write-ahead) as written.
     if (( live >= 1048576 || want >= 1048576 )); then
       out+=("${key} $(( live / 1048576 ))M -> $(( want / 1048576 ))M")
@@ -968,6 +973,15 @@ mariadb_deferred_live_check() { # cnf
   (( ${#out[@]} )) || return 0
   joined=$(printf '%s; ' "${out[@]}")
   opt_report "- MariaDB: pending restart (read at startup only; no restart forced): ${joined%; }"
+  # 1.22.70: a full-text cache that never takes effect is not a footnote.
+  # On a large board the 8 MB default syncs the index every few posts and
+  # floods the error log with "FTS cache" warnings until somebody restarts
+  # MariaDB, which a busy forum rarely does.  An import applies it at once
+  # (reoptimize_mariadb_after_import); --optimize, which never restarts a
+  # live database for it, says so loudly.
+  if (( MARIADB_FTS_PENDING )) && [[ ${MARIADB_FTS_APPLY:-0} != 1 ]]; then
+    warn "MariaDB: the full-text cache sized for the search index (innodb_ft_cache_size) waits for a MariaDB restart; run \`systemctl restart mariadb\` in a quiet minute"
+  fi
 }
 
 mariadb_query_cache_live_differs() {

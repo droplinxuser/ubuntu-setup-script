@@ -321,18 +321,22 @@ cmd_ensure() { build_lock_run do_ensure; }
 # ------------------------------------------------------------------- seo
 # Strictly validated CIDRs only (IPv4 a.b.c.d/0-32, IPv6 hex groups/0-128),
 # never a hostname, wildcard or anything nginx would read as a directive.
+# 1.22.70: and never a range wider than one crawler can own: an IPv4
+# prefix shorter than /8 or an IPv6 one shorter than /32 is dropped, so a
+# broken or poisoned feed listing 0.0.0.0/0 cannot exempt every visitor
+# from the gate (the published ranges are /19-/32 and /32-/128).
 seo_extract() { # json-file
   perl -MJSON::PP -0777 -ne '
     my $d = eval { decode_json($_) } or exit 1;
     my $n = 0;
     for my $p (@{ $d->{prefixes} || [] }) {
       for my $c (grep { defined } $p->{ipv4Prefix}, $p->{ipv6Prefix}) {
-        if ($c =~ m{^((?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})/(\d{1,2})$} && $2 <= 32) { print "$c\n"; $n++ }
+        if ($c =~ m{^((?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})/(\d{1,2})$} && $2 >= 8 && $2 <= 32) { print "$c\n"; $n++ }
         elsif ($c =~ m{^([0-9a-fA-F:]{2,39})/(\d{1,3})$}) {
           # copies first: a later match would reset $1 and $2
           my ($a, $l) = ($1, $2);
           my @dc = $a =~ /::/g;
-          next unless $l <= 128 && $a !~ /:::/ && @dc <= 1 && ($a =~ tr/://) <= 7 && ($a =~ tr/://) >= (@dc ? 2 : 7);
+          next unless $l >= 32 && $l <= 128 && $a !~ /:::/ && @dc <= 1 && ($a =~ tr/://) <= 7 && ($a =~ tr/://) >= (@dc ? 2 : 7);
           print lc($c), "\n"; $n++
         }
       }

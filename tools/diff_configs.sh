@@ -8,12 +8,14 @@
 # in the unit itself, so there is no limits drop-in or /etc/default file to
 # compare for them.
 #
-# CONFIG_REPO_REF picks the server-configs-nginx branch or tag, as setup.sh
-# does (default main, the nginx tree).
+# CONFIG_REPO_REF picks the server-configs-nginx branch, tag or commit
+# (default: the commit setup.sh pins, CONFIG_REPO_PIN, read from the
+# setup.sh beside this tool when there is one, else main).
 set -u
 
 SETUP_REPO="${SETUP_REPO:-https://raw.githubusercontent.com/droplinxuser/ubuntu-setup-script/main}"
-CONFIG_REPO_REF="${CONFIG_REPO_REF:-main}"
+pin=$(sed -n 's/^readonly CONFIG_REPO_PIN="\([0-9a-f]\{40\}\)"$/\1/p' "$(dirname "$0")/../setup.sh" 2>/dev/null)
+CONFIG_REPO_REF="${CONFIG_REPO_REF:-${pin:-main}}"
 CONFIG_REPO="${CONFIG_REPO:-https://raw.githubusercontent.com/droplinxuser/server-configs-nginx/${CONFIG_REPO_REF}}"
 
 command -v curl >/dev/null 2>&1 || { echo "Error: curl is required." >&2; exit 1; }

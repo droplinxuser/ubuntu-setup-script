@@ -8,6 +8,77 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.70 (2026-12-15)
+
+Supply-chain pinning, Anubis fixes for real browsers, one palette, and a
+round of correctness fixes from a full audit.  Pair: server-configs-nginx
+1.7.26.  Measured on the Xeon E-2236 test host against 1.22.69: no tier
+slower beyond noise (tests/stress-site/AUDIT-20261215-1.22.70.md).
+
+- **The nginx tree and the backup utility are pinned.**  Both were
+  downloaded from a branch head with no hash, and both run code as root
+  (`scripts/cloudflare.sh` daily, `mysqlbkup.sh` nightly), so a push to
+  either repository reached every host at its next `--optimize`.
+  setup.sh now names one commit of each (`CONFIG_REPO_PIN`,
+  `MYSQLBACKUP_REPO_PIN`) and the SHA-256 of its unpacked files
+  (`CONFIG_TREE_SHA256`, `MYSQLBACKUP_TREE_SHA256`); a download that does
+  not match is refused before anything changes.  The git fallback fetches
+  the commit itself.  Another ref or URL from the environment still works,
+  unverified and with a warning.  `tools/pin-trees.sh` writes the four
+  lines for a release (`CHECK=1` compares).  `tools/fleet-update.sh`
+  accepts a commit as `REF`, can check `EXPECTED_SHA256`, and passes the
+  backup utility's overrides on to the transient unit.
+- **`/etc/default/setup-tuning` is read, not executed.**  setup.sh sourced
+  it as root at every start; any line in it ran.  Only the keys setup.sh
+  writes are read now (the same list `--optimize` keeps), each a plain,
+  single- or double-quoted value without `$`, backticks or backslashes
+  in quotes; any other line is skipped and named in a warning.
+- **Anubis: several tabs at once all get through.**  One live challenge
+  per address meant every tab a new visitor opened at once solved the
+  same challenge, and every tab after the first got "double_spend" (500).
+  A spent, expired or unknown challenge now sends the browser back to its
+  page (302, `no-store`): it passes with the cookie the first tab set, or
+  gets a fresh challenge.  Also after Anubis restarts.  Cookies disabled
+  and a malformed answer are 400, not 500.  Anubis 1.29.0 (the release,
+  was 1.29.0-pre1), fork commit b8d8a75.
+- **One palette.**  nginx's 401/403/404/500/502/503/504 pages take the
+  colours of the challenge page and the Anubis dashboard: red `#C0392B`
+  (`#E05A4B` dark), charcoal, off-white, slate, in a card with the red
+  rule.  The pages are compiled into nginx, so recipe 11 rebuilds it once.
+- **The Anubis dashboard shows every metric** (server-configs-nginx
+  1.7.26): an "All metrics" section with help text, type and every series,
+  filterable, plus the version and uptime.
+- **Centrifugo builds the newest 6.x** (`centrifugo-build.conf`:
+  `latest`; 6.10.6 today).  The add-on's client-protocol probe passed
+  against 6.10.6.  A host pin (`version=`) still wins.
+- **Valkey: a full cache grows back.**  An evicting cache sized down to
+  data+20% on a quiet day and filled later stayed at that size for good.
+  One that has evicted keys over a full day now gets at least the
+  RAM-proportional size an install gives it (RAM/64, 128 MB to 1 GB).
+- **MariaDB full-text cache settings take effect.**  The import tuning
+  computed `innodb_ft_cache_size` and `innodb_ft_total_cache_size` and
+  never applied them (startup-only).  After an import they now apply with
+  one MariaDB restart (web frontends paused around it); on `--optimize`
+  a pending change is named with the command to run.
+- **`--purge` reports a failed step.**  A `purge basic` that failed half
+  way finished with "Purge complete" and exit 0; it now warns and exits 1.
+- **The SSH rate limit survives `--optimize`.**  `UFW_SSH_LIMIT` (1.22.60)
+  was cleared by the next `--optimize`'s profile reset; it is kept now.
+- **Elasticsearch heap:** a live heap above the cap is no longer kept.
+- **nginx connections on large hosts:** `worker_connections` per worker
+  is capped so the total stays within 262144; hosts up to 12 CPUs are
+  unchanged.
+- **CDN vhosts:** the canonical `Link` header carries a sanitised URI
+  (server-configs-nginx 1.7.26), and existing vhosts are rewritten.
+- **Download hashes fail closed.**  When one source of a component
+  publishes a hash, a source without one is skipped (unless pinned
+  locally) instead of being trusted on first use.
+- **Smaller fixes:** the backup utility's credentials temp file is
+  removed at once; the write-failure log is created with `mktemp` and
+  removed at exit; a published crawler range wider than /8 (IPv4) or
+  /32 (IPv6) is dropped instead of exempting a large part of the internet; dead and duplicated code removed; usage text corrected
+  (`--optimize` re-applies DNS and UFW where `--basic` set them up).
+
 ## 1.22.69 (2026-12-12)
 
 - **The Anubis dashboard works behind Cloudflare's Rocket Loader.**  On a

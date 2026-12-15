@@ -155,7 +155,7 @@ or with --basic on a fresh 26.04 install):
       conns     expected peak member sockets (auto: one per MB of RAM,
                 2000..10000; N plans more); sizes LimitNOFILE, the memory
                 booking and nginx's connection table
-      version   pin (centrifugo-build.conf, 6.10.5) | 6.X.Y | latest (newest
+      version   pin (centrifugo-build.conf: latest) | 6.X.Y | latest (newest
                 6.x; never v7)
       xf        auto writes $config['ussAccelerator']['realtime'] into each
                 add-on board's src/config.php (managed block); off prints
@@ -253,9 +253,9 @@ Optimize-only mode (Ubuntu 22.04, 24.04 or 26.04):
       the build prerequisites.
       A host still in a setup.sh 1.21 state is refused; run v1.22.35
       --optimize there first (it carries the one-time migration).
-      It also never
-      touches the resolver (DNS), the firewall (UFW) or swap: those are
-      --basic decisions and stay as the operator left them.  Allocations
+      It never touches swap, and re-applies the resolver (DNS) and the
+      firewall rules (UFW) only on a host where --basic set them up;
+      elsewhere both stay as the operator left them.  Allocations
       are planned together from one
       80%-of-RAM budget, and a service is reloaded (nginx, PHP-FPM) or tuned
       online (Valkey) only when its generated configuration actually
@@ -380,12 +380,14 @@ Configuration source:
   Environment overrides:
     CONFIG_SOURCE_DIR=/path/to/checkout   use a local checkout (testing/offline)
     CONFIG_REPO_URL=https://github.com/... alternate repository
-    CONFIG_REPO_REF=main                   branch or tag to download
+    CONFIG_REPO_REF=<ref>                  branch, tag or commit (default: the
+                                           pinned commit, content-verified)
   The MariaDB backup utility is downloaded from
   https://github.com/droplinxuser/mysqlbackup when MariaDB is installed:
     MYSQLBACKUP_SOURCE_DIR=/path         use a local checkout
     MYSQLBACKUP_REPO_URL=https://github.com/... alternate repository
-    MYSQLBACKUP_REPO_REF=master           branch, tag or commit to download
+    MYSQLBACKUP_REPO_REF=<ref>            branch, tag or commit (default: the
+                                          pinned commit, content-verified)
 
 Testing:
   --dry-run                             parse and validate only; show the plan

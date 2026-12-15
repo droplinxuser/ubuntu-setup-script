@@ -297,7 +297,13 @@ sed_in_place() {
 # here; run_service and run_optimize turn any entry into FAILED, so a full
 # disk can no longer end in "OK" with a cut-off configuration.  $$ is the
 # driver's PID in every subshell, so installers in run_service share it.
-WRITE_FAIL_LOG="${TMP_ROOT}/setup-write-failures.$$"
+# 1.22.70: made with mktemp (O_EXCL, 0600) when the file is sourced, and
+# removed by on_exit.  The fixed name setup-write-failures.<pid> in /tmp
+# could be made first by any local user: with fs.protected_regular=2 root's
+# append then failed silently (real write failures went unreported), or a
+# planted line marked every run FAILED.
+WRITE_FAIL_LOG=$(mktemp "${TMP_ROOT}/setup-write-failures.XXXXXXXX" 2>/dev/null) \
+  || WRITE_FAIL_LOG="${TMP_ROOT}/setup-write-failures.$$"
 write_failed() { # path [reason]
   warn "FAILED to write ${1} (${2:-write error}); the previous file was kept"
   printf '%s\n' "$1" >> "$WRITE_FAIL_LOG" 2>/dev/null || true

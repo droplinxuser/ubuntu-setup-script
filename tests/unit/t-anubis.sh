@@ -104,6 +104,11 @@ SEO=$(tool seo_extract "$TMP/seo.json" 2>/dev/null || true)
 # update is rolled back: one bad entry must not cost the fresh list)
 check "seo: valid ranges kept, IPv6 lower-cased, malformed IPv6 (:::, two ::, too few groups) dropped" \
   test "$(printf '%s,' $SEO)" = "192.0.2.0/24,2001:db8:1::/48,2001:db8:0:0:0:0:0:1/128,203.0.113.0/24,"
+# 1.22.70: ranges wider than /8 (IPv4) or /32 (IPv6) are dropped.
+printf '%s' '{"prefixes":[{"ipv4Prefix":"0.0.0.0/0"},{"ipv4Prefix":"10.0.0.0/7"},{"ipv4Prefix":"10.0.0.0/8"},{"ipv6Prefix":"::/0"},{"ipv6Prefix":"2001:db8::/31"},{"ipv6Prefix":"2001:db8::/32"}]}' > "$TMP/wide.json"
+SEO=$(tool seo_extract "$TMP/wide.json" 2>/dev/null || true)
+check "seo: 0.0.0.0/0, ::/0 and other too-wide ranges are dropped (1.22.70)" \
+  test "$(printf '%s,' $SEO)" = "10.0.0.0/8,2001:db8::/32,"
 printf '{"prefixes":[]}' > "$TMP/empty.json"; printf 'not json' > "$TMP/bad.json"
 r1=0; tool seo_extract "$TMP/empty.json" >/dev/null 2>&1 || r1=$?
 r2=0; tool seo_extract "$TMP/bad.json" >/dev/null 2>&1 || r2=$?

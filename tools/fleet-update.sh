@@ -5,7 +5,11 @@
 #   bash fleet-update.sh
 #
 # Environment:
-#   REF=main                     git ref of ubuntu-setup-script to deploy
+#   REF=main                     branch, tag or 40-hex commit of
+#                                ubuntu-setup-script to deploy
+#   EXPECTED_SHA256=<hex>        refuse the archive unless its SHA-256 matches
+#                                (pair it with a commit REF: GitHub keeps a
+#                                commit's archive bytes for a given commit)
 #   FORCE_SNAPD_PURGE=1          purge snapd even when snap packages exist
 #   SKIP_APT=1                   skip the apt phase (retry only setup.sh)
 #   DRY_RUN_ONLY=1               stop after the optimize dry run for review
@@ -42,7 +46,10 @@ MIN_FREE_MB=${MIN_FREE_MB:-6144}
 DETACH=${DETACH:-1}
 STAMP=$(date +%Y%m%d-%H%M%S)
 WORKDIR=/root/ubuntu-setup-script
-ARCHIVE_URL="https://github.com/droplinxuser/ubuntu-setup-script/archive/refs/heads/${REF}.tar.gz"
+# archive/<ref> takes a branch, a tag or a commit (1.22.70: refs/heads/ only
+# allowed a branch head, so a rollout could not be pinned).
+ARCHIVE_URL="https://github.com/droplinxuser/ubuntu-setup-script/archive/${REF}.tar.gz"
+EXPECTED_SHA256=${EXPECTED_SHA256:-}
 LOG="/root/fleet-update-${STAMP}.log"
 DRY_LOG="/root/setup-dryrun-${STAMP}.log"
 OPT_LOG="/root/setup-optimize-${STAMP}.log"
@@ -132,6 +139,12 @@ else
   wget -q --https-only --tries=3 --timeout=30 -O "$ARCHIVE" "$ARCHIVE_URL"
 fi
 tar -tzf "$ARCHIVE" >/dev/null || { echo "downloaded archive is not a valid tar.gz: $ARCHIVE" >&2; exit 1; }
+if [[ -n $EXPECTED_SHA256 ]]; then
+  got=$(sha256sum "$ARCHIVE" | awk '{print $1}')
+  [[ $got == "$EXPECTED_SHA256" ]] \
+    || { echo "archive SHA-256 $got does not match EXPECTED_SHA256; refused (staged at $ARCHIVE)" >&2; exit 1; }
+  echo "Archive SHA-256 verified"
+fi
 tar --no-same-owner --no-same-permissions -xzf "$ARCHIVE" --strip-components=1 -C "$STAGE"
 [[ -f ${STAGE}/setup.sh && -f ${STAGE}/lib/common.sh ]] \
   || { echo "archive did not contain setup.sh and lib/ (staged at $STAGE)" >&2; exit 1; }
@@ -172,7 +185,7 @@ if (( DETACH == 1 )) && command -v systemd-run >/dev/null 2>&1 && [[ -d /run/sys
   setenv_args=()
   while IFS= read -r name; do
     setenv_args+=("--setenv=${name}=${!name}")
-  done < <(compgen -e | grep -E '^(SETUP_[A-Z0-9_]+|CONFIG_REPO_(REF|URL)|CONFIG_SOURCE_DIR)$' || true)
+  done < <(compgen -e | grep -E '^(SETUP_[A-Z0-9_]+|CONFIG_REPO_(REF|URL)|CONFIG_SOURCE_DIR|MYSQLBACKUP_REPO_(REF|URL)|MYSQLBACKUP_SOURCE_DIR)$' || true)
   systemd-run --unit="$OPT_UNIT" --collect --wait --quiet \
     --working-directory="$WORKDIR" "${setenv_args[@]}" \
     -p "StandardOutput=append:${OPT_LOG}" -p "StandardError=append:${OPT_LOG}" \

@@ -7,6 +7,22 @@ every one is still in git history, for example
 `git show b066be9:tests/stress-site/RESULTS.md` (sections back to 1.19.1)
 or `git show b066be9:tests/stress-site/AUDIT-20261130-1.22.36.md`.
 
+## 1.22.70 release A/B, Anubis 1.29.0 — Xeon E-2236 (2026-12-15)
+
+Fresh 1.22.69 install, XenForo audit forum, clock 3.6 GHz, no PGO/BOLT
+under load in either arm; 3 rounds each, not interleaved
+(AUDIT-20261215-1.22.70.md).
+
+| Tier | 1.22.69 | 1.22.70 | Verdict |
+|---|---:|---:|---|
+| guest home (cached) | 143,736 | 141,303 | within noise |
+| guest thread (cached) | 107,865 | 108,082 | within noise |
+| guest home (uncached) | 407 | 401 | within noise |
+| guest thread (uncached) | 376 | 402 | not claimed (no PHP change) |
+| member home | 362 | 360 | within noise |
+| member thread | 292 | 309 | not claimed (no PHP change) |
+| Anubis gate T1/T2/T3 (`bench-anubis.sh`) | 37,589 / 430 / 429 | 37,725 / 426 / 428 | within noise |
+
 ## 1.22.60 TLS, PGO huge pages and release A/B — Xeon E-2236 + AMD EPYC 7401P (2026-12-10)
 
 Same forum and method as 1.22.58 (seeded XenForo 2.3.14, PHP 8.5 PGO +

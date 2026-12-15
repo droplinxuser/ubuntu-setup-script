@@ -296,9 +296,11 @@ mbk_fetch_src=$(sed -n '/^fetch_mysqlbackup()/,/^}/p' "$ALL_SRC")
 check "mysqlbackup fetch: downloads the configured ref's archive" \
   grep -qF '${MYSQLBACKUP_REPO_URL}/archive/${MYSQLBACKUP_REPO_REF}.tar.gz' <<<"$mbk_fetch_src"
 check "mysqlbackup fetch: HTTPS only, curl first, then wget, then git" \
-  bash -c 'a=$(grep -n "curl -fsSL --proto .=https." <<<"$1" | cut -d: -f1); b=$(grep -n "wget -q --https-only" <<<"$1" | cut -d: -f1); c=$(grep -n "git clone --depth 1" <<<"$1" | cut -d: -f1); [[ -n $a && -n $b && -n $c && $a -lt $b && $b -lt $c ]]' _ "$mbk_fetch_src"
-check "mysqlbackup defaults: droplinxuser/mysqlbackup, branch master" \
-  bash -c 'grep -qF "MYSQLBACKUP_REPO_URL=\"\${MYSQLBACKUP_REPO_URL:-https://github.com/droplinxuser/mysqlbackup}\"" "$1" && grep -qF "MYSQLBACKUP_REPO_REF=\"\${MYSQLBACKUP_REPO_REF:-master}\"" "$1"' _ "$ROOT/setup.sh"
+  bash -c 'a=$(grep -n "curl -fsSL --proto .=https." <<<"$1" | cut -d: -f1); b=$(grep -n "wget -q --https-only" <<<"$1" | cut -d: -f1); c=$(grep -n "git_fetch_tree" <<<"$1" | cut -d: -f1); [[ -n $a && -n $b && -n $c && $a -lt $b && $b -lt $c ]]' _ "$mbk_fetch_src"
+check "mysqlbackup defaults: droplinxuser/mysqlbackup at the pinned commit (1.22.70)" \
+  bash -c 'grep -qF "MYSQLBACKUP_REPO_URL=\"\${MYSQLBACKUP_REPO_URL:-\$MYSQLBACKUP_REPO_DEFAULT_URL}\"" "$1" && grep -qF "MYSQLBACKUP_REPO_REF=\"\${MYSQLBACKUP_REPO_REF:-\$MYSQLBACKUP_REPO_PIN}\"" "$1" && grep -qE "^readonly MYSQLBACKUP_REPO_PIN=\"[0-9a-f]{40}\"$" "$1" && grep -qE "^readonly MYSQLBACKUP_TREE_SHA256=\"[0-9a-f]{64}\"$" "$1"' _ "$ROOT/setup.sh"
+check "nginx tree defaults: the pinned commit and its content SHA-256 (1.22.70)" \
+  bash -c 'grep -qF "CONFIG_REPO_REF=\"\${CONFIG_REPO_REF:-\$CONFIG_REPO_PIN}\"" "$1" && grep -qE "^readonly CONFIG_REPO_PIN=\"[0-9a-f]{40}\"$" "$1" && grep -qE "^readonly CONFIG_TREE_SHA256=\"[0-9a-f]{64}\"$" "$1"' _ "$ROOT/setup.sh"
 mbk_install_src=$(sed -n '/^install_mysqlbackup()/,/^}/p' "$ALL_SRC")
 check "mysqlbackup install: uses the downloaded tree, no embedded payload" \
   bash -c 'grep -q "fetch_mysqlbackup" <<<"$1" && grep -qF "\$MYSQLBACKUP_SOURCE_DIR" <<<"$1" && ! grep -q "blob_mysqlbackup" <<<"$1"' _ "$mbk_install_src"
@@ -2472,6 +2474,21 @@ elasticsearch_current_heap_mb() { printf '4608'; }
 plan_memory_budget
 check "Elasticsearch heap two steps above the target is reduced" \
   test "$OPT_ES_BUDGET_MB:$OPT_ES_KEPT_MB" = 3584:0
+# 1.22.70: the one-step keep never lifts a heap past the 25% RAM cap
+# (3.9 GB host, 4 GB index: target 512 MB, cap 975 MB; a 1024 MB heap from
+# before 1.22.58 was kept for ever).
+mem_total_mb() { printf '3994'; }
+elasticsearch_data_size_mb() { printf '4096'; }
+elasticsearch_current_heap_mb() { printf '1024'; }
+plan_memory_budget
+check "Elasticsearch heap above the 25% cap is not kept on a small host" \
+  test "$OPT_ES_BUDGET_MB:$OPT_ES_KEPT_MB" = 512:0
+elasticsearch_current_heap_mb() { printf '512'; }
+plan_memory_budget
+check "Elasticsearch heap at the capped target is kept on a small host" \
+  test "$OPT_ES_BUDGET_MB" -eq 512
+mem_total_mb() { printf '65536'; }
+elasticsearch_data_size_mb() { printf '13000'; }
 
 # A heap that would exceed the shared budget is capped.
 mem_total_mb() { printf '65536'; }
@@ -4795,6 +4812,21 @@ check "plan: a full noeviction cache follows its data (512 -> 614 MB)" \
   test "$OPT_VALKEY_BUDGET_MB" -eq 614
 valkey_policy_evicts() { printf '1'; }
 
+valkey_live_used_mb() { printf '300'; }
+valkey_current_maxmemory_mb() { printf '300'; }
+plan_memory_budget
+check "plan: a full evicting 300 MB cache regrows to the RAM floor (27812/64 = 434 MB, 1.22.70)" \
+  test "$OPT_VALKEY_BUDGET_MB" -eq 434
+valkey_live_evicted_keys() { printf '0'; }
+plan_memory_budget
+check "plan: ... but not one that evicted nothing (data+20% = 360 MB)" \
+  test "$OPT_VALKEY_BUDGET_MB" -eq 360
+valkey_live_evicted_keys() { printf '5'; }
+valkey_live_uptime_s() { printf '600'; }
+plan_memory_budget
+check "plan: ... nor a young one (keeps 300 MB)" test "$OPT_VALKEY_BUDGET_MB" -eq 300
+valkey_live_uptime_s() { printf '86400'; }
+
 valkey_live_used_mb() { printf '100'; }
 plan_memory_budget
 check "plan: a mostly empty cache shrinks to data+20% (128 MB minimum), not the RAM floor" \
@@ -5302,9 +5334,11 @@ nginx_wl() { stub_vps=$2; nginx_worker_limits "$1"; printf '%s/%s/%s' "$NGINX_WO
 host_is_vps() { (( ${stub_vps:-0} )); }
 check "nginx workers: 1 CPU dedicated"   test "$(nginx_wl 1 0)" = 2/65536/8192
 check "nginx workers: 12 CPU dedicated"  test "$(nginx_wl 12 0)" = 8/98304/24576
-check "nginx workers: 256 CPU dedicated" test "$(nginx_wl 256 0)" = 170/524288/65535
+check "nginx workers: 16 CPU dedicated (262144-slot total, 1.22.70)" test "$(nginx_wl 16 0)" = 10/131072/26214
+check "nginx workers: 64 CPU dedicated (262144-slot total)" test "$(nginx_wl 64 0)" = 42/524288/8192
+check "nginx workers: 256 CPU dedicated" test "$(nginx_wl 256 0)" = 170/524288/8192
 check "nginx workers: 2 vCPU VPS"        test "$(nginx_wl 2 1)" = 2/65536/8192
-check "nginx workers: 64 vCPU VPS"       test "$(nginx_wl 64 1)" = 42/262144/65535
+check "nginx workers: 64 vCPU VPS"       test "$(nginx_wl 64 1)" = 42/262144/8192
 nginx_wl_invariant() {
   local n v r rl wc
   for v in 0 1; do for n in 1 2 3 4 6 8 12 16 24 32 48 64 96 128 256 512; do
@@ -7524,8 +7558,8 @@ check "nginx-build: only the modules server-configs-nginx uses (no mail/stream/s
   bash -c 'for w in http_realip_module http_stub_status_module with-threads without-http_ssi_module without-http_grpc_module; do grep -q -- "$w" <<<"$1" || exit 1; done; ! grep -qE -- "--with-(mail|stream|http_dav|http_mp4|http_sub|http_acme|http_gzip_static|http_v3)" <<<"$1"' _ "$nginx_modules"
 check "nginx-build: only the Brotli filter is compiled in statically (--add-module=ngx_brotli/filter, no brotli_static, never a dynamic module)" \
   bash -c 'grep -qF -- "--add-module=\"\$work/ngx_brotli/filter\"" "$1" && ! grep -qF -- "--add-module=\"\$work/ngx_brotli\"" "$1" && ! grep -qE -- "^[^#]*--add-dynamic-module" "$1"' _ "$ROOT/tools/nginx-build.sh"
-check "nginx-build: auth_basic and limit_req compiled in, limit_conn left out; recipe 10" \
-  bash -c '! grep -q -- "--without-http_auth_basic_module" <<<"$1" && ! grep -q -- "--without-http_limit_req_module" <<<"$1" && grep -q -- "--without-http_limit_conn_module" <<<"$1" && grep -q "^BUILD_RECIPE=10" "$2"' \
+check "nginx-build: auth_basic and limit_req compiled in, limit_conn left out; recipe 11" \
+  bash -c '! grep -q -- "--without-http_auth_basic_module" <<<"$1" && ! grep -q -- "--without-http_limit_req_module" <<<"$1" && grep -q -- "--without-http_limit_conn_module" <<<"$1" && grep -q "^BUILD_RECIPE=11" "$2"' \
   _ "$nginx_modules" "$ROOT/tools/nginx-build.sh"
 unset nginx_modules
 # install_stripped under set -euo pipefail with no GitHub toolchain directory

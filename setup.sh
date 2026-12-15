@@ -42,7 +42,7 @@ umask 022
 export LC_ALL=C.UTF-8
 
 readonly SCRIPT_NAME="${0##*/}"
-readonly SCRIPT_VERSION="1.22.69"
+readonly SCRIPT_VERSION="1.22.70"
 # Congestion control and qdisc for the OS profile.  The profile is
 # hardware-derived on a fresh install and on --optimize alike (1.22.57,
 # tuning_env_reset): a TCP_CC/QDISC line in /etc/default/setup-tuning or
@@ -87,11 +87,40 @@ fi
 # Unit tests (SETUP_TEST_SOURCE_ONLY=1) never read the host's pins: a
 # provisioned test host with STORAGE_CLASS=, TCP_CC= ... recorded made the
 # stubbed classification checks report the pin instead of the stub.
+# 1.22.70: the file is parsed, never sourced.  It was run as shell code by
+# root on every run, after the unset above, so a `$(...)` in it ran as root
+# and a NGINX_ROOT= or SETUP_WATCHDOG_SRC= line in it brought back the
+# 1.22.53 hazard.  Only the keys setup.sh records (lib/overrides.sh
+# RESET_KEEP_PINS; tests/unit/t-safety.sh keeps the lists equal) are read,
+# as data: persist_tuning_var writes them with printf %q, so a value is
+# plain, '...' or "..." quoted, or backslash-escaped.  A line holding an
+# unquoted $, a backtick or $'...' is refused and reported; other keys
+# (TCP_CC=, STORAGE_CLASS=, which the profile reset recomputes anyway) are
+# not read.
+SETUP_TUNING_KEYS=" XF_JOB_CRON NODE_MAJOR NODE_ALLOW_MAJOR_UPGRADE XF_MEMBER_GZIP CF_SELF_SIGNED SSL_REJECT_UNKNOWN_SNI PHP_EXT_EXTRA PHP_OPCACHE_FILE_OVERRIDE MARIADB_QUERY_CACHE PHP_PGO SERVICE_WATCHDOG SERVICE_WATCHDOG_HANG AUTO_UPDATES CENTRIFUGO CENTRIFUGO_VERSION CENTRIFUGO_DOMAINS CENTRIFUGO_PREFIXES CENTRIFUGO_CONNS CENTRIFUGO_XF CENTRIFUGO_NGINX ANUBIS UFW_SSH_LIMIT "
+SETUP_TUNING_REFUSED=""
+setup_tuning_load() { # file
+  local line key val
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line#"${line%%[![:space:]]*}"}
+    [[ $line =~ ^(export[[:space:]]+)?([A-Z][A-Z0-9_]*)=(.*)$ ]] || continue
+    key=${BASH_REMATCH[2]} val=${BASH_REMATCH[3]}
+    [[ $SETUP_TUNING_KEYS == *" $key "* ]] || continue
+    if [[ $val =~ ^\'([^\']*)\'$ ]]; then
+      val=${BASH_REMATCH[1]}
+    elif [[ $val =~ ^\"([^\"\\\$\`]*)\"$ ]]; then
+      val=${BASH_REMATCH[1]}
+    elif [[ $val =~ ^([^\'\"\$\`\\[:space:]]|\\.)*$ ]]; then
+      val=$(printf '%s' "$val" | sed 's/\\\(.\)/\1/g')
+    else
+      SETUP_TUNING_REFUSED+="${SETUP_TUNING_REFUSED:+ }$key"
+      continue
+    fi
+    printf -v "$key" '%s' "$val"
+  done < "$1"
+}
 if [[ ${SETUP_TEST_SOURCE_ONLY:-0} != 1 && -r /etc/default/setup-tuning ]]; then
-  # shellcheck disable=SC1091
-  . /etc/default/setup-tuning
-  TCP_CC="${TCP_CC:-bbr}"
-  QDISC="${QDISC:-fq}"
+  setup_tuning_load /etc/default/setup-tuning
 fi
 # The environment wins over the host file so a one-off run can be tested.
 TCP_CC="${SETUP_TCP_CC:-$TCP_CC}"
@@ -222,18 +251,27 @@ readonly BACKUP_DIR="${STATE_DIR}/backup"
 # collect one tree (tar -czf /tmp/logs.tgz -C /var/www logs) for inspection.
 readonly LOG_ROOT="/var/www/logs"
 # nginx configuration is owned by this repository, not by setup.sh.
-# Override the ref or point CONFIG_SOURCE_DIR at a local checkout for testing.
-# The nginx tree is the repository's only branch, main.
-readonly CONFIG_REPO_URL="${CONFIG_REPO_URL:-https://github.com/droplinxuser/server-configs-nginx}"
-readonly CONFIG_REPO_REF="${CONFIG_REPO_REF:-main}"
+# Point CONFIG_SOURCE_DIR at a local checkout for testing.
+# 1.22.70: each release pins one commit of each repository and the SHA-256
+# of its files (tools/pin-trees.sh writes these four lines; lib/util.sh
+# pinned_tree_ok refuses a download that does not match).  Another ref or
+# URL from the environment is used unverified, with a warning.
+readonly CONFIG_REPO_PIN="641454119b679e79cac3d5b4860c3c8c474a1515"
+readonly CONFIG_TREE_SHA256="b44c0a923b27f9972a2a6bdc2727eb56a944f1abcd5233bb0e1bfba7a5b90f9c"
+readonly MYSQLBACKUP_REPO_PIN="8fa8d0166ea453a6a027ca9083a02446294d7a21"
+readonly MYSQLBACKUP_TREE_SHA256="5b3c6efd960c124aa380eb78f9f775b4dcb84bc64ac83a4afdf345531d105e7c"
+readonly CONFIG_REPO_DEFAULT_URL="https://github.com/droplinxuser/server-configs-nginx"
+readonly MYSQLBACKUP_REPO_DEFAULT_URL="https://github.com/droplinxuser/mysqlbackup"
+readonly CONFIG_REPO_URL="${CONFIG_REPO_URL:-$CONFIG_REPO_DEFAULT_URL}"
+readonly CONFIG_REPO_REF="${CONFIG_REPO_REF:-$CONFIG_REPO_PIN}"
 CONFIG_SOURCE_DIR="${CONFIG_SOURCE_DIR:-}"
 CONFIG_TEMP_DIR=""
 # The MariaDB backup utility (mysqlbkup.sh) is downloaded the same way, from
-# its own repository, when MariaDB is installed; it is not embedded.  Pin
-# MYSQLBACKUP_REPO_REF to a tag or commit for change control, or point
-# MYSQLBACKUP_SOURCE_DIR at a local checkout (testing/offline).
-readonly MYSQLBACKUP_REPO_URL="${MYSQLBACKUP_REPO_URL:-https://github.com/droplinxuser/mysqlbackup}"
-readonly MYSQLBACKUP_REPO_REF="${MYSQLBACKUP_REPO_REF:-master}"
+# its own repository, when MariaDB is installed; it is not embedded.  It is
+# pinned like the nginx tree (above); MYSQLBACKUP_SOURCE_DIR points at a
+# local checkout (testing/offline).
+readonly MYSQLBACKUP_REPO_URL="${MYSQLBACKUP_REPO_URL:-$MYSQLBACKUP_REPO_DEFAULT_URL}"
+readonly MYSQLBACKUP_REPO_REF="${MYSQLBACKUP_REPO_REF:-$MYSQLBACKUP_REPO_PIN}"
 MYSQLBACKUP_SOURCE_DIR="${MYSQLBACKUP_SOURCE_DIR:-}"
 # Dumps kept per database (one a night): a week.  Older dumps are deleted by
 # mysqlbkup.sh after each verified new dump.

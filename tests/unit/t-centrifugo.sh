@@ -320,8 +320,11 @@ resolve_case() (
   local v
   if v=$(resolve_version 2>/dev/null); then printf '%s' "$v"; else printf refused; fi
 )
-check "versions: pin is the conf's version" eq "$(resolve_case pin)" "$(awk -F= '$1 == "CENTRIFUGO_VERSION" { print $2 }' "$ROOT/centrifugo-build.conf")"
 CONFV=$(awk -F= '$1 == "CENTRIFUGO_VERSION" { print $2 }' "$ROOT/centrifugo-build.conf")
+check "versions: the conf builds the latest 6.x by default (1.22.70)" eq "$CONFV" latest
+# The fakes publish 6.12.3 as the newest v6 tag.
+[[ $CONFV == latest ]] && CONFV=6.12.3
+check "versions: pin is the conf's version" eq "$(resolve_case pin)" "$CONFV"
 check "versions: with no WANT (the timer) the host pin wins over the conf (quotes stripped, never sourced)" \
   eq "$(resolve_case '' 'CENTRIFUGO_VERSION="6.9.1"'),$(resolve_case '' 'CENTRIFUGO_VERSION=6.9.2'),$(resolve_case '' 'CENTRIFUGO_VERSION=pin')" "6.9.1,6.9.2,$CONFV"
 check "versions: an explicit version=pin is the conf, never the host's older pin (applied in the same run)" \

@@ -8,8 +8,9 @@ Elasticsearch, Node.js, helper tools and per-domain vhosts.
 - **nginx, PHP and Valkey are built from source**, hardened and trimmed to
   what the host's applications use; MariaDB and Elasticsearch are apt
   packages. See [Source builds](#source-builds).
-- **nginx config** comes at run time from the `main` branch of
+- **nginx config** comes at run time from the commit of
   [`droplinxuser/server-configs-nginx`](https://github.com/droplinxuser/server-configs-nginx)
+  that each release pins, checked against the SHA-256 of its files
   (`CONFIG_SOURCE_DIR=/path` uses a local checkout). PHP-FPM templates are in
   `configs/php/`, so run installs from a repository checkout.
 - **File safety:** temp files go under `/tmp`; data, configuration and logs
@@ -318,7 +319,7 @@ tests; elsewhere it is ignored with a warning.
 ### nginx (`--nginx`)
 
 `--nginx` builds the nginx.org mainline release from source, deploys the
-`server-configs-nginx` tree (branch `main`) to `/etc/nginx`, applies the
+`server-configs-nginx` tree (the commit setup.sh pins) to `/etc/nginx`, applies the
 hardware profile and starts its own `nginx.service`.
 
 | Step | Detail |
@@ -435,13 +436,19 @@ Environment options:
 | `SETUP_NGINX_COMPRESSION=0` | on | turns the managed compression profile off |
 | `SETUP_XF_JOB_CRON=0` | on | removes the managed crontab entry running `cmd.php xf:run-jobs` each minute as www-data for every XenForo root; persisted as `XF_JOB_CRON` |
 | `SETUP_NGINX_BUILD_BOLT=0` | 1 | skip the BOLT pass of `--optimize` |
-| `CONFIG_REPO_URL`, `CONFIG_REPO_REF` | `droplinxuser/server-configs-nginx`, `main` | fork, branch or tag of the configuration tree |
+| `CONFIG_REPO_URL`, `CONFIG_REPO_REF` | `droplinxuser/server-configs-nginx`, the pinned commit | fork, branch, tag or commit of the configuration tree (anything but the pin is used unverified, with a warning) |
 | `CONFIG_SOURCE_DIR=/path` | unset | use a local checkout instead of downloading |
-| `MYSQLBACKUP_REPO_URL`, `MYSQLBACKUP_REPO_REF` | `droplinxuser/mysqlbackup`, `master` | fork, branch, tag or commit of the MariaDB backup utility (pin a tag for change control) |
+| `MYSQLBACKUP_REPO_URL`, `MYSQLBACKUP_REPO_REF` | `droplinxuser/mysqlbackup`, the pinned commit | fork, branch, tag or commit of the MariaDB backup utility (anything but the pin is used unverified, with a warning) |
 | `MYSQLBACKUP_SOURCE_DIR=/path` | unset | install the backup utility from a local checkout |
 
-**server-configs-nginx branch.**  The tree has one branch, `main`, which
-setup.sh downloads (`CONFIG_REPO_REF=main`).
+**Pinned trees (1.22.70).**  The tree has one branch, `main`, but setup.sh
+downloads only the commit its release names (`CONFIG_REPO_PIN`), and only
+when the unpacked files hash to `CONFIG_TREE_SHA256`; the backup utility
+likewise (`MYSQLBACKUP_REPO_PIN`, `MYSQLBACKUP_TREE_SHA256`).  Both run code
+as root (`scripts/cloudflare.sh` daily, `mysqlbkup.sh` nightly), so a push
+to either repository no longer reaches a host until a setup.sh release
+pins it.  `tools/pin-trees.sh` writes the four lines from the two
+checkouts (`CHECK=1` only compares).
 
 Notes:
 
@@ -959,7 +966,7 @@ with `--basic --nginx ...` on a fresh 26.04 install (runs after `--domain`).
 | `domain=auto\|NAME[,NAME]` | `auto` | `client.allowed_origins`: `auto` = every `server_name` of the 443 blocks of XenForo vhosts with the add-on (`www` redirect included; never port-80, `_`, regex or wildcard names). Wildcards are refused |
 | `prefix=xf[,xf2]` | `xf` | per-board namespace = `ussAccRealtimeChannelPrefix` (2-32 of `a-z A-Z 0-9 _ -`) plus `<prefix>_typing`; colliding prefixes are refused |
 | `conns=auto\|N` | 1 per MB of RAM, 2000..10000 | expected peak member sockets; sizes `LimitNOFILE`, memory and nginx; never caps members |
-| `version=pin\|6.X.Y\|latest` | `pin` ([`centrifugo-build.conf`](centrifugo-build.conf), 6.10.5) | `latest` = newest stable 6.x; v5/v7 refused |
+| `version=pin\|6.X.Y\|latest` | `pin` ([`centrifugo-build.conf`](centrifugo-build.conf): `latest`) | `latest` = newest stable 6.x; v5/v7 refused |
 | `xf=auto\|off` | `auto` | write settings into each add-on board's `src/config.php`; `off` leaves it alone |
 | `nginx=auto\|off` | `auto` | add the WebSocket include; `off` prints the line |
 | `rotate=secret\|apikey` | | one-shot rotation (see *Rotation*) |
@@ -1410,8 +1417,8 @@ Feature choices:
 | `SETUP_PURGE_MALWARE` | `1` | delete known webshells instead of quarantining |
 | `SETUP_DOMAIN_OPTIMIZE` | `0` | skip the tuning pass after `--domain` |
 | `SETUP_SERVICE_WATCHDOG` | `0\|1` | service watchdog (default on, below); `0` removes it (saved as `SERVICE_WATCHDOG`); `SETUP_SERVICE_WATCHDOG_HANG=0` (saved as `SERVICE_WATCHDOG_HANG`) keeps down restarts, disables hang restarts |
-| `CONFIG_REPO_URL`, `CONFIG_REPO_REF`, `CONFIG_SOURCE_DIR` | URL, git ref (default `main`), local directory | nginx configuration tree source |
-| `MYSQLBACKUP_REPO_URL`, `MYSQLBACKUP_REPO_REF`, `MYSQLBACKUP_SOURCE_DIR` | URL, git ref (default `master`), local directory | MariaDB backup utility source |
+| `CONFIG_REPO_URL`, `CONFIG_REPO_REF`, `CONFIG_SOURCE_DIR` | URL, git ref (default: the pinned commit), local directory | nginx configuration tree source |
+| `MYSQLBACKUP_REPO_URL`, `MYSQLBACKUP_REPO_REF`, `MYSQLBACKUP_SOURCE_DIR` | URL, git ref (default: the pinned commit), local directory | MariaDB backup utility source |
 | `SETUP_STATE_DIR` | directory | private state dir for tests and image builds |
 
 **Service watchdog** (installed by `--basic`/`--optimize`; `--purge` removes

@@ -145,12 +145,6 @@ WD_ANUBIS_SOCK=${SETUP_WATCHDOG_ANUBIS_SOCK:-/run/anubis/anubis.sock}
 # blocked, SIGSTOP) stays near the master's own ~1/s.
 WD_BUSY_CTX_PER_S=${SETUP_WATCHDOG_BUSY_CTX:-20}
 WD_PROC_ROOT=${SETUP_WATCHDOG_PROC_ROOT:-/proc}
-# A PHP pool whose workers wait on the database burns almost no CPU but
-# still wakes up for every reply: context switches per second of its
-# processes above this count as busy (1.22.53).  A hung pool (workers
-# blocked, SIGSTOP) stays near the master's own ~1/s.
-WD_BUSY_CTX_PER_S=${SETUP_WATCHDOG_BUSY_CTX:-20}
-WD_PROC_ROOT=${SETUP_WATCHDOG_PROC_ROOT:-/proc}
 WD_FPM_PING_PATH=/setup-fpm-ping
 
 # ------------------------------------------------------- the timer script

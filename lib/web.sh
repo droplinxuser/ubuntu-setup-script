@@ -1585,6 +1585,46 @@ nginx_http3_leftovers() {
 # nginx -t with the running binary, or every file is put back (inode kept)
 # and the report says which vhosts still carry HTTP/3 (activating the new
 # build then stops at its own test while the running nginx keeps serving).
+# CDN vhosts made from the old template (1.22.70, server-configs-nginx
+# 1.7.26).  `add_header Link "<$cdn_origin$request_uri>; rel=\"canonical\""`
+# put the raw request line into the header, so a request could add Link
+# values of its own to a response the CDN caches.  The exact template line
+# is rewritten to $cdn_canonical_uri (http.d/cdn_canonical.conf: the URI
+# only when it holds plain URL characters); anything else is left alone.
+# Top-level conf.d/*.conf only; kept when nginx -t then fails.
+tune_vhost_cdn_canonical() {
+  local target=${1:-/etc/nginx} file tmp bak i old new
+  local -a files=() baks=()
+  old='<$cdn_origin$request_uri>; rel=\"canonical\"'
+  new='<$cdn_origin$cdn_canonical_uri>; rel=\"canonical\"'
+  [[ -f $target/http.d/cdn_canonical.conf ]] || return 0
+  for file in "$target"/conf.d/*.conf; do
+    [[ -f $file && ! -L $file ]] || continue
+    grep -qF -- "$old" "$file" && files+=("$file")
+  done
+  (( ${#files[@]} )) || return 0
+  for file in "${files[@]}"; do
+    tmp=$(tmp_file) || return 1
+    bak=$(tmp_file) || return 1
+    cat "$file" > "$bak"
+    OLD=$old NEW=$new awk '{ while ((i = index($0, ENVIRON["OLD"])) > 0) $0 = substr($0, 1, i - 1) ENVIRON["NEW"] substr($0, i + length(ENVIRON["OLD"])); print }' "$bak" > "$tmp" \
+      && cat "$tmp" > "$file"
+    rm -f -- "$tmp"
+    baks+=("$bak")
+  done
+  if nginx_test_tree "$target/nginx.conf" >/dev/null 2>&1; then
+    for file in "${files[@]}"; do
+      tune_note "${file#"$target"/}: CDN canonical Link header no longer echoes the raw request line"
+    done
+    rm -f -- "${baks[@]}"
+    return 0
+  fi
+  for i in "${!files[@]}"; do cat "${baks[$i]}" > "${files[$i]}"; done
+  rm -f -- "${baks[@]}"
+  warn "nginx: the CDN canonical Link rewrite made nginx -t fail; ${#files[@]} file(s) left unchanged: ${files[*]#"$target"/}"
+  return 0
+}
+
 tune_vhost_http3_remove() {
   local target=${1:-/etc/nginx} file tmp bak i
   local -a files=() baks=()
@@ -3569,7 +3609,7 @@ deploy_nginx_tree() {
   local log_dir="${LOG_ROOT}/nginx"
   local src=${CONFIG_SOURCE_DIR:-}
   [[ -n $src && -d $src ]] || { warn "No nginx config source directory available"; return 1; }
-  # The nginx tree of server-configs-nginx (CONFIG_REPO_REF=main) ships
+  # The nginx tree of server-configs-nginx (the pinned commit) ships
   # its own fastcgi.conf / fastcgi_params (SERVER_SOFTWARE "nginx", with the
   # version on admin.php only, R38) and mime.types; no package provides them any more, so a
   # tree without them (a ref that is not the nginx tree) is refused before
@@ -3625,6 +3665,9 @@ deploy_nginx_tree() {
   # directives and the http3.conf includes leave the vhosts before the build
   # without it is fitted, tested or activated.
   tune_vhost_http3_remove "$target" || true
+  # CDN vhosts from the old template stop echoing the raw request line in
+  # their canonical Link header (1.22.70).
+  tune_vhost_cdn_canonical "$target" || true
 
   # Normalise ownership/modes for everything except operator certificates and
   # stream configs.  scripts/*.sh stay executable for the Cloudflare cron job.
