@@ -34,8 +34,7 @@
 # and error pages that end with </body></html>.  Every patch is
 # counted; when a new mainline moved one of the patched lines, install and
 # migration build the newest known-good version instead (NGINX_FALLBACK in
-# nginx-build.conf, or this host's last patched build), and the daily
-# refresh keeps the running binary.  The verify step starts the candidate on
+# nginx-build.conf, or this host's last patched build).  The verify step starts the candidate on
 # 127.0.0.1 and checks that neither headers nor body of a 404/502 contain
 # "nginx" (with server_tokens on, to prove the patch and not the config).
 #
@@ -77,7 +76,7 @@
 #   nginx-build.sh bolt [S]             sample S seconds (default 60) of traffic, BOLT
 #   nginx-build.sh rebuild              build, activate, wait for traffic, bolt
 #   nginx-build.sh rebuild-cpu          CPU-change rebuild (offline, recorded versions)
-#   nginx-build.sh refresh              daily timer: rebuild when stale, BOLT when due
+#   nginx-build.sh retune               BOLT the serving build when it still lacks the pass
 #   nginx-build.sh error-page CODE      print the compiled-in page for 401/403/404/500/502/503/504
 #   nginx-build.sh check [INFO]         0 when current, 10 when a rebuild is due (INFO: another build.info)
 #   nginx-build.sh versions | status | pre | remove | configure-args | directive-res
@@ -100,10 +99,9 @@ TMPFILES=${NGINX_BUILD_TMPFILES:-/etc/tmpfiles.d/setup-nginx.conf}
 LINK=${NGINX_BUILD_LINK:-/usr/local/sbin/nginx}
 LOG_TAG=setup-nginx-build
 BOLT_MIN_FUNCS=${NGINX_BUILD_BOLT_MIN_FUNCS:-150}
-# install | optimize | migrate | refresh | cpu: what may happen around a build
+# install | optimize | migrate | retune | cpu: what may happen around a build
 # (migrate: the fit of a staged candidate, whose caller reports its lines and
-# tests the tree; never start nginx, never test /etc/nginx; refresh: never
-# fall back).
+# tests the tree; never start nginx, never test /etc/nginx).
 CONTEXT=${NGINX_BUILD_CONTEXT:-install}
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 BUILD_COMMON=${NGINX_BUILD_COMMON:-$(dirname "$SELF")/build-common.sh}
@@ -113,7 +111,7 @@ BUILD_COMMON=${NGINX_BUILD_COMMON:-$(dirname "$SELF")/build-common.sh}
 # 4 = 1.22.0: nginx.org mainline, static Brotli, branding patch, stub_status,
 # own unit and paths (1-3 were the opt-in builds of 1.21.70-1.21.71).
 # 5 = 1.22.1: no gzip_static, only the ngx_brotli filter (no brotli_static);
-# a host on recipe 4 rebuilds on its next --optimize or refresh.
+# a host on recipe 4 rebuilds on its next --optimize.
 # 6 = 1.22.45: the neutral error page compiled in (error_page_patch) for
 # 401/403/404/500/502/503/504; a recipe-5 host rebuilds the same way.
 # 7 = 1.22.46: application (PHP) HTML 404s get the same page (app404_patch).
@@ -874,7 +872,8 @@ choose_fallback() { # fail
 }
 
 # A version the branding patch was refused for: `check` does not report it as
-# due (no daily rebuild of the same refusal) until a newer one appears.
+# due (no rebuild of the same refusal on every --optimize) until a newer one
+# appears.
 SKIP_FILE=$ROOT/patch-skip
 
 # Start the candidate on 127.0.0.1 with a throwaway configuration and check a
@@ -1147,17 +1146,6 @@ cmd_build() { # [normal|cpu]
     if [[ $how == cpu ]]; then
       die "nginx $fail: the branding patch no longer applies to the recorded version (source changed?)"
     fi
-    if [[ $CONTEXT == refresh ]] && master_pid >/dev/null; then
-      # The refresh never falls back while our nginx serves (that could be a
-      # downgrade): the running binary keeps serving; tomorrow's run tries
-      # again (R68).  With no master (a host left down by a failed CPU
-      # chain, which the refresh exists to heal, R13) nothing can be
-      # downgraded: the fallback below builds the recorded patched_ok or
-      # NGINX_FALLBACK, whichever is newer.
-      printf '%s\n' "$fail" > "$SKIP_FILE"
-      say "nginx $fail: the branding patch does not apply (an upstream change moved a patched line); the running nginx keeps serving"
-      exit 3
-    fi
     fb=$(choose_fallback "$fail")
     [[ -n $fb ]] || die "nginx $fail: the branding patch does not apply and no known-good version is older (NGINX_FALLBACK in $CONF)"
     say "nginx $fail: the branding patch does not apply (an upstream change moved a patched line); building the known-good $fb instead"
@@ -1233,8 +1221,8 @@ cmd_build() { # [normal|cpu]
 # passes the branding check.
 #
 # The live configuration is only TESTED here (report mode), never edited:
-# `build` runs while the old binary serves (install, --optimize, the refresh
-# timer, the CPU chain), and R2.5 promises that it changes nothing that
+# `build` runs while the old binary serves (install, --optimize, the CPU
+# chain), and R2.5 promises that it changes nothing that
 # serves.  Commenting out droppable directives in the operator's files is
 # `activate`'s job (cmd_activate runs fit_config right before the swap, and
 # lib/nginx-build.sh reports every line it comments out).
@@ -1474,7 +1462,7 @@ cmd_bolt() {
   fi
   say "nginx: sampling for ${secs}s for BOLT (log: $LOG_FILE)"
   # Branch records (LBR) unless this host has none (bolt_record, 1.22.5):
-  # bolt=nolbr / noperf then stop the refresh and the --optimize retry until
+  # bolt=nolbr / noperf then stop the --optimize retry (and `retune`) until
   # the next build.
   rc=0; bolt_record "$perf" "$work/perf.data" "$work/perf.log" "$secs" || rc=$?
   cat "$work/perf.log" >> "$LOG_FILE" 2>/dev/null || true
@@ -1591,50 +1579,14 @@ cmd_check() { # [info]
   return "$rc"
 }
 
-# The daily refresh (setup-build-refresh.service, under the build lock):
-# never takes nginx down.  A CPU mismatch left by a failed CPU chain gets a
-# full resolve-latest build (R13); a stale build is rebuilt and swapped in
-# place; a current but un-BOLTed one is BOLTed under traffic.
-cmd_refresh() {
-  local rc=0 out
-  [[ -f $STATE/build.info ]] || return 0
-  # Same gates as the chain driver (build-common.sh build_chain_refresh), for
-  # a `refresh` started by hand: never during a setup.sh run.
-  if setup_run_active; then say "nginx refresh skipped: a setup.sh run is in progress"; return 0; fi
-  CONTEXT=refresh
-  cache_ensure
-  out=$(cmd_check 2>/dev/null) || rc=$?
-  if (( rc == 10 )); then
-    refresh_backoff_ok nginx "$out" || return 0
-    say "nginx: $out; rebuilding in the background"
-    rc=0; self build >/dev/null || rc=$?
-    if (( rc == 3 )); then return 0; fi
-    (( rc == 0 )) || { refresh_attempt "$out"; say "nginx: refresh build failed; the running nginx keeps serving"; return 1; }
-    self activate || { refresh_attempt "$out"; return 1; }
-    refresh_succeeded
-    if ! master_pid >/dev/null && [[ $(systemctl is-enabled nginx.service 2>/dev/null) == enabled ]]; then
-      systemctl reset-failed nginx.service >/dev/null 2>&1 || true
-      systemctl start nginx.service || true
-    fi
-    sleep "${NGINX_BUILD_BOLT_DELAY:-300}"
-    self bolt 60 || true
-  elif bolt_retry_due "$(info_get bolt)" && master_pid >/dev/null; then
-    # (bolt=nolbr / noperf: this host cannot record the profile; not
-    # retried until the next build.)
-    self bolt 60 || true
-  fi
-  return 0
-}
-
-# The daily refresh with AUTO_UPDATES off (build-common.sh
-# build_chain_recover, 1.22.50): no new release and no rebuild, only the
-# BOLT pass the serving build still lacks (a CPU-change rebuild records
-# bolt=0, and with automatic updates off nothing gave it back before the
-# next --optimize).  Never on a build made for another CPU.
+# `retune` (a manual command, 1.22.50): no new release and no rebuild, only
+# the BOLT pass the serving build still lacks (a CPU-change rebuild records
+# bolt=0; the next --optimize gives it back, and this runs it at once).
+# Never on a build made for another CPU, never during a setup.sh run.
 cmd_retune() {
   [[ -f $STATE/build.info ]] || return 0
   if setup_run_active; then say "nginx retune skipped: a setup.sh run is in progress"; return 0; fi
-  CONTEXT=refresh
+  CONTEXT=retune
   cpu_fingerprint_matches "$(info_get cpu)" "$(info_get cpu_info)" || return 0
   if bolt_retry_due "$(info_get bolt)" && master_pid >/dev/null; then
     say "nginx: the serving build has no BOLT pass yet (bolt=$(info_get bolt)); running it"
@@ -1710,10 +1662,6 @@ main() {
     bolt)           build_lock_run cmd_bolt "${2:-60}" ;;
     rebuild)        build_lock_run cmd_rebuild ;;
     rebuild-cpu)    build_lock_run cmd_rebuild_cpu ;;
-    refresh)
-      build_lock_try cmd_refresh || rc=$?
-      if (( rc == 75 )); then say "nginx refresh skipped: build lock held"; return 0; fi
-      return "$rc" ;;
     retune)
       build_lock_try cmd_retune || rc=$?
       if (( rc == 75 )); then say "nginx retune skipped: build lock held"; return 0; fi
@@ -1739,7 +1687,7 @@ main() {
     configure-args) configure_paths; printf '%s\n' "${CONFIGURE_MODULES[@]}" --add-module=ngx_brotli/filter ;;
     directive-res)  printf 'droppable=%s\nunbuilt=%s\n' "$DROPPABLE_RE" "$UNBUILT_RE" ;;
     error-page)     error_page_document "${2:-}" || die "error-page: one of ${ERROR_PAGE_CODES[*]%%|*}" ;;
-    *) die "usage: $0 build|build-only|build-arm DIR|activate|bolt [S]|rebuild|rebuild-cpu|refresh|retune|check|versions|status|pre|fit [CONF [BIN]]|restore|remove|configure-args|directive-res|error-page CODE" ;;
+    *) die "usage: $0 build|build-only|build-arm DIR|activate|bolt [S]|rebuild|rebuild-cpu|retune|check|versions|status|pre|fit [CONF [BIN]]|restore|remove|configure-args|directive-res|error-page CODE" ;;
   esac
 }
 

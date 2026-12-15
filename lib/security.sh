@@ -15,200 +15,45 @@
 WP_HELPER=""
 
 # ---------------------------------------------------------------------------
-# Automatic updates (1.22.38: off by default)
+# OS updates (1.22.73: manual only)
 # ---------------------------------------------------------------------------
-# Two updaters can run without an operator: unattended-upgrades (apt
-# packages) and the daily setup-build-refresh run (rebuilds and activates
-# nginx/PHP/Valkey when upstream publishes a newer release).  Both are off
-# unless the host opts in:
-#   AUTO_UPDATES=1 in /etc/default/setup-tuning, SETUP_AUTO_UPDATES=1, or
-#   --basic auto_updates=on / --optimize auto_updates=on.
-# Every --basic, --optimize and --domain run converges the host to the
-# setting (harden_system), so a host is switched off by its next run unless
-# AUTO_UPDATES=1 is recorded.  Precedence: the command-line option, then the
-# environment, then the host file; an explicit option or environment value
-# is persisted, and so is a plain AUTO_UPDATES from the environment when the
-# host file has no line for it (auto_updates_file_sync: the daily refresh
-# reads only the file).  off|no|false|0 mean 0 and on|yes|true|1 mean 1 (any case).
-# Any other environment value (empty included) is recorded in
-# AUTO_UPDATES_INVALID and refused by validate_all before anything changes;
-# an unknown value in the host file means the default (off).
-# setup-build-refresh.timer itself stays enabled: build-common.sh reads
-# AUTO_UPDATES from the host file at every run and, with it off, installs no
-# newer release and only retries a CPU-change rebuild the boot chain gave up
-# on (R13), so a unit left down by a failed chain still comes back.
+# Every server is updated by a manual `setup.sh --optimize` (the apt
+# packages first, then each compiled build that has a newer release).
+# Nothing patches a host on its own: setup.sh never installs
+# unattended-upgrades, and every --basic, --optimize and --domain run switches
+# it off (harden_system), because Ubuntu's image ships it enabled.  The APT
+# periodic file says 0 for list updates and upgrades and the unit is
+# disabled; the package is never removed.  Ubuntu's apt-daily timers stay as
+# they are: with both Periodic values at 0 they neither refresh lists nor
+# upgrade.  There is no option for it (the opt-in of 1.22.38-1.22.72 was
+# removed in 1.22.73) and no build timer (see the migration below).
 APT_AUTO_UPGRADES_FILE=${APT_AUTO_UPGRADES_FILE:-/etc/apt/apt.conf.d/20auto-upgrades}
-AUTO_UPDATES_PERSIST=0
-AUTO_UPDATES_INVALID=""
-AUTO_UPDATES_CLI=""
-AUTO_UPDATES_LOOSE=0
-# 1 when AUTO_UPDATES=1 but unattended-upgrades is not installed (report).
-AUTO_UPDATES_APT_MISSING=0
-
-# 0|1 for VALUE, status 1 when it is not a recognised word.
-auto_updates_word() {
-  case ${1,,} in
-    off|no|false|0) printf '0' ;;
-    on|yes|true|1) printf '1' ;;
-    *) return 1 ;;
-  esac
-}
-
-auto_updates_opts_load() {
-  local v
-  if [[ -n ${SETUP_AUTO_UPDATES+x} ]]; then
-    if v=$(auto_updates_word "$SETUP_AUTO_UPDATES"); then
-      AUTO_UPDATES=$v AUTO_UPDATES_PERSIST=1
-    else
-      AUTO_UPDATES_INVALID=${SETUP_AUTO_UPDATES:-(empty)}
-      AUTO_UPDATES=0 AUTO_UPDATES_PERSIST=0
-    fi
-    return 0
-  fi
-  AUTO_UPDATES=$(auto_updates_word "${AUTO_UPDATES:-0}") || AUTO_UPDATES=0
-  return 0
-}
-auto_updates_opts_load
-
-# auto_updates= from --basic or --optimize (parse_args stores the raw word in
-# AUTO_UPDATES_CLI; validate_all calls this).  It wins over the environment
-# and is persisted.
-auto_updates_cli_apply() {
-  local v
-  [[ -n ${AUTO_UPDATES_CLI:-} ]] || return 0
-  v=$(auto_updates_word "$AUTO_UPDATES_CLI") \
-    || die "auto_updates= accepts on or off (got '${AUTO_UPDATES_CLI}')"
-  AUTO_UPDATES=$v AUTO_UPDATES_PERSIST=1
-  return 0
-}
-
-auto_updates_summary() {
-  if [[ ${AUTO_UPDATES:-0} == 1 ]]; then
-    if (( ${AUTO_UPDATES_APT_MISSING:-0} )); then
-      printf 'automatic updates on for the compiled builds only (unattended-upgrades is not installed, so no apt upgrades run; AUTO_UPDATES=0 or --optimize auto_updates=off disables them)'
-    else
-      printf 'automatic updates on (unattended-upgrades and the daily build refresh; AUTO_UPDATES=0 or --optimize auto_updates=off disables them)'
-    fi
-  else
-    printf 'automatic updates off (unattended-upgrades disabled; the daily build refresh installs no new release, only retries a failed CPU-change rebuild and the missing PGO/BOLT passes; AUTO_UPDATES=1 or --optimize auto_updates=on enables them)'
-  fi
-}
 
 # The dry-run plan line (no package name: see print_plan in lib/runner.sh).
-auto_updates_plan_text() {
-  if [[ ${AUTO_UPDATES:-0} == 1 ]]; then
-    printf 'automatic updates on (apt security upgrades; compiled builds refresh daily)'
-  else
-    printf 'automatic updates off (apt periodic upgrades disabled; the daily build refresh only retries a failed CPU-change rebuild and the missing PGO/BOLT passes; auto_updates=on or AUTO_UPDATES=1 enables them)'
-  fi
+apt_updates_plan_text() {
+  printf 'automatic updates off (apt periodic upgrades disabled; updates are manual: setup.sh --optimize)'
 }
 
-# The APT periodic file for the setting.  AutocleanInterval stays at 7 in
-# both states: it only trims /var/cache/apt and never installs anything.
-auto_updates_apt_text() {
-  local on=${1:-0}
-  printf 'APT::Periodic::Update-Package-Lists "%s";\nAPT::Periodic::Unattended-Upgrade "%s";\nAPT::Periodic::AutocleanInterval "7";' "$on" "$on"
+# The APT periodic file.  AutocleanInterval stays at 7: it only trims
+# /var/cache/apt and never installs anything.
+apt_auto_upgrades_text() {
+  printf 'APT::Periodic::Update-Package-Lists "0";\nAPT::Periodic::Unattended-Upgrade "0";\nAPT::Periodic::AutocleanInterval "7";'
 }
 
-# The word an AUTO_UPDATES line assigns, status 1 for any other line: the
-# same parser as build_auto_updates_line_word in tools/build-common.sh (the
-# daily refresh reads the host file with it, never sources it); see there.
-auto_updates_line_word() { # line
-  local l=$1
-  local re_l='^[[:blank:]]*(export[[:blank:]]+)?AUTO_UPDATES=(.*)$'
-  local re_dq='^"([^"$`\\]*)"([[:blank:]]+(#.*)?)?$'
-  local re_sq="^'([^']*)'([[:blank:]]+(#.*)?)?\$"
-  local re_w=$'^([^[:space:]"\'`$\\\\;&|<>()]*)([[:blank:]]+(#.*)?)?$'
-  [[ $l =~ $re_l ]] || return 1
-  l=${BASH_REMATCH[2]}
-  if [[ $l =~ $re_dq || $l =~ $re_sq || $l =~ $re_w ]]; then
-    printf '%s' "${BASH_REMATCH[1]}"
-  fi
-  return 0
-}
-
-# 0|1: what the daily build refresh reads from FILE (its last AUTO_UPDATES
-# line; an unknown word or no line is 0).
-auto_updates_file_value() { # file
-  local line w v=""
-  if [[ -r $1 ]]; then
-    while IFS= read -r line || [[ -n $line ]]; do
-      if w=$(auto_updates_line_word "$line"); then v=$w; fi
-    done < "$1"
-  fi
-  auto_updates_word "${v:-0}" 2>/dev/null || printf '0'
-}
-
-# Make the host file say what this run applied, so the daily refresh (which
-# reads the file, see above) agrees with unattended-upgrades and the report.
-# This records a plain AUTO_UPDATES from the environment (no host-file line)
-# and canonicalises a line the refresh would read differently from bash (a
-# value it cannot parse, a later `unset`, ...): every AUTO_UPDATES line is
-# dropped and `AUTO_UPDATES=<0|1>` appended.  A line both read the same way
-# (`AUTO_UPDATES=1  # opted in`, `export AUTO_UPDATES=on`) is left as
-# written, and no line is added for the default off.
-auto_updates_file_sync() {
-  local f=${SETUP_TUNING_FILE:-/etc/default/setup-tuning} want=${AUTO_UPDATES:-0}
-  # Unit tests never touch the real host file (setup.sh does not source it
-  # under SETUP_TEST_SOURCE_ONLY either); SETUP_TUNING_FILE is their hook.
-  [[ ${SETUP_TEST_SOURCE_ONLY:-0} == 1 && -z ${SETUP_TUNING_FILE:-} ]] && return 0
-  [[ ${EUID} -eq 0 || -n ${SETUP_TUNING_FILE:-} ]] || return 0
-  [[ $(auto_updates_file_value "$f") == "$want" ]] && return 0
-  # Staged and moved in one step (1.22.53): the line used to be deleted in
-  # place and appended after, so a full disk left the file without it.
-  local tmp crc=0
-  tmp=$(tmp_file) || return 0
-  if [[ -f $f ]]; then
-    sed -E '/^[[:blank:]]*(export[[:blank:]]+)?AUTO_UPDATES=/d' "$f" > "$tmp" \
-      || { write_failed "$f" "AUTO_UPDATES"; return 0; }
-  fi
-  printf 'AUTO_UPDATES=%s\n' "$want" >> "$tmp" || { write_failed "$f" "AUTO_UPDATES"; return 0; }
-  commit_if_changed "$f" "$tmp" || crc=$?
-  (( crc == 2 )) && return 0
-  chmod 644 "$f" 2>/dev/null || true
-  harden_note "  - AUTO_UPDATES=${want} recorded in /etc/default/setup-tuning (the daily build refresh reads it there)"
-  return 0
-}
-
-# Persist an explicit choice (option or SETUP_AUTO_UPDATES) in the host
-# file, then make sure the refresh reads the value this run applies.
-auto_updates_persist() {
-  if (( ${AUTO_UPDATES_PERSIST:-0} )); then
-    persist_tuning_var AUTO_UPDATES "${AUTO_UPDATES:-0}"
-    harden_note "  - AUTO_UPDATES=${AUTO_UPDATES:-0} recorded in /etc/default/setup-tuning"
-  fi
-  auto_updates_file_sync
-  return 0
-}
-
-# Converge unattended-upgrades and its APT periodic file to AUTO_UPDATES.
-# The file is rewritten only when its content differs and the unit is
-# touched only when its state differs, so a repeated run changes nothing.
-# The package is never removed (off writes the disabled state: Ubuntu images
-# ship it enabled).  Ubuntu's apt-daily timers stay as they are: with both
-# Periodic values at 0 they neither refresh lists nor upgrade.
-auto_updates_apply_apt() {
-  local install=${1:-0} on=${AUTO_UPDATES:-0} f=$APT_AUTO_UPGRADES_FILE text pkg=0
-  AUTO_UPDATES_APT_MISSING=0
-  if (( install && on )); then
-    apt_install unattended-upgrades || true
-  fi
+# Switch unattended-upgrades off.  The file is rewritten only when its
+# content differs and the unit is touched only when it is enabled or
+# active, so a repeated run changes nothing.  Status 0 (a failed write is
+# recorded by write_failed and fails the run).
+apt_auto_upgrades_off() {
+  local f=$APT_AUTO_UPGRADES_FILE text pkg=0
   pkg_ok unattended-upgrades && pkg=1
-  if (( on && ! pkg )); then
-    harden_warn "- OS updates: AUTO_UPDATES=1 but unattended-upgrades is not installed (run --basic auto_updates=on or install it)"
-    AUTO_UPDATES_APT_MISSING=1
-    return 0
-  fi
   # Recorded once so --purge basic can restore the file and the unit state.
   record_original "$f" apt-20auto-upgrades
-  if (( pkg )) && [[ ! -f "${STATE_DIR}/unattended-upgrades-enabled" && ! -f "${STATE_DIR}/unattended-upgrades-was-enabled" ]]; then
-    if systemctl is-enabled --quiet unattended-upgrades 2>/dev/null; then
-      touch "${STATE_DIR}/unattended-upgrades-was-enabled"
-    elif (( on )); then
-      touch "${STATE_DIR}/unattended-upgrades-enabled"
-    fi
+  if (( pkg )) && [[ ! -f "${STATE_DIR}/unattended-upgrades-enabled" && ! -f "${STATE_DIR}/unattended-upgrades-was-enabled" ]] \
+     && systemctl is-enabled --quiet unattended-upgrades 2>/dev/null; then
+    touch "${STATE_DIR}/unattended-upgrades-was-enabled"
   fi
-  text=$(auto_updates_apt_text "$on")
+  text=$(apt_auto_upgrades_text)
   if [[ ! -f $f || $(cat "$f" 2>/dev/null) != "$text" ]]; then
     install -d -m 755 "$(dirname "$f")"
     # Checked (1.22.53): a failed write left f.new behind and reported nothing.
@@ -220,25 +65,20 @@ auto_updates_apply_apt() {
       write_failed "$f" "APT periodic settings"
     fi
   fi
-  if (( pkg )); then
-    if (( on )); then
-      if ! systemctl is-enabled --quiet unattended-upgrades 2>/dev/null \
-         || ! systemctl is-active --quiet unattended-upgrades 2>/dev/null; then
-        systemctl enable --now unattended-upgrades >/dev/null 2>&1 || true
-      fi
-    elif systemctl is-enabled --quiet unattended-upgrades 2>/dev/null \
-         || systemctl is-active --quiet unattended-upgrades 2>/dev/null; then
-      systemctl disable --now unattended-upgrades >/dev/null 2>&1 || true
-    fi
+  if (( pkg )) && { systemctl is-enabled --quiet unattended-upgrades 2>/dev/null \
+                    || systemctl is-active --quiet unattended-upgrades 2>/dev/null; }; then
+    systemctl disable --now unattended-upgrades >/dev/null 2>&1 || true
   fi
+  harden_note "- OS updates: manual (unattended-upgrades off; update each server with setup.sh --optimize)"
   return 0
 }
 
 # --purge basic: put the APT periodic file back and the unit state as it was
-# before setup.sh: disable it when setup.sh enabled it (AUTO_UPDATES=1),
-# enable it again when it was enabled before and the default AUTO_UPDATES=0
-# (1.22.38) switched it off.
-auto_updates_purge_restore() {
+# before setup.sh: enable it again when it was enabled before setup.sh
+# switched it off; disable it where setup.sh itself had enabled it (the
+# automatic-updates opt-in of 1.22.38-1.22.72 left that marker, and such a
+# host that never ran 1.22.73 can still be purged).
+apt_auto_upgrades_purge_restore() {
   restore_original "$APT_AUTO_UPGRADES_FILE" apt-20auto-upgrades
   if [[ -f "${STATE_DIR}/unattended-upgrades-enabled" ]]; then
     systemctl disable --now unattended-upgrades 2>/dev/null || true
@@ -249,14 +89,85 @@ auto_updates_purge_restore() {
   return 0
 }
 
-# unattended-upgrades, the record of an explicit choice (the daily build
-# refresh reads AUTO_UPDATES from the host file) and the report line.
-auto_updates_apply() {
-  local install=${1:-0}
-  auto_updates_persist
-  auto_updates_apply_apt "$install"
-  harden_note "- OS updates: $(auto_updates_summary)"
-  return 0
+# ---------------------------------------------------------------------------
+# MIGRATION 1.22.73 -> remove in 1.22.74 once every host ran --optimize on 1.22.73
+# ---------------------------------------------------------------------------
+# 1.22.38-1.22.72 wrote the daily setup-build-refresh.timer/.service (enabled
+# while any compiled build existed; it could install new releases with
+# AUTO_UPDATES=1) and recorded AUTO_UPDATES in /etc/default/setup-tuning.
+# 1.22.73 removed automatic updates.  This converts such a host: the timer
+# is disabled and stopped, both units, their drop-ins and wants links are
+# removed (one daemon-reload, then reset-failed), and every AUTO_UPDATES line
+# leaves the host file.  setup.sh's tuning reader skips that key without a
+# word and the profile reset keeps it for this step (lib/overrides.sh), so
+# the one report line is this function's.  A refresh run already in progress
+# is not killed (it may be swapping a binary): it ends on its own, and
+# nothing starts it again.
+# Called from harden_system, which --basic and --optimize (and --domain) all
+# run, so every path produces the same host, and from run_purge (a host
+# purged before it ran 1.22.73 loses the timer that would start removed tools).  Idempotent: a converted
+# host changes and reports nothing.  `plan` (the dry runs) prints what it
+# would do and changes nothing; a --dry-run never changes anything here.
+# Status 1 when a removal or the host-file rewrite failed (write_failed).
+# The refusals of auto_updates= and SETUP_AUTO_UPDATES (lib/cli.sh,
+# lib/validate.sh) call auto_updates_removed_1_22_73 below.
+auto_updates_retire_1_22_73() { # [plan]
+  local mode=${1:-run} d=${NGINX_SYSTEMD_DIR:-/etc/systemd/system}
+  local f=${SETUP_TUNING_FILE:-/etc/default/setup-tuning}
+  local re='^[[:blank:]]*(export[[:blank:]]+)?AUTO_UPDATES='
+  local u p line=0 rc=0 tmp crc=0 what=""
+  local -a paths=()
+  for u in setup-build-refresh.timer setup-build-refresh.service; do
+    for p in "$d/$u" "$d/$u.d" "$d"/*.wants/"$u"; do
+      if [[ -e $p || -L $p ]]; then paths+=("$p"); fi
+    done
+  done
+  # Unit tests never touch the real host file; SETUP_TUNING_FILE is their hook.
+  if ! [[ ${SETUP_TEST_SOURCE_ONLY:-0} == 1 && -z ${SETUP_TUNING_FILE:-} ]] \
+     && [[ -f $f ]] && grep -qE "$re" "$f" 2>/dev/null; then
+    line=1
+  fi
+  (( ${#paths[@]} || line )) || return 0
+  if (( ${#paths[@]} )); then what="setup-build-refresh.timer/.service"; fi
+  if (( line )); then what+="${what:+ and }the AUTO_UPDATES line of ${f}"; fi
+  if [[ $mode == plan ]]; then
+    printf 'automatic updates retired (1.22.73): would remove %s\n' "$what"
+    return 0
+  fi
+  if (( ${DRY_RUN:-0} )); then return 0; fi
+  if (( ${#paths[@]} )); then
+    systemctl disable --now setup-build-refresh.timer >/dev/null 2>&1 || true
+    if systemctl is-active --quiet setup-build-refresh.service 2>/dev/null; then
+      harden_note "  - a build refresh run already in progress finishes on its own; nothing starts it again"
+    fi
+    for p in "${paths[@]}"; do
+      rm -rf -- "$p" 2>/dev/null || true
+      if [[ -e $p || -L $p ]]; then write_failed "$p" "retired refresh unit"; rc=1; fi
+    done
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl reset-failed setup-build-refresh.timer setup-build-refresh.service >/dev/null 2>&1 || true
+  fi
+  if (( line )); then
+    if tmp=$(tmp_file) && sed -E "/${re}/d" "$f" > "$tmp"; then
+      commit_if_changed "$f" "$tmp" || crc=$?
+      if (( crc == 2 )); then rc=1; else chmod 644 "$f" 2>/dev/null || true; fi
+    else
+      write_failed "$f" "AUTO_UPDATES removal"; rc=1
+    fi
+  fi
+  if (( rc )); then
+    harden_warn "- Automatic updates retired (1.22.73): could not remove all of ${what} (see the FAILED lines); the next run retries"
+  else
+    harden_note "- Automatic updates retired (1.22.73): removed ${what}; update each server with setup.sh --optimize"
+  fi
+  return "$rc"
+}
+
+# MIGRATION 1.22.73 -> remove in 1.22.74 once every host ran --optimize on 1.22.73
+# The refusal of a removed control (lib/cli.sh: auto_updates= of --basic and
+# --optimize; lib/validate.sh: SETUP_AUTO_UPDATES), before anything changes.
+auto_updates_removed_1_22_73() { # what
+  die "${1:-auto_updates=} was removed in 1.22.73: there are no automatic updates; every server is updated by a manual setup.sh --optimize${2:+ ($2)}"
 }
 
 harden_note() {
@@ -924,9 +835,11 @@ harden_wordpress() {
 }
 
 harden_system() {
-  local install=${1:-0} cfgf sshd_t
-  # Automatic updates follow AUTO_UPDATES (off by default since 1.22.38).
-  auto_updates_apply "$install"
+  local cfgf sshd_t hrc=0
+  # Updates are manual (1.22.73): unattended-upgrades off on every run.
+  apt_auto_upgrades_off
+  # MIGRATION 1.22.73 -> remove in 1.22.74 once every host ran --optimize on 1.22.73
+  auto_updates_retire_1_22_73 || hrc=1
   if [[ -f /etc/mysqlbkup.cnf ]]; then
     # This file holds the MariaDB admin/backup password.  Never make it
     # readable by the PHP user.
@@ -978,7 +891,7 @@ harden_system() {
       esac
     fi
   fi
-  return 0
+  return "$hrc"
 }
 
 # Sources a `ufw status` listing (stdin) admits to TCP port PORT, one per

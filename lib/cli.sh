@@ -41,12 +41,12 @@ declare -A SVC_SECONDS=()
 usage() {
   cat <<'EOF'
 Usage:
-  setup.sh --basic [host=FQDN] [time=REGION/CITY] [auto_updates=on|off] [SERVICES]
+  setup.sh --basic [host=FQDN] [time=REGION/CITY] [SERVICES]
   setup.sh --domain DOMAIN [DOMAIN...]
   setup.sh --centrifugo [OPTIONS]
 
 Basic (always required for an install; all values are optional):
-  --basic [host=custom.host] [time=Asia/Manila] [auto_updates=on|off]
+  --basic [host=custom.host] [time=Asia/Manila]
     Automatic (no option since 1.22.41):
       server type  dedicated or VPS, detected (systemd-detect-virt/DMI/cgroup)
       swap         added only when swap is below the target: half of RAM,
@@ -58,18 +58,12 @@ Basic (always required for an install; all values are optional):
     host     auto-generated when omitted: <threads>c-<RAM>g-<storage>
              e.g. 8c-32g-1T (8 threads, 32 GB RAM, 1 TB storage)
     time     defaults to Asia/Manila
-    auto_updates  off by default (1.22.38).  on enables unattended-upgrades
-             (apt security upgrades) and the daily setup-build-refresh.timer
-             rebuild and activation of a newer nginx/PHP/Valkey release;
-             off writes APT::Periodic Update-Package-Lists/Unattended-Upgrade
-             "0", disables unattended-upgrades (the package stays) and
-             limits the refresh timer to retrying a CPU-change rebuild that
-             failed (no newer release).  Recorded as AUTO_UPDATES in
-             /etc/default/setup-tuning;
-             SETUP_AUTO_UPDATES=0|1 does the same.  With it off nothing
-             patches the host on its own: run --optimize (it upgrades the apt
-             packages since 1.22.44)
-             regularly.
+    Updates are manual (1.22.73: no automatic updates and no option for
+    them): every --basic and --optimize switches unattended-upgrades off
+    (APT::Periodic Update-Package-Lists/Unattended-Upgrade "0"; the package
+    is never installed) and no timer rebuilds nginx/PHP/Valkey.  Run
+    setup.sh --optimize regularly: it upgrades the apt packages (1.22.44)
+    and rebuilds every compiled component that has a newer release.
 
 Services (optional; only the ones listed are installed):
   --nginx [anubis=on|off]
@@ -82,7 +76,7 @@ Services (optional; only the ones listed are installed):
       of the page, and a solved challenge sets a signed 7-day pass cookie
       bound to the address.  Guest-cache hits, static files, WebSockets,
       loopback, the search engines' published crawler ranges (refreshed
-      daily), login/register/search POSTs, attachments, feeds and oEmbed
+      by each --optimize), login/register/search POSTs, attachments, feeds and oEmbed
       never see it; AJAX, API routes and form POSTs are limited per address.
       Anubis is compiled on the host from the project's fork with a
       temporary Go toolchain; if it stops, pages are served without the
@@ -178,15 +172,14 @@ Source builds (always; there are no package modes):
       with only the modules the host's applications need.  Downloads are
       verified (nginx PGP signatures, php.net and valkey-hashes SHA-256).
       A build failure stops the install and names the build log; nothing
-      is half-installed.  With AUTO_UPDATES=1 (off by default since
-      1.22.38) a daily timer rebuilds in the background when a new release
-      or a changed extension set needs it; otherwise the next --optimize
-      does.  The running binary serves until the new one passes its checks.
+      is half-installed.  The next --optimize rebuilds when a new release or
+      a changed extension set needs it (there are no automatic updates).
+      The running binary serves until the new one passes its checks.
       After a CPU change the services stay down until
-      setup-build-cpu.service has rebuilt them for the new CPU (no generic
-      fallback binary; the daily timer retries a failed rebuild whatever
-      AUTO_UPDATES says).  Use --php ext= to add PHP
-      extensions.
+      setup-build-cpu.service has rebuilt them for the new CPU at boot (no
+      generic fallback binary; after two failed attempts the next
+      --optimize rebuilds, and it also gives back the PGO/BOLT passes the
+      CPU rebuild leaves out).  Use --php ext= to add PHP extensions.
 
 Small hosts (below the 4 GB class, MemTotal under 3500 MB):
       nginx only.  --php, --valkey, --mariadb, --elastic, --upgrade-php and
@@ -225,16 +218,16 @@ Domain setup (standalone; nginx + MariaDB must already be installed/running):
       no --purge for domains; remove the files/database manually.
 
 Optimize-only mode (Ubuntu 22.04, 24.04 or 26.04):
-  --optimize [ext=LIST] [auto_updates=on|off] [anubis=on|off] [--dry-run]
+  --optimize [ext=LIST] [anubis=on|off] [--dry-run]
       Every run first upgrades the OS packages (apt-get update, upgrade,
       dist-upgrade, autoremove --purge, autoclean, clean; daemon-reload);
       services on upgraded libraries are reported, not restarted.
-      SETUP_OPTIMIZE_APT=0 skips that step for one run.
-      auto_updates=on|off records AUTO_UPDATES like --basic auto_updates=.
+      SETUP_OPTIMIZE_APT=0 skips that step for one run.  --optimize is the
+      only update path (1.22.73: no automatic updates): it also rebuilds
+      the compiled nginx/PHP/Valkey when a newer release exists, updates
+      Centrifugo and Anubis, and applies any PGO/BOLT pass a build lacks.
       anubis=on|off records ANUBIS like --nginx anubis= (the challenge for
       uncached PHP pages; nginx is rebuilt first when it lacks auth_request).
-      Without it every --optimize switches the automatic updates off unless
-      /etc/default/setup-tuning holds AUTO_UPDATES=1.
       ext=LIST changes the PHP extension set like --php ext= (NAME adds,
       -NAME drops one, none clears the list, minimal keeps only imagick of
       the extras) on 22.04, 24.04 and 26.04;
@@ -286,7 +279,7 @@ Optimize-only mode (Ubuntu 22.04, 24.04 or 26.04):
       (never deleted) before the tuners run:
         - /etc/default/setup-tuning keeps only host facts/feature choices
           (XF_JOB_CRON, NODE_MAJOR, NODE_ALLOW_MAJOR_UPGRADE,
-          PHP_EXT_EXTRA, AUTO_UPDATES ...).  TCP_CC,
+          PHP_EXT_EXTRA, ANUBIS ...).  TCP_CC,
           QDISC, STORAGE_CLASS and the
           PHP and compression pins are cleared and go back to the
           current defaults (bbr/fq, etc.);
@@ -352,10 +345,7 @@ Security hardening (runs automatically):
         account limited to its own database (SETUP_WP_DB_SPLIT=0 disables)
       - quarantine known webshells/malware and report risky plugins,
         world-writable files and oversized backup archives
-      - set the automatic updates to AUTO_UPDATES (off by default):
-        unattended-upgrades is disabled and the build refresh installs no
-        newer release, or both update with AUTO_UPDATES=1 (--basic then
-        installs unattended-upgrades; --optimize never installs packages)
+      - switch unattended-upgrades off (updates are manual: --optimize)
       - report SSH, firewall and Elasticsearch exposure
 
 Purge (stop/restore) mode:
@@ -457,7 +447,9 @@ EOF
 kv_set() {
   local ctx=$1 key=$2 val=$3
   case "${ctx}:${key}" in
-    basic:host|basic:time|basic:auto_updates) ;;
+    basic:host|basic:time) ;;
+    # MIGRATION 1.22.73 -> remove in 1.22.74 once every host ran --optimize on 1.22.73
+    basic:auto_updates) auto_updates_removed_1_22_73 "--basic auto_updates=" ;;
     php:ver|php:ext) ;;
     # Removed in 1.22.41: set from the hardware on every run.
     basic:server|basic:swap|basic:mitigations|php:children|php:max_requests)
@@ -542,9 +534,6 @@ parse_args() {
         ENABLED[basic]=1; shift
         kv_consume basic 0 "$@"
         shift "$KV_CONSUMED"
-        if [[ -n ${OPT[basic.auto_updates]+x} ]]; then
-          AUTO_UPDATES_CLI=${OPT[basic.auto_updates]:-(empty)}
-        fi
         ;;
       --php)
         ENABLED[php]=1; shift
@@ -649,8 +638,8 @@ parse_args() {
             # 1.22.13: the PHP extension set on any supported release
             # (--php needs 26.04): same NAME, -NAME and none as --php ext=.
             ext=*)    OPT[php.ext]=${1#*=} ;;
-            # 1.22.38: unattended-upgrades and the build refresh timer.
-            auto_updates=*) AUTO_UPDATES_CLI=${1#*=}; AUTO_UPDATES_CLI=${AUTO_UPDATES_CLI:-(empty)} ;;
+            # MIGRATION 1.22.73 -> remove in 1.22.74 once every host ran --optimize on 1.22.73
+            auto_updates=*) auto_updates_removed_1_22_73 "--optimize auto_updates=" ;;
             # 1.22.51: the Anubis challenge (lib/anubis.sh).
             anubis=*) ANUBIS_CLI=${1#*=}; ANUBIS_CLI=${ANUBIS_CLI:-(empty)} ;;
             *)        removed_option "--optimize mitigations=" ;;
@@ -687,14 +676,10 @@ parse_args() {
         ;;
       --dry-run|--check) DRY_RUN=1; shift ;;
       mitigations=*) removed_option "mitigations=" ;;
-      auto_updates=*)
-        # Accepted after another flag too (`--optimize --dry-run
-        # auto_updates=off`): validate_all checks that --basic or --optimize
-        # is present.
-        AUTO_UPDATES_CLI=${1#*=}; AUTO_UPDATES_CLI=${AUTO_UPDATES_CLI:-(empty)}
-        AUTO_UPDATES_LOOSE=1
-        shift ;;
-      # 1.22.52: the same for anubis= and ext= (`--optimize --dry-run
+      # MIGRATION 1.22.73 -> remove in 1.22.74 once every host ran --optimize on 1.22.73
+      # (`--optimize --dry-run auto_updates=off` too: refused, not "Unknown").
+      auto_updates=*) auto_updates_removed_1_22_73 "auto_updates=" ;;
+      # 1.22.52: anubis= and ext= after another flag (`--optimize --dry-run
       # anubis=on` died with "Unknown argument"); validate_all checks the flag.
       anubis=*)
         ANUBIS_CLI=${1#*=}; ANUBIS_CLI=${ANUBIS_CLI:-(empty)}

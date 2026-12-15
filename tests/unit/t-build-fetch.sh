@@ -192,23 +192,6 @@ check "llvm prune: a record without llvm= keeps every major" test -d "$P/opt/19"
 check "prune: each tool prunes after a staged build" \
   test "$(grep -l 'build_cache_prune "\$ROOT"' "$ROOT"/tools/nginx-build.sh "$ROOT"/tools/php-build.sh "$ROOT"/tools/valkey-build.sh | wc -l | tr -d ' ')" = 3
 
-# 1.22.53: a refresh rebuild that failed waits 1, 2, 4, then 7 days for the
-# same target; another target or a success starts again at once.
-B=$TMP/backoff; mkdir -p "$B"
-bo() { SRC_CACHE=$B SETUP_BUILD_NOW=$1 LOG_TAG=t bash -c '. "$1/tools/build-common.sh"; set +eE; trap - ERR; logger() { :; }; eval "$2"' _ "$ROOT" "$2" 2>&1; }
-check "backoff: nothing recorded -> due" test "$(bo 1000000 'refresh_backoff_wait "nginx 1.29.4 -> 1.29.5"')" = 0
-bo 1000000 'refresh_attempt "nginx 1.29.4 -> 1.29.5"'
-check "backoff: one failure -> the next daily run is due" test "$(bo $(( 1000000 + 86400 - 3600 )) 'refresh_backoff_wait "nginx 1.29.4 -> 1.29.5"')" = 0
-bo 1086400 'refresh_attempt "nginx 1.29.4 -> 1.29.5"'
-check "backoff: two failures -> waits two days" test "$(bo $(( 1086400 + 86400 )) 'refresh_backoff_wait "nginx 1.29.4 -> 1.29.5"')" = $(( 86400 - 3600 ))
-check "backoff: ... and says so" grep -q 'next attempt in 23 h' <<<"$(bo $(( 1086400 + 86400 )) 'refresh_backoff_ok nginx "nginx 1.29.4 -> 1.29.5"')"
-check "backoff: another target is due at once" test "$(bo $(( 1086400 + 86400 )) 'refresh_backoff_wait "nginx 1.29.4 -> 1.29.6"')" = 0
-for _ in 3 4 5 6; do bo 2000000 'refresh_attempt "nginx 1.29.4 -> 1.29.5"'; done
-check "backoff: capped at seven days" test "$(bo 2000000 'refresh_backoff_wait "nginx 1.29.4 -> 1.29.5"')" = $(( 7 * 86400 - 3600 ))
-bo 2000000 'refresh_succeeded'
-check "backoff: a success clears it" test ! -e "$B/refresh-attempts"
-check "backoff: wired into the nginx, PHP and Valkey refresh" \
-  test "$(grep -l 'refresh_backoff_ok' "$ROOT"/tools/nginx-build.sh "$ROOT"/tools/php-build.sh "$ROOT"/tools/valkey-build.sh | wc -l | tr -d ' ')" = 3
 check "tar: every extraction keeps root's ownership out (--no-same-owner)" \
   test -z "$(grep -nE 'tar [^|]*-x' "$ROOT"/tools/*.sh "$ROOT"/lib/*.sh | grep -v -- '--no-same-owner' || true)"
 

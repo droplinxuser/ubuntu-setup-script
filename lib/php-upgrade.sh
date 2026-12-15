@@ -84,7 +84,7 @@ PHP_UPGRADE_TREE_GENERATED=0
 # "handover" (the current version was stopped; it must be started again).
 PHP_UPGRADE_PHASE=""
 # fd holding /run/setup-build.lock from the build to the commit (R65(c)(e)):
-# the refresh chain (build_lock_try) and BOLT skip, the CPU chain and the
+# `retune` and BOLT (build_lock_try) skip, the CPU chain and the
 # setup-php-build@ rebuild unit wait, so none of them restarts or rebuilds a
 # version in the middle of the handover.
 PHP_UPGRADE_LOCK_FD=""
@@ -843,7 +843,7 @@ php_upgrade_http_probe() {
 }
 
 # Make VER the active version: marker first (php_active_version, the tuner,
-# the CPU chain and the refresh read it), then the unversioned php links.
+# the CPU chain and `retune` read it), then the unversioned php links.
 # B's php_build_links owns the link rules (/usr/local/bin/php always;
 # /usr/bin/php only where dpkg no longer owns it, R6; a "php" alternative
 # that points into our root is moved to the new CLI, so cron's /usr/bin/php
@@ -906,13 +906,13 @@ php_upgrade_start_wait() {
 }
 
 # The switched version serves without PGO or BOLT (both are held back
-# during the switch).  The daily refresh or the next --optimize gave them
-# back, so a host ran up to a day below its tuned throughput (1.22.58).
+# during the switch).  Only the next --optimize would give them back, so a
+# host would run below its tuned throughput until then (1.22.58).
 # Two transient timers run the tool's retune after this run has released
 # its lock: the PGO pass 5 minutes on, then BOLT an hour on, after the PGO
 # build has served real traffic.  retune does only what is still due and
-# skips while a setup.sh run is active; the daily refresh stays the
-# fallback.  SETUP_PHP_RETUNE_AFTER_UPGRADE=0 leaves it to that refresh.
+# skips while a setup.sh run is active; the next --optimize stays the
+# fallback.  SETUP_PHP_RETUNE_AFTER_UPGRADE=0 leaves it to that run.
 php_upgrade_queue_retune() { # X.Y
   local ver=$1 tool=${PHP_BUILD_TOOL:-} pass delay unit
   [[ ${SETUP_PHP_RETUNE_AFTER_UPGRADE:-1} == 1 ]] || return 0
@@ -927,7 +927,7 @@ php_upgrade_queue_retune() { # X.Y
          "$tool" retune >/dev/null 2>&1; then
       :
     else
-      info "PHP ${ver}: could not queue the ${pass%%:*} pass; the daily refresh or the next --optimize runs it"
+      info "PHP ${ver}: could not queue the ${pass%%:*} pass; the next --optimize runs it"
       return 0
     fi
   done
@@ -937,8 +937,8 @@ php_upgrade_queue_retune() { # X.Y
 
 # Whether X.Y still lacks a PGO or BOLT pass it can get (B's build.info
 # readers).  The rebuild mode (--upgrade-php=<current series>) activates a
-# plain build (pgo=0 bolt=0) and used to leave it untuned until the daily
-# refresh (1.22.60); a build that already has both queues nothing.
+# plain build (pgo=0 bolt=0) and would leave it untuned until the next
+# --optimize (queued since 1.22.60); a build that already has both queues nothing.
 php_upgrade_retune_due() { # X.Y
   php_build_pgo_due "$1" && return 0
   php_build_bolted "$1" && return 1
@@ -1627,8 +1627,8 @@ run_php_upgrade() {
   # Build while the current version serves.  The target unit is neither
   # enabled nor active, so activation only installs the build and its unit.
   step "Building PHP ${target} (PHP ${cur} keeps serving)"
-  # From here to the commit the build lock is held (R65(c)(e)): the refresh
-  # chain, BOLT, the CPU chain and setup-php-build@ cannot rebuild, activate
+  # From here to the commit the build lock is held (R65(c)(e)): `retune`,
+  # BOLT, the CPU chain and setup-php-build@ cannot rebuild, activate
   # or restart a version while the switch lays out, hands over and verifies.
   php_upgrade_lock_acquire
   local ensure_rc=0

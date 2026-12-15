@@ -101,7 +101,7 @@ sudo bash setup.sh --centrifugo domain=site-a.example,www.site-a.example prefix=
 
 | Command | Purpose | Details |
 |---|---|---|
-| `--basic [host=] [time=] [auto_updates=]` | OS baseline; required for every install | [`--basic`](#--basic) |
+| `--basic [host=] [time=]` | OS baseline; required for every install | [`--basic`](#--basic) |
 | `--nginx [anubis=on\|off]` | nginx from source + config tree; optional Anubis challenge for uncached PHP pages | [nginx](#nginx---nginx), [Anubis](#anubis-challenge-anubison) |
 | `--php [ver=] [ext=]` | PHP-FPM and CLI from source | [PHP](#php---php) |
 | `--mariadb user= pass= [size=] [bind=]` | MariaDB | [MariaDB](#mariadb---mariadb) |
@@ -110,7 +110,7 @@ sudo bash setup.sh --centrifugo domain=site-a.example,www.site-a.example prefix=
 | `--centrifugo [opts]` | Realtime server for USS Accelerator | [Centrifugo](#centrifugo) |
 | `--others ITEM... \| all` | helper packages | [Other packages](#other-packages---others) |
 | `--domain DOMAIN [app=] [db=] [user=] [pass=] [sql=]` | vhost, certificate, optional database | [Domains](#domains---domain) |
-| `--optimize [ext=] [auto_updates=] [anubis=]` | tune OS and installed services in place, rebuild stale builds. Recorded tuning overrides are always ignored; a host still in a 1.21 state is refused | [`--optimize`](#--optimize), [Upgrading from 1.21.x](#upgrading-from-121x) |
+| `--optimize [ext=] [anubis=]` | tune OS and installed services in place, upgrade apt packages, rebuild stale builds (the only way a server is updated). Recorded tuning overrides are always ignored; a host still in a 1.21 state is refused | [`--optimize`](#--optimize), [Upgrading from 1.21.x](#upgrading-from-121x) |
 | `--upgrade-php=X.Y` | switch PHP series in place | [`--upgrade-php`](#--upgrade-phpxy) |
 | `--diagnostics` | write redacted `diagnostics.log`; read-only | [Maintenance](#--diagnostics---restart-all---purge) |
 | `--restart-all` | ordered restart of active services | [Maintenance](#--diagnostics---restart-all---purge) |
@@ -129,7 +129,6 @@ line in an operator vhost is commented out with the
 |---|---|---|
 | `host=FQDN` | `<threads>c-<RAM_GB>g-<storage>` (e.g. `8c-32g-1T`) | hostname via `hostnamectl`; repeat runs without `host=` keep it. With cloud-init, `/etc/cloud/cloud.cfg.d/99-setup-hostname.cfg` keeps it across a provider's `manage_etc_hosts` rewrite (`--purge basic` removes it) |
 | `time=REGION/CITY` | `Asia/Manila` | timezone; repeat runs without `time=` keep it |
-| `auto_updates=on\|off` | `off` | automatic updates; see below |
 | (automatic) CPU mitigations | always off | see below |
 | (automatic) server type | detected each run (`systemd-detect-virt`, DMI, cgroups) | dedicated host: `performance` governor, deeper backlogs, one PHP worker per logical CPU; install and `--optimize` agree |
 | (automatic) swap | half of RAM, 1-8 GiB (4 GiB on a VPS) | `/swapfile` added only when swap is below target |
@@ -145,32 +144,33 @@ between local processes (Spectre/Meltdown/MDS class); for single-tenant hosts
 with SSH-key-only admin. `preempt=none` does not exist on the 7.0 kernel (it
 runs `lazy`).
 
-**Automatic updates (`auto_updates=`)** control unattended-upgrades and the
-daily `setup-build-refresh.timer` (installs newer nginx/PHP/Valkey releases).
+**Updates are manual (1.22.73).** Every server is updated only by
+`setup.sh --optimize`: it upgrades the apt packages and rebuilds each
+compiled component with a newer release (nginx, PHP, Valkey, Centrifugo,
+Anubis), and adds PGO/BOLT passes that are due. Nothing patches a host by
+itself and there is no option for it (`auto_updates=` and
+`SETUP_AUTO_UPDATES` of 1.22.38-1.22.72 are refused).
 
-- `off` (default): `/etc/apt/apt.conf.d/20auto-upgrades` gets
+- Every `--basic`, `--optimize` and `--domain` run switches unattended-upgrades
+  off: `/etc/apt/apt.conf.d/20auto-upgrades` gets
   `APT::Periodic::Update-Package-Lists "0"` and
   `APT::Periodic::Unattended-Upgrade "0"` (`AutocleanInterval "7"` stays);
-  `unattended-upgrades.service` is disabled and stopped (package kept); the
-  refresh timer only retries a CPU-change rebuild the boot chain gave up on.
-  Ubuntu's `apt-daily` timers are left alone (idle with both values 0).
-- `on`: both values `"1"`, unattended-upgrades installed (`--basic` only) and
-  enabled, refresh timer installs newer releases.
-- Stored as `AUTO_UPDATES` in `/etc/default/setup-tuning` (or
-  `SETUP_AUTO_UPDATES=0|1`). Every `--basic`, `--optimize` and `--domain` run
-  enforces it, so without `AUTO_UPDATES=1` the next run turns updates off.
-- **Trade-off:** off means nothing patches the host by itself (apt packages
-  or build libraries). Run `--optimize` regularly (it upgrades apt packages
-  and rebuilds stale builds), or turn updates on for unmaintained hosts.
-- `setup-build-cpu.service` and the timer's retry of it are not updates and
-  run either way. `--purge basic` restores the original file and unit state.
+  `unattended-upgrades.service` is disabled and stopped (package kept, never
+  installed by setup.sh). Ubuntu's `apt-daily` timers are left alone (idle
+  with both values 0).
+- The first 1.22.73 run removes the old `setup-build-refresh.timer`/`.service`
+  and the `AUTO_UPDATES` line of `/etc/default/setup-tuning` (one report line).
+- **Trade-off:** nothing patches the host by itself (apt packages or build
+  libraries). Run `--optimize` regularly on every server.
+- `setup-build-cpu.service` (rebuild after a CPU change, at boot) is not an
+  update and stays. `--purge basic` restores the original file and unit state.
 
 What `--basic` does:
 
 | Step | Detail |
 |---|---|
 | DNS | drop-in with `8.8.8.8`, `1.1.1.1`, `Domains=~.` (default route, not just fallback) |
-| Packages | mirror failover (configured mirror, then `archive.ubuntu.com`, `mirrors.edge.kernel.org`; see `--optimize` step 0), then the `--optimize` package step: `apt-get update`, `upgrade`, `dist-upgrade`, `autoremove --purge`, `autoclean`, `clean`, `systemctl daemon-reload`, needrestart restarts. A failed `apt-get update` stops the install. Installs basic tools, `cron`, `logrotate` (`unattended-upgrades` only with `auto_updates=on`) |
+| Packages | mirror failover (configured mirror, then `archive.ubuntu.com`, `mirrors.edge.kernel.org`; see `--optimize` step 0), then the `--optimize` package step: `apt-get update`, `upgrade`, `dist-upgrade`, `autoremove --purge`, `autoclean`, `clean`, `systemctl daemon-reload`, needrestart restarts. A failed `apt-get update` stops the install. Installs basic tools, `cron`, `logrotate` (never `unattended-upgrades`) |
 | OS profile | sysctl, PAM limits, governor, THP `madvise`, udev I/O rules (see [Hardware profile](#hardware-profile)) |
 | Root crontab | `/var/www` ownership repair (skips logs and `wp-config.php`); Cloudflare IP refresh; MariaDB backup at 03:03; monthly online `mariadb-check -a` (log: `/var/www/logs/mariadb/check.log`); `wp-cron.php` every 5 min |
 | Firewall (UFW) | deny in, allow out, `ufw limit` on every effective SSH port, 80/443 open |
@@ -183,7 +183,7 @@ What `--basic` does:
 | WordPress | `wp-config.php` `root:www-data 640`; `DISALLOW_FILE_EDIT`, `DISALLOW_FILE_MODS` (`SETUP_WP_ALLOW_FILE_MODS=1` keeps plugin installs), `DISABLE_WP_CRON` (+ managed cron), `WP_DEBUG_DISPLAY=false`, `FORCE_SSL_ADMIN`; placeholder salts replaced; a `DB_USER` with global privileges moved to `wp_<db>` scoped to its database (`SETUP_WP_DB_SPLIT=0` disables) |
 | Malware | known webshells quarantined in `/var/lib/setup-quarantine/` (`SETUP_PURGE_MALWARE=1` deletes); suspicious admins, risky plugins, world-writable files, oversized archives reported |
 | APT | each third-party repo pinned to its own `signed-by` keyring |
-| Updates | follow `AUTO_UPDATES` (see [`--basic`](#--basic)); report line "OS updates: automatic updates off (...)" |
+| Updates | unattended-upgrades switched off (see [`--basic`](#--basic)); report line "OS updates: manual (...)" |
 | Audit | reports SSH password auth, public 80/443, non-loopback Elasticsearch |
 
 - `--nginx` and `--valkey` (not the security pass) write the apt pin
@@ -226,8 +226,8 @@ releases; no package mode, no package fallback. Every build:
 Not built: **MariaDB** and **Elasticsearch** (apt packages; Elasticsearch 9
 cannot be trimmed without a separate data directory and reindex), and
 **Centrifugo**, which uses the upstream static Go binary in
-`/usr/local/lib/setup-centrifugo` with `centrifugo.service`; the refresh
-timer updates it like a build (`AUTO_UPDATES=1` only).
+`/usr/local/lib/setup-centrifugo` with `centrifugo.service`; only
+`--optimize` (or `--centrifugo`) updates it.
 
 ### Supply chain
 
@@ -252,8 +252,8 @@ it). Sources are listed at the top of each version file.
 | Event | What happens |
 |---|---|
 | Install (`--nginx`, `--php`, `--valkey`) | build, verify, activate (nginx, PHP, Valkey). A failure stops the install with the build log path; nothing is half-installed or serving until a re-run succeeds |
-| `--optimize` | rebuilds a component with a stale release, recipe, CPU or extension set; PHP then gets its PGO pass when due (~10-15 min: instrumented build, 3-minute guest crawl, profile-use build); then BOLT from live traffic. The old binary serves until the new one passes checks. On an idle server BOLT reports "too little traffic, BOLT skipped" (or "build lock held"); the next `--optimize` or refresh timer (any `AUTO_UPDATES`) retries |
-| Daily `setup-build-refresh.timer` | one timer, randomised by up to 4 h; never takes a service down. With `AUTO_UPDATES=1`: rebuilds on a newer release or a grown PHP extension set, swapping only after every check passes (library fixes within a day); PHP runs PGO before BOLT, a due PGO pass is retried before a BOLT retry, and a new PGO build gets BOLT at the next refresh. With `AUTO_UPDATES=0`: no newer releases (the next `--optimize` does that); retries a CPU-change rebuild the boot chain gave up on, and adds missing PGO/BOLT passes (after a CPU-change rebuild or `--upgrade-php`) from recorded versions |
+| `--optimize` | rebuilds a component with a stale release, recipe, CPU or extension set; PHP then gets its PGO pass when due (~10-15 min: instrumented build, 3-minute guest crawl, profile-use build); then BOLT from live traffic. The old binary serves until the new one passes checks. On an idle server BOLT reports "too little traffic, BOLT skipped" (or "build lock held"); the next `--optimize` retries. PGO/BOLT passes missing after a CPU-change rebuild or `--upgrade-php` are added by the next `--optimize` too |
+| Between runs | nothing: no timer installs a newer release (1.22.73). Library fixes reach a server with its next `--optimize` |
 | CPU change | see below |
 | Version file edited | `sudo ./setup.sh --optimize` rebuilds what changed; `<tool> check` previews it |
 
@@ -273,13 +273,13 @@ restart; the RDB snapshot is saved and reloaded, so the cache survives.
   native rebuild finishes** (no generic fallback binary).
 - The chain rebuilds nginx, the active PHP, then Valkey from `build.info`
   versions and cached sources in `/var/cache/setup-*-build` (no network, no
-  BOLT, no PGO; the next refresh or `--optimize` adds them). Each service
+  BOLT, no PGO; the next `--optimize` adds them). Each service
   starts once its own rebuild passes; a failed stage does not stop the rest.
 - Until the PHP CLI is rebuilt, cron jobs running `php` can fail with SIGILL
   (hosts are not expected to change CPUs).
 - Watch: `journalctl -u setup-build-cpu -f`. After two failures in one boot
-  the chain gives up; the refresh timer then retries and starts the unit
-  (any `AUTO_UPDATES`), and `--optimize` rebuilds at once.
+  the chain gives up and the service stays down; the next `--optimize`
+  rebuilds and starts it.
 
 **Resources.** One lock, `/run/setup-build.lock`, serialises builds,
 activations and CPU chains. Jobs = min(CPUs, (MemAvailable - 1 GB) / 1.2 GB),
@@ -356,8 +356,7 @@ XenForo's Server environment report (never sent to clients).
 - If a new mainline moved a patched line, an install or rebuild builds the
   newest known-good version (`NGINX_FALLBACK` in `nginx-build.conf`, currently
   1.31.10, or this host's last patched build) and reports the skipped one; the
-  daily refresh (`AUTO_UPDATES=1`) or next `--optimize` keeps the running
-  binary and retries.
+  next `--optimize` keeps the running binary and retries.
 - The verify step runs the candidate on 127.0.0.1 with `server_tokens on` and
   checks that no 404/502 header or body contains "nginx".
 
@@ -413,8 +412,7 @@ static `.html`, `.htm`, `.shtml`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.svg` or
 - To keep your own page, uncomment the line and append `# keep`.
 - Only `conf.d/*.conf` vhosts are edited (not catch-alls or `templates/`).
 - A build without the page is rebuilt by the next `--optimize`, which edits
-  the vhosts in the same run (after a daily-refresh rebuild, the next
-  `--optimize` does it).
+  the vhosts in the same run.
 
 **Directives the build cannot serve.**  Response filters/limits of left-out
 modules (`sub_filter*`, `ssi*`, `add_before_body`, `add_after_body`,
@@ -482,7 +480,7 @@ in front of uncached PHP pages.  Off by default; recorded as `ANUBIS` in
 | Request (no pass cookie) | Challenged |
 |---|---|
 | static files, guest-cache hits, WebSockets, `/job.php`, `/.within.website/` | never |
-| loopback, search-engine crawler ranges (Google, Bing, Apple, DuckDuckGo published lists, refreshed daily; User-Agent alone never trusted) | never |
+| loopback, search-engine crawler ranges (Google, Bing, Apple, DuckDuckGo published lists, refreshed by each `--optimize`; User-Agent alone never trusted) | never |
 | login, register, password reset, search and contact POSTs | never (credential limit: 20 a minute after a burst of 10, then 429, pass holders included) |
 | the app's own resources: XenForo attachments, XFMG full media, RSS (forums, featured, search forums, XFMG), `oembed.php`, `embed.php`, service worker, payment callbacks; WordPress feeds, sitemaps (core and SEO plugins), post embeds, WooCommerce `wc-api`; Chevereto oEmbed (never with a route override such as `_xfRoute`) | never |
 | AJAX (`X-Requested-With: XMLHttpRequest`), API routes (`/api/`, `/rest/vN/`, `/wp-json/`, `?rest_route=`, `admin-ajax.php`, `wc-ajax`, CORS preflights) and form POSTs (any POST, PUT, PATCH, DELETE) | after the limit: reads 30 a minute after a burst of 60, POSTs 60 a minute after 200, per address (IPv6 per /64) |
@@ -536,8 +534,8 @@ rule (it cannot be tested from the server).
   challenged, not logged, GET/HEAD only, 60 a minute per address after 30.
   Behind Cloudflare the URL works as is (the response is `no-store`); a
   Cloudflare browser check may come first.
-- `setup-build-refresh.timer` refreshes the crawler list daily and rebuilds
-  when the pinned commit or CPU level changed.
+- Each `--optimize` (Anubis on) refreshes the crawler list and rebuilds
+  when the pinned commit or CPU level changed; nothing does it between runs.
 - Anubis down: nginx fails open (2 s timeouts), 2 requests a second after a
   burst of 30 per address.  `/.within.website/` is limited to 5 a second
   after 20; the check URL answers only nginx's subrequest.
@@ -618,7 +616,7 @@ profile recorded on this host:
 | PGO record | Meaning |
 |---|---|
 | `pgo=skipped:noapp` | no PHP site yet (before `--domain`); the next `--optimize` trains |
-| `pgo=skipped:noanswer` | no site returned one 2xx page (e.g. WordPress before its installer); counts no try; retried by `--optimize`, not the daily refresh |
+| `pgo=skipped:noanswer` | no site returned one 2xx page (e.g. WordPress before its installer); counts no try; retried by the next `--optimize` |
 | `skipped:interrupted` | Ctrl-C; its builds and training stack stop too |
 | `pgo=failed:<stage>` | running build kept, reason recorded; retried twice per build |
 
@@ -655,7 +653,7 @@ the host, plus `PHP_EXT_EXTRA`.
   `--domain`.
 * A bare `--php` with no application and no previous build gets the WordPress,
   XenForo and Chevereto sets combined.
-* `--optimize` and the daily refresh (`AUTO_UPDATES=1`) rerun detection; a
+* Every `--optimize` reruns detection; a
   grown set rebuilds the active version (the `--optimize` report says so
   until then).
 * A build that misses a hard requirement of a detected application refuses to
@@ -1033,10 +1031,12 @@ Then enable ACP > Options > USS Accelerator > Realtime (`ussAccRealtime`)
 yourself; setup.sh does not.
 
 **Not enabled.**  SSE, uni-directional transports, `/emulation`, `/api` and
-`/health` are not proxied; admin UI, Prometheus, Swagger, debug,
-history/recovery and `allow_*_for_client` are off.  The token limiter
-`h5bp/location/xf_uss_token.conf` ships but is not included (its key depends
-on each board's cookie prefix).  `GOMEMLIMIT` is unset.
+`/health` are not proxied; admin UI, Prometheus, Swagger, debug and
+`allow_*_for_client` are off.  Since 1.22.73 the main namespace keeps a
+32-message, 120 s history with `force_recovery` (the add-on's recommended
+settings), so a reconnecting browser catches up from Centrifugo, not PHP.
+The token limiter `h5bp/location/xf_uss_token.conf` ships but is not
+included (its key depends on each board's cookie prefix).  `GOMEMLIMIT` is unset.
 
 **Cloudflare and proxy hosts.**  Turn WebSockets on in the zone.  A proxy
 host needs the same `/connection/websocket` pass-through (setup.sh does not
@@ -1070,8 +1070,8 @@ re-wires nginx and config.php and checks `/health`.  The watchdog probes
 `http://127.0.0.1:8001/health`.  `--restart-all` restarts it after Valkey
 while nginx is stopped.  `--diagnostics` reports build, binds, limits,
 origins, namespaces (never keys), sockets and the handshake.  With
-`version=latest`, the daily timer updates only with `AUTO_UPDATES=1`;
-otherwise `--optimize` does.
+`version=latest`, each `--optimize` installs a newer release (nothing
+updates it between runs).
 
 **`--purge centrifugo`** removes the unit, binaries, `/usr/local/bin/centrifugo`,
 the vhost includes and config.php blocks (the add-on then turns realtime off).
@@ -1082,8 +1082,7 @@ It runs before nginx in `--purge all`.  `/etc/centrifugo` (secrets),
 
 | Option | Effect |
 |---|---|
-| `--optimize` | tune the OS and every installed service in place (Ubuntu 22.04, 24.04, 26.04) |
-| `--optimize auto_updates=on\|off` | also record `AUTO_UPDATES` (see `--basic`). Without it, unattended-upgrades is switched off (build refresh: CPU-change recovery only) unless `/etc/default/setup-tuning` holds `AUTO_UPDATES=1` |
+| `--optimize` | tune the OS and every installed service in place (Ubuntu 22.04, 24.04, 26.04); upgrade the apt packages and rebuild every build with a newer release. The only update path (1.22.73: no automatic updates); unattended-upgrades is switched off |
 | `--optimize ext=LIST` | also change the PHP extension set as `--php ext=` does: `NAME` adds, `-NAME` drops one added earlier, `none` clears, `minimal` keeps only imagick of the extras. Persisted as `PHP_EXT_EXTRA`; PHP is rebuilt if the set changed. Works on 22.04/24.04, where `--php` is refused. Extensions a detected app needs always stay |
 | `--optimize anubis=on\|off` | also record `ANUBIS` (see [Anubis](#anubis-challenge-anubison)): `on` builds/starts Anubis if needed and enables the gate; `off` removes gate, unit, binary and key |
 | `--optimize --dry-run` | print planned OS/service values and the build plan; runs as a normal user |
@@ -1265,7 +1264,7 @@ deleted); tuning environment variables are ignored with a warning.
 
 | Moved/ignored | Detail |
 |---|---|
-| `/etc/default/setup-tuning` | rewritten with host facts and feature choices only (`XF_JOB_CRON`, `NODE_MAJOR`, `NODE_ALLOW_MAJOR_UPGRADE`, `PHP_EXT_EXTRA`, `AUTO_UPDATES`, ...); `TCP_CC`, `QDISC`, `STORAGE_CLASS`, compression/JIT/page-cache and rate-limit pins are dropped |
+| `/etc/default/setup-tuning` | rewritten with host facts and feature choices only (`XF_JOB_CRON`, `NODE_MAJOR`, `NODE_ALLOW_MAJOR_UPGRADE`, `PHP_EXT_EXTRA`, `ANUBIS`, ...); `TCP_CC`, `QDISC`, `STORAGE_CLASS`, compression/JIT/page-cache and rate-limit pins are dropped |
 | `/var/lib/setup.sh/explicit-options.conf` | moved to `/tmp`; MariaDB/Valkey/ES sizes come from the memory plan |
 | tuning environment | `SETUP_TCP_CC`, `SETUP_QDISC`, `SETUP_STORAGE_CLASS`, `SETUP_PHP_WORKERS_PER_CPU`, `SETUP_BROTLI_LEVEL`, `SETUP_NGINX_COMPRESSION`, `SETUP_MARIADB_IO_CAPACITY` unset for the run and reported |
 
@@ -1340,7 +1339,7 @@ class and on a 1.21-state host.
 Report: `/var/log/setup-php-upgrade-<timestamp>.md`. After a switch, and
 after a rebuild of the current series (1.22.60), PGO is queued for 5
 minutes later and BOLT about an hour later (`SETUP_PHP_RETUNE_AFTER_UPGRADE=0`
-leaves both to the next `--optimize` or refresh).  A configuration file it
+leaves both to the next `--optimize`).  A configuration file it
 could not write ends `--upgrade-php` with status 1. Only PHP and services on its socket are touched.
 
 ## Manual follow-ups (never automated)
@@ -1389,7 +1388,7 @@ directory (NVMe / SSD / HDD), host class (`dedi`/`vps`).
 - **Persisted** to `/etc/default/setup-tuning` (honoured by later
   `--optimize`): `SETUP_XF_JOB_CRON`, `SETUP_CF_SELF_SIGNED`,
   `SETUP_PHP_OPCACHE_FILE_OVERRIDE`, `SETUP_MARIADB_QUERY_CACHE`,
-  `SETUP_AUTO_UPDATES`, `--php ext=` (`PHP_EXT_EXTRA`), XenForo gzip choice.
+  `--php ext=` (`PHP_EXT_EXTRA`), XenForo gzip choice.
 - **One-run**: all other `SETUP_*`; pass again to re-apply.
 - **Tuning variables** are ignored with a warning; the profile comes from the
   hardware ([Profile pins and tuning overrides](#profile-pins-and-tuning-overrides)).
@@ -1407,7 +1406,7 @@ Feature choices:
 | `SETUP_UFW_SSH_LIMIT` | `0\|1` | `1` (default): `ufw limit` on SSH (6 new connections/30 s/address); `0`: plain `ufw allow` |
 | `SETUP_PHP_OPCACHE_FILE_OVERRIDE` | `0\|1` | default `1`: `opcache.enable_file_override = 1`; saved as `PHP_OPCACHE_FILE_OVERRIDE` |
 | `SETUP_MARIADB_QUERY_CACHE` | `0\|off\|no\|false`, `1\|on\|yes\|true` (any case; empty = `1`; else refused) | default `1`: query cache on; `0`: `query_cache_size = 0` / `query_cache_type = 0`; saved as `MARIADB_QUERY_CACHE` |
-| `SETUP_AUTO_UPDATES` | `0\|off\|no\|false`, `1\|on\|yes\|true` (any case; empty or other refused) | default `0`: unattended-upgrades off, `setup-build-refresh.timer` only for CPU-change recovery; `1` enables both; saved as `AUTO_UPDATES`; `--basic`/`--optimize auto_updates=` win |
+| `SETUP_AUTO_UPDATES` | removed in 1.22.73 | refused (there are no automatic updates; update each server with `--optimize`) |
 | `SETUP_ANUBIS` | same as above | default `0`; `1` enables the Anubis challenge; saved as `ANUBIS`; `--nginx anubis=` / `--optimize anubis=` win |
 | `SETUP_OPTIMIZE_APT` | `0` | skip this `--optimize` run's OS package step (update, upgrade, dist-upgrade, autoremove --purge, autoclean, clean); not saved |
 | `SETUP_WP_DB_SPLIT` | `0` | keep a WordPress `DB_USER` with global privileges |
@@ -1489,7 +1488,7 @@ Run logs (`setup_<timestamp>-<pid>.log`) and `diagnostics.log` go to the
 | `elastic` | stops and disables Elasticsearch |
 | `others` | disables `smartmontools` and `sysstat` |
 
-With the last build go the refresh timer, CPU-change unit, build lock and
+With the last build go the CPU-change unit, build lock and
 LLVM toolchain (with its apt.llvm.org source). Purged packages leave the apt
 pin, so the packaged version can be installed by hand.
 
@@ -1566,7 +1565,7 @@ missing or denied URLs.
 |---|---|
 | Source build failed | log in `/usr/local/lib/setup-*/logs/`; nothing activated. Fix disk/network/pinned version (`*-build.conf`) and re-run |
 | Build refuses: no space | needs 6 GB on the build cache filesystem and 2 GB on `/` |
-| nginx/PHP-FPM/Valkey down after hardware change or VM migration | by design: waiting for the native rebuild. Watch `journalctl -u setup-build-cpu -f`; check `status` of each build tool or `--diagnostics` `builds` |
+| nginx/PHP-FPM/Valkey down after hardware change or VM migration | by design: waiting for the native rebuild. Watch `journalctl -u setup-build-cpu -f`; check `status` of each build tool or `--diagnostics` `builds`. After two failed attempts in one boot the chain gives up: run `--optimize` (nothing retries on its own) |
 | "too little traffic, BOLT skipped" | not an error; next `--optimize` under traffic applies BOLT |
 | Line prefixed `# setup-nginx-build-off: ` | module not built (e.g. `sub_filter`, `limit_conn`); `nginx-build.sh restore` restores it |
 | `--php ext=NAME`: "cannot compile this extension" | not in the buildable list (shown); libraries outside the recipe (e.g. xsl) unsupported; imagick builds ImageMagick from source |
@@ -1602,7 +1601,7 @@ missing or denied URLs.
 | `/usr/local/lib/setup-valkey/` | `bin/`, `lto/`, `build.info`, `prev/`, `logs/`, `valkey-build.sh`, `valkey-build.conf` |
 | `/var/cache/setup-nginx-build`, `setup-php-build`, `setup-valkey-build` | sources for offline CPU-change rebuilds; keep |
 | `/etc/systemd/system/nginx.service`, `phpX.Y-fpm.service`, `valkey-server.service` | service units |
-| `setup-build-refresh.timer`, `setup-build-cpu.service`, `setup-nginx-build.service`, `setup-php-build@X.Y.service`, `setup-valkey-build.service` | build units (timer updates only with `AUTO_UPDATES=1`); `/run/setup-build.lock` serialises them |
+| `setup-build-cpu.service`, `setup-nginx-build.service`, `setup-php-build@X.Y.service`, `setup-valkey-build.service` | build units (no update timer since 1.22.73); `/run/setup-build.lock` serialises them |
 | `/etc/tmpfiles.d/setup-nginx.conf`, `setup-php.conf` | nginx temp/log dirs; `/run/php`, session dirs |
 | `/etc/apt/preferences.d/setup-source-builds` | pins packaged nginx and Valkey out (plus replaced packages, PHP included, on migrated hosts) |
 | `/etc/nginx/` | `conf.d/<domain>.conf`, `ssl/<domain>/`, `http.d/zz-setup-*.conf` |

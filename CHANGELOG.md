@@ -8,6 +8,55 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.73 (2026-12-16)
+
+Updates are manual, refused paths answer 404, and Centrifugo keeps a short
+history for reconnecting browsers.
+
+- **No automatic updates.**  Every server is updated only by
+  `setup.sh --optimize`.  The daily `setup-build-refresh.timer` and its
+  service are gone with the `refresh` subcommand of every build tool, and
+  unattended-upgrades is switched off on every `--basic`, `--optimize` and
+  `--domain` run, including hosts that opted in with `auto_updates=on`.
+  `auto_updates=` and `SETUP_AUTO_UPDATES` are refused with a message that
+  names this release.  The CPU-change rebuild at boot
+  (`setup-build-cpu.service`) stays: it is not an update.
+- **Migration (one release only).**  `--optimize` (and `--purge`) stops and
+  removes the refresh timer, its service, their drop-ins and `wants`
+  links, and drops the `AUTO_UPDATES=` line from `/etc/default/setup-tuning`.
+  The plan of a dry run names what it would remove.  Every block is tagged
+  `MIGRATION 1.22.73` and goes in 1.22.74, once every host has run
+  `--optimize` on this release.
+- **Refused paths answer 404 (server-configs-nginx 1.7.28).**  `deny all`
+  logged "access forbidden by rule" at error level for every scanner probe;
+  the tree now answers `return 404`, which logs nothing and is still
+  counted by the 404 limiter.  Method restrictions (`limit_except`) keep
+  their 403.  `--optimize` also rewrites the two refusal lines that the
+  PHP template put into existing vhosts, and the Chevereto template's
+  `return 403`, when they are still exactly as the template wrote them;
+  any other operator line is left alone, and `nginx -t` failing puts the
+  files back (migration, tagged for removal in 1.22.74).
+- **Centrifugo reconnect recovery.**  The main namespace keeps a
+  32-message, 120 s history with `force_recovery`, the USS Accelerator
+  add-on's recommended settings, so a browser that reconnects catches up
+  from Centrifugo instead of through PHP.  A namespace change is applied by
+  SIGHUP: open sockets stay up.
+- `--purge` now counts every purge step's failure in its exit status (only
+  `basic` did).
+- Tests: `t-manual-updates.sh` replaces `t-auto-updates.sh`;
+  `t-forbidden-404.sh` checks the tree and the vhost rewrite;
+  `security-probe.sh` expects 404 for every refused path, plants files
+  that exist and must not run, and checks that no "access forbidden" line
+  reaches the error log.
+- Tested on the Xeon E-2236 test host: a full 1.22.72 install with
+  `auto_updates=on` and XenForo, Chevereto and PHP vhosts, a reboot, then
+  two `--optimize` runs of this release.  The first removed the timer, its
+  service and the `AUTO_UPDATES` line, disabled unattended-upgrades and
+  rewrote both vhosts; the second changed none of it.  Every refused path
+  the probe requested then answered 404 and logged nothing.  The vhosts
+  had no application behind them, so the probe's application checks were
+  not covered by this run.
+
 ## 1.22.72 (2026-12-15)
 
 PHP before 8.5 builds again with PCRE2 10.50.

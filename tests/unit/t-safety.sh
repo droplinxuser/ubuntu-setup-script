@@ -292,20 +292,20 @@ NGINX_ROOT=/etc/nginx
 SETUP_WATCHDOG_SRC=$TMP/evil
 CENTRIFUGO_VERSION=\$(touch $pwned)
 NODE_MAJOR=\`touch $pwned\`
-AUTO_UPDATES="\$(touch $pwned)"
+SERVICE_WATCHDOG="\$(touch $pwned)"
 EOF
 out=$(env -i PATH="$PATH" bash -c '
-  unset PHP_PGO ANUBIS XF_JOB_CRON CENTRIFUGO_DOMAINS PHP_EXT_EXTRA PHP_OPCACHE_FILE_OVERRIDE NGINX_ROOT SETUP_WATCHDOG_SRC CENTRIFUGO_VERSION NODE_MAJOR AUTO_UPDATES
+  unset PHP_PGO ANUBIS XF_JOB_CRON CENTRIFUGO_DOMAINS PHP_EXT_EXTRA PHP_OPCACHE_FILE_OVERRIDE NGINX_ROOT SETUP_WATCHDOG_SRC CENTRIFUGO_VERSION NODE_MAJOR SERVICE_WATCHDOG
   eval "$(sed -n "/^SETUP_TUNING_KEYS=/p; /^setup_tuning_load() {/,/^}/p" "$1")"
   SETUP_TUNING_REFUSED=""
   setup_tuning_load "$2"
-  printf "%s|" "${PHP_PGO-}" "${ANUBIS-}" "${XF_JOB_CRON-}" "${CENTRIFUGO_DOMAINS-}" "${PHP_EXT_EXTRA-}" "${PHP_OPCACHE_FILE_OVERRIDE-}" "${NGINX_ROOT-unset}" "${SETUP_WATCHDOG_SRC-unset}" "${CENTRIFUGO_VERSION-unset}" "${NODE_MAJOR-unset}" "${AUTO_UPDATES-unset}"
+  printf "%s|" "${PHP_PGO-}" "${ANUBIS-}" "${XF_JOB_CRON-}" "${CENTRIFUGO_DOMAINS-}" "${PHP_EXT_EXTRA-}" "${PHP_OPCACHE_FILE_OVERRIDE-}" "${NGINX_ROOT-unset}" "${SETUP_WATCHDOG_SRC-unset}" "${CENTRIFUGO_VERSION-unset}" "${NODE_MAJOR-unset}" "${SERVICE_WATCHDOG-unset}"
   printf "refused=%s" "$SETUP_TUNING_REFUSED"' _ "$ROOT/setup.sh" "$TF")
 check "tuning file: plain, export, quoted and %q values are read as data" \
   has "$out" '0|1|1|a.example,b.example|redis,imagick|a b"c|'
 check "tuning file: path keys (NGINX_ROOT, SETUP_WATCHDOG_SRC) are not read" has "$out" '|unset|unset|'
 check "tuning file: \$(...) and backtick values are refused, not run" test ! -e "$pwned"
-check "tuning file: the refused keys are named" has "$out" 'refused=CENTRIFUGO_VERSION NODE_MAJOR AUTO_UPDATES'
+check "tuning file: the refused keys are named" has "$out" 'refused=CENTRIFUGO_VERSION NODE_MAJOR SERVICE_WATCHDOG'
 
 # ---------------------------------------------------------------------------
 # 1.22.70: pinned nginx tree and backup utility

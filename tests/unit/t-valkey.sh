@@ -1114,8 +1114,8 @@ check "bolt_tolerant keeps bolt=noperf (no 'skipped' over the recorded reason)" 
 printf 'valkey=9.0.1\nbolt=0\n' > "$T1/root/build.info"
 rs_tool "SELF=$RS/fail-bolt.sh; bolt_tolerant"
 check "bolt_tolerant still records bolt=skipped for a transient failure" grep -qx 'bolt=skipped' "$T1/root/build.info"
-check "cmd_bolt keeps one perf_record_die (transient failures) and cmd_refresh retries only bolt=0" \
-  bash -c 'b=$(sed -n "/^cmd_refresh()/,/^}/p" "$1"); [[ $(grep -c perf_record_die "$1") == 1 && $b == *"[[ \$(info_get \"\$INFO\" bolt) == 0 ]]"* ]]' _ "$ROOT/tools/valkey-build.sh"
+check "cmd_bolt keeps one perf_record_die (transient failures) and cmd_retune retries only bolt=0" \
+  bash -c 'b=$(sed -n "/^cmd_retune()/,/^}/p" "$1"); [[ $(grep -c perf_record_die "$1") == 1 && $b == *"[[ \$(info_get \"\$INFO\" bolt) == 0 ]]"* ]]' _ "$ROOT/tools/valkey-build.sh"
 
 # The real cmd_bolt past perf: perf2bolt and llvm-bolt stubs write their -o
 # file, so the swap and its one restart run.  The marker from a deferred
@@ -1165,7 +1165,7 @@ check "fresh install: the BOLT binary does not start: 'restart' puts the LTO bui
   bash -c '[[ $2 == *"back on the LTO build"* && $(grep -c . "$3") == 2 && $(head -n1 "$1/bin/valkey-server") == "#!/bin/sh" && $(grep -x "bolt=0" "$1/build.info") == bolt=0 && ! -e $1/restart-pending ]]' _ "$T1/root" "$out" "$T1/restarts"
 rs_bolt_swap_setup x; printf '0\n' > "$T1/active"
 out=$(rs_tool "$RS_SWAP")
-check "cmd_bolt without VALKEY_BUILD_NO_START still refuses a unit that is down (refresh, rebuild unchanged)" \
+check "cmd_bolt without VALKEY_BUILD_NO_START still refuses a unit that is down (retune, rebuild unchanged)" \
   bash -c '[[ $2 == *"rc=1"* && $2 == *"not running on the compiled unit"* && $(grep -c . "$3") == 0 && $(cat "$1/bin/valkey-server") != out ]]' _ "$T1/root" "$out" "$T1/restarts"
 rs_setup; printf '0\n' > "$T1/active"
 rs_tool 'VALKEY_BUILD_NO_START=1 cmd_activate >/dev/null 2>&1'

@@ -14,8 +14,8 @@
 #     the CLI), the build.info fields, every failure stage leaving the live
 #     files as they were, the retry cap, the opt-out, the cheap skips, the
 #     timeout;
-#   - the cmd_build wiring (static), the pair check, the rebuild / CPU /
-#     refresh chains and `status`.
+#   - the cmd_build wiring (static), the pair check, the rebuild / CPU
+#     chains, `retune` and `status`.
 # No root, no network, no compiler: every binary is a fake.
 # Usage: bash tests/unit/t-php-pgo.sh
 # shellcheck disable=SC2016,SC2034,SC2317,SC2329
@@ -263,11 +263,11 @@ check "pgo_enabled: \$(...) is never run and means on" test "$(en 'PHP_PGO=$(tou
 check "pgo_enabled: a CR (a file saved on Windows) means on" test "$(en $'PHP_PGO=0\r')" = on
 check "pgo_enabled: the last line wins" test "$(en $'PHP_PGO=0\nPHP_PGO=1')" = on
 check "pgo_enabled: the last line wins (off last)" test "$(en $'PHP_PGO=1\nPHP_PGO=off')" = off
-d=$TMP/au; mkdir -p "$d"; printf 'AUTO_UPDATES="on"\n' > "$d/setup-tuning"
-check "build_auto_updates still reads AUTO_UPDATES the same way (shared parser)" test "$(T "$d" 'build_auto_updates')" = 1
-check "build_auto_updates_line_word: an unquoted assignment" test "$(P 'build_auto_updates_line_word "export AUTO_UPDATES=yes # c"')" = yes
-check "build_auto_updates_line_word: another key is no AUTO_UPDATES line" \
-  test "$(P 'build_auto_updates_line_word "PHP_PGO=1" && echo assigned || echo none')" = none
+d=$TMP/tv; mkdir -p "$d"; printf 'ANUBIS="on"\n' > "$d/setup-tuning"
+check "build_tuning_value reads another key with the same parser" test "$(T "$d" 'build_tuning_value ANUBIS')" = on
+check "build_tuning_word: an unquoted export assignment" test "$(P 'build_tuning_word ANUBIS "export ANUBIS=yes # c"')" = yes
+check "build_tuning_word: another key is no line for KEY" \
+  test "$(P 'build_tuning_word ANUBIS "PHP_PGO=1" && echo assigned || echo none')" = none
 
 # ---------------------------------------------------------------------------
 # 2. The retry rules
@@ -870,23 +870,24 @@ check "rebuild: the PGO lock wait is bounded by what is left of the unit's time"
   bash -c 'sed -n "/^cmd_rebuild() {/,/^}/p" "$1" | grep -qF "SETUP_BUILD_LOCK_TIMEOUT=\$left bash \"\$SELF\" pgo"' _ "$ROOT/tools/php-build.sh"
 check "rebuild-cpu: no PGO in the CPU chain (the unit is down until the plain build serves)" \
   bash -c '! sed -n "/^cmd_rebuild_cpu() {/,/^}/p" "$1" | grep -qE "pgo|SELF"' _ "$ROOT/tools/php-build.sh"
-refresh() { # pgo-state bolt-state [PHP_BUILD_PGO] -> the calls
-  local d=$O/refresh-$RANDOM
+# `retune` (queued by --upgrade-php; 1.22.73: no daily refresh runs it).
+retune() { # pgo-state bolt-state [PHP_BUILD_PGO] -> the calls
+  local d=$O/retune-$RANDOM
   rm -rf "$d"; PGO_STATE=$1 BOLT=$2 mk_sandbox "$d" 8.4
-  T "$d" 'setup_run_active() { return 1; }; cmd_check() { echo current; return 0; }; unit_runs_build() { return 0; }
-    : > "$CALLS"; cmd_refresh; cat "$CALLS"' "${3:+export PHP_BUILD_PGO=$3}"
+  T "$d" 'setup_run_active() { return 1; }; cpu_fingerprint_matches() { return 0; }; unit_runs_build() { return 0; }
+    : > "$CALLS"; cmd_retune; cat "$CALLS"' "${3:+export PHP_BUILD_PGO=$3}"
 }
-check "refresh: a PGO pass that applied leaves BOLT for the next refresh (cold workers)" \
-  bash -c '[[ $(grep -E "^(pgo|bolt) " <<<"$1" | tr "\n" " ") == "pgo 8.4 " ]]' _ "$(refresh 0 0)"
-check "refresh: a due PGO pass that did not apply runs before the BOLT retry" \
-  bash -c '[[ $(grep -E "^(pgo|bolt) " <<<"$1" | tr "\n" " ") == "pgo 8.4 bolt 8.4 " ]]' _ "$(FAKE_PGO_RC=3 refresh 0 0)"
-check "refresh: a training no site answered waits for --optimize (no instrumented build daily)" \
-  bash -c '[[ $(grep -E "^(pgo|bolt) " <<<"$1" | tr "\n" " ") == "bolt 8.4 " ]]' _ "$(refresh skipped:noanswer 0)"
-check "refresh: pgo=1 runs only the BOLT retry" bash -c '[[ $(grep -E "^(pgo|bolt) " <<<"$1" | tr "\n" " ") == "bolt 8.4 " ]]' _ "$(refresh 1 0)"
-check "refresh: pgo=1 and bolt=1 run nothing" bash -c '! grep -qE "^(pgo|bolt) " <<<"$1"' _ "$(refresh 1 1)"
-check "refresh: PGO off runs no pass and no rebuild" bash -c '! grep -qE "^(pgo|systemctl start)" <<<"$1"' _ "$(refresh off 1 0)"
-check "refresh: a failure at the retry cap is not retried" bash -c '[[ $(grep -E "^(pgo|bolt) " <<<"$1" | tr "\n" " ") == "bolt 8.4 " ]]' \
-  _ "$(PGO_TRIES=2 refresh failed:train 0)"
+check "retune: a PGO pass that applied leaves BOLT for the next retune or --optimize (cold workers)" \
+  bash -c '[[ $(grep -E "^(pgo|bolt) " <<<"$1" | tr "\n" " ") == "pgo 8.4 " ]]' _ "$(retune 0 0)"
+check "retune: a due PGO pass that did not apply runs before the BOLT retry" \
+  bash -c '[[ $(grep -E "^(pgo|bolt) " <<<"$1" | tr "\n" " ") == "pgo 8.4 bolt 8.4 " ]]' _ "$(FAKE_PGO_RC=3 retune 0 0)"
+check "retune: a training no site answered waits for --optimize (no instrumented build here)" \
+  bash -c '[[ $(grep -E "^(pgo|bolt) " <<<"$1" | tr "\n" " ") == "bolt 8.4 " ]]' _ "$(retune skipped:noanswer 0)"
+check "retune: pgo=1 runs only the BOLT retry" bash -c '[[ $(grep -E "^(pgo|bolt) " <<<"$1" | tr "\n" " ") == "bolt 8.4 " ]]' _ "$(retune 1 0)"
+check "retune: pgo=1 and bolt=1 run nothing" bash -c '! grep -qE "^(pgo|bolt) " <<<"$1"' _ "$(retune 1 1)"
+check "retune: PGO off runs no pass and no rebuild" bash -c '! grep -qE "^(pgo|systemctl start)" <<<"$1"' _ "$(retune off 1 0)"
+check "retune: a failure at the retry cap is not retried" bash -c '[[ $(grep -E "^(pgo|bolt) " <<<"$1" | tr "\n" " ") == "bolt 8.4 " ]]' \
+  _ "$(PGO_TRIES=2 retune failed:train 0)"
 
 # ---------------------------------------------------------------------------
 # 12. status

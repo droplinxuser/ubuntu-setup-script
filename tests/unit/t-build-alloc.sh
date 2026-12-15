@@ -7,7 +7,7 @@
 #     deleted): PHP_BUILD_MALLOC=glibc, PHP_BUILD_MALLOC=jemalloc and nginx's
 #     MALLOC option (nginx always links glibc's malloc).  PHP reads no
 #     PHP_BUILD_MALLOC or BOLT_NOLBR any more (always mimalloc, never a die,
-#     so the daily refresh cannot loop on it); a PHP build made with another
+#     so a build cannot loop on it); a PHP build made with another
 #     allocator is stale; the default keys (nginx tls_opts= of aws-lc, the
 #     PHP library cache key with mimalloc) are pinned;
 #   - OpenSSL resolution: PHP 8.1 gets the newest 3.x, 8.2+ the newest release.
@@ -160,7 +160,7 @@ check "php check: ... also while PHP_BUILD_MALLOC=glibc is still set (not read, 
   bash -c '[[ $1 == *"malloc glibc -> mimalloc"* && $1 == *rc=10* && $1 != *ERROR* ]]' _ "$(pck glibc 'malloc=glibc\n')"
 check "php check: a default build (mimalloc, BOLTed) is current" \
   bash -c '[[ $1 == *current* && $1 == *rc=0* ]]' _ "$(pck "" 'malloc=mimalloc\nbolt=1\n')"
-check "php check: a mimalloc build stays current under a leftover PHP_BUILD_MALLOC (no daily rebuild loop)" \
+check "php check: a mimalloc build stays current under a leftover PHP_BUILD_MALLOC (no rebuild loop on every --optimize)" \
   bash -c '[[ $1 == *current* && $1 == *rc=0* && $1 != *ERROR* ]]' _ "$(pck mimaloc 'malloc=mimalloc\nbolt=1\n')"
 # CPU rebuild (exact versions): the recorded mimalloc version is reused; a
 # build that never recorded one cannot be rebuilt exactly (cmd_build then

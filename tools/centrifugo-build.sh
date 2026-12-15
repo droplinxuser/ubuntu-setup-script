@@ -40,7 +40,6 @@
 #                                   ROOT/restart-pending for the caller)
 #   centrifugo-build.sh update      stage + activate
 #   centrifugo-build.sh rollback    prev -> current, restart, /health
-#   centrifugo-build.sh refresh     daily timer: update when check says stale
 #   centrifugo-build.sh check       0 current, 2 lookup failed, 10 stale
 #   centrifugo-build.sh layout      user, dirs, defaults stub, unit, link
 #   centrifugo-build.sh ensure-user | versions | status | unit-text
@@ -107,8 +106,8 @@ bin_reports() { # binary version
 # ---------------------------------------------------------------- versions
 # The version asked for: CENTRIFUGO_BUILD_WANT (setup.sh's version= of
 # this run, persisted only after it), else the host pin CENTRIFUGO_VERSION
-# in /etc/default/setup-tuning (read, never sourced: the refresh timer
-# passes no WANT), else the conf.  "pin" means the conf, so an explicit
+# in /etc/default/setup-tuning (read, never sourced: a manual run passes no
+# WANT), else the conf.  "pin" means the conf, so an explicit
 # version=pin never falls back to the host's older pin.
 want_spec() {
   local v=${CENTRIFUGO_BUILD_WANT:-}
@@ -165,10 +164,6 @@ resolve_all() {
 run_locked() { # command [args]
   if [[ ${SETUP_BUILD_LOCK_HELD:-0} == 1 ]]; then dispatch "$@"; return; fi
   build_lock_run env SETUP_BUILD_LOCK_HELD=1 "$BASH" "$SELF" "$@"
-}
-lock_busy() {
-  [[ ${SETUP_BUILD_LOCK_HELD:-0} == 1 ]] && return 1
-  command -v flock >/dev/null 2>&1 && ! flock -n "$BUILD_LOCK" true 2>/dev/null
 }
 
 # ------------------------------------------------------- download, verify
@@ -261,8 +256,8 @@ cmd_stage() { # [version]
 
 # ----------------------------------------------------------------- layout
 # LimitNOFILE: CENTRIFUGO_LIMIT_NOFILE from setup.sh (its planner), else the
-# value the current unit carries (a timer-driven update must not undo what
-# the last setup.sh run planned), never below 65536.
+# value the current unit carries (a manual update must not undo what the
+# last setup.sh run planned), never below 65536.
 unit_nofile() {
   local v=${CENTRIFUGO_LIMIT_NOFILE:-}
   if ! [[ $v =~ ^[0-9]+$ ]]; then
@@ -523,19 +518,6 @@ cmd_check() {
   echo current
 }
 
-cmd_refresh() {
-  local rc=0 out
-  unit_is_ours || { say "refresh skipped: centrifugo.service is not setup.sh's unit"; return 0; }
-  lock_busy && { say "refresh skipped: build lock held"; return 0; }
-  out=$(cmd_check 2>/dev/null) || rc=$?
-  case $rc in
-    0)  ;;
-    10) say "Centrifugo refresh: $out"; "$BASH" "$SELF" update || say "Centrifugo refresh: update failed; the running binary keeps serving" ;;
-    *)  say "Centrifugo refresh: version lookup failed; the running binary stays" ;;
-  esac
-  return 0
-}
-
 cmd_status() {
   local act
   if [[ -f $INFO ]]; then
@@ -569,14 +551,13 @@ main() {
   local cmd=${1:-status}
   case $cmd in
     stage|activate|update|rollback) need_root; run_locked "$@" ;;
-    refresh)     cmd_refresh ;;
     check)       cmd_check ;;
     versions)    resolve_all ;;
     layout)      cmd_layout ;;
     ensure-user) cmd_ensure_user ;;
     status)      cmd_status ;;
     unit-text)   unit_text ;;
-    *) die "usage: $0 stage [X.Y.Z]|activate|update [X.Y.Z]|rollback|refresh|check|layout|ensure-user|versions|status|unit-text" ;;
+    *) die "usage: $0 stage [X.Y.Z]|activate|update [X.Y.Z]|rollback|check|layout|ensure-user|versions|status|unit-text" ;;
   esac
 }
 

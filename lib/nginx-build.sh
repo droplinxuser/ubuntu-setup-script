@@ -10,8 +10,9 @@
 # serving.  This file writes what the tool does not own: our own
 # /etc/systemd/system/nginx.service (the binary under ROOT, never a /usr
 # path), tmpfiles.d/setup-nginx.conf (/var/cache/nginx/*_temp and the log
-# directory, created before any `nginx -t`), the build units and the daily
-# refresh timer shared with the PHP and Valkey builds.
+# directory, created before any `nginx -t`) and the build units, among them
+# the CPU-change unit shared with the PHP and Valkey builds.  There is no
+# update timer (1.22.73): builds change only on setup.sh runs.
 #
 # Interfaces (design 1.22.0, REVISION 3):
 #   nginx_build_ensure MODE CONTEXT OUT  MODE build-only|activate|full,
@@ -22,7 +23,7 @@
 #   nginx_build_purge                    --purge nginx
 #   nginx_build_status                   read-only lines for diagnostics
 #   nginx_unit_text, nginx_tmpfiles_text, nginx_build_unit_text,
-#   setup_build_cpu_unit_text, setup_build_refresh_unit_text, setup_build_refresh_timer_text
+#   setup_build_cpu_unit_text
 #   setup_build_install_shared_units, setup_build_remove_shared_units_if_last [COMPONENT]
 #   NGINX_BUILD_STAGING (the candidate install_nginx tests on a fresh host)
 #   NGINX_ROOT, NGINX_BIN (the binary every caller runs), NGINX_LINK (operators' shell link)
@@ -39,8 +40,8 @@ NGINX_BUILD_CACHE=${NGINX_BUILD_CACHE:-/var/cache/setup-nginx-build}
 # tests and fits the fresh tree with it).
 NGINX_BUILD_STAGING=${NGINX_BUILD_STAGING:-${NGINX_ROOT}/staging}
 # The fit's record of what it commented out in /etc/nginx, and the part of
-# it already shown in a setup.sh report (the refresh timer and nginx's
-# ExecStartPre comment out too, but only the journal sees those runs; R88).
+# it already shown in a setup.sh report (nginx's ExecStartPre and the CPU
+# chain comment out too, but only the journal sees those runs; R88).
 NGINX_DISABLED_LIST="${NGINX_ROOT}/build/disabled.list"
 NGINX_DISABLED_SEEN="${NGINX_ROOT}/build/disabled.reported"
 NGINX_PIDFILE=/run/nginx.pid
@@ -49,16 +50,12 @@ NGINX_UNIT_FILE=${NGINX_UNIT_FILE:-${NGINX_SYSTEMD_DIR}/nginx.service}
 NGINX_TMPFILES=${NGINX_TMPFILES:-/etc/tmpfiles.d/setup-nginx.conf}
 NGINX_BUILD_UNIT=${NGINX_BUILD_UNIT:-${NGINX_SYSTEMD_DIR}/setup-nginx-build.service}
 SETUP_BUILD_CPU_UNIT=${SETUP_BUILD_CPU_UNIT:-${NGINX_SYSTEMD_DIR}/setup-build-cpu.service}
-SETUP_BUILD_REFRESH_UNIT=${SETUP_BUILD_REFRESH_UNIT:-${NGINX_SYSTEMD_DIR}/setup-build-refresh.service}
-SETUP_BUILD_REFRESH_TIMER=${SETUP_BUILD_REFRESH_TIMER:-${NGINX_SYSTEMD_DIR}/setup-build-refresh.timer}
 SETUP_BUILD_LOCK_FILE=${SETUP_BUILD_LOCK:-/run/setup-build.lock}
-# Where each component's copy of build-common.sh lives; the shared units run
-# whichever exists (a host can lose nginx's build and keep PHP's, or keep
-# only Centrifugo's release binary, which the refresh timer updates too).
-SETUP_BUILD_COMMON_COPIES="${NGINX_ROOT}/build-common.sh /usr/local/lib/setup-php/build-common.sh /usr/local/lib/setup-valkey/build-common.sh /usr/local/lib/setup-centrifugo/build-common.sh"
+# Where each compiled component's copy of build-common.sh lives; the CPU
+# unit runs whichever exists (a host can lose nginx's build and keep PHP's).
+SETUP_BUILD_COMMON_COPIES="${NGINX_ROOT}/build-common.sh /usr/local/lib/setup-php/build-common.sh /usr/local/lib/setup-valkey/build-common.sh"
 SETUP_BUILD_PHP_ROOT=${PHP_BUILD_ROOT:-/usr/local/lib/setup-php}
 SETUP_BUILD_VALKEY_ROOT=${VALKEY_BUILD_ROOT:-/usr/local/lib/setup-valkey}
-SETUP_BUILD_CENTRIFUGO_ROOT=${CENTRIFUGO_BUILD_ROOT:-/usr/local/lib/setup-centrifugo}
 
 # ------------------------------------------------------------------ texts
 # PIDFile, --pid-path and server-configs-nginx's `pid` are all /run/nginx.pid.
@@ -130,9 +127,9 @@ ExecStart=${NGINX_BUILD_TOOL} rebuild
 EOF
 }
 
-# The chain command of the shared units: the first build-common.sh copy that
+# The chain command of the CPU unit: the first build-common.sh copy that
 # exists ($$ is a literal $ for systemd).
-_setup_build_chain_exec() { # cpu|refresh
+_setup_build_chain_exec() { # cpu
   local c list=""
   for c in $SETUP_BUILD_COMMON_COPIES; do list+="$c "; done
   printf "/bin/sh -c 'for c in %s; do [ -f \"\$\$c\" ] && exec /bin/bash \"\$\$c\" chain %s; done; echo \"setup-build: no build tool installed\"'" "${list% }" "$1"
@@ -162,37 +159,6 @@ ExecStart=$(_setup_build_chain_exec cpu)
 EOF
 }
 
-setup_build_refresh_unit_text() {
-  cat <<EOF
-# Managed by setup.sh (lib/nginx-build.sh).
-[Unit]
-Description=Daily refresh of the compiled nginx, PHP and Valkey: newer upstream releases with AUTO_UPDATES=1, else only a failed CPU-change rebuild and missing PGO/BOLT passes (setup.sh)
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-$(_setup_build_service_props)
-TimeoutStartSec=6h
-ExecStart=$(_setup_build_chain_exec refresh)
-EOF
-}
-
-setup_build_refresh_timer_text() {
-  cat <<'EOF'
-# Managed by setup.sh (lib/nginx-build.sh).
-[Unit]
-Description=Daily refresh of the compiled nginx, PHP and Valkey (setup.sh)
-
-[Timer]
-OnCalendar=daily
-RandomizedDelaySec=4h
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-EOF
-}
-
 # ------------------------------------------------------------------ files
 # Write FILE with CONTENT when it differs; status 0 when it changed.
 setup_build_write() {
@@ -201,30 +167,26 @@ setup_build_write() {
   printf '%s\n' "$2" > "$1.new" && mv -f "$1.new" "$1"
 }
 
-# The CPU chain and the refresh timer, shared by every compiled component.
-# Status 0; NGINX_BUILD_UNITS_CHANGED=1 when a file changed.  The refresh
-# timer is always enabled: with AUTO_UPDATES=1 (1.22.38: off by default) it
-# installs newer upstream releases, otherwise it only retries a failed
-# CPU-change rebuild (build-common.sh build_chain_refresh).
+# The CPU chain unit, shared by every compiled component.  Status 0.  No
+# update timer is written (1.22.73: builds change only on setup.sh runs;
+# the 1.22.73 migration in lib/security.sh removes the old one).
 setup_build_install_shared_units() {
   local changed=0
   setup_build_write "$SETUP_BUILD_CPU_UNIT" "$(setup_build_cpu_unit_text)" && changed=1
-  setup_build_write "$SETUP_BUILD_REFRESH_UNIT" "$(setup_build_refresh_unit_text)" && changed=1
-  setup_build_write "$SETUP_BUILD_REFRESH_TIMER" "$(setup_build_refresh_timer_text)" && changed=1
   (( changed )) && systemctl daemon-reload 2>/dev/null
-  systemctl enable --now "${SETUP_BUILD_REFRESH_TIMER##*/}" >/dev/null 2>&1 || true
   return 0
 }
 
 # Is any compiled build left, other than component EXCEPT
-# (nginx|php|valkey|centrifugo, the one being purged)?  Centrifugo's release
-# binary counts: the refresh timer updates it.  Each root is tested on its own: one find over
+# (nginx|php|valkey, the one being purged)?  Centrifugo's release binary is
+# not -march specific and does not count (1.22.73: no update timer keeps the
+# shared units for it).  Each root is tested on its own: one find over
 # several roots exits 1 when any root is missing, even after it printed a
 # match, and under setup.sh's pipefail that read as "nothing left" (R81).
 _setup_build_left() { # [except]
   local except=${1:-} d hit
   if [[ $except != nginx && -f ${NGINX_ROOT}/build/build.info ]]; then return 0; fi
-  for d in php:"$SETUP_BUILD_PHP_ROOT" valkey:"$SETUP_BUILD_VALKEY_ROOT" centrifugo:"$SETUP_BUILD_CENTRIFUGO_ROOT"; do
+  for d in php:"$SETUP_BUILD_PHP_ROOT" valkey:"$SETUP_BUILD_VALKEY_ROOT"; do
     [[ ${d%%:*} == "$except" ]] && continue
     d=${d#*:}
     [[ -d $d ]] || continue
@@ -234,16 +196,15 @@ _setup_build_left() { # [except]
   return 1
 }
 
-# Last-consumer rule (R81): the CPU chain, the refresh timer and the lock go
+# Last-consumer rule (R81): the CPU chain unit and the lock go
 # with the last remaining build.  Every component's purge calls it after
 # removing its own root, naming itself (nginx_build_purge: nginx; PHP's and
 # Valkey's purges: php / valkey).  Without an argument it removes the shared
 # units only when no build at all is left.
 setup_build_remove_shared_units_if_last() { # [component being purged]
   _setup_build_left "${1:-}" && return 0
-  systemctl disable --now "${SETUP_BUILD_REFRESH_TIMER##*/}" >/dev/null 2>&1 || true
-  systemctl stop "${SETUP_BUILD_CPU_UNIT##*/}" "${SETUP_BUILD_REFRESH_UNIT##*/}" >/dev/null 2>&1 || true
-  rm -f "$SETUP_BUILD_CPU_UNIT" "$SETUP_BUILD_REFRESH_UNIT" "$SETUP_BUILD_REFRESH_TIMER" "$SETUP_BUILD_LOCK_FILE"
+  systemctl stop "${SETUP_BUILD_CPU_UNIT##*/}" >/dev/null 2>&1 || true
+  rm -f "$SETUP_BUILD_CPU_UNIT" "$SETUP_BUILD_LOCK_FILE"
   return 0
 }
 
@@ -321,7 +282,7 @@ _nginx_build_enable_if_running() {
 }
 
 # Report what the fit commented out in /etc/nginx outside a setup.sh run
-# (nginx's ExecStartPre `pre`, the refresh timer's activate, the CPU chain):
+# (nginx's ExecStartPre `pre`, the CPU chain, a manual tool run):
 # those runs only reach the journal, and a removed limit_conn must reach the
 # operator's report (R88).  Lines already shown are remembered.
 _nginx_build_report_disabled() { # out
@@ -332,9 +293,9 @@ _nginx_build_report_disabled() { # out
     grep -qxF -- "$l" "$NGINX_DISABLED_SEEN" 2>/dev/null && continue
     d=${l##* }; where=${l% *}
     if [[ $d == limit_conn* ]]; then
-      "$out" "- **nginx: commented out $d in $where: security control removed (operator rule 1.21.71: limit_conn is not compiled in); done by nginx's start check, the CPU-change rebuild or the daily refresh**"
+      "$out" "- **nginx: commented out $d in $where: security control removed (operator rule 1.21.71: limit_conn is not compiled in); done by nginx's start check or the CPU-change rebuild**"
     else
-      "$out" "- nginx: commented out $d in $where (module not compiled in; done by nginx's start check, the CPU-change rebuild or the daily refresh; \`${NGINX_BUILD_TOOL} restore\` puts it back)"
+      "$out" "- nginx: commented out $d in $where (module not compiled in; done by nginx's start check or the CPU-change rebuild; \`${NGINX_BUILD_TOOL} restore\` puts it back)"
     fi
   done < "$NGINX_DISABLED_LIST"
   _nginx_build_disabled_seen
@@ -560,7 +521,7 @@ _nginx_build_bolt() { # out
     3) if grep -q 'BOLT skipped until the next build' <<<"$NGINX_BUILD_LAST_OUT"; then
          "$out" "- nginx: BOLT not possible on this host ($(grep -m1 -E 'no branch samples|cannot sample' <<<"$NGINX_BUILD_LAST_OUT" | sed 's/^nginx: //')); not retried until the next build"
        else
-         "$out" "- nginx: BOLT skipped ($(grep -m1 -E 'skipped|too little' <<<"$NGINX_BUILD_LAST_OUT" | sed 's/^nginx: //')); the next --optimize or the daily refresh retries under load"
+         "$out" "- nginx: BOLT skipped ($(grep -m1 -E 'skipped|too little' <<<"$NGINX_BUILD_LAST_OUT" | sed 's/^nginx: //')); the next --optimize retries under load"
        fi ;;
     *) "$out" "- nginx: BOLT not applied ($(grep -m1 'ERROR:' <<<"$NGINX_BUILD_LAST_OUT" | sed 's/^ERROR: //')); the ThinLTO build keeps serving" ;;
   esac
@@ -621,15 +582,14 @@ nginx_build_plan() {
   fi
 }
 
-# Read-only lines for diagnostics (R80): build.info, CPU gate state, timers,
+# Read-only lines for diagnostics (R80): build.info, CPU gate state,
 # the newest build log.  Starts nothing and builds nothing.
 nginx_build_status() {
   local info=${NGINX_ROOT}/build/build.info log
   if [[ ! -f $info ]]; then printf 'nginx build: none in %s\n' "$NGINX_ROOT"; return 0; fi
   [[ -x $NGINX_BUILD_TOOL ]] && "$NGINX_BUILD_TOOL" status 2>/dev/null
   printf 'nginx build.info: %s\n' "$(grep -E '^(nginx|aws-lc|tls_lib|pcre2|zlib-ng|brotli|ngx-brotli|llvm|recipe|bolt|built|patched_ok|fallback_from)=' "$info" | tr '\n' ' ')"
-  printf 'setup-build-cpu.service: %s; setup-build-refresh.timer: %s\n' \
-    "$(systemctl is-active setup-build-cpu.service 2>/dev/null || true)" "$(systemctl is-active setup-build-refresh.timer 2>/dev/null || true)"
+  printf 'setup-build-cpu.service: %s\n' "$(systemctl is-active setup-build-cpu.service 2>/dev/null || true)"
   log=$(find "${NGINX_ROOT}/logs" -maxdepth 1 -name 'nginx-*.log' -printf '%T@ %p\n' 2>/dev/null | sort -rn | sed -n '1s/^[^ ]* //p')
   [[ -n $log ]] && printf 'nginx newest build log: %s\n' "$log"
   return 0
@@ -638,7 +598,7 @@ nginx_build_status() {
 # --purge nginx: our unit, the build, its tool root, links, tmpfiles and
 # build units go; /etc/nginx, /var/www/logs/nginx, /var/backups/setup-1.22
 # and any cache a vhost keeps under /var/cache/nginx stay.  The shared
-# CPU/refresh units and LLVM go only with the last build.
+# CPU-change unit and LLVM go only with the last build.
 nginx_build_purge() {
   local t
   systemctl disable --now nginx.service >/dev/null 2>&1 || true

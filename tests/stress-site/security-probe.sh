@@ -50,31 +50,39 @@ probe() {
 # 127.0.0.1 (curl against the LAN address of the same host sources it).
 EXT_IP=${EXT_IP:-$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' || true)}
 [[ -n $EXT_IP ]] || EXT_IP=$IP
+# nginx tree 1.7.28: refused paths answer `return 404`, which logs nothing;
+# `deny all` logged "access forbidden by rule" for every probe.  The error
+# logs are measured around the path probes (as root on the host itself).
+NGX_LOGS=${NGX_LOGS:-/var/www/logs/nginx}
+forbidden_lines() { cat "$NGX_LOGS"/*error.log 2>/dev/null | grep -c 'access forbidden by rule' || true; }
+FORBIDDEN_BEFORE=-1
+[[ -r $NGX_LOGS && $EUID -eq 0 ]] && FORBIDDEN_BEFORE=$(forbidden_lines)
 if has wp; then
 echo "################ WordPress ($WP)"
 # Hidden files, dumps and editor backup copies
-probe "wp .env is hidden"                 "$WP" /.env 403 404
-probe "wp .git/config is hidden"          "$WP" /.git/config 403 404
-probe "wp wp-config.php is not served"    "$WP" /wp-config.php 403 404
-probe "wp wp-config.php.bak is denied"    "$WP" /wp-config.php.bak 403 404
-probe "wp wp-config.php~ is denied"       "$WP" /wp-config.php~ 403 404
-probe "wp wp-config.php.swp is denied"    "$WP" /wp-config.php.swp 403 404
-probe "wp root dump is denied"            "$WP" /backup.zip 403 404
-probe "wp root sql dump is denied"        "$WP" /site.sql 403 404
+probe "wp .env is hidden"                 "$WP" /.env 404
+probe "wp .git/config is hidden"          "$WP" /.git/config 404
+probe "wp wp-config.php is not served"    "$WP" /wp-config.php 404
+probe "wp wp-config.php.bak is denied"    "$WP" /wp-config.php.bak 404
+probe "wp wp-config.php~ is denied"       "$WP" /wp-config.php~ 404
+probe "wp wp-config.php.swp is denied"    "$WP" /wp-config.php.swp 404
+probe "wp root dump is denied"            "$WP" /backup.zip 404
+probe "wp root sql dump is denied"        "$WP" /site.sql 404
 # Compressed dumps below the root (1.21.66): only .sql/.sql.gz were denied at
 # any depth, so /wp-content/x.sql.zip was served.  The deny location answers
-# 403 whether or not the file exists, so 404 would mean the rule is missing.
-probe "wp nested .sql.zip dump is denied"  "$WP" /wp-content/audit.sql.zip 403
-probe "wp nested .sql.bz2 dump is denied"  "$WP" /wp-content/uploads/audit.sql.bz2 403
-probe "wp nested .sql.zst dump is denied"  "$WP" /wp-content/audit.sql.zst 403
-probe "wp uploads are not executable"     "$WP" /wp-content/uploads/audit.php 403 404
-probe "wp uploads PHP suffix is denied"   "$WP" /wp-content/uploads/audit.php.jpg 403 404
-probe "wp cache directory is not PHP"     "$WP" /wp-content/cache/audit.php 403 404
+# 404 whether or not the file exists (nginx tree 1.7.28: no 403 any more);
+# the planted-file section below proves the rule with a file that exists.
+probe "wp nested .sql.zip dump is denied"  "$WP" /wp-content/audit.sql.zip 404
+probe "wp nested .sql.bz2 dump is denied"  "$WP" /wp-content/uploads/audit.sql.bz2 404
+probe "wp nested .sql.zst dump is denied"  "$WP" /wp-content/audit.sql.zst 404
+probe "wp uploads are not executable"     "$WP" /wp-content/uploads/audit.php 404
+probe "wp uploads PHP suffix is denied"   "$WP" /wp-content/uploads/audit.php.jpg 404
+probe "wp cache directory is not PHP"     "$WP" /wp-content/cache/audit.php 404
 # 1.6.59: bundled libraries are never entry points (CVE-2017-9841, PHPUnit's
-# eval-stdin.php shipped inside plugins).  A deny answers 403 even for a
-# missing file; the old tree reached try_files (404) and ran existing files.
-probe "wp plugin vendor/ PHP is denied"  "$WP" /wp-content/plugins/audit/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php 403
-probe "wp theme node_modules/ PHP is denied" "$WP" /wp-content/themes/audit/node_modules/x/index.php 403
+# eval-stdin.php shipped inside plugins).  The rule answers 404 whether or not
+# the file exists; the old tree reached try_files and ran existing files.
+probe "wp plugin vendor/ PHP is denied"  "$WP" /wp-content/plugins/audit/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php 404
+probe "wp theme node_modules/ PHP is denied" "$WP" /wp-content/themes/audit/node_modules/x/index.php 404
 # WooCommerce/EDD paid files rely on an Apache .htaccess nginx never reads;
 # they must be internal-only.  Needs a fixture (a missing file is 404 anyway).
 WPROOT=/var/www/$WP/public
@@ -87,14 +95,14 @@ if [[ -w $WPROOT/wp-content/uploads ]]; then
 else
   printf 'SKIP  wp protected download folders (needs a writable local %s)\n' "$WPROOT"
 fi
-probe "wp debug.log is hidden"            "$WP" /wp-content/debug.log 403 404
-probe "wp xmlrpc.php is denied"           "$WP" /xmlrpc.php 403
+probe "wp debug.log is hidden"            "$WP" /wp-content/debug.log 404
+probe "wp xmlrpc.php is denied"           "$WP" /xmlrpc.php 404
 # WordPress's own scheduler posts to wp-cron.php from the loopback address,
 # so the endpoint must answer the server itself and nothing else.
-PROBE_IP=$EXT_IP probe "wp wp-cron.php is denied from the network" "$WP" /wp-cron.php 403
+PROBE_IP=$EXT_IP probe "wp wp-cron.php is denied from the network" "$WP" /wp-cron.php 404
 PROBE_IP=127.0.0.1 probe "wp wp-cron.php is reachable from loopback" "$WP" /wp-cron.php 200
-probe "wp install.php is denied"          "$WP" /wp-admin/install.php 403
-probe "wp setup-config.php is denied"     "$WP" /wp-admin/setup-config.php 403 404
+probe "wp install.php is denied"          "$WP" /wp-admin/install.php 404
+probe "wp setup-config.php is denied"     "$WP" /wp-admin/setup-config.php 404
 probe "wp PATH_INFO is not executed"      "$WP" /index.php/foo 404
 probe "wp dot segments are rejected"      "$WP" "/%2e%2e/%2e%2e/etc/passwd" 400 404
 probe "wp encoded dot segment is rejected" "$WP" "/index.php/%2e%2e/wp-config.php" 400 404
@@ -104,40 +112,40 @@ probe "wp admin-ajax works"                "$WP" /wp-admin/admin-ajax.php 200 40
 
 fi
 echo "################ XenForo ($XF)"
-probe "xf internal_data is internal"      "$XF" /internal_data/attachments/1.data 403 404
-probe "xf internal_data PHP is not run"   "$XF" /internal_data/audit.php 403 404
-probe "xf nested .sql.xz dump is denied"   "$XF" /data/audit.sql.xz 403
-probe "xf nested .sql.7z dump is denied"   "$XF" /styles/audit.sql.7z 403
+probe "xf internal_data is internal"      "$XF" /internal_data/attachments/1.data 404
+probe "xf internal_data PHP is not run"   "$XF" /internal_data/audit.php 404
+probe "xf nested .sql.xz dump is denied"   "$XF" /data/audit.sql.xz 404
+probe "xf nested .sql.7z dump is denied"   "$XF" /styles/audit.sql.7z 404
 # Archives at any depth (1.22.50): only the document root was covered, so
 # /data/x.zip or /backups/x.tar.gz was served when the file existed.  The
-# deny answers 403 whether or not the file exists.
-probe "xf nested zip is denied"           "$XF" /styles/audit.zip 403
-probe "xf nested tar.gz is denied"        "$XF" /backups/audit.tar.gz 403
-probe "xf nested 7z is denied"            "$XF" /data/audit.7z 403
-probe "xf nested wpress is denied"        "$XF" /install/audit.wpress 403
+# rule answers 404 whether or not the file exists (planted files below).
+probe "xf nested zip is denied"           "$XF" /styles/audit.zip 404
+probe "xf nested tar.gz is denied"        "$XF" /backups/audit.tar.gz 404
+probe "xf nested 7z is denied"            "$XF" /data/audit.7z 404
+probe "xf nested wpress is denied"        "$XF" /install/audit.wpress 404
 probe "xf static JavaScript still served" "$XF" /js/xf/core-compiled.js 200
-probe "xf src is internal"                "$XF" /src/config.php 403 404
-probe "xf src PHP is not served"          "$XF" /src/XF.php 403 404
-probe "xf library PHP is not served"      "$XF" /library/audit.php 403 404
-probe "xf data PHP is not executed"       "$XF" /data/audit.php 403 404
-probe "xf js PHP is not executed"         "$XF" /js/audit.php 403 404
-probe "xf styles PHP is not executed"     "$XF" /styles/audit.php 403 404
+probe "xf src is internal"                "$XF" /src/config.php 404
+probe "xf src PHP is not served"          "$XF" /src/XF.php 404
+probe "xf library PHP is not served"      "$XF" /library/audit.php 404
+probe "xf data PHP is not executed"       "$XF" /data/audit.php 404
+probe "xf js PHP is not executed"         "$XF" /js/audit.php 404
+probe "xf styles PHP is not executed"     "$XF" /styles/audit.php 404
 # The upgrader is intentionally reachable (a site upgrade needs it); its
 # login POST is throttled by limit_req_login, see http.d/limit_req.conf.
 probe "xf upgrader redirects to its login" "$XF" /install/ 303 403 404
 # 1.22.52 (nginx tree 1.7.11): another letter case of .php was sent as source
-probe "xf .PHP (upper case) is denied"     "$XF" /audit.PHP 403
-probe "xf .Php in data/ is not served"     "$XF" /data/audit.Php 403 404
+probe "xf .PHP (upper case) is denied"     "$XF" /audit.PHP 404
+probe "xf .Php in data/ is not served"     "$XF" /data/audit.Php 404
 # 1.22.57 (nginx tree 1.7.15): XenForo installed below the document root
 # (/forum/) had its src/ and internal_data/ trees served as static files.
-probe "xf src/ below the root is denied"            "$XF" /forum/src/vendor/composer/installed.json 403
-probe "xf internal_data/ below the root is denied"  "$XF" /forum/internal_data/attachments/1.data 403
+probe "xf src/ below the root is denied"            "$XF" /forum/src/vendor/composer/installed.json 404
+probe "xf internal_data/ below the root is denied"  "$XF" /forum/internal_data/attachments/1.data 404
 probe "xf a route named src is still a page"        "$XF" /forums/src/ 200 301 303 404
 # ... and an SVG opened directly runs no script on the site's origin
 probe "xf SVG asset is served"             "$XF" /styles/default/xenforo/xenforo-logo.svg 200
 if grep -qiE '^content-security-policy:.*sandbox' "$T/hdr"; then ok "xf SVG carries the sandbox Content-Security-Policy"
 else bad "xf SVG carries the sandbox Content-Security-Policy" "$(grep -i '^content-security-policy' "$T/hdr" | tr -d '\r')"; fi
-probe "xf .git/config is hidden"          "$XF" /.git/config 403 404
+probe "xf .git/config is hidden"          "$XF" /.git/config 404
 probe "xf PATH_INFO is not executed"      "$XF" /index.php/foo 404
 probe "xf dot segments are rejected"      "$XF" "/%2e%2e/%2e%2e/etc/passwd" 400 404
 probe "xf encoded dot segment is rejected" "$XF" "/threads/%2e%2e/login" 400 404
@@ -146,20 +154,65 @@ probe "xf sitemap.xml redirects"          "$XF" /sitemap.xml 302
 
 if has chev; then
 echo "################ Chevereto ($CH)"
-probe "chev app/env.php is denied"        "$CH" /app/env.php 403 404
-probe "chev app PHP is not served"        "$CH" /app/audit.php 403 404
-probe "chev vendor PHP is not served"     "$CH" /app/vendor/audit.php 403 404
-probe "chev nested .sql.zip dump is denied" "$CH" /images/audit.sql.zip 403
-probe "chev importing is denied"          "$CH" /importing/audit.php 403 404
-probe "chev content PHP is not executed"  "$CH" /content/audit.php 403 404
-probe "chev sdk PHP is not served"        "$CH" /sdk/audit.php 403 404
-probe "chev .env is hidden"               "$CH" /.env 403 404
-probe "chev .git/config is hidden"        "$CH" /.git/config 403 404
+probe "chev app/env.php is denied"        "$CH" /app/env.php 404
+probe "chev app PHP is not served"        "$CH" /app/audit.php 404
+probe "chev vendor PHP is not served"     "$CH" /app/vendor/audit.php 404
+probe "chev nested .sql.zip dump is denied" "$CH" /images/audit.sql.zip 404
+probe "chev importing is denied"          "$CH" /importing/audit.php 404
+probe "chev content PHP is not executed"  "$CH" /content/audit.php 404
+probe "chev sdk PHP is not served"        "$CH" /sdk/audit.php 404
+probe "chev .env is hidden"               "$CH" /.env 404
+probe "chev .git/config is hidden"        "$CH" /.git/config 404
 probe "chev PATH_INFO is not executed"    "$CH" /index.php/foo 404
 probe "chev dot segments are rejected"    "$CH" "/%2e%2e/%2e%2e/etc/passwd" 400 404
 probe "chev explore works"                "$CH" /explore 200
 
 fi
+echo "################ Refused files that exist (nginx tree 1.7.28)"
+# A refused path answers 404 like a missing file, so the probes above cannot
+# tell a rule from an absent file.  Here each file exists (planted in the
+# local document root, then removed): 404 proves the rule, 200 means the
+# file is served, and a PHP file must never run (its body would say RAN).
+planted() { # name host docroot path
+  local name=$1 host=$2 root=$3 path=$4 f code
+  if [[ $EUID -ne 0 || ! -d $root ]]; then printf 'SKIP  %s (needs root and a local %s)\n' "$name" "$root"; return 0; fi
+  f=$root$path
+  if [[ -e $f ]]; then printf 'SKIP  %s (%s already exists)\n' "$name" "$f"; return 0; fi
+  mkdir -p "${f%/*}"
+  printf '<?php echo "RAN";\n' > "$f"
+  probe "$name" "$host" "$path" 404
+  if grep -q RAN "$T/body" 2>/dev/null; then bad "$name never runs PHP" "body said RAN"; fi
+  rm -f "$f"
+}
+if has xf; then
+  XFROOT=/var/www/$XF/public
+  planted "xf existing nested zip is refused"      "$XF" "$XFROOT" /styles/audit-planted.zip
+  planted "xf existing nested .sql.xz is refused"  "$XF" "$XFROOT" /data/audit-planted.sql.xz
+  planted "xf existing dotfile is refused"         "$XF" "$XFROOT" /.audit-planted
+  planted "xf existing .PHP copy is refused"       "$XF" "$XFROOT" /audit-planted.PHP
+  planted "xf existing data/ PHP is not run"       "$XF" "$XFROOT" /data/audit-planted.php
+  planted "xf existing src/ file below the root is refused" "$XF" "$XFROOT" /forum/src/XF/audit-planted.json
+  rmdir "$XFROOT/forum/src/XF" "$XFROOT/forum/src" "$XFROOT/forum" 2>/dev/null || true
+fi
+if has wp; then
+  WPPROOT=/var/www/$WP/public
+  planted "wp existing nested .sql.zip is refused" "$WP" "$WPPROOT" /wp-content/audit-planted.sql.zip
+  planted "wp existing uploads PHP is not run"     "$WP" "$WPPROOT" /wp-content/uploads/audit-planted.php
+  planted "wp existing PHP backup copy is refused" "$WP" "$WPPROOT" /audit-planted.php.bak
+fi
+if has chev; then
+  CHPROOT=/var/www/$CH/public
+  planted "chev existing nested .sql.zip is refused" "$CH" "$CHPROOT" /images/audit-planted.sql.zip
+  planted "chev existing dotfile is refused"         "$CH" "$CHPROOT" /.audit-planted
+fi
+if (( FORBIDDEN_BEFORE >= 0 )); then
+  n=$(( $(forbidden_lines) - FORBIDDEN_BEFORE ))
+  if (( n == 0 )); then ok "refused paths logged nothing (no new \"access forbidden by rule\" line)"
+  else bad "refused paths logged nothing" "$n new \"access forbidden by rule\" lines in $NGX_LOGS"; fi
+else
+  printf 'SKIP  error-log check (needs root and a readable %s)\n' "$NGX_LOGS"
+fi
+
 echo "################ Request smuggling / cache-key forgery"
 # An unknown Host must land on the default server (or be rejected), never on
 # a managed vhost with attacker-controlled content.
@@ -328,9 +381,12 @@ burst_first429() { # ip host path count -> attempt of the first 429 (0: none)
 LGEN=$GEN
 # The probes above spent this address's buckets: 60 s refills both.
 sleep 61
+# Refused paths answer 404 since nginx tree 1.7.28 and spend the 404 bucket,
+# so the missing-file run waits for it to refill.
 n=$(burst_first429 "$EXT_IP" "$LGEN" /.git/config 60)
-if (( n > 8 && n <= 20 )); then ok "403 answers are rate-limited per address (429 at attempt $n)"
-else bad "403 answers are rate-limited per address" "first 429 at attempt $n of 60 (want 9-20)"; fi
+if (( n > 8 && n <= 20 )); then ok "refused paths (404) are rate-limited per address (429 at attempt $n)"
+else bad "refused paths (404) are rate-limited per address" "first 429 at attempt $n of 60 (want 9-20)"; fi
+sleep 61
 n=$(burst_first429 "$EXT_IP" "$LGEN" /audit-missing.php 60)
 if (( n > 8 && n <= 20 )); then ok "404 answers are rate-limited per address (429 at attempt $n)"
 else bad "404 answers are rate-limited per address" "first 429 at attempt $n of 60 (want 9-20)"; fi

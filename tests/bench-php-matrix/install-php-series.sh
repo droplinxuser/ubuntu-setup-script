@@ -21,8 +21,8 @@
 # zz-setup-optimize.ini, so pool size and OPcache/JIT settings are equal.
 # Nothing is enabled or started and /etc/php/setup-active is not changed;
 # run the benchmark, then `switch-php-arm.sh series-<active>` puts the
-# active version back.  Stop setup-build-refresh.timer while benchmarking:
-# its daily refresh recomputes the active version's set and may rebuild.
+# active version back.  Do not run setup.sh --optimize while benchmarking:
+# it recomputes the active version's set and may rebuild.
 set -Eeuo pipefail
 export LC_ALL=C
 

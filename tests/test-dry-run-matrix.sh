@@ -447,24 +447,24 @@ run_msg "was removed in 1.22.41" --dry-run mitigations=off
 run_msg "--basic swap= was removed in 1.22.41" --dry-run --basic swap=8G
 run_msg "--php children= was removed in 1.22.41" --dry-run --basic --php children=8
 run_msg "--optimize mitigations= was removed in 1.22.41" --optimize mitigations=off --dry-run
-# 1.22.38: automatic updates are off by default; auto_updates=on|off on
-# --basic and --optimize, SETUP_AUTO_UPDATES=0|1.
-run_warn "automatic updates off" --dry-run --basic
-run_warn "automatic updates on" --dry-run --basic auto_updates=on
-run_warn "OS updates: automatic updates off" --dry-run --optimize
-run_warn "OS updates: automatic updates on" --dry-run --optimize auto_updates=on
-run_warn "AUTO_UPDATES=0 would be recorded" --dry-run --optimize auto_updates=off
-run ok   --optimize --dry-run auto_updates=yes
-run_msg "accepts on or off" --dry-run --basic auto_updates=maybe
-run_msg "accepts on or off" --dry-run --optimize auto_updates=
-run_msg "only valid with --basic or --optimize" --dry-run auto_updates=on
+# 1.22.73: updates are manual.  The plans say so; auto_updates= and
+# SETUP_AUTO_UPDATES (1.22.38-1.22.72) are refused with the release that
+# removed them and a pointer to --optimize.
+run_warn "automatic updates off (apt periodic upgrades disabled; updates are manual: setup.sh --optimize)" --dry-run --basic
+run_warn "OS updates: automatic updates off (apt periodic upgrades disabled; updates are manual: setup.sh --optimize)" --dry-run --optimize
+for removed in "--basic auto_updates=on" "--basic auto_updates=off" "--optimize auto_updates=on" \
+               "--optimize auto_updates=" "--optimize auto_updates=maybe"; do
+  # shellcheck disable=SC2086  # word-split on purpose: flag and key=value
+  run_msg "auto_updates= was removed in 1.22.73: there are no automatic updates; every server is updated by a manual setup.sh --optimize" --dry-run $removed
+done
+run_msg "auto_updates= was removed in 1.22.73" --optimize --dry-run auto_updates=off
+run_msg "auto_updates= was removed in 1.22.73" --dry-run auto_updates=on
 run fail --dry-run --php auto_updates=on
 run ok   --optimize --dry-run anubis=on
 run ok   --optimize --dry-run ext=imagick
 run_msg "only valid with --nginx or --optimize" --dry-run anubis=on
-run_env ok   SETUP_AUTO_UPDATES=1 --dry-run --optimize
-run_env_msg ok   SETUP_AUTO_UPDATES=on "automatic updates on" --dry-run --basic
-run_env_msg fail SETUP_AUTO_UPDATES=sometimes "SETUP_AUTO_UPDATES='sometimes' is invalid" --dry-run --optimize
+run_env_msg fail SETUP_AUTO_UPDATES=0 "SETUP_AUTO_UPDATES was removed in 1.22.73" --dry-run --optimize
+run_env_msg fail SETUP_AUTO_UPDATES=1 "every server is updated by a manual setup.sh --optimize (unset it)" --dry-run --basic
 # 1.22.48: php-fpm PGO on by default; SETUP_PHP_PGO=0 opts out (persisted),
 # SETUP_PHP_BUILD_PGO=0 skips one run.
 run_warn "php-fpm PGO from a guest crawl" --dry-run --basic --php

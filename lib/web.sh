@@ -1625,6 +1625,53 @@ tune_vhost_cdn_canonical() {
   return 0
 }
 
+# MIGRATION 1.22.73 -> remove in 1.22.74 once every host ran --optimize on
+# 1.22.73.  Vhosts made from the PHP and Chevereto templates before
+# server-configs-nginx 1.7.28 refuse paths with `deny all` (403, and an
+# "access forbidden by rule" error-log line per hit) or `return 403`; the
+# templates now answer 404.  Only the exact template lines are rewritten:
+# the two sample_php.conf locations, and in a Chevereto vhost (its uploads
+# comment names `return 403`) that comment and its `    return 403;`.
+# Top-level conf.d/*.conf only; every file is put back when nginx -t fails.
+tune_vhost_forbidden_404() {
+  local target=${1:-/etc/nginx} file tmp bak i
+  local -a files=() baks=()
+  local php_up='    location ~* (?:^|/)(?:uploads|sym|storage|dist|vendor)/.*\.(?:php|phtml|phar)(?:/|$) { deny all; }'
+  local php_cfg='    location ~* (?:^|/)(?:composer\.(?:json|lock)|\.env(?:\..*)?)$ { deny all; }'
+  local chev_c='    # dotfiles, unknown types) falls through to `return 403`.  (?s): nginx'
+  for file in "$target"/conf.d/*.conf; do
+    [[ -f $file && ! -L $file ]] || continue
+    if grep -qxF -- "$php_up" "$file" || grep -qxF -- "$php_cfg" "$file" || grep -qxF -- "$chev_c" "$file"; then
+      files+=("$file")
+    fi
+  done
+  (( ${#files[@]} )) || return 0
+  for file in "${files[@]}"; do
+    tmp=$(tmp_file) || return 1
+    bak=$(tmp_file) || return 1
+    cat "$file" > "$bak"
+    UP=$php_up CFG=$php_cfg CC=$chev_c awk '
+      BEGIN { up = ENVIRON["UP"]; cfg = ENVIRON["CFG"]; cc = ENVIRON["CC"] }
+      $0 == up || $0 == cfg { sub(/\{ deny all; \}$/, "{ return 404; }") }
+      $0 == cc { sub(/`return 403`/, "`return 404`"); chev = 1 }
+      chev && $0 == "    return 403;" { $0 = "    return 404;"; chev = 0 }
+      { print }' "$bak" > "$tmp" && cat "$tmp" > "$file"
+    rm -f -- "$tmp"
+    baks+=("$bak")
+  done
+  if nginx_test_tree "$target/nginx.conf" >/dev/null 2>&1; then
+    for file in "${files[@]}"; do
+      tune_note "${file#"$target"/}: refused paths answer 404 (no \"access forbidden by rule\" log line)"
+    done
+    rm -f -- "${baks[@]}"
+    return 0
+  fi
+  for i in "${!files[@]}"; do cat "${baks[$i]}" > "${files[$i]}"; done
+  rm -f -- "${baks[@]}"
+  warn "nginx: the 404 rewrite of refused paths made nginx -t fail; ${#files[@]} file(s) left unchanged: ${files[*]#"$target"/}"
+  return 0
+}
+
 tune_vhost_http3_remove() {
   local target=${1:-/etc/nginx} file tmp bak i
   local -a files=() baks=()
@@ -3668,6 +3715,9 @@ deploy_nginx_tree() {
   # CDN vhosts from the old template stop echoing the raw request line in
   # their canonical Link header (1.22.70).
   tune_vhost_cdn_canonical "$target" || true
+  # MIGRATION 1.22.73: PHP and Chevereto vhosts from the old templates answer
+  # 404 for refused paths (server-configs-nginx 1.7.28).
+  tune_vhost_forbidden_404 "$target" || true
 
   # Normalise ownership/modes for everything except operator certificates and
   # stream configs.  scripts/*.sh stay executable for the Cloudflare cron job.

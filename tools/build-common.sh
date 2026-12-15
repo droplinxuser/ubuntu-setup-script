@@ -2,17 +2,16 @@
 # Shared by tools/nginx-build.sh, tools/php-build.sh and tools/valkey-build.sh
 # (1.22.0: every one of the three is built from source), and by
 # tools/centrifugo-build.sh (1.22.48: a verified upstream release binary,
-# fetch, verify, lock and refresh only, no compile, no CPU chain): messages, the
+# fetch, verify and lock only, no compile, no CPU chain): messages, the
 # apt.llvm.org/GitHub LLVM toolchain, upstream version lookups, downloads
 # with a second source for every file plus the project's own mirror
 # (setup-build-sources), checksums and signatures, unpacking, the static
 # sd_notify shim, the CPU fingerprint of -march=native builds, the one build
 # lock (/run/setup-build.lock), memory-aware job counts, build log retention
-# and the serial CPU-change / refresh chain of setup-build-cpu.service and
-# setup-build-refresh.service.
+# and the serial CPU-change chain of setup-build-cpu.service.
 # The sourcing tool defines LOG_TAG, SRC_CACHE, CONF, COMPONENTS and VERS.
-# Run directly (`bash build-common.sh chain cpu|refresh`) it is the chain
-# driver those two units start.
+# Run directly (`bash build-common.sh chain cpu`) it is the chain driver
+# that unit starts.
 #
 # JSON (php.net releases, GitHub's API, GNOME's cache) is parsed with perl's
 # core JSON::PP, never with `php`: a fresh host has no PHP before the first
@@ -38,7 +37,7 @@ RESOLVE_TTL=${SETUP_BUILD_RESOLVE_TTL:-3600}
 # key material is fetched (and cached under SRC_CACHE/keys for offline CPU
 # rebuilds) but only a signature whose PRIMARY key fingerprint is listed here
 # is accepted, so a swapped key file cannot sign anything.  Kept here, not in
-# the writable nginx-build.conf the refresh timer reads.  Checked 2026-11:
+# the writable nginx-build.conf the build reads.  Checked 2026-11:
 # nginx 1.31.x tarballs are signed by D6786CE3... (Sergey Kandaurov).
 NGINX_PGP_KEYS="pluknet:D6786CE303D9A9022998DC6CC8464D549AF75C0A
 arut:43387825DDB1BB97EC36BA5D007C8D7C15D87369
@@ -255,7 +254,7 @@ perf_record_die() {
 # words for an unsupported branch stack or an unsupported sampling event,
 # confirmed by a one-shot probe (`perf record -j any,u -- true`, a few ms):
 # 0 means "branch sampling is not possible on this host".  The tools then
-# record bolt=nolbr and the daily refresh and the --optimize retry skip BOLT
+# record bolt=nolbr and the --optimize retry (and `retune`) skips BOLT
 # until the next build (which writes bolt=0).  A wrong match only delays
 # BOLT until that build.
 PERF_NOLBR_RE="branch stack|[Ff]ailure to open any events|branch sampl|doesn't support sampling|does not support sampling|not supported|Operation not supported|returned with 95|returned with 2 \\(No such file or directory\\) for event"
@@ -279,7 +278,7 @@ perf_branch_unsupported() { perf_unsupported "${1:-}" "${2:-perf}" -e cycles:u -
 #   5  not even plain cycle samples (a second probe): the caller records
 #      bolt=noperf
 #   1  any other failure (transient: the caller dies with perf's reason and
-#      the next refresh retries)
+#      the next --optimize retries)
 #   6  too little free disk for the profile (bolt_space_ok): skipped this
 #      run, BOLT_SKIP_WHY and LOG say why; the next run retries
 # A host without branch records keeps its ThinLTO build (no BOLT).
@@ -510,7 +509,7 @@ build_lock_run() {
   )
 }
 
-# The refresh timer and BOLT: never wait.  Status 75 when the lock is held
+# `retune` and BOLT: never wait.  Status 75 when the lock is held
 # (the caller reports "skipped: build lock held" and exits 0).
 build_lock_try() {
   if [[ ${SETUP_BUILD_LOCK_HELD:-0} == 1 ]]; then "$@"; return; fi
@@ -1082,50 +1081,6 @@ fetch_component() { # name version -> path of the source archive
 # ever fetched, and each LLVM major the tools moved to stayed installed
 # beside the new one (about 1.5 GB a major).  The records are every
 # build.info under the build roots: active, previous (rollback) and staged.
-# ------------------------------------------------ refresh backoff (1.22.53)
-# A daily refresh whose rebuild failed retried the same versions every day
-# (a release that does not build here cost an hour of CPU a day, forever).
-# Each failed refresh rebuild is counted against its target (the check's
-# output) in SRC_CACHE/refresh-attempts (PHP, whose rebuild runs in its own
-# unit, counts each one it starts), and a successful build clears it: after
-# N failed attempts at the same target the next one waits
-# 2^(N-1) days (1, 2, 4, then every 7).  A new target (another release)
-# starts again at once.
-REFRESH_ATTEMPTS_FILE=refresh-attempts
-refresh_key() { printf '%s' "$1" | sha256sum | cut -c1-16; } # check-output
-refresh_backoff_wait() { # check-output -> prints the seconds left (0: due)
-  local f=$SRC_CACHE/$REFRESH_ATTEMPTS_FILE k="" n="" t="" days now left
-  [[ -f $f ]] || { printf '0'; return 0; }
-  read -r k n t < "$f" 2>/dev/null || true
-  if [[ $k != "$(refresh_key "$1")" || ! $n =~ ^[0-9]+$ || ! $t =~ ^[0-9]+$ ]] || (( n < 1 )); then
-    printf '0'; return 0
-  fi
-  days=$(( 1 << (n > 4 ? 3 : n - 1) )); (( days > 7 )) && days=7
-  now=${SETUP_BUILD_NOW:-$(date +%s)}
-  # An hour of slack: the daily timer is randomised.
-  left=$(( t + days * 86400 - 3600 - now ))
-  (( left > 0 )) || left=0
-  printf '%s' "$left"
-}
-refresh_attempt() { # check-output: counts this attempt
-  local f=$SRC_CACHE/$REFRESH_ATTEMPTS_FILE k="" n="" t="" key
-  key=$(refresh_key "$1")
-  [[ -f $f ]] && read -r k n t < "$f" 2>/dev/null
-  [[ $k == "$key" && $n =~ ^[0-9]+$ ]] || n=0
-  mkdir -p "$SRC_CACHE"
-  printf '%s %s %s\n' "$key" $(( n + 1 )) "${SETUP_BUILD_NOW:-$(date +%s)}" > "$f.new" && mv -f "$f.new" "$f"
-  return 0
-}
-refresh_succeeded() { rm -f -- "$SRC_CACHE/$REFRESH_ATTEMPTS_FILE"; }
-# 0 when the refresh may rebuild for CHECK-OUTPUT now; else says why not.
-refresh_backoff_ok() { # label check-output
-  local left
-  left=$(refresh_backoff_wait "$2")
-  (( left == 0 )) && return 0
-  say "$1: the last rebuild for this release failed; next attempt in $(( (left + 3599) / 3600 )) h (backoff; setup.sh --optimize builds at once)"
-  return 1
-}
-
 # Every build.info under ROOTS (the cache housekeeping above and below).
 build_records() { # roots...
   local r
@@ -1499,20 +1454,13 @@ bolt_stack_check() { # binary
 }
 
 # ---------------------------------------------------------------- chain
-# setup-build-cpu.service and setup-build-refresh.service run this file as a
-# script (`bash build-common.sh chain cpu|refresh`, whichever component's
-# copy exists).  The tools and units it drives:
+# setup-build-cpu.service runs this file as a script (`bash build-common.sh
+# chain cpu`, whichever component's copy exists).  The tools and units it
+# drives (Centrifugo's release binary and Anubis are not -march specific
+# and not in the chain; they update only on setup.sh --optimize, 1.22.73):
 BUILD_TOOL_NGINX=${SETUP_BUILD_TOOL_NGINX:-/usr/local/lib/setup-nginx/nginx-build.sh}
 BUILD_TOOL_PHP=${SETUP_BUILD_TOOL_PHP:-/usr/local/lib/setup-php/php-build.sh}
 BUILD_TOOL_VALKEY=${SETUP_BUILD_TOOL_VALKEY:-/usr/local/lib/setup-valkey/valkey-build.sh}
-# Refresh only: a release binary is not -march specific, so a CPU change
-# never touches it (not in build_chain_cpu or build_chain_recover).
-BUILD_TOOL_CENTRIFUGO=${SETUP_BUILD_TOOL_CENTRIFUGO:-/usr/local/lib/setup-centrifugo/centrifugo-build.sh}
-# Daily whatever AUTO_UPDATES says (1.22.51): the Anubis crawler list is data,
-# not a software update, and a CPU without the binary's GOAMD64 level needs
-# a rebuild (the commit stays pinned; only setup.sh changes it).
-BUILD_TOOL_ANUBIS=${SETUP_BUILD_TOOL_ANUBIS:-/usr/local/lib/setup-anubis/anubis-build.sh}
-BUILD_ANUBIS_NGINX=${SETUP_BUILD_ANUBIS_NGINX:-/etc/nginx}
 BUILD_PHP_ACTIVE=${SETUP_PHP_ACTIVE_FILE:-/etc/php/setup-active}
 BUILD_UNIT_DIR=${SETUP_BUILD_UNIT_DIR:-/etc/systemd/system}
 BUILD_CPU_ATTEMPTS=${SETUP_BUILD_CPU_ATTEMPTS:-/run/setup-build-cpu.attempts}
@@ -1569,9 +1517,9 @@ chain_php_versions() {
 # only starts this unit, which rebuilds serially under the build lock: nginx
 # first (proxy-only sites come back first), then the active PHP version, then
 # Valkey, each from the exact versions in its build.info with cached sources
-# and the recorded LLVM (the tools' rebuild-cpu mode), no BOLT (the next
-# --optimize applies it, or the daily refresh, 1.22.50).  At most two
-# attempts per boot; after that the daily refresh retries (R13).
+# and the recorded LLVM (the tools' rebuild-cpu mode), no PGO or BOLT (the
+# next --optimize applies them).  At most two attempts per boot; after that
+# the next --optimize rebuilds (R13; 1.22.73: there is no daily retry).
 build_chain_cpu() {
   local n=0 rc=0 v
   n=$(cat "$BUILD_CPU_ATTEMPTS" 2>/dev/null || echo 0)
@@ -1609,26 +1557,23 @@ setup_run_active() {
   ! ( exec 8<"$BUILD_RUN_LOCK" && flock -n -s 8 ) 2>/dev/null
 }
 
-# setup.sh's host file: AUTO_UPDATES (1.22.38, off by default) decides what
-# the daily refresh may do.
+# setup.sh's host file (/etc/default/setup-tuning), read for the operator's
+# choices a build follows (PHP_PGO).
 BUILD_TUNING_FILE=${SETUP_BUILD_TUNING_FILE:-/etc/default/setup-tuning}
 
-# The word an AUTO_UPDATES line of the host file assigns, read the way bash
-# reads a plain assignment (1.22.38): an optional blank indent and
-# `export `, then a bare word or one "..." / '...' string, then only blanks
-# and an optional `# comment`.  Anything else bash would expand, join or run
-# ($, `, \, ;, a quote glued to more text, a command after the value, a CR
-# from a file saved on Windows) prints an empty word: off, never on.
-# Status 1 when the line assigns no AUTO_UPDATES.  lib/security.sh auto_updates_line_word is the same parser,
-# and setup.sh rewrites the line whenever this reading differs from the
-# value it sourced and applied, so the two always agree after a run.
-# build_tuning_word is the same reader for any KEY (1.22.48: PHP_PGO).
+# The word a KEY line of the host file assigns, read the way bash reads a
+# plain assignment (1.22.38): an optional blank indent and `export `, then a
+# bare word or one "..." / '...' string, then only blanks and an optional
+# `# comment`.  Anything else bash would expand, join or run ($, `, \, ;, a
+# quote glued to more text, a command after the value, a CR from a file
+# saved on Windows) prints an empty word.  Status 1 when the line assigns no
+# KEY.
 build_tuning_word() { # KEY line
   local k=$1 l=$2
   local re_l='^[[:blank:]]*(export[[:blank:]]+)?'"$k"'=(.*)$'
   local re_dq='^"([^"$`\\]*)"([[:blank:]]+(#.*)?)?$'
   local re_sq="^'([^']*)'([[:blank:]]+(#.*)?)?\$"
-  local re_w=$'^([^[:space:]"\'`$\\\\;&|<>()]*)([[:blank:]]+(#.*)?)?$'
+  local re_w=$'^([^[:space:]"\'`$\\\;&|<>()]*)([[:blank:]]+(#.*)?)?$'
   [[ $k =~ ^[A-Z_][A-Z0-9_]*$ ]] || return 1
   [[ $l =~ $re_l ]] || return 1
   l=${BASH_REMATCH[2]}
@@ -1637,7 +1582,6 @@ build_tuning_word() { # KEY line
   fi
   return 0
 }
-build_auto_updates_line_word() { build_tuning_word AUTO_UPDATES "$1"; } # line
 
 # The last word the host file assigns to KEY (build_tuning_word), empty
 # when no line does.  Read, never sourced.
@@ -1651,166 +1595,6 @@ build_tuning_value() { # KEY
   printf '%s' "$v"
 }
 
-# 1 when the host file's last AUTO_UPDATES line says 1 (or on/yes/true, the
-# words setup.sh accepts), else 0.  Read, never sourced.
-build_auto_updates() {
-  local line w v=""
-  if [[ -r $BUILD_TUNING_FILE ]]; then
-    while IFS= read -r line || [[ -n $line ]]; do
-      if w=$(build_auto_updates_line_word "$line"); then v=$w; fi
-    done < "$BUILD_TUNING_FILE"
-  fi
-  case ${v,,} in
-    1|on|yes|true) printf '1' ;;
-    *) printf '0' ;;
-  esac
-}
-
-# A tool's `check` output names a CPU mismatch ("stale: ..., cpu OLD -> NEW").
-chain_cpu_stale() { # check-output
-  local re='(^stale: |, )cpu '
-  [[ $1 =~ $re ]]
-}
-
-# The refresh with AUTO_UPDATES off (1.22.38): no newer upstream release and
-# no extension-set change; only what the refresh owes a host from its
-# recorded versions.  First the recovery after a CPU chain that gave up (R13:
-# two failed attempts left a unit down): a component whose build still names
-# another CPU is rebuilt from its recorded versions (the tools' rebuild-cpu
-# mode, as the chain does) and its enabled unit is started.  Then (1.22.50)
-# each tool's `retune`: the PGO and BOLT passes a serving build lacks, from
-# its recorded versions.  The CPU chain and --upgrade-php leave pgo=0 bolt=0,
-# and with automatic updates off nothing gave the passes back before the
-# next --optimize (about 7-10 % on the PHP tiers, measured 1.22.48).  A host
-# whose builds are current and tuned does nothing.
-build_chain_recover() {
-  local out v rc=0 staged=0
-  if [[ -f $BUILD_TOOL_NGINX ]]; then
-    out=$(bash "$BUILD_TOOL_NGINX" check 2>/dev/null || true)
-    if chain_cpu_stale "$out"; then
-      staged=1
-      chain_stage nginx "$BUILD_CHAIN_T_NGINX" nginx.service "$BUILD_TOOL_NGINX" rebuild-cpu || rc=1
-    fi
-  fi
-  if [[ -f $BUILD_TOOL_PHP ]]; then
-    while IFS= read -r v; do
-      [[ -n $v ]] || continue
-      out=$(bash "$BUILD_TOOL_PHP" check "$v" 2>/dev/null || true)
-      if chain_cpu_stale "$out"; then
-        staged=1
-        chain_stage "PHP $v" "$BUILD_CHAIN_T_PHP" "php$v-fpm.service" "$BUILD_TOOL_PHP" rebuild-cpu "$v" || rc=1
-      fi
-    done < <(chain_php_versions)
-  fi
-  if [[ -f $BUILD_TOOL_VALKEY ]]; then
-    out=$(bash "$BUILD_TOOL_VALKEY" check 2>/dev/null || true)
-    if chain_cpu_stale "$out"; then
-      staged=1
-      chain_stage Valkey "$BUILD_CHAIN_T_VALKEY" valkey-server.service "$BUILD_TOOL_VALKEY" rebuild-cpu || rc=1
-    fi
-  fi
-  # A CPU-change rebuild just restarted its service: a BOLT sample now would
-  # see almost no traffic.  The next daily run retunes (1.22.50).
-  if (( staged )); then
-    say "refresh: a CPU-change rebuild ran; the missing PGO/BOLT passes wait for the next daily run"
-  else
-    build_chain_retune
-  fi
-  return "$rc"
-}
-
-# Each tool's `retune` (nginx and Valkey: BOLT; PHP: PGO, then BOLT), in the
-# chain order.  A failure is reported and never stops the next tool; the
-# running builds keep serving.
-build_chain_retune() {
-  local t i=0 load cpus pick=-1
-  local -a tools=()
-  for t in "$BUILD_TOOL_NGINX" "$BUILD_TOOL_PHP" "$BUILD_TOOL_VALKEY"; do
-    [[ -f $t ]] && tools+=("$t")
-  done
-  (( ${#tools[@]} )) || return 0
-  # The same load gate as the refresh (1.22.50): a PGO pass is an
-  # instrumented build plus training, so a busy host retunes one tool a day.
-  load=$(awk '{ printf "%d", $1 }' /proc/loadavg 2>/dev/null || echo 0)
-  cpus=$(build_cpus)
-  if (( load >= cpus )); then
-    pick=$(( 10#$(date +%j) % ${#tools[@]} ))
-    say "refresh: load $load on $cpus CPUs; retuning only ${tools[$pick]##*/} today"
-  fi
-  for t in "${tools[@]}"; do
-    if (( pick < 0 || pick == i )); then
-      bash "$t" retune || say "refresh: ${t##*/} retune failed (status $?); the running build keeps serving"
-    fi
-    i=$(( i + 1 ))
-  done
-  return 0
-}
-
-# The daily Anubis refresh runs only where the operator turned the gate on
-# and it stands (1.22.60): ANUBIS=1 in the host file, our unit and an
-# enabled gate.  A tool left behind by a failed install, or a host set to
-# anubis=off, used to fetch Go, compile and start Anubis every day; and
-# after a failed --optimize ensure the gate is off, so a pin that failed
-# health is not rebuilt daily either.
-build_anubis_wanted() {
-  local u=$BUILD_UNIT_DIR/anubis.service v
-  v=$(build_tuning_value ANUBIS)
-  case ${v,,} in 1|on|yes|true) ;; *) return 1 ;; esac
-  [[ -f $u ]] || return 1
-  grep -qxF '# setup-anubis-unit 1.22' "$u" || return 1
-  compgen -G "$BUILD_ANUBIS_NGINX/h5bp/anubis/enabled/*.conf" >/dev/null
-}
-
-# setup-build-refresh.service (daily timer, always enabled while a compiled
-# build exists).  With AUTO_UPDATES=1 in the host file each tool's `refresh`
-# checks for newer upstream releases, rebuilds in the background and swaps
-# the binary only after the new one passed verify; it never takes a service
-# down.  Otherwise (the default since 1.22.38) it installs no update and
-# only retries a failed CPU-change rebuild and the PGO/BOLT passes a serving
-# build lacks (build_chain_recover).  Runs
-# under build_lock_try (skips while another build or the CPU chain holds the
-# lock).  Under high load only one component (rotating by day) is refreshed.
-build_chain_refresh() {
-  local -a tools=() t
-  local i=0 load cpus pick
-  # A running setup.sh may be switching PHP versions (--upgrade-php) or
-  # rewriting units; a refresh activate or restart in the middle of that
-  # would race the handover (R65 c/e).  The timer is Persistent: the next
-  # day's run picks the refresh up.
-  if setup_run_active; then say "refresh skipped: a setup.sh run is in progress ($BUILD_RUN_LOCK)"; return 0; fi
-  if [[ -f $BUILD_TOOL_ANUBIS ]]; then
-    if build_anubis_wanted; then
-      bash "$BUILD_TOOL_ANUBIS" refresh || say "refresh: anubis-build.sh refresh failed (status $?); the running Anubis keeps serving"
-    else
-      say "refresh: Anubis skipped (not ANUBIS=1 in $BUILD_TUNING_FILE, or no unit or enabled gate; setup.sh --optimize anubis=on sets it up)"
-    fi
-  fi
-  if [[ $(build_auto_updates) != 1 ]]; then
-    say "refresh: automatic updates are off (AUTO_UPDATES in $BUILD_TUNING_FILE); only a failed CPU-change rebuild and missing PGO/BOLT passes are retried"
-    build_chain_recover || say "refresh: a CPU-change rebuild failed again; the next daily run retries"
-    return 0
-  fi
-  [[ -f $BUILD_TOOL_NGINX ]] && tools+=("$BUILD_TOOL_NGINX")
-  [[ -f $BUILD_TOOL_PHP ]] && tools+=("$BUILD_TOOL_PHP")
-  [[ -f $BUILD_TOOL_VALKEY ]] && tools+=("$BUILD_TOOL_VALKEY")
-  [[ -f $BUILD_TOOL_CENTRIFUGO ]] && tools+=("$BUILD_TOOL_CENTRIFUGO")
-  (( ${#tools[@]} )) || return 0
-  load=$(awk '{ printf "%d", $1 }' /proc/loadavg 2>/dev/null || echo 0)
-  cpus=$(build_cpus)
-  pick=-1
-  if (( load >= cpus )); then
-    pick=$(( 10#$(date +%j) % ${#tools[@]} ))
-    say "refresh: load $load on $cpus CPUs; refreshing only ${tools[$pick]##*/} today"
-  fi
-  for t in "${tools[@]}"; do
-    if (( pick < 0 || pick == i )); then
-      bash "$t" refresh || say "refresh: ${t##*/} refresh failed (status $?); the running build keeps serving"
-    fi
-    i=$(( i + 1 ))
-  done
-  return 0
-}
-
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
   set -Eeuo pipefail
   export LC_ALL=C
@@ -1818,13 +1602,8 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
   case "${1:-} ${2:-}" in
     "chain cpu")
       build_lock_run build_chain_cpu ;;
-    "chain refresh")
-      chain_rc=0
-      build_lock_try build_chain_refresh || chain_rc=$?
-      if (( chain_rc == 75 )); then say "refresh skipped: build lock held ($BUILD_LOCK)"; exit 0; fi
-      exit "$chain_rc" ;;
     "cpu-fingerprint "*)
       printf '%s\n' "$(cpu_fingerprint)" ;;
-    *) die "usage: $0 chain cpu|refresh | cpu-fingerprint" ;;
+    *) die "usage: $0 chain cpu | cpu-fingerprint" ;;
   esac
 fi

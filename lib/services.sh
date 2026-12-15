@@ -1828,8 +1828,8 @@ EOF
 
 # RDB snapshots (1.22.5, the new default): a snapshot every 5 minutes when
 # at least one key changed, plus the one a clean shutdown or restart writes,
-# so sessions and the warm cache survive restarts, the daily rebuilds and
-# BOLT.  After a crash or power loss the cache starts empty (the snapshot
+# so sessions and the warm cache survive restarts, rebuilds and BOLT.
+# After a crash or power loss the cache starts empty (the snapshot
 # loads only after a clean stop, see tools/valkey-build.sh pre).  No AOF.
 # A failed snapshot (disk full, a fork refused) must never stop cache
 # writes, hence stop-writes-on-bgsave-error no.  Every key exists in Valkey

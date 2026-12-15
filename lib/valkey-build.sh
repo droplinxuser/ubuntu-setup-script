@@ -160,9 +160,9 @@ valkey_build_pending_what() {
 valkey_build_last_log() { ls -1t "$VALKEY_BUILD_LOG_DIR"/valkey-*.log 2>/dev/null | sed -n 1p; }
 
 # Tool, build-common and the version file into the root (only when they
-# changed), plus the on-demand build unit.  No timer here: the shared
-# setup-build-refresh.timer calls "valkey-build.sh refresh", and the CPU
-# chain (setup-build-cpu.service) "valkey-build.sh rebuild-cpu".
+# changed), plus the on-demand build unit.  No timer (1.22.73: no automatic
+# updates); the CPU chain (setup-build-cpu.service) calls "valkey-build.sh
+# rebuild-cpu".
 valkey_build_install_support() {
   local src="${SCRIPT_DIR}/tools/valkey-build.sh"
   [[ -f $src && -f ${SCRIPT_DIR}/tools/build-common.sh ]] || { warn "Valkey: tools/valkey-build.sh is missing from this checkout"; return 1; }
@@ -428,21 +428,18 @@ valkey_build_purge() {
   return 0
 }
 
-# Last-consumer rule (R81): the shared setup-build-refresh.{service,timer},
-# setup-build-cpu.service and the lock go with the last compiled build.
-# "--purge nginx" then "--purge valkey" must not leave the timer and the CPU
-# unit enabled with nothing to build.  The rule itself is
+# Last-consumer rule (R81): the shared setup-build-cpu.service and the lock
+# go with the last compiled build.  "--purge nginx" then "--purge valkey"
+# must not leave the CPU unit with nothing to build.  The rule itself is
 # lib/nginx-build.sh's setup_build_remove_shared_units_if_last (one copy for
 # every component).
 valkey_build_release_shared_units() {
-  local d=${VALKEY_BUILD_SYSTEMD_DIR} cpu refresh timer had=0
+  local d=${VALKEY_BUILD_SYSTEMD_DIR} cpu had=0
   cpu=${SETUP_BUILD_CPU_UNIT:-$d/setup-build-cpu.service}
-  refresh=${SETUP_BUILD_REFRESH_UNIT:-$d/setup-build-refresh.service}
-  timer=${SETUP_BUILD_REFRESH_TIMER:-$d/setup-build-refresh.timer}
-  [[ -e $cpu || -e $refresh || -e $timer ]] && had=1
+  [[ -e $cpu ]] && had=1
   setup_build_remove_shared_units_if_last valkey
-  if (( had )) && [[ ! -e $cpu && ! -e $refresh && ! -e $timer ]]; then
-    info "Valkey: last compiled build removed; the shared refresh timer and CPU rebuild unit went with it"
+  if (( had )) && [[ ! -e $cpu ]]; then
+    info "Valkey: last compiled build removed; the shared CPU rebuild unit went with it"
   fi
   return 0
 }

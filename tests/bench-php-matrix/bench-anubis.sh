@@ -68,7 +68,6 @@ arm() { # on|off|NAME (available-NAME/)
 }
 trap restore EXIT
 trap 'exit 130' INT TERM
-systemctl stop setup-build-refresh.timer >/dev/null 2>&1 || true
 
 # The pass cookie for 127.0.0.1 (solved once, bound to it).  Loopback never
 # counts, but a pass cookie is routed to the gate before any counter, so a

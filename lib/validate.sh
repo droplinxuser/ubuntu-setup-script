@@ -731,16 +731,10 @@ validate_all() {
     die "SETUP_PHP_PGO='${PHP_PGO_INVALID}' is invalid (use 0/off/no/false or 1/on/yes/true)"
   fi
 
-  # Automatic updates (1.22.38): SETUP_AUTO_UPDATES was read while setup.sh
-  # was sourced (auto_updates_opts_load); auto_updates= belongs to --basic
-  # and --optimize and wins over the environment.
-  if [[ -n ${AUTO_UPDATES_INVALID:-} ]]; then
-    die "SETUP_AUTO_UPDATES='${AUTO_UPDATES_INVALID}' is invalid (use 0/off/no/false or 1/on/yes/true)"
-  fi
-  if (( ${AUTO_UPDATES_LOOSE:-0} )) && (( ! OPTIMIZE )) && (( ${ENABLED[basic]:-0} != 1 )); then
-    die "auto_updates= is only valid with --basic or --optimize"
-  fi
-  auto_updates_cli_apply
+  # MIGRATION 1.22.73 -> remove in 1.22.74 once every host ran --optimize on 1.22.73
+  # SETUP_AUTO_UPDATES was removed in 1.22.73 (no automatic updates); a
+  # fleet script that still exports it is told so before anything changes.
+  [[ -z ${SETUP_AUTO_UPDATES+x} ]] || auto_updates_removed_1_22_73 SETUP_AUTO_UPDATES "unset it"
 
   # The Anubis challenge (1.22.51): SETUP_ANUBIS was read while setup.sh was
   # sourced (anubis_opts_load); anubis= of --nginx or --optimize wins.
@@ -870,8 +864,7 @@ validate_all() {
       [[ $k == php.ver ]] && continue
       die "--purge --${k%%.*} ${k#*.}= is not a purge option (only --php ver= is)"
     done
-    [[ -z ${ANUBIS_CLI:-} && -z ${AUTO_UPDATES_CLI:-} ]] \
-      || die "--purge takes no anubis= or auto_updates= option"
+    [[ -z ${ANUBIS_CLI:-} ]] || die "--purge takes no anubis= option"
     if [[ ${#PURGE_TARGETS[@]} -eq 0 ]] && [[ ${#ENABLED[@]} -eq 0 ]]; then
       PURGE_TARGETS=(all)
     fi

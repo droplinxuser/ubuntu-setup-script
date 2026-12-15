@@ -99,11 +99,15 @@ print_plan() {
           "${OPT[basic.time]:-Asia/Manila}"
         # The host-wide side effects the real run performs, so the preview is
         # not only the tunables.
-        # Automatic updates (apt periodic upgrades and the daily compiled-build
-        # refresh) follow AUTO_UPDATES, off by default since 1.22.38.  The word
-        # "unattended" stays out of this line: the dry-run matrix asserts that
-        # --others all never lists the removed unattended-upgrades package.
-        printf '  %-10s apt mirror failover; apt update, upgrade, dist-upgrade, autoremove --purge, autoclean, clean; cron/logrotate installed, %s\n' "" "$(auto_updates_plan_text)"
+        # Updates are manual (1.22.73): apt periodic upgrades are switched
+        # off on every run.  The word "unattended" stays out of this line:
+        # the dry-run matrix asserts that --others all never lists the
+        # removed unattended-upgrades package.
+        printf '  %-10s apt mirror failover; apt update, upgrade, dist-upgrade, autoremove --purge, autoclean, clean; cron/logrotate installed, %s\n' "" "$(apt_updates_plan_text)"
+        # MIGRATION 1.22.73 -> remove in 1.22.74 once every host ran --optimize on 1.22.73
+        local retire
+        retire=$(auto_updates_retire_1_22_73 plan)
+        [[ -z $retire ]] || printf '  %-10s %s\n' "" "$retire"
         printf '  %-10s CPU mitigations: %s\n' "" "$(cpu_mitigations_plan_text)"
         printf '  %-10s DNS resolvers 8.8.8.8/1.1.1.1, UFW default deny with SSH/80/443 allowed\n' ""
         printf '  %-10s OS profile (sysctl, PAM limits, governor, udev I/O rules) and the managed root crontab\n' ""

@@ -251,7 +251,7 @@ purge_basic() {
   fi
   # unattended-upgrades: the APT periodic file and the unit state as they
   # were before setup.sh (lib/security.sh).
-  auto_updates_purge_restore
+  apt_auto_upgrades_purge_restore
   if [[ -f "${STATE_DIR}/fstrim-timer-enabled" ]]; then
     systemctl disable --now fstrim.timer 2>/dev/null || true
   fi
@@ -352,7 +352,7 @@ purge_nginx() {
   step "Purge nginx"
   purge_service_stop nginx
   # Our unit, the compiled build, its tool root, the /usr/sbin/nginx link,
-  # tmpfiles and build units; the shared refresh/CPU units and LLVM only
+  # tmpfiles and build units; the shared CPU-change unit and LLVM only
   # when no other build remains (lib/nginx-build.sh).
   nginx_build_purge
   # The Anubis challenge goes with nginx (unit, binary, key, crawler list,
@@ -410,7 +410,7 @@ purge_php() {
           "${SETUP_PHP_SESSIONCLEAN_DIR:-/etc/systemd/system}/setup-php-sessionclean.service" \
           "${SETUP_PHP_SESSIONCLEAN_LIST:-/etc/php/setup-sessionclean.dirs}"
     systemctl daemon-reload >/dev/null 2>&1 || true
-    # The shared refresh timer and CPU-change unit go with the last build of
+    # The shared CPU-change unit goes with the last build of
     # any kind (R81): on a PHP-only host, or after an earlier
     # '--purge nginx,valkey', PHP is that last build.  The helper keeps them
     # while an nginx or Valkey build remains, and is idempotent when
@@ -448,7 +448,7 @@ purge_mariadb() {
 purge_valkey() {
   step "Purge Valkey"
   # Our unit, the compiled build, its links and build units; the shared
-  # refresh/CPU units and LLVM only with the last build (lib/valkey-build.sh).
+  # CPU-change unit and LLVM only with the last build (lib/valkey-build.sh).
   # The build's version is read first: build.info goes with the build.
   local vk_built=""
   vk_built=$(valkey_build_info_get valkey)
@@ -563,15 +563,18 @@ run_purge() {
   for t in "${PURGE_ORDER[@]}"; do
     case "$t" in
       basic)   purge_basic || rc=1 ;;
-      nginx)   purge_nginx ;;
-      php)     purge_php ;;
-      mariadb) purge_mariadb ;;
-      valkey)  purge_valkey ;;
-      centrifugo) purge_centrifugo ;;
-      elastic) purge_elastic ;;
-      others)  purge_others ;;
+      nginx)   purge_nginx || rc=1 ;;
+      php)     purge_php || rc=1 ;;
+      mariadb) purge_mariadb || rc=1 ;;
+      valkey)  purge_valkey || rc=1 ;;
+      centrifugo) purge_centrifugo || rc=1 ;;
+      elastic) purge_elastic || rc=1 ;;
+      others)  purge_others || rc=1 ;;
     esac
   done
+  # MIGRATION 1.22.73: a host purged before it ever ran 1.22.73 still has
+  # the daily refresh timer, which would start tools the purge removed.
+  auto_updates_retire_1_22_73 || rc=1
   # The service watchdog (lib/watchdog.sh): drop-ins of the purged services;
   # all of it with basic or the last enabled managed service.
   watchdog_purge_targets "${PURGE_ORDER[@]}"

@@ -229,32 +229,14 @@ check "plan: on names the first-page rule" has "$( ANUBIS=1; anubis_plan_text )"
 check "plan: off on a host without it says off" test "$( ANUBIS=0; anubis_present() { return 1; }; anubis_plan_text )" = "Anubis challenge off"
 check "apply: refuses an nginx without auth_request and leaves the gate off" \
   bash -c 'grep -q -- "--with-http_auth_request_module" "$1/lib/anubis.sh" && grep -q -- "--with-http_auth_request_module" "$1/tools/nginx-build.sh"' _ "$ROOT"
-check "refresh: the daily chain refreshes the crawler list whatever AUTO_UPDATES says" \
-  bash -c 'b=$(sed -n "/^build_chain_refresh()/,/^}/p" "$1/tools/build-common.sh"); [[ $b == *BUILD_TOOL_ANUBIS*refresh* ]]' _ "$ROOT"
-
-# 1.22.60: the daily refresh runs Anubis only where the gate is on and
-# stands; a tool left by a failed install, or anubis=off, built Go daily.
-W=$TMP/want; mkdir -p "$W/units" "$W/nginx/h5bp/anubis/enabled" "$W/tool"
-printf '#!/bin/sh\n: > "%s/ran-$1"\n' "$W" > "$W/tool/anubis-build.sh"
-wanted() { # tuning-line unit(0|1) gate(0|1)
-  rm -f "$W"/ran-* "$W/units/anubis.service" "$W"/nginx/h5bp/anubis/enabled/*.conf
-  printf '%s\n' "$1" > "$W/tuning"
-  if [[ $2 == 1 ]]; then printf '# setup-anubis-unit 1.22\n[Unit]\n' > "$W/units/anubis.service"; fi
-  if [[ $3 == 1 ]]; then : > "$W/nginx/h5bp/anubis/enabled/http.conf"; fi
-  SETUP_BUILD_TUNING_FILE=$W/tuning SETUP_BUILD_UNIT_DIR=$W/units SETUP_BUILD_ANUBIS_NGINX=$W/nginx \
-    SETUP_BUILD_TOOL_ANUBIS=$W/tool/anubis-build.sh SETUP_BUILD_TOOL_NGINX=$W/none SETUP_BUILD_TOOL_PHP=$W/none \
-    SETUP_BUILD_TOOL_VALKEY=$W/none SETUP_BUILD_TOOL_CENTRIFUGO=$W/none LOG_TAG=t \
-    bash -c '. "$1/tools/build-common.sh"; set +eE; trap - ERR; logger() { :; }; say() { :; }
-      setup_run_active() { return 1; }; build_chain_recover() { return 0; }
-      build_chain_refresh' _ "$ROOT" >/dev/null 2>&1
-  if [[ -e $W/ran-refresh ]]; then printf y; else printf n; fi
-}
-check "refresh: ANUBIS=1, our unit and an enabled gate -> the tool refreshes" test "$(wanted ANUBIS=1 1 1)" = y
-check "refresh: ANUBIS=\"on\" in the host file counts as on" test "$(wanted 'ANUBIS="on"' 1 1)" = y
-check "refresh: a host set to anubis=off is skipped (no Go build)" test "$(wanted ANUBIS=0 1 1)" = n
-check "refresh: no ANUBIS line and no unit (a tool left by a failed install) is skipped" test "$(wanted PHP_PGO=1 0 0)" = n
-check "refresh: ANUBIS=1 without our unit is skipped" test "$(wanted ANUBIS=1 0 1)" = n
-check "refresh: ANUBIS=1 with the gate off (an ensure that failed) is skipped" test "$(wanted ANUBIS=1 1 0)" = n
+# 1.22.73: no daily refresh.  Every --optimize (and --nginx) with the gate on
+# runs the tool's ensure (a rebuild when stale: missing binary, another
+# commit or a CPU without its GOAMD64 level) and refreshes the crawler list.
+check "optimize: anubis_apply rebuilds when stale (ensure), then refreshes the crawler list (seo)" \
+  bash -c 'b=$(sed -n "/^anubis_apply() {/,/^}/p" "$1/lib/anubis.sh"); e=$(grep -n "ANUBIS_BUILD_TOOL\" ensure" <<<"$b" | cut -d: -f1); s=$(grep -n "ANUBIS_BUILD_TOOL\" seo" <<<"$b" | cut -d: -f1); [[ -n $e && -n $s ]] && (( e < s ))' _ "$ROOT"
+check "optimize: --optimize runs anubis_apply" has "$(declare -f optimize_nginx 2>/dev/null; grep -h "anubis_apply opt_report_live" "$ROOT/lib/service-optimizers.sh")" "anubis_apply opt_report_live"
+check "refresh: no daily Anubis refresh is left (tool or chain)" \
+  bash -c '! grep -qE "^[[:space:]]+refresh\)" "$1/tools/anubis-build.sh" && ! grep -q "BUILD_TOOL_ANUBIS" "$1/tools/build-common.sh"' _ "$ROOT"
 
 # 1.22.60: anubis=off removes a tool that a failed install left without a unit.
 mkdir -p "$TMP/to"

@@ -15,7 +15,7 @@
 #   /run/anubis/anubis.sock              0660 in an anubis 0750 directory; www-data
 #                                        is in group anubis (nginx only)
 #   /run/anubis/metrics.sock             Prometheus metrics, same mode (1.22.67)
-#   NGINX/h5bp/anubis/seo-bots.geo       search-engine crawler ranges (daily)
+#   NGINX/h5bp/anubis/seo-bots.geo       search-engine crawler ranges (each --optimize)
 #   /var/cache/setup-anubis/seo/         the last good list of each engine
 #
 # Build: the fork's archive and a Go toolchain, both pinned by SHA-256, into a
@@ -23,8 +23,9 @@
 # sources included); only the binary stays.  Static (CGO off), -trimpath,
 # stripped, for the GOAMD64 level this CPU supports (v3 with AVX2/BMI2/FMA,
 # else v2 or v1; arm64: baseline).  A host moved to a CPU without that level
-# rebuilds on the next daily refresh; until then Anubis does not start and
-# nginx serves every page without the check (the gate fails open).
+# rebuilds on the next setup.sh --optimize (`ensure`; 1.22.73: nothing rebuilds
+# it on a schedule); until then Anubis does not start and nginx serves every
+# page without the check (the gate fails open).
 #
 # Runtime (the unit, from the hardware): GOMAXPROCS half the CPUs (1..4),
 # GOMEMLIMIT RAM/32 (64..512 MiB, a soft limit), GOGC 200, MemoryMax twice
@@ -36,7 +37,6 @@
 #   anubis-build.sh check         0 current, 10 stale (missing, commit, level)
 #   anubis-build.sh seo           refresh the crawler geo list (reload nginx
 #                                 when it changed and nginx -t passes)
-#   anubis-build.sh refresh       daily timer: seo, then ensure when stale
 #   anubis-build.sh remove        stop and remove everything this tool made
 #   anubis-build.sh status | unit-text | mem-mb | level
 set -Eeuo pipefail
@@ -259,8 +259,8 @@ ensure_key() {
   chown root:anubis "$KEY_FILE"; chmod 0640 "$KEY_FILE"
 }
 healthy() { # the check endpoint answers 401 to a request without a pass
-  local i code
-  for i in 1 2 3 4 5 6 7 8 9 10; do
+  local _ code
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
     code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 --unix-socket "$SOCK" \
       -H 'X-Real-IP: 192.0.2.1' http://anubis/.within.website/x/cmd/anubis/api/check 2>/dev/null || true)
     [[ $code == 401 ]] && return 0
@@ -284,7 +284,7 @@ do_ensure() {
     ln -sfn "${staged#"$ROOT"/}" "$CURRENT.new"; mv -Tf "$CURRENT.new" "$CURRENT"
     # The active build's record goes back with the binary on a rollback: a
     # build.info naming the failed binary made every later check report it
-    # stale (10), so each ensure and daily refresh rebuilt it (1.22.52).
+    # stale (10), so each ensure rebuilt it (1.22.52).
     if [[ -f $INFO ]]; then cp -pf "$INFO" "$INFO.prev"; else rm -f "$INFO.prev"; fi
     mv -f "$ROOT/staged.info" "$INFO"
     restart=1
@@ -367,7 +367,7 @@ seo_update() { # work-dir
   new=$tmp/geo
   {
     printf '# Search-engine crawler ranges, written by tools/anubis-build.sh seo.\n'
-    printf '# Never edit: replaced daily.  Sources: Google, Bing, Apple, DuckDuckGo.\n'
+    printf '# Never edit: replaced by each setup.sh --optimize.  Sources: Google, Bing, Apple, DuckDuckGo.\n'
     cat "$SRC_CACHE"/seo/*.txt 2>/dev/null | sort -u | awk '{ printf "%s 1;\n", $1 }'
   } > "$new"
   lines=$(grep -c ' 1;$' "$new" || true)
@@ -384,14 +384,6 @@ seo_update() { # work-dir
     say "anubis seo: nginx -t failed with the new list; the previous one is back"
     return 1
   fi
-}
-
-cmd_refresh() {
-  if setup_run_active; then say "anubis refresh skipped: a setup.sh run is in progress"; return 0; fi
-  cmd_seo || true
-  local rc=0
-  cmd_check >/dev/null 2>&1 || rc=$?
-  if (( rc == 10 )); then cmd_ensure; fi
 }
 
 cmd_remove() {
@@ -420,13 +412,12 @@ main() {
     build) cmd_build ;;
     check) cmd_check ;;
     seo) cmd_seo ;;
-    refresh) cmd_refresh ;;
     remove) cmd_remove ;;
     status) cmd_status ;;
     unit-text) unit_text ;;
     mem-mb) cmd_mem_mb ;;
     level) cpu_level; echo ;;
-    *) die "usage: ${0##*/} ensure|build|check|seo|refresh|remove|status|unit-text|mem-mb|level" ;;
+    *) die "usage: ${0##*/} ensure|build|check|seo|remove|status|unit-text|mem-mb|level" ;;
   esac
 }
 if [[ ${ANUBIS_BUILD_SOURCE_ONLY:-0} != 1 ]]; then main "$@"; fi

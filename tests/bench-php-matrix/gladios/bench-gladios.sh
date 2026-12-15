@@ -161,7 +161,6 @@ tiers_for() { # arm round
 
 echo "# bench-gladios $STAMP rounds=$ROUNDS conns=$CONNS secs=$SECS arms=$ARMS" | tee "$OUTDIR/run-$STAMP.log"
 printf 'arm\tround\ttier\trps\tp50\tp99\tnon2xx\tcpu_us\tnginx_us\tphp_us\tanubis_us\tbytes\n' > "$RES"
-systemctl stop setup-build-refresh.timer >/dev/null 2>&1 || true
 arm anubis; anubis_pass || { echo "no Anubis pass" >&2; exit 1; }
 echo "anubis difficulty $A_DIFF"
 arm gl-stock; gl_pass || { echo "no Gladios pass" >&2; exit 1; }

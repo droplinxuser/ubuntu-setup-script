@@ -91,7 +91,7 @@ check "bolt_record: no plain-cycles profile follows (the removed BOLT_NOLBR mode
 br noperf; out=$BR_OUT
 check "bolt_record: no sampling at all returns 5 (record bolt=noperf)" test "$out" = 5
 br busy; out=$BR_OUT
-check "bolt_record: a transient failure returns 1 (die, retried by the refresh)" test "$out" = 1
+check "bolt_record: a transient failure returns 1 (die, retried by the next --optimize)" test "$out" = 1
 br liar; out=$BR_OUT
 check "bolt_record: perf's words alone are not enough (the probe records): transient" test "$out" = 1
 br noevents; out=$BR_OUT
@@ -165,7 +165,7 @@ tnb() { # conf-text code
 }
 
 # Static wiring: the tools record nolbr / noperf, run perf2bolt in its one
-# (branch-record) mode, keep the rollback, and the refresh / --optimize
+# (branch-record) mode, keep the rollback, and the retune / --optimize
 # gates skip what cannot work.
 for t in nginx php; do
   f=$ROOT/tools/$t-build.sh
@@ -179,19 +179,19 @@ for t in nginx php; do
   check "$t cmd_bolt: the GNU_STACK check stays" bash -c 'grep -q bolt_stack_check <<<"$1"' _ "$b"
   # No live build records bolt_mode= any more (php 1.22.36, nginx 1.22.43).
   check "$t: no bolt_mode= handling is left in the tool" bash -c '! grep -q "bolt_mode" "$1"' _ "$f"
-  check "$t refresh: retries only when bolt_retry_due (one argument)" \
-    bash -c 'sed -n "/^cmd_refresh() {/,/^}/p;/^retune_ver() {/,/^}/p" "$1" | grep -qE "bolt_retry_due \"\\\$\(info_get .*bolt\)\" &&"' _ "$f"
+  check "$t retune: retries only when bolt_retry_due (one argument)" \
+    bash -c 'sed -n "/^cmd_retune() {/,/^}/p;/^retune_ver() {/,/^}/p" "$1" | grep -qE "bolt_retry_due \"\\\$\(info_get .*bolt\)\" &&"' _ "$f"
 done
 # PHP PGO (1.22.48) and BOLT: the PGO pass comes first, BOLT then works on
 # the PGO binary; a host without branch records stays PGO-only (sampled,
 # non-LBR BOLT on top of PGO measured slower on the EPYC 7401P).
 rb=$(sed -n '/^retune_ver() {/,/^}/p' "$ROOT/tools/php-build.sh")
-check "php refresh/retune: the PGO retry precedes the BOLT retry" \
+check "php retune: the PGO retry precedes the BOLT retry" \
   bash -c '(( $(grep -n "bash \"\$SELF\" pgo " <<<"$1" | cut -d: -f1) < $(grep -n "bash \"\$SELF\" bolt " <<<"$1" | cut -d: -f1) ))' _ "$rb"
-# 1.22.50: the AUTO_UPDATES=0 refresh runs `retune`: the same PGO/BOLT
-# retries, never a build of a newer release, never on another CPU.
-check "php refresh (current build) and retune share retune_ver" \
-  bash -c 'sed -n "/^cmd_refresh() {/,/^}/p" "$1" | grep -qx "    retune_ver \"\$ver\"" && sed -n "/^cmd_retune() {/,/^}/p" "$1" | grep -qx "  retune_ver \"\$ver\""' _ "$ROOT/tools/php-build.sh"
+# `retune` (1.22.50; queued by --upgrade-php): the PGO/BOLT retries, never
+# a build of a newer release, never on another CPU.
+check "php retune runs retune_ver" \
+  bash -c 'sed -n "/^cmd_retune() {/,/^}/p" "$1" | grep -qx "  retune_ver \"\$ver\""' _ "$ROOT/tools/php-build.sh"
 for f in "$ROOT"/tools/nginx-build.sh "$ROOT"/tools/php-build.sh "$ROOT"/tools/valkey-build.sh; do
   rt=$(sed -n '/^cmd_retune() {/,/^}/p' "$f")
   check "${f##*/} retune: gated on the CPU fingerprint" bash -c 'grep -q cpu_fingerprint_matches <<<"$1"' _ "$rt"

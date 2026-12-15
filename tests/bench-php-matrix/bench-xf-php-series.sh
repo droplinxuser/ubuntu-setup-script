@@ -21,9 +21,8 @@
 #   T3 member forum index   T4 member median thread
 # PROFILES defaults to saturation "4:100:10" and efficiency "2:8:15"
 # (threads:connections:seconds).  The clock is pinned (set-clock.sh 3600).
-# Valkey, Elasticsearch and setup-build-refresh.timer are stopped for the
-# run; the timer and the active PHP series (/etc/php/setup-active) are put
-# back at the end.  Valkey and Elasticsearch stay stopped.
+# Valkey and Elasticsearch are stopped for the run and stay stopped; the
+# active PHP series (/etc/php/setup-active) is put back at the end.
 #
 # Output in /root/audit/bench-xf-php/: raw-STAMP.tsv (bench-php-sources rows),
 # results-STAMP.tsv (one row per arm/round/tier: req/s, p50, p99, non-2xx,
@@ -63,20 +62,18 @@ getent hosts xf.test.local | grep -q '^127\.0\.0\.1' \
 
 mkdir -p "$OUTDIR"
 ACTIVE=$(tr -d '[:space:]' < /etc/php/setup-active 2>/dev/null || true)
-TIMER_WAS=0
-systemctl is-active --quiet setup-build-refresh.timer && TIMER_WAS=1
 restore() {
   if [[ $ACTIVE =~ ^[0-9]+\.[0-9]+$ ]]; then
     "$HERE/switch-php-arm.sh" "series-$ACTIVE" >/dev/null 2>&1 || echo "could not restart PHP $ACTIVE: check php$ACTIVE-fpm" >&2
   fi
-  if (( TIMER_WAS )); then systemctl start setup-build-refresh.timer || true; fi
 }
 trap restore EXIT
-systemctl stop setup-build-refresh.timer valkey-server valkey elasticsearch >/dev/null 2>&1 || true
-# Stopping the timer leaves a build already running; it would skew every row.
+systemctl stop valkey-server valkey elasticsearch >/dev/null 2>&1 || true
+# A build already running (a --upgrade-php pass or the CPU-change rebuild)
+# would skew every row.
 if systemctl list-units --no-legend --plain --state=activating,active \
-     'setup-php-build@*' setup-build-refresh.service setup-build-cpu.service 2>/dev/null | grep -q .; then
-  echo "a setup build is running (setup-php-build@/setup-build-refresh/setup-build-cpu): wait for it" >&2; exit 1
+     'setup-php-build@*' 'setup-php-retune-*' setup-build-cpu.service 2>/dev/null | grep -q .; then
+  echo "a setup build is running (setup-php-build@/setup-php-retune/setup-build-cpu): wait for it" >&2; exit 1
 fi
 
 echo "== XenForo PHP series: ${ARMS[*]} | rounds=$ROUNDS | raw $RAW"

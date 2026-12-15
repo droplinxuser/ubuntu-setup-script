@@ -310,10 +310,6 @@ check "build: a version the patch accepts is built and clears the skip record" \
   test "$(tnb_build_case 0 install normal "$TNB_FB2" "")" = "rc=0 reached=$TNB_FB2 skip=none needroot=1"
 check "build: the fallback prefers this host's newer patched_ok over the default" \
   test "$(tnb_build_case 0 install normal "$TNB_FB2" "$TNB_FB2" "$TNB_FB1")" = "rc=0 reached=$TNB_FB1 skip=$TNB_FB2 needroot=1"
-check "build: the daily refresh never falls back while our nginx serves (status 3, refusal recorded)" \
-  test "$(tnb_build_case 0 refresh normal "$TNB_FB2" "$TNB_FB2" "" master)" = "rc=3 reached=none skip=$TNB_FB2 needroot=1"
-check "build: the refresh of a host left without a master does build the fallback" \
-  test "$(tnb_build_case 0 refresh normal "$TNB_FB2" "$TNB_FB2")" = "rc=0 reached=$TNB_FB skip=$TNB_FB2 needroot=1"
 check "build: with no older known-good version the build stops (no download of the rest)" \
   test "$(tnb_build_case 0 install normal "$TNB_FB" "$TNB_FB")" = "rc=1 reached=none skip=old needroot=1"
 check "build: a fallback the patch refuses too stops the build" \
@@ -905,19 +901,17 @@ check "swap_in: the migration context and ports held by another server install w
 # ---------------------------------------------------------------------------
 # Shared build units: removed with the last build only (R81)
 # ---------------------------------------------------------------------------
-tnb_last_case() ( # component-being-purged layout... -> "kept|removed|partial disable=N"
+tnb_last_case() ( # component-being-purged layout... -> "kept|removed|partial stop=N"
   local T=$TMP/tnb-last except=$1 l u n=0
   shift
   set +eE; trap - ERR
   rm -rf "$T"; mkdir -p "$T/units"
-  NGINX_ROOT=$T/nginx SETUP_BUILD_PHP_ROOT=$T/php SETUP_BUILD_VALKEY_ROOT=$T/valkey SETUP_BUILD_CENTRIFUGO_ROOT=$T/centrifugo
+  NGINX_ROOT=$T/nginx SETUP_BUILD_PHP_ROOT=$T/php SETUP_BUILD_VALKEY_ROOT=$T/valkey
   SETUP_BUILD_CPU_UNIT=$T/units/setup-build-cpu.service
-  SETUP_BUILD_REFRESH_UNIT=$T/units/setup-build-refresh.service
-  SETUP_BUILD_REFRESH_TIMER=$T/units/setup-build-refresh.timer
   SETUP_BUILD_LOCK_FILE=$T/setup-build.lock
   systemctl() { printf '%s\n' "$*" >> "$T/systemctl.log"; return 0; }
   : > "$T/systemctl.log"
-  for u in "$SETUP_BUILD_CPU_UNIT" "$SETUP_BUILD_REFRESH_UNIT" "$SETUP_BUILD_REFRESH_TIMER" "$SETUP_BUILD_LOCK_FILE"; do : > "$u"; done
+  for u in "$SETUP_BUILD_CPU_UNIT" "$SETUP_BUILD_LOCK_FILE"; do : > "$u"; done
   for l in "$@"; do
     case $l in
       nginx) mkdir -p "$T/nginx/build"; : > "$T/nginx/build/build.info" ;;
@@ -928,26 +922,26 @@ tnb_last_case() ( # component-being-purged layout... -> "kept|removed|partial di
     esac
   done
   setup_build_remove_shared_units_if_last "$except"
-  for u in "$SETUP_BUILD_CPU_UNIT" "$SETUP_BUILD_REFRESH_UNIT" "$SETUP_BUILD_REFRESH_TIMER" "$SETUP_BUILD_LOCK_FILE"; do
+  for u in "$SETUP_BUILD_CPU_UNIT" "$SETUP_BUILD_LOCK_FILE"; do
     [[ -e $u ]] && n=$(( n + 1 ))
   done
-  case $n in 4) l=kept ;; 0) l=removed ;; *) l=partial ;; esac
-  printf '%s disable=%s' "$l" "$(grep -c '^disable --now setup-build-refresh.timer' "$T/systemctl.log")"
+  case $n in 2) l=kept ;; 0) l=removed ;; *) l=partial ;; esac
+  printf '%s stop=%s' "$l" "$(grep -c '^stop setup-build-cpu.service' "$T/systemctl.log")"
 )
 check "shared units: purging nginx keeps them while a PHP build is left" \
-  test "$(tnb_last_case nginx nginx php)" = "kept disable=0"
+  test "$(tnb_last_case nginx nginx php)" = "kept stop=0"
 check "shared units: a missing PHP root does not hide a Valkey build (one find per root)" \
-  test "$(tnb_last_case nginx nginx valkey)" = "kept disable=0"
+  test "$(tnb_last_case nginx nginx valkey)" = "kept stop=0"
 check "shared units: purging PHP keeps them while nginx's build.info is left" \
-  test "$(tnb_last_case php nginx php)" = "kept disable=0"
-check "shared units: purging the last build removes the CPU unit, the refresh unit/timer and the lock" \
-  test "$(tnb_last_case nginx nginx)" = "removed disable=1"
+  test "$(tnb_last_case php nginx php)" = "kept stop=0"
+check "shared units: purging the last build removes the CPU unit and the lock" \
+  test "$(tnb_last_case nginx nginx)" = "removed stop=1"
 check "shared units: a staged PHP build.info is not a build" \
-  test "$(tnb_last_case nginx php-staging)" = "removed disable=1"
+  test "$(tnb_last_case nginx php-staging)" = "removed stop=1"
 check "shared units: a leftover nginx build directory without build.info is not a build" \
-  test "$(tnb_last_case valkey nginx-dir valkey)" = "removed disable=1"
+  test "$(tnb_last_case valkey nginx-dir valkey)" = "removed stop=1"
 check "shared units: without a component name they stay while any build is left" \
-  test "$(tnb_last_case "" nginx),$(tnb_last_case "")" = "kept disable=0,removed disable=1"
+  test "$(tnb_last_case "" nginx),$(tnb_last_case "")" = "kept stop=0,removed stop=1"
 check "shared units: nginx, PHP and Valkey purges all apply the one last-consumer rule with their own name" \
   bash -c 'sed -n "/^nginx_build_purge()/,/^}/p" "$1/lib/nginx-build.sh" | grep -q "setup_build_remove_shared_units_if_last nginx" && grep -q "setup_build_remove_shared_units_if_last php" "$1/lib/php-build.sh" && grep -q "setup_build_remove_shared_units_if_last valkey" "$1/lib/valkey-build.sh"' _ "$TNB_REPO"
 

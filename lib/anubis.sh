@@ -16,8 +16,8 @@
 # auth_request (recipe 9, 1.22.51).  Anubis down: nginx serves every page
 # without the check (fail open).
 #
-# Precedence like AUTO_UPDATES: the option, then SETUP_ANUBIS, then the host
-# file; an option or SETUP_ANUBIS is recorded in the host file.
+# Precedence: the option, then SETUP_ANUBIS, then the host file; an option
+# or SETUP_ANUBIS is recorded in the host file.
 
 ANUBIS_BUILD_ROOT=/usr/local/lib/setup-anubis
 ANUBIS_NGINX_DIR=/etc/nginx
@@ -40,10 +40,20 @@ ANUBIS_PERSIST=0
 ANUBIS_INVALID=""
 ANUBIS_SUMMARY=""
 
+# 0|1 for VALUE, status 1 when it is not a recognised word: off|no|false|0
+# and on|yes|true|1, any case.
+anubis_word() {
+  case ${1,,} in
+    off|no|false|0) printf '0' ;;
+    on|yes|true|1) printf '1' ;;
+    *) return 1 ;;
+  esac
+}
+
 anubis_opts_load() {
   local v
   if [[ -n ${SETUP_ANUBIS+x} ]]; then
-    if v=$(auto_updates_word "$SETUP_ANUBIS"); then
+    if v=$(anubis_word "$SETUP_ANUBIS"); then
       ANUBIS=$v ANUBIS_PERSIST=1
     else
       # shellcheck disable=SC2034 # read by validate_all (lib/validate.sh)
@@ -52,7 +62,7 @@ anubis_opts_load() {
     fi
     return 0
   fi
-  ANUBIS=$(auto_updates_word "${ANUBIS:-0}") || ANUBIS=0
+  ANUBIS=$(anubis_word "${ANUBIS:-0}") || ANUBIS=0
   return 0
 }
 
@@ -60,7 +70,7 @@ anubis_opts_load() {
 anubis_cli_apply() {
   local v
   [[ -n ${ANUBIS_CLI:-} ]] || return 0
-  v=$(auto_updates_word "$ANUBIS_CLI") || die "anubis= accepts on or off (got '${ANUBIS_CLI}')"
+  v=$(anubis_word "$ANUBIS_CLI") || die "anubis= accepts on or off (got '${ANUBIS_CLI}')"
   ANUBIS=$v ANUBIS_PERSIST=1
   return 0
 }

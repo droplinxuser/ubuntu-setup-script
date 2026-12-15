@@ -57,8 +57,8 @@ centrifugo_build_report() { # out message
 }
 
 # Tool, build-common and the version file into ROOT, only when changed.
-# No unit of its own: the shared setup-build-refresh.timer calls
-# "centrifugo-build.sh refresh" (tools/build-common.sh build_chain_refresh).
+# No unit or timer of its own: Centrifugo updates only on setup.sh runs
+# (--optimize, --centrifugo; 1.22.73: no automatic updates).
 centrifugo_build_install_support() {
   local src="${SCRIPT_DIR}/tools/centrifugo-build.sh"
   [[ -f $src && -f ${SCRIPT_DIR}/tools/build-common.sh && -f ${SCRIPT_DIR}/centrifugo-build.conf ]] \

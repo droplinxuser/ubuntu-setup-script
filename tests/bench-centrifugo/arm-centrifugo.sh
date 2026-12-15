@@ -12,8 +12,7 @@
 # the release binary.  Every switch restarts, release included, so each arm
 # starts cold (open sockets drop).  Switch back to release before setup.sh
 # --optimize or --centrifugo runs: they judge the unit by its own file and
-# would restart into the arm.  setup-build-refresh.timer can restart the
-# unit too (a new upstream release): stop the timer for the bench window.
+# would restart into the arm.
 # ARM_CMD= in the bench drivers takes this.
 set -Eeuo pipefail
 export LC_ALL=C
@@ -57,8 +56,6 @@ case $ARM in
   *) echo "unknown arm $ARM (release, src-v3, src-v3-pgo)" >&2; exit 1 ;;
 esac
 
-systemctl is-active --quiet setup-build-refresh.timer 2>/dev/null \
-  && echo "note: setup-build-refresh.timer is active; a Centrifugo update would restart the unit mid-run" >&2
 systemctl daemon-reload
 systemctl reset-failed "$UNIT" >/dev/null 2>&1 || true
 systemctl restart "$UNIT"

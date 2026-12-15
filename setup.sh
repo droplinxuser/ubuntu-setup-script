@@ -42,7 +42,7 @@ umask 022
 export LC_ALL=C.UTF-8
 
 readonly SCRIPT_NAME="${0##*/}"
-readonly SCRIPT_VERSION="1.22.72"
+readonly SCRIPT_VERSION="1.22.73"
 # Congestion control and qdisc for the OS profile.  The profile is
 # hardware-derived on a fresh install and on --optimize alike (1.22.57,
 # tuning_env_reset): a TCP_CC/QDISC line in /etc/default/setup-tuning or
@@ -95,9 +95,10 @@ fi
 # as data: persist_tuning_var writes them with printf %q, so a value is
 # plain, '...' or "..." quoted, or backslash-escaped.  A line holding an
 # unquoted $, a backtick or $'...' is refused and reported; other keys
-# (TCP_CC=, STORAGE_CLASS=, which the profile reset recomputes anyway) are
-# not read.
-SETUP_TUNING_KEYS=" XF_JOB_CRON NODE_MAJOR NODE_ALLOW_MAJOR_UPGRADE XF_MEMBER_GZIP CF_SELF_SIGNED SSL_REJECT_UNKNOWN_SNI PHP_EXT_EXTRA PHP_OPCACHE_FILE_OVERRIDE MARIADB_QUERY_CACHE PHP_PGO SERVICE_WATCHDOG SERVICE_WATCHDOG_HANG AUTO_UPDATES CENTRIFUGO CENTRIFUGO_VERSION CENTRIFUGO_DOMAINS CENTRIFUGO_PREFIXES CENTRIFUGO_CONNS CENTRIFUGO_XF CENTRIFUGO_NGINX ANUBIS UFW_SSH_LIMIT "
+# (TCP_CC=, STORAGE_CLASS=, which the profile reset recomputes anyway, or
+# a key an older release recorded and a newer one retired) are skipped
+# before that check, so they are neither read nor reported.
+SETUP_TUNING_KEYS=" XF_JOB_CRON NODE_MAJOR NODE_ALLOW_MAJOR_UPGRADE XF_MEMBER_GZIP CF_SELF_SIGNED SSL_REJECT_UNKNOWN_SNI PHP_EXT_EXTRA PHP_OPCACHE_FILE_OVERRIDE MARIADB_QUERY_CACHE PHP_PGO SERVICE_WATCHDOG SERVICE_WATCHDOG_HANG CENTRIFUGO CENTRIFUGO_VERSION CENTRIFUGO_DOMAINS CENTRIFUGO_PREFIXES CENTRIFUGO_CONNS CENTRIFUGO_XF CENTRIFUGO_NGINX ANUBIS UFW_SSH_LIMIT "
 SETUP_TUNING_REFUSED=""
 setup_tuning_load() { # file
   local line key val
@@ -256,8 +257,8 @@ readonly LOG_ROOT="/var/www/logs"
 # of its files (tools/pin-trees.sh writes these four lines; lib/util.sh
 # pinned_tree_ok refuses a download that does not match).  Another ref or
 # URL from the environment is used unverified, with a warning.
-readonly CONFIG_REPO_PIN="de8ef7ca9150a36b84f58024de9e2af7f90c3a34"
-readonly CONFIG_TREE_SHA256="db2d0cb39bb8461f29572801f21c9dc410328476f657f60aeb6b29920012e1db"
+readonly CONFIG_REPO_PIN="7ec89e7d5eef0c82d4baa246115a04a9d96c7e83"
+readonly CONFIG_TREE_SHA256="5b60b1f79862c24a49ed4e07f2a5961528bdcb8b6872961cd630536c14983f39"
 readonly MYSQLBACKUP_REPO_PIN="8fa8d0166ea453a6a027ca9083a02446294d7a21"
 readonly MYSQLBACKUP_TREE_SHA256="5b3c6efd960c124aa380eb78f9f775b4dcb84bc64ac83a4afdf345531d105e7c"
 readonly CONFIG_REPO_DEFAULT_URL="https://github.com/droplinxuser/server-configs-nginx"

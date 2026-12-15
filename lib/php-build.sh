@@ -7,7 +7,7 @@
 # X.Y from one tree, static, with exactly this host's extension set.  No
 # Sury or Ubuntu PHP package, no APT hook, no package fallback: a build that
 # fails stops the install with its log path, and the running build keeps
-# serving on --optimize and the daily refresh.  Measured: tests/stress-site/
+# serving on --optimize.  Measured: tests/stress-site/
 # RESULTS.md (1.21.69-1.21.71 runs of the same recipe).
 #
 # This file owns:
@@ -28,8 +28,8 @@
 #     (php_build_pgo_targets: the vhosts of /etc/nginx/conf.d, their Host
 #     names and the live pool that serves each).
 #
-# It can also be sourced on its own (the tool's daily refresh sources the
-# installed copy, ROOT/php-build-lib.sh): helpers that live elsewhere in
+# It can also be sourced on its own (the tool sources the installed copy,
+# ROOT/php-build-lib.sh, for the PGO targets): helpers that live elsewhere in
 # setup.sh (app_type_at_root, nginx_vhost_root, persist_tuning_var, warn,
 # php_upgrade_app_required_extensions) are used when present and replaced by
 # local equivalents when not.
@@ -85,7 +85,7 @@ PHP_BUILD_UNIT_CHANGED=0
 # recorded in PHP_PGO_INVALID and refused by validate_all before anything
 # changes (this runs while setup.sh is sourced); an unknown value in the
 # host file means the default.  The tool reads the same file itself (the
-# refresh and rebuild units run without setup.sh).
+# rebuild unit and `retune` run without setup.sh).
 PHP_PGO_PERSIST=0
 # shellcheck disable=SC2034 # read by lib/validate.sh (validate_all)
 PHP_PGO_INVALID=""
@@ -177,7 +177,7 @@ _pb_norm() { tr ',[:upper:]' ' [:lower:]' <<<"$*" | tr -s ' \t' '\n' | sed '/^$/
 
 # The extensions APP needs from a minimal source build.  The single table is
 # php_upgrade_app_requirements (lib/php-upgrade.sh); this copy only serves
-# when that file is not loaded (the tool's standalone refresh), and the two
+# when that file is not loaded (the tool's standalone use), and the two
 # must agree (tests compare them).
 php_build_app_exts() { # app
   if declare -F php_upgrade_app_requirements >/dev/null; then
@@ -1006,7 +1006,7 @@ php_build_install_support() {
   _pb_install_if_changed 755 "${SCRIPT_DIR}/tools/php-build.sh" "$PHP_BUILD_TOOL" || return 1
   _pb_install_if_changed 644 "${SCRIPT_DIR}/lib/php-build.sh" "$PHP_BUILD_LIB_FILE" || return 1
   # The versions file beside setup.sh is the source of truth; the installed
-  # copy is what the refresh and the rebuild units build from.
+  # copy is what the rebuild unit and the CPU chain build from.
   _pb_install_if_changed 644 "${SCRIPT_DIR}/php-build.conf" "$PHP_BUILD_CONF_FILE" || true
   _pb_install_if_changed 644 "${SCRIPT_DIR}/configs/php/www.conf" "$PHP_BUILD_TEMPLATES/www.conf" || true
   _pb_install_if_changed 644 "${SCRIPT_DIR}/configs/php/custom_dan.ini" "$PHP_BUILD_TEMPLATES/custom_dan.ini" || true
@@ -1014,18 +1014,18 @@ php_build_install_support() {
   if _pb_write "$PHP_BUILD_REBUILD_UNIT" 644 "$unit"; then systemctl daemon-reload 2>/dev/null || true; fi
   tmpf=$(php_build_tmpfiles_text)
   _pb_write "$PHP_BUILD_TMPFILES" 644 "$tmpf" || true
-  # The CPU-change chain and the daily refresh timer are shared by every
-  # compiled component (lib/nginx-build.sh): a host with PHP and no compiled
-  # nginx needs them too, or a CPU change leaves PHP down for good.
+  # The CPU-change chain is shared by every compiled component
+  # (lib/nginx-build.sh): a host with PHP and no compiled nginx needs it
+  # too, or a CPU change leaves PHP down for good.
   setup_build_install_shared_units || true
   return 0
 }
 
 php_build_rebuild_unit_text() {
   cat <<EOF
-${PHP_BUILD_UNIT_MARK}: rebuild PHP %i from source (the daily
-# refresh starts it when a newer release or a changed extension set makes the
-# build stale).  The running build serves until the new one passed verify.
+${PHP_BUILD_UNIT_MARK}: rebuild PHP %i from source (started by hand:
+# systemctl start setup-php-build@X.Y; 1.22.73: nothing starts it on a
+# schedule).  The running build serves until the new one passed verify.
 [Unit]
 Description=Rebuild PHP %i from source (setup.sh)
 After=network-online.target
@@ -1709,7 +1709,7 @@ php_build_ensure() { # X.Y MODE CONTEXT OUT
   # closing tuner pass runs this with the build lock held): the 60 s sample,
   # the binary swap and the restart would land before the switch is
   # verified, and a BOLT problem would trigger the rollback (R2.5/R14).  The
-  # next --optimize or the refresh rebuild BOLTs the new version.
+  # next --optimize BOLTs the new version.
   if [[ $context == optimize && $mode == full && ${PHP_UPGRADE_IN_FLIGHT:-0} == 1 ]] && ! php_build_bolted "$ver"; then
     _pb_report "$out" "- PHP ${ver}: BOLT deferred to the next --optimize (not during the --upgrade-php switch)"
   elif [[ $context == optimize && $mode == full && $(php_active_version) == "$ver" ]] && ! php_build_bolt_due "$ver" \
@@ -1790,9 +1790,9 @@ php_build_purge() { # [X.Y]
       "$PHP_BUILD_PGO_FILE" "$PHP_BUILD_TMPFILES" "$PHP_BUILD_TMPFILES_POOLS"
     owned_rm_tree "$PHP_BUILD_TEMPLATES" "${PHP_BUILD_CACHE:?}" || true
     setup_build_llvm_release php
-    # Last-consumer rule (R81): the CPU chain, the refresh timer and the
-    # build lock go with the last remaining build of any kind.  Their
-    # ExecStart names a build-common.sh copy; on a PHP-only host (or after
+    # Last-consumer rule (R81): the CPU chain unit and the build lock go
+    # with the last remaining build of any kind.  Its ExecStart names a
+    # build-common.sh copy; on a PHP-only host (or after
     # '--purge nginx,valkey') this purge removes the last one.
     setup_build_remove_shared_units_if_last php
     # Logs stay (operator evidence); the root goes when only they are left.

@@ -55,11 +55,6 @@ export SETUP_PHP_WORKERS_PER_CPU=2
 # that exercise either set these themselves.
 export NGINX_CENTRIFUGO_CONNS=0
 export CENTRIFUGO_BUILD_ROOT="$TMP/no-setup-centrifugo"
-# The daily refresh chain (tools/build-common.sh) runs every installed build
-# tool: without this a host running setup.sh's Centrifugo had its real tool
-# run, which fetched a release and rewrote /etc/systemd/system/centrifugo.service
-# and /usr/local/bin/centrifugo (1.22.48 live test).  Missing tool = skipped.
-export SETUP_BUILD_TOOL_CENTRIFUGO="$TMP/no-centrifugo-build.sh"
 export CENTRIFUGO_BUILD_SYSTEMD_DIR="$TMP/no-systemd" CENTRIFUGO_BUILD_UNIT_DIR="$TMP/no-systemd" CENTRIFUGO_BUILD_LINK_DIR="$TMP/no-bin"
 # shellcheck disable=SC1090
 source "$ROOT/setup.sh"
@@ -7486,10 +7481,8 @@ check "the test-host restore never purges kernel packages (main-modules included
   grep -qF "KERNEL_RE='^linux-(image|modules|modules-extra|main-modules|headers|generic|image-generic|headers-generic)" "$ROOT/tests/deploy-audit/restore-baseline.sh"
 check "GMP is built without assembly (its jump tables in data stop BOLT)" \
   grep -q -- "--disable-assembly" "$ROOT/tools/php-build.sh"
-sb_refresh_unit=$(setup_build_refresh_unit_text)
-sb_refresh_timer=$(setup_build_refresh_timer_text)
-check "the shared refresh timer runs the build chain daily" \
-  bash -c 'grep -q "^ExecStart=.*refresh" <<<"$1" && grep -qx "OnCalendar=daily" <<<"$2" && grep -qx "Persistent=true" <<<"$2"' _ "$sb_refresh_unit" "$sb_refresh_timer"
+check "no shared refresh timer is written (1.22.73: updates are manual)" \
+  test -z "$(declare -F setup_build_refresh_unit_text setup_build_refresh_timer_text)"
 check "phpinfo is not in the shipped disable_functions (XenForo/WordPress admin pages use it)" \
   bash -c '! grep -E "^disable_functions" "$1/configs/php/custom_dan.ini" | grep -q phpinfo && grep -qx "disable_functions = show_source" "$1/configs/php/custom_dan.ini"' _ "$ROOT"
 unset -f pb_tool_case pb_tool_body lean_set_ok pb_traps_ok gpg_home_ok
@@ -7621,17 +7614,16 @@ shared_units_case() { # remaining -> kept|removed
   (
     T="$TMP/shunits"; rm -rf "$T"; mkdir -p "$T/units" "$T/nginx"
     NGINX_ROOT="$T/nginx" SETUP_BUILD_PHP_ROOT="$T/no-php" SETUP_BUILD_VALKEY_ROOT="$T/valkey"
-    SETUP_BUILD_CPU_UNIT="$T/units/cpu.service" SETUP_BUILD_REFRESH_UNIT="$T/units/refresh.service"
-    SETUP_BUILD_REFRESH_TIMER="$T/units/refresh.timer" SETUP_BUILD_LOCK_FILE="$T/units/lock"
+    SETUP_BUILD_CPU_UNIT="$T/units/cpu.service" SETUP_BUILD_LOCK_FILE="$T/units/lock"
     systemctl() { :; }
-    : > "$SETUP_BUILD_CPU_UNIT"; : > "$SETUP_BUILD_REFRESH_UNIT"; : > "$SETUP_BUILD_REFRESH_TIMER"
+    : > "$SETUP_BUILD_CPU_UNIT"
     case $1 in
       valkey) mkdir -p "$T/valkey"; : > "$T/valkey/build.info" ;;
       staging) mkdir -p "$T/valkey/staging"; : > "$T/valkey/staging/build.info" ;;
       none) : ;;
     esac
     setup_build_remove_shared_units_if_last nginx
-    [[ -e $SETUP_BUILD_REFRESH_TIMER ]] && echo kept || echo removed
+    [[ -e $SETUP_BUILD_CPU_UNIT ]] && echo kept || echo removed
   )
 }
 check "shared build units: kept while a Valkey build remains, even with no PHP root" \

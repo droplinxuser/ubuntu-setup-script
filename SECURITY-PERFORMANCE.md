@@ -24,7 +24,7 @@ A host still on 1.21.x is migrated once with setup.sh v1.22.35 (README,
 | MariaDB | buffer pool (data+5%) and redo log from live data, thread pool, NVMe/SSD/HDD I/O capacity, connections from the PHP pool, `skip_name_resolve`, `secure_file_priv`, `local_infile=0`, loopback bind, slow/error logs, AppArmor fix, systemd fd limit, backup job downloaded from droplinxuser/mysqlbackup (7 dumps, verified before older ones are pruned) and `mysqltuner.pl`, config validated before every restart |
 | Valkey | compiled from source; Unix socket only (`port 0`; TCP kept only when an app config or a connected client needs it, or an operator bind serves other hosts), loopback + `protected-mode`, Unix socket 770 with `www-data` in the group, RDB snapshot every 5 minutes (`save 300 1`, no AOF; a failed snapshot never stops writes), `maxmemory` = working set +20% (128 MB minimum; RAM floor only on a fresh install), `allkeys-lru`, `io-threads 1`, lazy-free, online `CONFIG SET` tuning; never older than the server that wrote the data (AOF hosts also stay on its series) |
 | Elasticsearch | loopback bind, locked heap = store/4 (512 MB..25% RAM..31 GB), bounded search/write thread pools, single-node replica fix, `vm.max_map_count`, memlock/fd limits |
-| Host | DNS drop-in, performance governor on dedicated hardware, kernel `mitigations=off` by default since 1.22.5 (managed GRUB drop-in, next reboot; `mitigations=on` removed, `--purge basic` restores the distribution default), which drops the kernel's protection between local processes and so suits only single-tenant hosts administered with SSH keys only, BBR + fq, hardware-scaled backlogs/conntrack/dirty bytes/`min_free_kbytes`, 1M-nofile limits and one `LimitNOFILE` plan for nginx, PHP, Valkey, MariaDB and Elasticsearch, THP `madvise`, per-device I/O scheduler, swap policy, UFW (deny in, `ufw limit` SSH, 80/tcp and 443/tcp only), automatic updates off by default since 1.22.38 (`unattended-upgrades` disabled and `setup-build-refresh.timer` limited to CPU-change recovery unless `AUTO_UPDATES=1`), managed cron (ownership repair that skips logs, backups, Cloudflare IPs, wp-cron), logrotate for `/var/www/logs`; hosts under 4 GB RAM get nginx only |
+| Host | DNS drop-in, performance governor on dedicated hardware, kernel `mitigations=off` by default since 1.22.5 (managed GRUB drop-in, next reboot; `mitigations=on` removed, `--purge basic` restores the distribution default), which drops the kernel's protection between local processes and so suits only single-tenant hosts administered with SSH keys only, BBR + fq, hardware-scaled backlogs/conntrack/dirty bytes/`min_free_kbytes`, 1M-nofile limits and one `LimitNOFILE` plan for nginx, PHP, Valkey, MariaDB and Elasticsearch, THP `madvise`, per-device I/O scheduler, swap policy, UFW (deny in, `ufw limit` SSH, 80/tcp and 443/tcp only), no automatic updates since 1.22.73 (`unattended-upgrades` always disabled, no update timer; every server is updated by a manual `setup.sh --optimize`), managed cron (ownership repair that skips logs, backups, Cloudflare IPs, wp-cron), logrotate for `/var/www/logs`; hosts under 4 GB RAM get nginx only |
 | WordPress | `wp-config.php` 640, file-edit/mods constants, WP-Cron moved to cron, salts, per-database user split, webshell quarantine, world-writable and archive reports |
 | Operations | `--diagnostics` bundle with redaction and a read-only builds section (versions, CPU match, timers, last build logs), `--restart-all` in dependency order, `--optimize` report with rollback per service, `--purge` (removes our units, builds and links; never the backups) |
 
@@ -65,7 +65,7 @@ server:
 Each patch is counted. When a new mainline moves a patched line, the build
 uses the newest version the patch is known to apply to (`NGINX_FALLBACK` in
 `nginx-build.conf`, or this host's last patched build) and reports it; the
-daily refresh (with `AUTO_UPDATES=1`) keeps the running binary. The verify step starts the candidate
+next `--optimize` keeps the running binary. The verify step starts the candidate
 on 127.0.0.1 with `server_tokens on` and checks that neither the headers nor
 the body of a 404 or 502 contain "nginx", so the patch is tested, not the
 config. PHP is built with `expose_php=Off`, so there is no `X-Powered-By`
@@ -112,10 +112,9 @@ operator rule: a service stays down rather than run a binary that may die on
 an illegal instruction. The PHP CLI can fail the same way until the chain
 finishes.
 
-**Refreshes.** With `AUTO_UPDATES=1` the daily timer rebuilds in the
-background when a newer release is out; otherwise (the default since
-1.22.38) the next `--optimize` does, and the timer only retries a CPU-change
-rebuild the boot chain gave up on. The running binary serves until the new
+**Updates.** Only `setup.sh --optimize` rebuilds when a newer release is
+out (1.22.73: no timer; a CPU-change rebuild the boot chain gave up on also
+waits for the next `--optimize`). The running binary serves until the new
 one passes verify. nginx is swapped by an in-place
 binary upgrade (no restart); PHP and Valkey restart.
 

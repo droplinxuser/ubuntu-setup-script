@@ -67,7 +67,8 @@
 #                                  PHP_BUILD_PGO_FORCE=1 runs it anyway
 #   php-build.sh pgo-targets X.Y   the sites a PGO pass would train on
 #   php-build.sh rebuild  X.Y      build, activate, pgo, wait, bolt
-#                                  (refresh unit)
+#                                  (setup-php-build@X.Y.service, started
+#                                  by hand for a background rebuild)
 #   php-build.sh rebuild-cpu X.Y   CPU changed: rebuild the exact recorded
 #                                  versions offline, activate (no BOLT; the
 #                                  chain starts the unit)
@@ -75,12 +76,9 @@
 #   php-build.sh pre      X.Y      ExecStartPre: restore missing managed
 #                                  files, CPU gate, php-fpm -t without load
 #                                  warnings
-#   php-build.sh refresh           daily: recompute the extension set (add
-#                                  only), rebuild the active version in the
-#                                  background when stale
-#   php-build.sh retune            daily with AUTO_UPDATES off: the PGO and
-#                                  BOLT passes the active build lacks, from
-#                                  its recorded versions (no update)
+#   php-build.sh retune            the PGO and BOLT passes the active build
+#                                  lacks, from its recorded versions (no
+#                                  update; queued by --upgrade-php)
 #   php-build.sh versions X.Y      the versions php-build.conf resolves to
 #   php-build.sh series            the newest released PHP X.Y
 #   php-build.sh release  X.Y      the newest released X.Y.Z (empty: none)
@@ -99,8 +97,8 @@ SRC_CACHE=${PHP_BUILD_CACHE:-/var/cache/setup-php-build}
 UNIT_DIR=${PHP_BUILD_UNIT_DIR:-/etc/systemd/system}
 PHP_ETC=${PHP_BUILD_ETC:-/etc/php}
 CONF=${PHP_BUILD_CONF:-$ROOT/php-build.conf}
-# The installed copy of lib/php-build.sh: the extension-set detection the
-# daily refresh reruns without setup.sh.
+# The installed copy of lib/php-build.sh: the PGO target detection the tool
+# runs without setup.sh.
 LIB=${PHP_BUILD_LIB:-$ROOT/php-build-lib.sh}
 LOG_DIR=${PHP_BUILD_LOG_DIR:-$ROOT/logs}
 ACTIVE_FILE=${PHP_BUILD_ACTIVE_FILE:-$PHP_ETC/setup-active}
@@ -273,7 +271,7 @@ pgo_work_dir() { printf '%s/build' "$(pgo_dir "$1")"; } # X.Y
 
 # PGO on (0) or off (1).  PHP_BUILD_PGO (setup.sh passes PHP_BUILD_PGO=
 # $PHP_PGO) wins; else the last PHP_PGO= line of setup.sh's host file, read
-# the way bash reads it, never sourced (the refresh and rebuild units run
+# the way bash reads it, never sourced (the rebuild unit and `retune` run
 # without setup.sh).  Off only for 0/off/no/false (any case): PGO is a
 # measured default, so anything else, or nothing, is on.
 pgo_enabled() {
@@ -291,8 +289,8 @@ pgo_enabled() {
 # pre-build skips (no PHP site yet, no nginx, too little memory or disk)
 # are always due, and so is a training no site answered with a single 2xx
 # (noanswer: the sites are not ready, e.g. a WordPress before its installer;
-# not a fault of the build, so no try; the daily refresh leaves it to the
-# next --optimize) and an interrupted pass; thin and failed passes are due
+# not a fault of the build, so no try; `retune` leaves it to the next
+# --optimize) and an interrupted pass; thin and failed passes are due
 # PGO_MAX_TRIES times per build (a new build starts again at 0).
 pgo_retry_due() { # state tries
   local t=${2:-0}
@@ -416,7 +414,7 @@ pgo_covered() { # profdata
 }
 
 # The sites a PGO pass trains on (lib/php-build.sh php_build_pgo_targets,
-# through the installed copy as `refresh` does for the extension set).
+# through the installed copy).
 pgo_targets() { # X.Y
   [[ -f $LIB ]] || return 0
   PHP_BUILD_ROOT=$ROOT PHP_BUILD_ETC=$PHP_ETC bash -c '. "$1"; php_build_pgo_targets "$2"' _ "$LIB" "$1" 2>/dev/null || true
@@ -1900,7 +1898,7 @@ cmd_bolt() {
   # binary's addresses.
   say "PHP $ver: sampling php-fpm for ${secs}s for BOLT"
   # Branch records (LBR) unless this host has none (bolt_record, 1.22.5):
-  # bolt=nolbr / noperf then stop the refresh and the --optimize retry until
+  # bolt=nolbr / noperf then stop the --optimize retry (and `retune`) until
   # the next build.
   rc=0; bolt_record "$perf" "$work/perf.data" "$work/perf.log" "$secs" || rc=$?
   case $rc in
@@ -1955,14 +1953,13 @@ cmd_bolt() {
 cmd_build_activate() {
   cmd_build "$1"
   cmd_activate "$1"
-  refresh_succeeded
   start_if_due "$1"
 }
 
-# The refresh path only (setup-php-build@X.Y): after a CPU change where the
-# chain gave up (two failed attempts, unit down), the daily refresh sees the
-# build as stale (cpu) and rebuilds it; nothing else would start the unit
-# until an operator or a reboot did (R13: the refresh retry must recover).
+# The rebuild path only (setup-php-build@X.Y): after a CPU change where the
+# chain gave up (two failed attempts, unit down), a rebuild of the version
+# also starts its unit; nothing else would start it until an operator or a
+# reboot did (R13).
 # Same rule as the CPU chain's start: our unit, enabled, the active version.
 # `activate` on its own never starts a stopped unit (--upgrade-php relies on
 # that: its candidate must stay down until the switch).
@@ -1981,7 +1978,7 @@ start_if_due() { # X.Y
 # pass (1.22.48; it waits for the lock; a failure or skip never fails the
 # unit and leaves the plain build serving), release the lock while the new
 # workers serve real traffic, then BOLT (which only tries the lock: another
-# build in progress skips it until the next refresh).
+# build in progress skips it until the next --optimize).
 # cmd_rebuild's build under the lock: status 75 when the version stopped
 # being the active one while the rebuild waited for the lock.
 rebuild_locked() { # X.Y
@@ -1996,10 +1993,10 @@ rebuild_locked() { # X.Y
 
 cmd_rebuild() {
   local ver=$1 active
-  # The refresh queues only the active version.  A rebuild queued before an
+  # Only the active version is rebuilt.  A rebuild queued before an
   # --upgrade-php switch runs once the switch released the lock, when its
   # version is the kept, disabled rollback build: nothing to rebuild there
-  # (the refresh never rebuilds inactive versions either), and its unit is
+  # (inactive versions are never rebuilt here), and its unit is
   # never started (start_if_due).
   # The check runs again under the lock (rebuild_locked, 1.22.50): a unit
   # that started while the switch held the lock passed it before the switch
@@ -2017,7 +2014,7 @@ cmd_rebuild() {
   # The unit's TimeoutStartSec (lib/php-build.sh, 6h) is a hard stop: the
   # PGO pass runs only when its cap, its lock wait and what follows it (the
   # activation, the BOLT delay, BOLT) still fit; else it stays due for the
-  # next --optimize (or the refresh).
+  # next --optimize.
   left=$(( ${PHP_BUILD_UNIT_SECONDS:-21600} - SECONDS - PGO_TIMEOUT - 60 - 1800 ))
   if (( left > 0 )); then
     SETUP_BUILD_LOCK_TIMEOUT=$left bash "$SELF" pgo "$ver" || rc=$?
@@ -2032,13 +2029,13 @@ cmd_rebuild() {
 # setup-build-cpu.service's PHP stage: the exact versions build.info names,
 # cached sources, the recorded LLVM, no network lookup, no BOLT and no PGO
 # (the unit is down until this succeeds; the plain build records pgo=0, so
-# the next --optimize, or the daily refresh (any AUTO_UPDATES, 1.22.50), trains again
-# while it serves).  The chain starts the unit.
+# the next --optimize trains again while it serves; 1.22.73: there is no
+# daily retune).  The chain starts the unit.
 cmd_rebuild_cpu() {
   local ver=$1
   [[ -f $(vdir "$ver")/build.info ]] || die "no PHP $ver build to rebuild"
   # The recorded set too: a set change still pending (exts.want) may need
-  # components build.info has no version of; the refresh applies it later.
+  # components build.info has no version of; the next --optimize applies it.
   PHP_BUILD_EXTS=$(info_get "$ver" exts)
   [[ -n $PHP_BUILD_EXTS ]] || die "build.info of PHP $ver records no extension set: run rebuild"
   BUILD_OFFLINE=1
@@ -2146,48 +2143,12 @@ active_version() {
   return 0
 }
 
-# Daily (setup-build-refresh.service, under the build lock): recompute the
-# extension set (detection only adds; lib/php-build.sh), then rebuild the
-# ACTIVE version in the background when anything is stale.  Inactive
-# versions (kept for one --upgrade-php rollback) are never rebuilt here.
-cmd_refresh() {
-  local ver out rc new old
-  # A setup.sh run holds its run lock: --upgrade-php may be switching the
-  # active version (it also holds the build lock from the build to the
-  # commit), or --optimize is laying /etc/php out.  The chain refresh checks
-  # the same; this covers a direct `php-build.sh refresh` (R65).
-  if setup_run_active; then
-    say "refresh skipped: a setup.sh run is in progress"; return 0
-  fi
-  ver=$(active_version)
-  [[ -n $ver ]] || return 0
-  if [[ -f $LIB ]]; then
-    new=$(PHP_BUILD_ROOT=$ROOT bash -c '. "$1"; php_build_effective_exts "$2"' _ "$LIB" "$ver" 2>/dev/null || true)
-    old=""
-    [[ -s $(vdir "$ver")/exts.want ]] && old=$(<"$(vdir "$ver")/exts.want")
-    if [[ -n $new && $(set_norm "$new") != "$(set_norm "$old")" ]]; then
-      printf '%s\n' "$(set_csv "$new")" > "$(vdir "$ver")/exts.want.new" && mv -f "$(vdir "$ver")/exts.want.new" "$(vdir "$ver")/exts.want"
-      say "PHP $ver: extension set is now $(set_csv "$new") (was ${old:-unset}); rebuilding"
-    fi
-  fi
-  rc=0; out=$(cmd_check "$ver") || rc=$?
-  if (( rc == 10 )); then
-    refresh_backoff_ok "PHP $ver" "$out" || return 0
-    refresh_attempt "$out"
-    say "PHP $ver: $out; rebuilding in the background (setup-php-build@$ver.service); the running build keeps serving"
-    systemctl start --no-block "setup-php-build@$ver.service" 2>/dev/null || true
-  elif (( rc == 0 )); then
-    retune_ver "$ver"
-  fi
-  return 0
-}
-
-# The daily refresh with AUTO_UPDATES off (build-common.sh
-# build_chain_recover, 1.22.50): the active build gets the PGO and BOLT
-# passes it still lacks, from its recorded versions (the PGO builds use
-# build.info's exact set), with no new release and no extension change.  A
-# CPU-change rebuild and --upgrade-php leave pgo=0 bolt=0, and with automatic
-# updates off nothing gave them back before the next --optimize.
+# `retune` (1.22.50; queued by --upgrade-php, lib/php-upgrade.sh, and a
+# manual command): the active build gets the PGO and BOLT passes it still
+# lacks, from its recorded versions (the PGO builds use build.info's exact
+# set), with no new release and no extension change.  A CPU-change rebuild
+# and --upgrade-php leave pgo=0 bolt=0; the next --optimize gives them back
+# too.
 cmd_retune() {
   local ver
   if setup_run_active; then say "PHP retune skipped: a setup.sh run is in progress"; return 0; fi
@@ -2212,14 +2173,14 @@ retune_ver() { # X.Y
   # (bolt=nolbr / noperf: this host cannot record the profile; not
   # retried until the next build.)
   # A build that never got its BOLT pass (the pass found the build lock
-  # held, or too little traffic) is retried here, as nginx's refresh does.
+  # held, or too little traffic) is retried here, as nginx's retune does.
   # A build pass and an --optimize can each find the other holding the
-  # lock.  A PGO build this refresh has just activated restarted
+  # lock.  A PGO build this retune has just activated restarted
   # php-fpm: its workers have served no real traffic yet (cmd_rebuild waits
   # PHP_BUILD_BOLT_DELAY for that), so its BOLT pass waits for the next
-  # refresh or --optimize.
+  # retune or --optimize.
   if (( prc == 0 )); then
-    say "PHP $ver: BOLT waits for the next refresh (the PGO build has just started serving)"
+    say "PHP $ver: BOLT waits for the next retune or --optimize (the PGO build has just started serving)"
   elif bolt_retry_due "$(info_get "$ver" bolt)" && unit_runs_build "$ver"; then
     bash "$SELF" bolt "$ver" 60 || true
   fi
@@ -2280,7 +2241,6 @@ main() {
     series)      v=$(php_newest_release) || true; [[ -n ${v:-} ]] && printf '%s\n' "${v%.*}" ;;
     release)     v=$(latest_of php "$ver") || true; [[ ${v:-} =~ ^${ver//./\\.}\.[0-9]+$ ]] && printf '%s\n' "$v"; return 0 ;;
     pre)         cmd_pre "$ver" ;;
-    refresh)     need_root; cmd_refresh ;;
     retune)      need_root; cmd_retune ;;
     status)      cmd_status "${2:-}" ;;
     remove)      need_root; rm -rf "${ROOT:?}/${ver:?}" ;;

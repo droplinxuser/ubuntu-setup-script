@@ -25,9 +25,6 @@
 RESET_ACTIONS=()
 # Pins that describe a host fact or a feature choice, not a performance
 # override: a reset must not silently flip them.
-# AUTO_UPDATES (1.22.38) is the operator's automatic-updates choice: an
-# explicit AUTO_UPDATES=1 must survive the reset, or --optimize would switch
-# the updaters off on a host that opted in.
 # PHP_EXT_EXTRA is the operator's --php ext= list (plus the modules the 1.22
 # migration found loaded under Sury): clearing it would let the next build
 # drop an extension a site needs.  The markers of the one-time 1.21
@@ -36,8 +33,8 @@ RESET_ACTIONS=()
 # PHP_PGO (1.22.48) is the operator's opt-out of a measured default (PGO
 # php-fpm): a reset must not switch PGO back on behind the operator's back.
 # CENTRIFUGO* (1.22.48) are the --centrifugo choices (origins, namespaces,
-# version pin...): --optimize re-applies them, and the build tool (refresh
-# timer) reads the version from this file.  A stale CENTRIFUGO_ENGINE line
+# version pin...): --optimize re-applies them, and the build tool reads the
+# version from this file.  A stale CENTRIFUGO_ENGINE line
 # (the removed engine= option) is never read and the reset clears it.
 # ANUBIS (1.22.51) is the operator's --nginx/--optimize anubis= choice: the
 # gate only re-records it when the value came from the command line, so a
@@ -51,7 +48,6 @@ RESET_KEEP_PINS=(
   PHP_EXT_EXTRA
   PHP_OPCACHE_FILE_OVERRIDE MARIADB_QUERY_CACHE PHP_PGO
   SERVICE_WATCHDOG SERVICE_WATCHDOG_HANG
-  AUTO_UPDATES
   CENTRIFUGO CENTRIFUGO_VERSION CENTRIFUGO_DOMAINS CENTRIFUGO_PREFIXES
   CENTRIFUGO_CONNS CENTRIFUGO_XF CENTRIFUGO_NGINX
   ANUBIS
@@ -352,6 +348,10 @@ reset_operator_overrides() {
           # An operator's `export KEY=` or indented line names KEY too.
           key=${key#"${key%%[![:space:]]*}"}
           [[ $key =~ ^export[[:space:]]+(.*)$ ]] && key=${BASH_REMATCH[1]}
+          # MIGRATION 1.22.73 -> remove in 1.22.74 once every host ran --optimize on 1.22.73
+          # Kept for auto_updates_retire_1_22_73 (lib/security.sh), which
+          # drops it later in the same run with its own report line.
+          if [[ $key == AUTO_UPDATES ]]; then kept+=("$line"); continue; fi
           if printf '%s\n' "${RESET_KEEP_PINS[@]}" | grep -qxF -- "$key"; then
             kept+=("$line")
           else

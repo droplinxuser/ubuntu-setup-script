@@ -3609,10 +3609,11 @@ optimize_plan() {
     "$governor_desc" "$nproc" "$ram_mb"
   printf '  Legacy repair: nightly cron chown and /var/www/logs ownership\n'
   printf '  Security: wp-config 640, scoped DB users, malware quarantine, OS/SSH/firewall audit\n'
-  printf '  OS updates: %s\n' "$(auto_updates_plan_text)"
-  if (( ${AUTO_UPDATES_PERSIST:-0} )); then
-    printf '  OS updates: AUTO_UPDATES=%s would be recorded in /etc/default/setup-tuning\n' "${AUTO_UPDATES:-0}"
-  fi
+  printf '  OS updates: %s\n' "$(apt_updates_plan_text)"
+  # MIGRATION 1.22.73 -> remove in 1.22.74 once every host ran --optimize on 1.22.73
+  local retire
+  retire=$(auto_updates_retire_1_22_73 plan)
+  [[ -z $retire ]] || printf '  OS updates: %s\n' "$retire"
   # What the run would record and build for ext=, computed in a subshell
   # without persisting (1.22.15: the plan used to show only the old list).
   if [[ -n ${OPT[php.ext]:-} ]]; then

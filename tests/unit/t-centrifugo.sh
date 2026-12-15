@@ -12,8 +12,8 @@
 # the handshake probe, the removed engine= option, purge, the dry-run
 # plan), and the
 # integration points (nginx connection table, nofile plan, memory booking,
-# profile-reset pins, watchdog, purge order, shared build units, refresh
-# chain, diagnostics redaction).
+# profile-reset pins, watchdog, purge order, shared build units, no
+# automatic refresh, diagnostics redaction).
 # No root, no services and no system changes are required: systemctl,
 # curl, ss, sleep and php are fakes on PATH, chown, getent and nginx -t
 # are shell functions, every path is a test hook
@@ -587,14 +587,16 @@ check "config: the token secret and API key from secrets.env" \
   eq "$(cfj "$CJ" 'print $d->{client}{token}{hmac_secret_key}, ",", $d->{http_api}{key}')" "$s1,$k1"
 check "config: connection_limit is LimitNOFILE - 4096 (10000 sockets: 65536 - 4096)" \
   bash -c '[[ $1 == 61440 && $1 == $(( $2 - 4096 )) ]]' _ "$(cfj "$CJ" 'print $d->{client}{connection_limit}')" "$(centrifugo_nofile)"
-check "config: two namespaces per prefix (xf, xf_typing), each with exactly the add-on's keys (no allow_*_for_client)" \
+check "config: two namespaces per prefix (xf, xf_typing), each with exactly the add-on's keys (no allow_*_for_client; history on the main one)" \
   eq "$(cfj "$CJ" 'my $n = $d->{channel}{namespaces}; print scalar(@$n), ":", join(" ", map { $_->{name} } @$n), ":", join(",", sort keys %{ $n->[0] }), ":", join(",", sort keys %{ $n->[1] })')" \
-  "2:xf xf_typing:allow_presence_for_subscriber,allow_publish_for_subscriber,force_push_join_leave,join_leave,name,presence,publication_data_format:allow_presence_for_subscriber,allow_publish_for_subscriber,force_push_join_leave,join_leave,name,presence,publication_data_format"
+  "2:xf xf_typing:allow_presence_for_subscriber,allow_publish_for_subscriber,force_push_join_leave,force_recovery,history_size,history_ttl,join_leave,name,presence,publication_data_format:allow_presence_for_subscriber,allow_publish_for_subscriber,force_push_join_leave,join_leave,name,presence,publication_data_format"
 check "config: the main namespace is server-publish only with presence; the typing twin is subscriber-publish without presence" \
   eq "$(cfj "$CJ" 'print join(";", map { my $x = $_; join(",", (map { $x->{$_} ? 1 : 0 } qw(presence allow_presence_for_subscriber allow_publish_for_subscriber join_leave force_push_join_leave)), $x->{publication_data_format}) } @{ $d->{channel}{namespaces} })')" \
   "1,1,0,0,0,json_object;0,0,1,0,0,json_object"
 check "config: a browser message is capped at 16384 bytes (websocket.message_size_limit)" \
   eq "$(cfj "$CJ" 'print $d->{websocket}{message_size_limit}')" 16384
+check "config: the main namespace keeps a 32-message, 120 s history with force_recovery (reconnect recovery, 1.22.73); the typing twin keeps none" \
+  eq "$(cfj "$CJ" 'my $n = $d->{channel}{namespaces}; print join(",", $n->[0]{force_recovery} ? 1 : 0, $n->[0]{history_size}, $n->[0]{history_ttl}, exists $n->[1]{history_size} ? 1 : 0)')" "1,32,120s,0"
 check "config: nothing grants a client publish/subscribe without a token" not grep -q 'for_client' "$CJ"
 CENTRIFUGO_PREFIXES=xf,xf2,board3
 centrifugo_render_config > "$CJ.3"
@@ -1162,29 +1164,20 @@ check "watchdog: --purge centrifugo clears only its probe state" \
 check "watchdog: no crash drop-in for centrifugo.service (its own Restart=)" \
   not grep -qE '_watchdog_(write|rm)_dropin centrifugo' "$ROOT/lib/watchdog.sh"
 
-# Shared build units and the refresh chain.
+# Shared build units (1.22.73: Centrifugo is only staged by --optimize; it
+# needs neither the CPU-change unit nor the old refresh timer).
 sb_case() ( # except -> left|none
   T=$TMP/sb; rm -rf "$T"; mkdir -p "$T/cf"
-  NGINX_ROOT=$T/nginx SETUP_BUILD_PHP_ROOT=$T/php SETUP_BUILD_VALKEY_ROOT=$T/valkey SETUP_BUILD_CENTRIFUGO_ROOT=$T/cf
+  NGINX_ROOT=$T/nginx SETUP_BUILD_PHP_ROOT=$T/php SETUP_BUILD_VALKEY_ROOT=$T/valkey
   printf 'centrifugo=6.10.4\n' > "$T/cf/build.info"
   _setup_build_left "$1" && echo left || echo none
 )
-check "shared units: a Centrifugo build alone keeps the refresh timer; purging it is the last" eq "$(sb_case nginx),$(sb_case centrifugo)" "left,none"
+check "shared units: a Centrifugo build alone keeps no shared unit" eq "$(sb_case nginx),$(sb_case centrifugo)" "none,none"
 check "shared units: centrifugo_build_purge applies the last-consumer rule with its name" \
   bash -c 'sed -n "/^centrifugo_build_purge()/,/^}/p" "$1" | grep -q "setup_build_remove_shared_units_if_last centrifugo"' _ "$ALL_SRC_FILE"
-check "shared units: Centrifugo's build-common copy runs the shared units" has "$SETUP_BUILD_COMMON_COPIES" "/usr/local/lib/setup-centrifugo/build-common.sh"
-CH=$TMP/chain; mkdir -p "$CH/bin"
-for t in nginx php valkey centrifugo; do printf '#!/bin/bash\nprintf "%s %%s\\n" "$1" >> "$CHAIN_LOG"\n' "$t" > "$CH/$t.sh"; done
-chmod 755 "$CH"/*.sh
-out=$( : > "$CH/log"; printf 'AUTO_UPDATES=1\n' > "$CH/tuning"
-  env PATH="$CH/bin:$PATH" CHAIN_LOG="$CH/log" LOG_TAG=t-centrifugo SETUP_BUILD_TUNING_FILE="$CH/tuning" \
-    SETUP_PHP_ACTIVE_FILE="$CH/none" SETUP_BUILD_TOOL_NGINX="$CH/nginx.sh" SETUP_BUILD_TOOL_PHP="$CH/php.sh" \
-    SETUP_BUILD_TOOL_VALKEY="$CH/valkey.sh" SETUP_BUILD_TOOL_CENTRIFUGO="$CH/centrifugo.sh" SETUP_RUN_LOCK="$CH/no-run-lock" \
-    bash -c '. "$1/tools/build-common.sh"; set +eE; trap - ERR; build_cpus() { echo 100000; }; build_chain_refresh' _ "$ROOT" >/dev/null 2>&1
-  tr '\n' ';' < "$CH/log" )
-check "refresh chain: with AUTO_UPDATES=1 the Centrifugo tool's refresh runs after the builds" has "$out" "valkey refresh;centrifugo refresh;"
-check "refresh chain: Centrifugo is never in the CPU-change chain" \
-  bash -c '! sed -n "/^build_chain_cpu()/,/^}/p;/^build_chain_recover()/,/^}/p" "$1" | grep -q CENTRIFUGO' _ "$ROOT/tools/build-common.sh"
+check "shared units: Centrifugo's build-common copy is not refreshed with the build tools" lacks "$SETUP_BUILD_COMMON_COPIES" "setup-centrifugo"
+check "no automatic update: the tool has no refresh subcommand" not grep -qE '^[[:space:]]+refresh\)' "$ROOT/tools/centrifugo-build.sh"
+check "no automatic update: Centrifugo is in no build-common chain" not grep -q CENTRIFUGO "$ROOT/tools/build-common.sh"
 
 # Diagnostics redaction.
 printf 'HMAC_SECRET=%s\nAPI_KEY=%s\nHMAC_PREVIOUS=%s\n  "hmac_secret_key": "%s",\n    "key": "%s",\n%s\nX-API-Key: %s\n' \

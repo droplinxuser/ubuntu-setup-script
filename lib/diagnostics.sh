@@ -996,7 +996,7 @@ diag_anubis() {
 run_diagnostics() {
   local out="${SCRIPT_DIR}/diagnostics.log"
   local u ver fpm_bin f es_url redis_unit redis_bin redis_cli web_bin web_etc php_cli
-  local -a units=(nginx mariadb valkey-server elasticsearch setup-build-cpu.service setup-build-refresh.service)
+  local -a units=(nginx mariadb valkey-server elasticsearch setup-build-cpu.service)
   # setup.sh's Centrifugo only (status, show, cat, the 24 h journal).
   centrifugo_unit_is_ours && units+=(centrifugo.service)
   anubis_unit_is_ours && units+=(anubis.service)

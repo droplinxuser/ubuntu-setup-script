@@ -57,7 +57,7 @@
 #   valkey-build.sh rebuild       build, activate, bolt
 #   valkey-build.sh rebuild-cpu   setup-build-cpu.service: the build.info
 #                                 versions from the cache, activate, no BOLT
-#   valkey-build.sh refresh       daily timer: rebuild when stale, BOLT when due
+#   valkey-build.sh retune        BOLT the serving build when it still lacks the pass
 #   valkey-build.sh check         0 current, 10 rebuild due, 11 cache missing
 #   valkey-build.sh layout        user, dirs, valkey.conf seed, unit, links
 #   valkey-build.sh pre           ExecStartPre (CPU gate, clean-stop RDB guard)
@@ -201,7 +201,7 @@ series() {
 
 # build-common's resolve() falls back to last_known() when no source answers.
 # Its glob ("$ROOT"/*/build.info) fits PHP's per-version trees; here it
-# would read ROOT/prev or ROOT/staging, and an offline refresh would "update"
+# would read ROOT/prev or ROOT/staging, and an offline check would "update"
 # to the previous build and flip back on the next failed lookup.  Only the
 # active record counts.
 last_known() { info_get "$INFO" "$1"; }
@@ -238,7 +238,7 @@ resolve_all() {
       # "latest" never means a release valkey-hashes cannot vouch for yet
       # while that repository answers (first-use trust only when it is
       # unreachable).  check and build both resolve here, so they agree and
-      # the daily refresh does not rebuild the same version every day.
+      # --optimize does not rebuild the same version on every run.
       # The active build's own version needs no lookup (its hash is in
       # build.info).
       if [[ -n $v && $(conf_get valkey) == latest && $v != "$(info_get "$INFO" valkey)" ]]; then
@@ -259,7 +259,7 @@ resolve_all() {
 }
 
 # ------------------------------------------------------------ the shared lock
-# Every build (install, --optimize, refresh, CPU chain) runs under
+# Every build (install, --optimize, CPU chain, a manual rebuild) runs under
 # /run/setup-build.lock; build_lock_run (build-common) waits for it.  The
 # tool re-executes itself under the lock, so a function never needs to know;
 # SETUP_BUILD_LOCK_HELD=1 marks a caller (CPU chain, --upgrade-php) that already
@@ -268,7 +268,7 @@ run_locked() { # command [args]
   if [[ ${SETUP_BUILD_LOCK_HELD:-0} == 1 ]]; then dispatch "$@"; return; fi
   build_lock_run env SETUP_BUILD_LOCK_HELD=1 "$BASH" "$SELF" "$@"
 }
-# Held by someone else (the refresh chain itself holds it and says so).
+# Held by someone else (`retune` then skips and says so).
 lock_busy() {
   [[ ${SETUP_BUILD_LOCK_HELD:-0} == 1 ]] && return 1
   command -v flock >/dev/null 2>&1 && ! flock -n "$BUILD_LOCK" true 2>/dev/null
@@ -509,7 +509,7 @@ verify_binary() { # server cli
 # ----------------------------------------------------------------- layout
 # LimitNOFILE: VALKEY_LIMIT_NOFILE from setup.sh (nofile_plan in lib/optimize.sh)
 # when given, else the value the current unit already carries when that is
-# higher (a timer-driven refresh or rebuild-cpu must not lower what the last
+# higher (a rebuild-cpu or a manual rebuild must not lower what the last
 # --optimize planned), else 524288.  Never below 524288.
 unit_nofile() {
   local v=${VALKEY_LIMIT_NOFILE:-} cur=""
@@ -994,7 +994,7 @@ cmd_bolt() {
   if (( rc != 0 )); then
     # 1.22.34: bolt_record's classification (build-common), for a -p PID
     # recording: no branch samples -> nolbr, not even cycle samples ->
-    # noperf; both stop the refresh and the --optimize retry until the next
+    # noperf; both stop the --optimize retry (and `retune`) until the next
     # build.  Anything else is transient and dies with perf's reason.
     if perf_branch_unsupported "$work/bench.log" "$perf"; then
       if perf_unsupported "$work/bench.log" "$perf" -e cycles:u; then
@@ -1038,8 +1038,8 @@ cmd_bolt() {
 }
 
 # BOLT never fails a rebuild: the LTO build serves.  A run that could not
-# BOLT records bolt=skipped so the daily refresh does not retry it until the
-# next build.  bolt=nolbr / noperf (the pass recorded why) stay as they are
+# BOLT records bolt=skipped so --optimize does not retry it until the next
+# build.  bolt=nolbr / noperf (the pass recorded why) stay as they are
 # (1.22.34).
 bolt_tolerant() {
   local rc=0
@@ -1053,7 +1053,7 @@ bolt_tolerant() {
 cmd_rebuild() { cmd_build; cmd_activate; bolt_tolerant; }
 
 # setup-build-cpu.service: build.info versions, cached sources, recorded
-# LLVM; no BOLT (the refresh timer applies it once traffic runs).
+# LLVM; no BOLT (the next --optimize applies it once traffic runs).
 cmd_rebuild_cpu() {
   # A host whose valkey-server is not our unit keeps this build idle.
   unit_is_ours || { say "rebuild-cpu skipped: valkey-server is not on the compiled unit"; return 0; }
@@ -1061,7 +1061,7 @@ cmd_rebuild_cpu() {
   cmd_activate
 }
 
-# --------------------------------------------------------------- refresh
+# ----------------------------------------------------------------- check
 # What makes the build recorded in RECORD (with its binaries in BINDIR)
 # stale: CHECK_STALE gets "what old -> new, " pieces (empty when current),
 # CHECK_LOOKUP_FAILED=1 when a version lookup failed (that component is not
@@ -1121,27 +1121,9 @@ cmd_fetch() {
   say "Valkey: cache complete for the active build"
 }
 
-cmd_refresh() {
-  local rc=0 out
-  unit_is_ours || { say "refresh skipped: valkey-server is not on the compiled unit"; return 0; }
-  lock_busy && { say "refresh skipped: build lock held"; return 0; }
-  export VALKEY_BUILD_AUTO=1
-  out=$(cmd_check 2>/dev/null) || rc=$?
-  case $rc in
-    10) say "Valkey refresh: $out"
-        if refresh_backoff_ok Valkey "$out"; then
-          if "$BASH" "$SELF" rebuild; then refresh_succeeded; else refresh_attempt "$out"; say "Valkey refresh: rebuild failed; the running build keeps serving"; fi
-        fi ;;
-    11) say "Valkey refresh: $out"; "$BASH" "$SELF" fetch || say "Valkey refresh: fetch failed" ;;
-    0)  [[ $(info_get "$INFO" bolt) == 0 ]] && { "$BASH" "$SELF" bolt-tolerant || true; } ;;
-    *)  say "Valkey refresh: version lookup failed; the running build stays" ;;
-  esac
-  return 0
-}
-
-# The daily refresh with AUTO_UPDATES off (build-common.sh
-# build_chain_recover, 1.22.50): the BOLT pass the serving build lacks (a
-# CPU-change rebuild records bolt=0), with no new release and no rebuild.
+# `retune` (a manual command, 1.22.50): the BOLT pass the serving build
+# lacks (a CPU-change rebuild records bolt=0; the next --optimize gives it
+# back too), with no new release and no rebuild.
 cmd_retune() {
   unit_is_ours || return 0
   [[ -f $INFO ]] || return 0
@@ -1193,7 +1175,6 @@ main() {
   local cmd=${1:-status}
   case $cmd in
     build|activate|restart|bolt|bolt-tolerant|rebuild|rebuild-cpu|fetch) need_root; run_locked "$@" ;;
-    refresh)    cmd_refresh ;;
     retune)     cmd_retune ;;
     check)      cmd_check ;;
     versions)   resolve_all ;;
@@ -1202,7 +1183,7 @@ main() {
     post)       cmd_post ;;
     status)     cmd_status ;;
     unit-text)  unit_text ;;
-    *) die "usage: $0 build [--cpu-only]|activate|restart|bolt|rebuild|rebuild-cpu|refresh|retune|check|fetch|layout|pre|post|versions|status|unit-text" ;;
+    *) die "usage: $0 build [--cpu-only]|activate|restart|bolt|rebuild|rebuild-cpu|retune|check|fetch|layout|pre|post|versions|status|unit-text" ;;
   esac
 }
 

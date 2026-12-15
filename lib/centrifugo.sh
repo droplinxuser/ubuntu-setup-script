@@ -503,8 +503,12 @@ centrifugo_render_config() {
   printf '    "connection_limit": %s\n  },\n' "$(centrifugo_connection_limit)"
   printf '  "channel": {\n    "namespaces": [\n'
   for p in $(centrifugo_list "$CENTRIFUGO_PREFIXES"); do
-    # <p>: only the board (server API) publishes; presence for subscribers
-    ns="{ \"name\": \"${p}\", \"presence\": true, \"allow_presence_for_subscriber\": true, \"allow_publish_for_subscriber\": false, \"publication_data_format\": \"json_object\", \"join_leave\": false, \"force_push_join_leave\": false }"
+    # <p>: only the board (server API) publishes; presence for subscribers;
+    # since 1.22.73 a 32-message, 120 s history with force_recovery (the
+    # add-on's recommendation, uss-acc:centrifugo-config: a reconnecting
+    # browser catches up from Centrifugo instead of through PHP).  Memory
+    # engine; at most 32 small publications per active channel.
+    ns="{ \"name\": \"${p}\", \"presence\": true, \"allow_presence_for_subscriber\": true, \"allow_publish_for_subscriber\": false, \"publication_data_format\": \"json_object\", \"join_leave\": false, \"force_push_join_leave\": false, \"force_recovery\": true, \"history_size\": 32, \"history_ttl\": \"120s\" }"
     if (( first )); then printf '      %s' "$ns"; first=0; else printf ',\n      %s' "$ns"; fi
     # <p>_typing: the only namespace browsers publish to (typing signals)
     ns="{ \"name\": \"${p}_typing\", \"presence\": false, \"allow_presence_for_subscriber\": false, \"allow_publish_for_subscriber\": true, \"publication_data_format\": \"json_object\", \"join_leave\": false, \"force_push_join_leave\": false }"
