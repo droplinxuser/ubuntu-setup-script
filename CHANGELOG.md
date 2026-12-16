@@ -8,6 +8,22 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.81 (2026-12-16)
+
+An open page keeps working when the browser moves from IPv4 to IPv6.
+Includes server-configs-nginx 1.7.34.
+
+- **An IPv4 Anubis pass no longer stands in for an IPv6 visitor's.**  The
+  pass is bound to the IPv4 address, so it was always refused, and the
+  refused cookie stayed.  Every POST and AJAX request of an open page (the
+  shoutbox, the live connection's token) then got the challenge until a new
+  page was loaded and solved it.  Such a visitor now counts as having no
+  pass: pages still get the challenge, POST and AJAX requests the limits for
+  visitors without a pass.
+  - Needs the Anubis build of 1.22.77 or newer, which `--optimize` installs.
+    On a server updated from an older release, IPv6 visitors are challenged
+    on every uncached page until that run has rebuilt Anubis.
+
 ## 1.22.80 (2026-12-16)
 
 Guests of a XenForo site with the Anubis check on get fresh pages again.
