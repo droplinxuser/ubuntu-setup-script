@@ -8,6 +8,19 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.78 (2026-12-16)
+
+The shorter PHP queue now reaches a running server.  server-configs-nginx
+stays at 1.7.31.
+
+- **`--optimize` applies a changed `listen.backlog` to the open socket.**  A
+  reload keeps PHP-FPM's socket, and with it the old queue length, so on a
+  server updated from 1.22.76 or earlier the 1.22.77 setting was in the file
+  but not in effect until PHP-FPM was restarted.  The limit is now changed
+  in place on the running socket: no restart and no dropped request.  Found
+  on the first live server of the 1.22.77 rollout; the test host had started
+  PHP-FPM after the setting was written.
+
 ## 1.22.77 (2026-12-16)
 
 A PHP queue no deeper than visitors are patient, and one Anubis challenge

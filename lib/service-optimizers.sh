@@ -47,6 +47,50 @@ php_fpm_reload_verified() { # X.Y
   done
   return 0
 }
+# php_queue_live PATH: the accept queue's current limit (ss Send-Q), empty
+# when nothing listens there.
+php_queue_live() {
+  ss -xlH 2>/dev/null | awk -v p="$1" '$5 == p { print $4; exit }'
+}
+# php_queue_resize PID PATH N: listen() again with N on the Unix socket PATH
+# that process PID has open (pidfd_getfd, Linux 5.6+; the syscall numbers are
+# the same on x86-64 and arm64).  Linux then only changes the queue's limit:
+# no connection is dropped and nothing restarts.
+php_queue_resize() {
+  perl -e '
+    use strict; my ($pid, $path, $n) = @ARGV; my (%ino, $done);
+    open my $u, "<", "/proc/net/unix" or die "/proc/net/unix: $!\n";
+    while (<$u>) { my @f = split; $ino{$f[6]} = 1 if @f > 7 && $f[7] eq $path && hex($f[3]) & 0x10000 }
+    for my $l (glob "/proc/$pid/fd/*") {
+      my $t = readlink $l // next;
+      next unless $t =~ /^socket:\[(\d+)\]$/ && $ino{$1};
+      my ($fd) = $l =~ /(\d+)$/;
+      my $p = syscall(434, $pid + 0, 0); die "pidfd_open: $!\n" if $p < 0;
+      my $d = syscall(438, $p, $fd + 0, 0); die "pidfd_getfd: $!\n" if $d < 0;
+      open my $s, "+<&=", $d or die "fd: $!\n";
+      listen($s, $n) or die "listen: $!\n"; $done = 1;
+    }
+    exit($done ? 0 : 1)' -- "$1" "$2" "$3" 2>/dev/null
+}
+# php_fpm_queue_apply X.Y (1.22.78): a reload hands the open socket to the new
+# master, which never calls listen() again, so a changed listen.backlog
+# stayed at the old value until PHP-FPM was restarted.  Runs on every
+# --optimize: the pool file can be right while the socket is not.
+php_fpm_queue_apply() {
+  local v=$1 pool="/etc/php/${1}/fpm/pool.d/www.conf" path want live pid
+  path=$(ini_get "$pool" listen); want=$(ini_get "$pool" listen.backlog)
+  [[ $path == /* && $want =~ ^[1-9][0-9]*$ ]] || return 0
+  live=$(php_queue_live "$path")
+  [[ -n $live && $live != "$want" ]] || return 0
+  pid=$(systemctl show -p MainPID --value "php${v}-fpm" 2>/dev/null || true)
+  if [[ $pid =~ ^[1-9][0-9]*$ ]] && php_queue_resize "$pid" "$path" "$want" \
+     && [[ $(php_queue_live "$path") == "$want" ]]; then
+    opt_report "- Queue: ${path} holds ${want} waiting requests now (was ${live}; changed on the open socket, no restart)"
+  else
+    opt_report "- Note: the PHP queue stays at ${live} until the next restart of php${v}-fpm (listen.backlog=${want})"
+  fi
+  return 0
+}
 # After a restored configuration: a pool a failed reload took down is started
 # again from what is on disk now (tested first).
 php_fpm_ensure_running() { # X.Y
@@ -537,6 +581,7 @@ optimize_php_services() {
     else
       opt_report "- Restart: skipped (service was not active)"
     fi
+    if (( active )); then php_fpm_queue_apply "$ver"; fi
   done < <(php_fpm_versions)
 
   # Only hand a socket path to nginx when that pool is active and the socket

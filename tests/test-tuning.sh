@@ -5358,6 +5358,38 @@ stub_somax=4096
 check "PHP queue: never above what the kernel honours" test "$(php_listen_backlog 64 /run/php/php-fpm.sock)" = 4096
 check "PHP queue: the pool writer sizes it after the split between versions, the dry run with the same rule" \
   bash -c 'b=$(sed -n "/^tune_php_fpm_version()/,/^}/p" "$1"); s=$(grep -n "php_split_children" <<<"$b" | head -1 | cut -d: -f1); q=$(grep -nF "backlog=\$(php_listen_backlog \"\$max_children\" \"\$socket\")" <<<"$b" | cut -d: -f1); (( s > 0 && q > s )) && grep -qF "\$(php_listen_backlog \"\$max_children\" \"\$plan_listen\")" "$1"' _ "$ALL_SRC"
+# 1.22.78: a reload keeps the socket's old limit, so it is changed in place.
+queue_case() { # live-before resize-rc -> report
+  (
+    q_live=$1; q_rc=$2
+    ini_get() { case $2 in listen) printf '%s' "${Q_LISTEN:-/run/php/php-fpm.sock}" ;; listen.backlog) printf 1536 ;; esac; }
+    systemctl() { printf 4242; }
+    php_queue_live() { printf '%s' "$q_live"; }
+    php_queue_resize() { echo "resize $*"; q_live=$3; return "$q_rc"; }
+    opt_report() { printf '%s\n' "$1"; }
+    set -Eeuo pipefail
+    php_fpm_queue_apply 8.6; echo "rc=$?"
+  )
+}
+check "PHP queue: a live socket with another limit is resized, not restarted" \
+  bash -c '[[ $1 == *"resize 4242 /run/php/php-fpm.sock 1536"*"holds 1536 waiting requests now (was 49152"*"rc=0"* ]]' _ "$(queue_case 49152 0)"
+check "PHP queue: nothing happens when it is already right, or the socket is gone" \
+  test "$(queue_case 1536 0)$(queue_case '' 0)" = "rc=0rc=0"
+check "PHP queue: a TCP pool is left alone" test "$(Q_LISTEN=127.0.0.1:9000 queue_case 49152 0)" = "rc=0"
+check "PHP queue: a refused resize is a note, not a failure" \
+  bash -c '[[ $1 == *"stays at 49152 until the next restart of php8.6-fpm"*"rc=0"* ]]' _ "$(queue_case 49152 1)"
+check "PHP queue: optimize_php_services applies it to every active version" \
+  bash -c 'sed -n "/^optimize_php_services()/,/^}/p" "$1" | grep -qF "if (( active )); then php_fpm_queue_apply \"\$ver\"; fi"' _ "$ALL_SRC"
+if (( EUID == 0 )) && command -v ss >/dev/null && [[ -r /proc/net/unix ]]; then
+  qsock=$TMP/queue.sock
+  perl -MIO::Socket::UNIX -e 'my $s = IO::Socket::UNIX->new(Local => $ARGV[0], Listen => 4096) or die; sleep 20' "$qsock" &
+  qpid=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -n $(php_queue_live "$qsock") ]] && break; sleep 0.2; done
+  q0=$(php_queue_live "$qsock"); php_queue_resize "$qpid" "$qsock" 300 || true
+  check "PHP queue: a running process's socket really changes (4096 -> 300)" test "$q0/$(php_queue_live "$qsock")" = 4096/300
+  kill "$qpid" 2>/dev/null || true; wait "$qpid" 2>/dev/null || true
+fi
+unset -f queue_case
 unset -f host_is_vps sysctl_target_somaxconn nginx_wl nginx_wl_invariant
 eval "$saved_wl_fns"
 # 1.21.66: a MariaDB that parsed the generated files but failed to start was
