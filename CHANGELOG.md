@@ -8,6 +8,46 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.83 (2026-12-17)
+
+`--domain ... sql=` imports work again, read `.lz4` and use several CPU
+cores.  Only imports change; a server that runs none has nothing to do.
+server-configs-nginx stays at 1.7.35.
+
+- **Every import was refused at its first line.**  The script sent
+  `SET SESSION max_allowed_packet`, which MariaDB does not allow (`ERROR
+  1621`).  The limit is now raised globally for the moment in which the
+  connections open, then put back, also after a failure.
+- **`.sql.lz4` is accepted**, the format `mysqlbackup` writes by default.  A
+  missing decompressor is installed.
+- **The dump is split over several connections** (half the CPUs, 2 to 8;
+  `SETUP_DB_IMPORT_JOBS=N` for one run).  Large tables get their rows in
+  parallel and their secondary indexes afterwards.  33 million rows, 8 GB on
+  disk, 12 CPU threads, freshly installed MariaDB: 5 min 31 s.  The old way
+  (without the refused statement) was stopped after 31 minutes with a
+  quarter of the last table loaded; with a 12 GB buffer pool it took 14 min
+  1 s.  Schema and table checksums equal the source.  With 4 GB of RAM and
+  2 CPU threads it took 8 min 11 s and 2.9 GB at most.
+  - One table's indexes are still built by one core, so a single very large
+    table sets the pace at the end.
+  - Files that `mariadb-dump`/`mysqldump` did not write still use one
+    connection and one transaction.
+- **A dump that was cut short fails the run** even when its archive is
+  intact: the closing `-- Dump completed` line must be there.  A switch to
+  another database is now noticed anywhere in such a dump, not only in its
+  first 256 KB, and an import no longer starts when the check for an empty
+  database gets no answer.
+- **An error no longer prints the refused rows** into the run log, only
+  MariaDB's message and the table.
+- **The import does not use TLS on the local socket.**  With
+  `thread_handling=pool-of-threads`, MariaDB 11.8.6 fails large statements of
+  later TLS connections ("Server has gone away") for a while after a TLS
+  connection was cut off.
+- **Not changed, because it did not help:** a larger buffer pool and redo log
+  during the import (321 s instead of 336 s) and a larger
+  `innodb_sort_buffer_size` (no gain).
+- **Tests:** `tests/unit/t-sql-import.sh`; its import checks fail on 1.22.82.
+
 ## 1.22.82 (2026-12-16)
 
 server-configs-nginx 1.7.35.

@@ -7,6 +7,30 @@ every one is still in git history, for example
 `git show b066be9:tests/stress-site/RESULTS.md` (sections back to 1.19.1)
 or `git show b066be9:tests/stress-site/AUDIT-20261130-1.22.36.md`.
 
+## 1.22.83 `sql=` import, old and new — EPYC 7401P, 12 threads (2026-12-16)
+
+Private MariaDB 11.8.6 on 6 cores / 12 threads, NVMe.  Synthetic forum dump:
+204 tables, 33 M rows (24 M in one table with 6 indexes, 7 M posts), 4.4 GB of
+SQL, 1.7 GB as `.lz4`, 8.1 GB on disk.  One run per line; "old" is the 1.22.82
+load without its refused statement.
+
+| Load | Pool / redo | Time | Server CPU | On disk |
+|---|---|---:|---:|---:|
+| old | 128 MB / 256 MB | stopped after 31 min, 5.7 M of the 24 M rows | | |
+| old | 12 GB / 3 GB | 841 s | 1,645 s | 10.0 GB |
+| new, 6 connections, through `domain_provision_database` | 128 MB / 256 MB | 331 s | | |
+| new, 8 | 128 MB / 256 MB | 336 s | 930 s | 8.2 GB |
+| new, 8 | 12 GB / 3 GB | 321 s | 931 s | 8.2 GB |
+| new, 4 | 12 GB / 3 GB | 323 s | 650 s | 8.1 GB |
+| new, 12 | 12 GB / 3 GB | 334 s | 1,102 s | 8.2 GB |
+| new, 8, indexes kept during the load | 12 GB / 3 GB | 218 s | 1,545 s | 9.9 GB |
+| new, 8, `innodb_sort_buffer_size` 64 MB | 12 GB / 3 GB | 351 s | 963 s | 8.2 GB |
+| new, 2, limited to 4 GB RAM and 1 core / 2 threads | 128 MB / 256 MB | 491 s; peak 2.9 GB, page cache included | | 8.1 GB |
+
+The old load kept a second core busy for its whole length: the purge thread
+(`ib_tpool_worker`) spins with a history length of 0-1 while one transaction
+holds the table it wants to open.  It does not happen with short transactions.
+
 ## 1.22.82 Anubis gate with real XenForo and Anubis — Xeon E-2236 (2026-12-16)
 
 Fresh install with `--nginx anubis=on`, seeded XenForo 2.3.14, PHP 8.6, 12

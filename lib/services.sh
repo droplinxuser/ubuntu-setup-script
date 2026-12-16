@@ -2674,13 +2674,47 @@ domain_render_vhost() {
   esac
 }
 
+# Connections for a sql= import: half the CPUs, 2 to 8, at most one per GB of
+# RAM.  Measured on 12 threads (33 M rows): 4, 8 and 12 connections took 323,
+# 321 and 334 s, with 650, 931 and 1102 s of server CPU, so more of them only
+# take time from sites this host already serves.  SETUP_DB_IMPORT_JOBS=N
+# overrides it for one run.
+domain_sql_import_jobs() {
+  local want=${SETUP_DB_IMPORT_JOBS:-} cpus ram_gb jobs
+  if [[ $want =~ ^[1-9][0-9]?$ ]]; then
+    printf '%s' "$want"
+    return 0
+  fi
+  cpus=$(nproc 2>/dev/null || echo 1)
+  ram_gb=$(( ($(mem_total_mb) + 512) / 1024 ))
+  jobs=$(( cpus / 2 ))
+  (( jobs < 2 )) && jobs=2
+  (( jobs > 8 )) && jobs=8
+  (( jobs > cpus )) && jobs=$cpus
+  (( jobs > ram_gb )) && jobs=$ram_gb
+  (( jobs < 1 )) && jobs=1
+  printf '%s' "$jobs"
+}
+
+# The command that decompresses FILE from standard input, one word per line.
+domain_sql_reader() {
+  case "$1" in
+    *.gz)  printf '%s\n' gzip -dc ;;
+    *.xz)  printf '%s\n' xz -dc ;;
+    *.zst) printf '%s\n' zstd -dc ;;
+    *.bz2) printf '%s\n' bzip2 -dc ;;
+    *.lz4) printf '%s\n' lz4 -dc ;;
+    *)     printf '%s\n' cat ;;
+  esac
+}
+
 # Create the declared database, a user limited to it and import a dump.
 # Nothing is created unless db= was given; user=/pass= create (or re-key) the
 # account for every loopback spelling, like the --mariadb admin user; sql= is
 # imported only into an empty database.  Returns 0 when a dump was imported.
 domain_provision_database() {
-  local d=$1 db user pass sql host eu ep edb tables size start end
-  local -a reader=(cat)
+  local d=$1 db user pass sql edb tables size start end jobs pkg index_dir=""
+  local -a reader=()
   db=${DOMAIN_DB[$d]:-}
   if [[ -z $db ]]; then
     info "${d}: no db= declared; no database created"
@@ -2710,23 +2744,28 @@ domain_provision_database() {
   fi
   [[ -n $sql ]] || return 1
   tables=$(mariadb -N -B -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${edb}'" 2>/dev/null || true)
-  if [[ $tables =~ ^[0-9]+$ ]] && (( tables > 0 )); then
+  [[ $tables =~ ^[0-9]+$ ]] || die "${d}: could not check that database ${db} is empty; nothing was imported"
+  if (( tables > 0 )); then
     warn "${d}: database ${db} already holds ${tables} table(s); skipping the import of ${sql} (empty it first to re-import)"
     return 1
   fi
-  case "$sql" in
-    *.gz)  reader=(gzip -dc) ;;
-    *.xz)  reader=(xz -dc) ;;
-    *.zst) reader=(zstd -dc) ;;
-    *.bz2) reader=(bzip2 -dc) ;;
-  esac
-  command -v "${reader[0]}" >/dev/null 2>&1 || die "${d}: ${reader[0]} is required to read ${sql}"
+  mapfile -t reader < <(domain_sql_reader "$sql")
+  if ! command -v "${reader[0]}" >/dev/null 2>&1; then
+    pkg=${reader[0]}
+    [[ $pkg == xz ]] && pkg=xz-utils
+    info "${d}: installing ${pkg} to read ${sql}"
+    pkg_record_origin "$pkg"
+    apt_install "$pkg" || true
+    command -v "${reader[0]}" >/dev/null 2>&1 || die "${d}: ${reader[0]} (package ${pkg}) is required to read ${sql}"
+  fi
+  [[ -f ${SCRIPT_DIR}/tools/sql-import.pl ]] \
+    || die "${d}: tools/sql-import.pl is missing from this checkout; sql= needs the full repository"
   # A dump taken with --databases/--all-databases carries its own CREATE
   # DATABASE + USE and would load into that schema, not db=: the empty-db
   # guard, the table count and the user's grant would all miss it.  Refuse
   # such a dump unless the schema it names is db= itself.
   local other_db
-  other_db=$("${reader[@]}" "$sql" 2>/dev/null | head -c 262144 \
+  other_db=$("${reader[@]}" < "$sql" 2>/dev/null | head -c 262144 \
     | sed -nE 's/^(CREATE DATABASE( \/\*!32312 IF NOT EXISTS\*\/| IF NOT EXISTS)?|USE)[[:space:]]+`?([A-Za-z0-9_$-]+)`?.*/\3/p' \
     | grep -vxF -- "$db" | head -n1 || true)
   if [[ -n $other_db ]]; then
@@ -2734,21 +2773,18 @@ domain_provision_database() {
   fi
   info "${d}: importing ${sql} ($(du -h "$sql" 2>/dev/null | cut -f1)) into ${db}"
   start=$(date +%s)
-  # Bulk-load mode for the whole dump: one transaction, no per-row unique or
-  # FK checks, no binlog.  The dump's own DROP/CREATE statements still apply.
-  #
-  # The three writers are chained with && and the group runs under pipefail:
-  # as separate statements inside an `if` condition a failing gzip/xz/zstd
-  # was ignored, COMMIT was still sent and a truncated archive was reported
-  # as a successful import.  Now a reader failure ends the stream without
-  # COMMIT (the open transaction is rolled back when the client disconnects)
-  # and fails the pipeline.
-  if ! {
-       printf 'SET autocommit=0; SET unique_checks=0; SET foreign_key_checks=0; SET SESSION sql_log_bin=0; SET SESSION max_allowed_packet=1073741824;\n' \
-         && "${reader[@]}" "$sql" \
-         && printf '\nCOMMIT;\n'
-     } | mariadb --max-allowed-packet=1G "$db"; then
-    die "${d}: import of ${sql} into ${db} failed: ${reader[0]} could not read the whole file (truncated or corrupt archive) or MariaDB rejected a statement. No COMMIT was sent for an incomplete stream, but the dump's own DROP/CREATE statements are not transactional, so the database may be partially loaded"
+  # Index builds sort on disk: /tmp is RAM-backed on Ubuntu 26.04, and
+  # /var/tmp is the disk path MariaDB's AppArmor profile allows.
+  if mariadb -e "SET SESSION innodb_tmpdir='/var/tmp'" 2>/dev/null; then
+    index_dir=/var/tmp
+  fi
+  jobs=$(domain_sql_import_jobs)
+  # tools/sql-import.pl owns the whole load: it starts the reader, splits the
+  # dump over the connections and exits 0 only for a complete archive, a
+  # complete dump and no refused statement (see its header).
+  if ! perl "${SCRIPT_DIR}/tools/sql-import.pl" --db="$db" --file="$sql" --jobs="$jobs" \
+       --index-dir="$index_dir" -- "${reader[@]}"; then
+    die "${d}: import of ${sql} into ${db} failed (reason above). The database is partially loaded: drop it (DROP DATABASE ${db}) before running this again"
   fi
   end=$(date +%s)
   tables=$(mariadb -N -B -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${edb}'" 2>/dev/null || echo '?')

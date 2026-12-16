@@ -33,6 +33,7 @@ Measured results are in `tests/stress-site/RESULTS.md`, history in `CHANGELOG.md
 | `configs/system/`, `configs/mariadb/`, `configs/php/` | DNS/sysctl/limits, MariaDB, PHP-FPM templates |
 | `tests/test-tuning.sh`, `tests/test-dry-run-matrix.sh`, `tests/unit/t-*.sh` | Unit tests, CLI/dry-run matrix, per-module tests (all in CI) |
 | `tests/stress-site/` | Synthetic test site, load harness, results |
+| `tools/sql-import.pl` | Loads a `--domain sql=` dump over several MariaDB connections |
 | `tools/diff_configs.sh` | Compare both repos' canonical configs with live `/etc` |
 | `tools/fleet-update.sh` | Safe logged update: non-interactive APT, snapd guard, free-space check, fresh checkout, `--optimize` dry run then apply (transient unit), reboot notice |
 | `tools/check-public-ips.sh` | CI: fails on a public IPv4 in a tracked file unless in `tools/public-ip-allowlist.txt` |
@@ -936,7 +937,8 @@ options follow their domain.
 | `app=TYPE` | `basic` | template: `basic`, `xf`, `wordpress`, `flarum`, `pingvin`, `chevereto`, `polr`, `lychee`, `shlink`, `sfs`, `php`, `node`. PHP apps add their extensions (PHP is rebuilt first if needed) and need the 4 GB class (`basic`, `node`, `pingvin` do not) |
 | `db=NAME` | none | create the database (utf8mb4) |
 | `user=U pass=P` | none | user with `ALL` on `db=` only, for the three loopback hosts; both required |
-| `sql=FILE` | none | import (`.sql`, `.gz`, `.xz`, `.zst`, `.bz2`) into an empty `db=`, then re-size MariaDB |
+| `sql=FILE` | none | import (`.sql`, `.gz`, `.xz`, `.zst`, `.bz2`, `.lz4`; a missing decompressor is installed) into an empty `db=`, then re-size MariaDB |
+| `SETUP_DB_IMPORT_JOBS=N` | half the CPUs, 2 to 8, at most one per GB of RAM | (environment) connections for a `sql=` import |
 | `SETUP_DOMAIN_OPTIMIZE=0` | on | (environment) skip the closing tuning pass, for deploy scripts that copy the app later and tune separately |
 
 Creates `/var/www/<domain>/public/` (owned by www-data),
@@ -946,7 +948,24 @@ with `nginx -t`).
 
 - Existing vhosts, databases and trees are preserved; application code is not
   installed.
-- A dump with its own `CREATE DATABASE`/`USE` (`--databases`) is refused before loading.
+- A dump that names another database (`CREATE DATABASE`/`USE`, from
+  `--databases`) is refused: before loading when that stands in the first
+  256 KB, otherwise the run stops there.
+- **How `sql=` loads** (`tools/sql-import.pl`, Perl from Ubuntu's base
+  system).  A `mariadb-dump`/`mysqldump` file, so also every nightly backup of
+  `mysqlbackup`, is split over several connections while it is read:
+  - Large InnoDB tables get their rows from all connections, committed every
+    8 MB, and their secondary indexes afterwards in one step.  Foreign keys
+    follow when all tables are complete; triggers, views, routines and events
+    come last.
+  - Any other SQL file (phpMyAdmin, hand-written) goes through one connection
+    in one transaction.
+  - The run fails when the archive is truncated or corrupt, the dump has no
+    closing `-- Dump completed` line, or MariaDB refuses a statement.  The
+    database is then partially loaded: drop it before running again.
+  - Index builds sort in `/var/tmp`, which needs free space for about the
+    indexes of the largest tables being built.
+  - `max_allowed_packet` is 1 GB only while the connections open.
 - The run ends with the `--optimize` tuning pass, so the host ends as
   "install, then `--optimize`".  An interrupted run resumes a web tier paused
   for a MariaDB restart; a failed tuner exits non-zero with the report.
