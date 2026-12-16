@@ -6,6 +6,8 @@
 # reachable) fails the run instead of quietly shipping.
 #
 # Usage: IP=<host address> bash security-probe.sh
+# With the Anubis gate off: with it on, three XenForo checks from a
+# non-loopback address meet the challenge (429) and fail.
 # Read-only apart from the IPv6 /64 limiter probe, which (as root, when the
 # vhosts run on this machine) adds and removes 2001:db8 addresses on lo.
 set -u

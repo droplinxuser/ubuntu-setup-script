@@ -219,6 +219,19 @@ c=$(req "$SRC4" / -H "Cookie: xf_session=probe; uss_pass-auth6=$V6" -H 'X-Pass-F
 c=$(codes "$s" 2 / -H "Cookie: xf_session=probe; uss_pass-auth=$V6")
 [[ $c != *429* ]] && ok "an IPv6 pass under the old cookie name still counts" || bad "old-name IPv6 pass" "$c"
 
+# 4c. An open page whose browser moves from IPv4 to IPv6 (1.22.81): only the
+# IPv4 pass is in the jar, so its POST and AJAX requests count as those of a
+# visitor without a pass; before, each one got the challenge.
+s=$(src 31); J=$T/move; : > "$J"; c=$(solve "$SRC4" "$J")
+c+=" $(codes "$s" 5 '/index.php?misc/style' -X POST -d a=b -H 'X-Requested-With: XMLHttpRequest' -b "$J" -c "$J")"
+[[ $c == 302* && $c != *429* && -n $(jar_val "$J" uss_pass-auth) ]] && ok "IPv4 to IPv6: the open page's POSTs are not challenged" || bad "POST after a move to IPv6" "$c"
+c=$(codes "$s" 3 "/index.php?members/1/tooltip" -H 'X-Requested-With: XMLHttpRequest' -b "$J" -c "$J")
+[[ $c != *429* ]] && ok "IPv4 to IPv6: nor are its AJAX reads" || bad "AJAX after a move to IPv6" "$c"
+c=$(req "$s" / -b "$J" -c "$J" -H 'Cookie: xf_session=probe')
+[[ $c == 429 ]] && is_challenge && ok "IPv4 to IPv6: the next page gets the challenge once" || bad "page after a move to IPv6" "$c"
+c="$(solve "$s" "$J") $(codes "$s" 3 / -b "$J" -c "$J") $(codes "$s" 3 '/index.php?misc/style' -X POST -d a=b -b "$J" -c "$J") $(codes "$SRC4" 3 / -b "$J" -c "$J")"
+[[ $c == 302* && $c != *429* ]] && ok "IPv4 to IPv6: once solved, both addresses pass" || bad "both passes after the move" "$c"
+
 # 5. The cookie is bound to its address; a forged one is refused.
 s5=$(src 5)
 c=$(req "$s5" / -H "Cookie: xf_session=probe; uss_pass-auth=$PASS")
@@ -239,7 +252,7 @@ s=$(src 10)
 c=$(req "$s" '/index.php?misc/style' -X POST -d a=b)
 if [[ $c != 429 ]] || ! is_challenge; then ok "guest form POST is not challenged ($c)"; else bad "guest form POST challenged" "$c"; fi
 s11=$(src 11)
-t0=$(date +%s%N); c=$(req "$s11" '/index.php?misc/style' -X POST -d a=b -H 'Cookie: uss_pass-auth=eyJhbGciOiJFZERTQSJ9.e30.AAAA'); t1=$(date +%s%N)
+t0=$(date +%s%N); c=$(req "$s11" '/index.php?misc/style' -X POST -d a=b -H 'Cookie: uss_pass-auth6=eyJhbGciOiJFZERTQSJ9.e30.AAAA'); t1=$(date +%s%N)
 if [[ $c == 429 ]] && is_challenge; then ok "POST with a forged cookie gets the challenge ($(( (t1 - t0) / 1000000 )) ms)"
 else bad "forged cookie on POST" "got $c after $(( (t1 - t0) / 1000000 )) ms"; fi
 s19=$(src 19); n=$(first429 "$s19" 260 '/index.php?misc/style' -X POST -d a=b)

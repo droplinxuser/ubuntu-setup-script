@@ -7,6 +7,24 @@ every one is still in git history, for example
 `git show b066be9:tests/stress-site/RESULTS.md` (sections back to 1.19.1)
 or `git show b066be9:tests/stress-site/AUDIT-20261130-1.22.36.md`.
 
+## 1.22.82 Anubis gate with real XenForo and Anubis — Xeon E-2236 (2026-12-16)
+
+Fresh install with `--nginx anubis=on`, seeded XenForo 2.3.14, PHP 8.6, 12
+PHP workers.  `anubis-probe.sh` 72 pass, 0 fail (with the new checks for a
+browser that moves from IPv4 to IPv6), `guest-cache-cookie-test.sh` 69/0,
+`security-probe.sh` 77/0 with the gate off.
+
+1,500 visitors without a pass, each from its own /64, each opening another
+expired thread page (1.22.80 renews it in the background):
+
+| Visitors at a time | Answered with the old copy | Wait median / p99 | Longest PHP queue | Member page meanwhile, slowest |
+|---|---:|---:|---:|---:|
+| 10 | 1,500 | 11 / 20 ms | 64 | 0.2 s |
+| 200 | 1,500 | 67 / 149 ms | 867 of 1,536 | 1.8 s |
+
+All 1,500 pages were renewed within seconds and nothing failed.  A second
+pass within 10 seconds renewed none (one renewal per page every 10 seconds).
+
 ## 1.22.77 database freeze, PHP queue 1536 vs 49152 — Xeon E-2236 (2026-12-16)
 
 `LOCK TABLES xf_session_activity WRITE` blocks every page.  Uncached guest
