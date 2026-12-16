@@ -129,15 +129,17 @@ for i in 1 2 3 4; do curl -sk --compressed -o /dev/null --resolve "$XF:443:127.0
 c=$(codes "$s" 8 "$w")
 if [[ $c == "200 200 200 200 200 200 200 200" && $(x_cache) == HIT ]]; then ok "8 cache HITs pass without a pass cookie"
 else bad "cache HITs challenged" "$c  (X-Cache-Status $(x_cache))"; fi
-# An expired entry: served as is to a visitor the gate would challenge,
-# refreshed by a trusted visitor (loopback here; pass holders, crawlers).
+# An expired entry: served as is to a visitor the gate would challenge, and
+# renewed in the background by that same visit (1.22.80; before, only pass
+# holders, crawlers and loopback renewed it, so it could stay hours old).
 if expire "${w#/}"; then
   s=$(src 22); c=$(req "$s" "$w")
   if [[ $c == 200 && $(x_cache) == STALE ]] && ! is_challenge; then ok "an expired entry is served (STALE) instead of the challenge"
   else bad "expired entry" "$c (X-Cache-Status $(x_cache))"; fi
-  curl -sk --compressed -o /dev/null --resolve "$XF:443:127.0.0.1" "https://$XF$w"; sleep 1
-  c=$(req "$s" "$w")
-  [[ $c == 200 && $(x_cache) == HIT ]] && ok "a loopback visit refreshes it (HIT again)" || bad "refresh after expiry" "$c (X-Cache-Status $(x_cache))"
+  sleep 2; s=$(src 24); c=$(req "$s" "$w")
+  [[ $c == 200 && $(x_cache) == HIT ]] && ok "that visit renewed it: the next visitor gets a HIT" || bad "refresh after expiry" "$c (X-Cache-Status $(x_cache))"
+  expire "${w#/}"; c=$(req "$s" "$w&utm_source=probe"); sleep 2; c2=$(req "$s" "$w&utm_source=probe")
+  [[ $c == 200 && $c2 == 200 && $(x_cache) == STALE ]] && ok "a tracking link gets the old copy and renews nothing" || bad "tracking link on an expired entry" "$c $c2 (X-Cache-Status $(x_cache))"
 else bad "no cache file found for $w"; fi
 
 # 3. Never challenged: AJAX, resources, the API, login POSTs.

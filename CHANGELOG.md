@@ -8,6 +8,30 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.80 (2026-12-16)
+
+Guests of a XenForo site with the Anubis check on get fresh pages again.
+Includes server-configs-nginx 1.7.33.
+
+- **An expired guest page is renewed by the guest who asks for it.**  Since
+  1.22.63 a visitor without an Anubis pass got the expired copy without
+  anything renewing it; only pass holders and search crawlers did.  Every
+  such visit also kept the old copy in the cache, so a page meant to live 5
+  minutes was up to 11 hours old on live forums.  The visitor still gets
+  the old copy at once, and one background request now renews it for the
+  next one.  30 visitors at once on an expired page cause one render.
+  - A page that is not in the cache still gets the challenge.
+  - A bot can now cause one render of each cached page when it expires.  The
+    limit is one renewal per page every 10 seconds and 2 a second per
+    address after a burst of 30; over it, the old copy.
+  - Cloudflare keeps its own copy on top of this, for as long as its cache
+    rule or the page's `s-maxage` says.
+  - WordPress and Chevereto still work as before: there only pass holders
+    and crawlers renew an expired page.
+- **Tests:** the nginx tree's CI runs the gate in a private nginx
+  (`scripts/ci-guest-refresh-test.sh`); it fails on 1.7.32.
+  `anubis-probe.sh` expected the old behaviour and now checks the renewal.
+
 ## 1.22.79 (2026-12-16)
 
 server-configs-nginx 1.7.32.
