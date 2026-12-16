@@ -2991,7 +2991,6 @@ tune_php_fpm_version() {
   nproc=$(effective_cpus)
   (( nproc > 0 )) || nproc=1
   ram_mb=$(mem_total_mb)
-  backlog=$(effective_backlog)
 
   # The live count is read only for the right-sizing report below.
   current_children=$(php_pool_max_children)
@@ -3013,6 +3012,8 @@ tune_php_fpm_version() {
     max_children=$(php_split_children "$max_children" "$active_versions")
     tune_summary "PHP ${ver}: ${active_versions} PHP-FPM versions are running; the planned pool is split between them (${max_children} workers each)"
   fi
+  # After the split: the queue follows this pool's own workers.
+  backlog=$(php_listen_backlog "$max_children" "$socket")
   # Informational: the note must not mark the pool dirty, or every
   # --optimize on a host already at the target reloads an unchanged PHP-FPM.
   local per_cpu

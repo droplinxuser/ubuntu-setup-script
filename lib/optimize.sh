@@ -1631,6 +1631,25 @@ php_children_floor() {
   printf '%s' "$n"
 }
 
+# listen.backlog of a PHP-FPM pool: how many requests may wait for a worker
+# (1.22.77, pool writer and dry run).  128 per worker on a Unix socket: about
+# 4 s of XenForo pages.  It was the host-wide backlog (49152 on 12 CPUs):
+# under more load than PHP can serve the wait then grew past what visitors
+# stay for, and every page was rendered for someone who had left.  At 1.5x
+# capacity the short queue answered 2.6 times as many pages and the site was
+# normal again after 4 s, not 34 (tests/stress-site/overload.py).  Past it
+# nginx answers 502 at once (connect() gives EAGAIN).  A TCP listener keeps
+# the host-wide value: a full TCP queue drops the SYN, so the client hangs in
+# retries instead of getting an answer.
+php_listen_backlog() { # workers listen
+  local host n
+  host=$(effective_backlog)
+  [[ ${2:-} == /* && $1 =~ ^[1-9][0-9]*$ ]] || { printf '%s' "$host"; return 0; }
+  n=$(( $1 * 128 ))
+  (( n > host )) && n=$host
+  printf '%s' "$n"
+}
+
 # nginx worker limits shared by tune_nginx_configs and the dry run.
 # worker_processes is two thirds of the effective CPU count (nginx's "auto"
 # counts the affinity mask, not a cgroup quota).

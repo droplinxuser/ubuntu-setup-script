@@ -7,6 +7,23 @@ every one is still in git history, for example
 `git show b066be9:tests/stress-site/RESULTS.md` (sections back to 1.19.1)
 or `git show b066be9:tests/stress-site/AUDIT-20261130-1.22.36.md`.
 
+## 1.22.77 database freeze, PHP queue 1536 vs 49152 — Xeon E-2236 (2026-12-16)
+
+`LOCK TABLES xf_session_activity WRITE` blocks every page.  Uncached guest
+home, open loop for 60 s, visitors give up after 15 s; median of 3 rounds in
+alternating order.
+
+| Requests/s, freeze | 49152: answered | 1536: answered | 1536: instant 502 |
+|---|---:|---:|---:|
+| 100, 10 s | 6,000 of 6,000 | 6,000 of 6,000 | 0 |
+| 300, 10 s | 18,000 of 18,000 | 16,667 of 18,000 | 1,333 |
+| 100, 30 s | 4,121 of 6,000 | 3,060 of 6,000 | 1,391 |
+
+Both queues are normal again within 0.1 s of the release.  Watchdog: pool
+saturated at 600 requests/s for 150 s, and a 60 s freeze: no restart.  All
+workers stopped with a full queue: restarted on the third failed probe, pages
+answered again after about 70 s.
+
 ## 1.22.76 nginx tree A/B, settings, PHP queue — Xeon E-2236 (2026-12-16)
 
 Seeded XenForo, PHP 8.6 PGO, clock 3.6 GHz, interleaved rounds
@@ -17,7 +34,7 @@ Seeded XenForo, PHP 8.6 PGO, clock 3.6 GHz, interleaved rounds
 | nginx tree 1.7.29 vs 1.7.30 (search key, `_xfRoute` spellings, Anubis resources) | -0.5 to +1.8 %, within noise | shipped |
 | `memory_limit` 128M instead of 512M | -0.5 to 0 %; pages peak at 12-35 MB | unchanged |
 | Valkey `io-threads` 2 / 4 | -0.3 to +0.8 % | unchanged |
-| `listen.backlog` 1536 instead of 49152 | normal load: -0.7 to +0.3 %; at 1.5x capacity 22,717 vs 8,608 pages answered in 60 s, back to normal after 3.7 vs 33.6 s | operator decision (502 past the queue) |
+| `listen.backlog` 1536 instead of 49152 | normal load: -0.7 to +0.3 %; at 1.5x capacity 22,717 vs 8,608 pages answered in 60 s, back to normal after 3.7 vs 33.6 s | shipped in 1.22.77 (128 per worker) |
 
 ## 1.22.70 release A/B, Anubis 1.29.0 — Xeon E-2236 (2026-12-15)
 

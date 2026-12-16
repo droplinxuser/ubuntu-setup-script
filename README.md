@@ -505,7 +505,8 @@ rule (it cannot be tested from the server).
 - The challenge page (about 6 KB, `429`, `no-store`) solves a SHA-256 proof of
   work (difficulty 4) and reloads.  It is neutral: it says "Bot Check", links
   nowhere, and has a card layout with dark mode.  The pass cookie
-  `uss_pass-auth` is signed with the host's ed25519 key, bound to the
+  `uss_pass-auth` (an IPv6 client's is `uss_pass-auth6`, 1.22.77, so a browser
+  with both addresses solves one challenge for each) is signed with the host's ed25519 key, bound to the
   address (IPv6: /64), valid 7 days.
   Members are challenged once too; browsers without JavaScript cannot pass.
 - Built per host from
@@ -541,7 +542,8 @@ rule (it cannot be tested from the server).
 - `anubis=off` (or `--purge nginx`) removes the gate, unit, binary, key,
   crawler list, verdict cache and metrics login.
 - Requires nginx with `auth_request` (build recipe 9) and nginx tree 1.7.10
-  (1.7.11 for the limits above, 1.7.23 for the metrics page).
+  (1.7.11 for the limits above, 1.7.23 for the metrics page, 1.7.31 for the
+  IPv6 pass cookie).
 
 ### PHP (`--php`)
 
@@ -1370,7 +1372,7 @@ directory (NVMe / SSD / HDD), host class (`dedi`/`vps`).
 
 | Area | Rule |
 |---|---|
-| PHP-FPM | `pm = static`; `pm.max_children` = CPUs x blocking factor (1.0 local DB on flash, 1.5 shared/virtual CPU or remote DB, 2.0 HDD), bounded by RAM; hand-sized pools are normalised to it. `pm.max_requests = threads x 1024`, `request_terminate_timeout 300s`, slow log 10 s, `rlimit_files 524288`; unit `LimitNOFILE=524288`, `UMask=0027`, `KillSignal=SIGQUIT`. `opcache.max_accelerated_files` = PHP files in vhost roots x 1.5 (16384..128256), written as PHP's prime (32531, 65407 or 130987; 130987 if no root). `memory_limit`, OPcache, JIT and realpath sizes from one RAM profile (shared with the dry run) |
+| PHP-FPM | `pm = static`; `pm.max_children` = CPUs x blocking factor (1.0 local DB on flash, 1.5 shared/virtual CPU or remote DB, 2.0 HDD), bounded by RAM; hand-sized pools are normalised to it. `pm.max_requests = threads x 1024`, `listen.backlog` = 128 per worker on a Unix socket (requests past it get 502 at once, 1.22.77), `request_terminate_timeout 300s`, slow log 10 s, `rlimit_files 524288`; unit `LimitNOFILE=524288`, `UMask=0027`, `KillSignal=SIGQUIT`. `opcache.max_accelerated_files` = PHP files in vhost roots x 1.5 (16384..128256), written as PHP's prime (32531, 65407 or 130987; 130987 if no root). `memory_limit`, OPcache, JIT and realpath sizes from one RAM profile (shared with the dry run) |
 | MariaDB | pool = live data +5% (min 128 MB, shrunk online); io_capacity by disk x host; thread pool; connections from the PHP pool; table caches from connections; Aria cache `clamp(RAM/128, 16, 256) MB`. Non-pool memory (log buffer, Aria cache, 32 MB key buffer, `thread_pool_size` x (2.5 MB + `tmp_table_size`/2)) comes from the room PHP leaves, never from PHP workers; if short, `tmp_table_size`/`max_heap_table_size` are capped (16 MB steps, min 16 MB), the rest is reported and stays in the 20% OS margin |
 | Elasticsearch | heap = store/4 (512 MB..25% RAM..31 GB); `node.processors` = CPUs; search threads cpus/2 (max 16), write cpus/4 (max 8); `xpack.ml.enabled: false` |
 | Valkey | maxmemory = live +20% (min 128 MB, shrunk online when >10% larger); fresh install with nothing to measure: `clamp(RAM/64, 128 MB, 1 GB)`; maxclients from the PHP pool; io-threads 1 (fixed) |

@@ -8,6 +8,38 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.77 (2026-12-16)
+
+A PHP queue no deeper than visitors are patient, and one Anubis challenge
+per address instead of one per address change.  Includes
+server-configs-nginx 1.7.31 and Anubis fork `7f300aab`.
+
+- **PHP-FPM's `listen.backlog` is 128 per worker** on a Unix socket (it was
+  the host-wide backlog, 49152 on 12 CPUs).  With more visitors than PHP
+  can serve, the old queue grew until every page was built for someone who
+  had left.  At 1.5 times capacity the server now answers 22,717 pages a
+  minute instead of 8,608, and is back to normal after 4 seconds, not 34.
+  Normal load is unchanged.  Requests past the queue get a 502 at once, so
+  a PHP stall longer than the queue lasts now shows errors where visitors
+  used to wait: with a database table locked for 30 seconds at 100 pages a
+  second, 3,060 of 6,000 visitors got their page (4,121 before); a 10-second
+  lock lost none.  TCP pools keep the old value.
+- **Anubis no longer challenges the same visitor every few minutes.**  A
+  pass is bound to the visitor's address, and a browser on a line with both
+  IPv4 and IPv6 moves between the two.  There was one pass cookie, so each
+  move was refused, challenged, and replaced the other address's pass.  An
+  IPv6 client's pass now has its own cookie, `uss_pass-auth6`: one challenge
+  per address family every 7 days.  A pass still works from its own address
+  only.
+- The gate's rule is called `no-valid-pass` in the metrics (it was
+  `over-page-limit`, after the page counter that 1.22.63 removed).  Passes
+  are bound to the rule's name, so every visitor solves one new challenge
+  after the update.
+- **The watchdog restarts a hung PHP pool whose queue is full.**  A full
+  queue counted as "busy, not hung".  It now counts as unanswered, and the
+  existing check for CPU, disk and context switches tells a busy pool from a
+  hung one.
+
 ## 1.22.76 (2026-12-16)
 
 The open findings of the last audit: downloads without a hash, XenForo

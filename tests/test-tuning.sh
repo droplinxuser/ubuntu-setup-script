@@ -5349,6 +5349,15 @@ sysctl_target_somaxconn() { printf '%s' "$stub_somax"; }
 stub_somax=512;    check "listen backlog: floor 1024"       test "$(effective_backlog)" = 1024
 stub_somax=8192;   check "listen backlog: follows somaxconn" test "$(effective_backlog)" = 8192
 stub_somax=262144; check "listen backlog: capped at 65535"  test "$(effective_backlog)" = 65535
+# 1.22.77: the PHP queue follows the workers, not the host-wide backlog.
+stub_somax=49152
+check "PHP queue: 128 requests per worker on a Unix socket" \
+  test "$(php_listen_backlog 2 /run/php/php-fpm.sock)/$(php_listen_backlog 12 /run/php/php-fpm.sock)/$(php_listen_backlog 64 /run/php/php-fpm.sock)" = 256/1536/8192
+check "PHP queue: a TCP listener keeps the host-wide backlog" test "$(php_listen_backlog 12 127.0.0.1:9000)" = 49152
+stub_somax=4096
+check "PHP queue: never above what the kernel honours" test "$(php_listen_backlog 64 /run/php/php-fpm.sock)" = 4096
+check "PHP queue: the pool writer sizes it after the split between versions, the dry run with the same rule" \
+  bash -c 'b=$(sed -n "/^tune_php_fpm_version()/,/^}/p" "$1"); s=$(grep -n "php_split_children" <<<"$b" | head -1 | cut -d: -f1); q=$(grep -nF "backlog=\$(php_listen_backlog \"\$max_children\" \"\$socket\")" <<<"$b" | cut -d: -f1); (( s > 0 && q > s )) && grep -qF "\$(php_listen_backlog \"\$max_children\" \"\$plan_listen\")" "$1"' _ "$ALL_SRC"
 unset -f host_is_vps sysctl_target_somaxconn nginx_wl nginx_wl_invariant
 eval "$saved_wl_fns"
 # 1.21.66: a MariaDB that parsed the generated files but failed to start was

@@ -522,7 +522,7 @@ wd_php_pool() { # version
 
 # A minimal FastCGI client for the PHP CLI (php -n -r): one GET for the
 # ping path, then wait for the first record back.  Exit 0: a reply,
-# 4: closed by FPM, 7: listen queue full (EAGAIN: saturated, not hung),
+# 4: closed by FPM, 7: listen queue full (EAGAIN: saturated or hung),
 # 3: connect failed, 5: no reply in time.
 wd_fcgi_client() {
   cat <<'PHP'
@@ -531,8 +531,8 @@ $secs = (float)$secs;
 $end = microtime(true) + $secs;
 $s = @stream_socket_client($target, $en, $es, $secs);
 if ($s === false) {
-  // EAGAIN (11): the listen queue is full, so the pool is saturated, not hung.
-  if ($en == 11) { echo "listen queue full (pool saturated): $es\n"; exit(7); }
+  // EAGAIN (11): the listen queue is full: saturated, or hung under traffic.
+  if ($en == 11) { echo "listen queue full: $es\n"; exit(7); }
   echo "connect to $target failed: $es ($en)\n"; exit(3);
 }
 $rec = function ($t, $c) { return pack('CCnnCC', 1, $t, 1, strlen($c), 0, 0) . $c; };
@@ -594,8 +594,12 @@ wd_probe_php() { # unit
   rc=$?
   out=$(printf '%s' "$out" | wd_oneline)
   case $rc in
-    0|4|7) printf 'alive %s %s: %s\n' "$target" "$ping" "$out" ;;
-    3|5) printf 'fail %s %s: %s\n' "$target" "$ping" "$out" ;;
+    0|4) printf 'alive %s %s: %s\n' "$target" "$ping" "$out" ;;
+    # 7, a full queue, counted as alive until 1.22.77.  With 128 places per
+    # worker a hung pool fills it in seconds and would never be restarted.
+    # A pool that is only saturated is told apart by wd_busy (CPU, I/O or
+    # context switches), like one that does not answer in time.
+    3|5|7) printf 'fail %s %s: %s\n' "$target" "$ping" "$out" ;;
     124|137) printf 'fail %s %s: no reply in %s s\n' "$target" "$ping" "$WD_PROBE_SECS" ;;
     *) printf 'skip php exit %s: %s\n' "$rc" "$out" ;;
   esac

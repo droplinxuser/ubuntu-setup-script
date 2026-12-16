@@ -525,9 +525,21 @@ check "php: a FastCGI reply is alive" bash -c '[[ ! -e $1 ]] && ! grep -q "resta
 probe php 4 "closed by FPM without a reply"
 run_wd 1120
 check "php: closed by FPM (it answered the connection) is alive" not test -e "$ST/php8.5-fpm.service.hang"
-probe php 7 "listen queue full (pool saturated): Resource temporarily unavailable"
-runs 1150 1180 1210
-check "php: a full listen queue (EAGAIN) is saturated, not hung: alive" bash -c '[[ ! -e $1 ]] && ! grep -q "restart --no-block" "$2"' _ "$ST/php8.5-fpm.service.hang" "$FAKE/calls"
+# 1.22.77: a full queue (EAGAIN; 128 places per worker) is what a hung pool
+# with visitors looks like, so it counts; a saturated pool is busy.
+probe php 7 "listen queue full: Resource temporarily unavailable"
+runs 1150 1180
+check "php: a full listen queue on an idle pool counts as unanswered, no restart yet" bash -c '[[ $(cat "$1") == 2 ]] && ! grep -q "restart --no-block" "$2"' _ "$ST/php8.5-fpm.service.hang" "$FAKE/calls"
+run_wd 1210
+check "php: ... 3 times in a row -> restart" restarted php8.5-fpm.service
+reset_fake
+live php8.5-fpm.service
+probe php 7 "listen queue full: Resource temporarily unavailable"
+cgroup php8.5-fpm.service 1000000; run_wd 1000
+cgroup php8.5-fpm.service 31000000; run_wd 1030
+cgroup php8.5-fpm.service 61000000; run_wd 1060
+cgroup php8.5-fpm.service 91000000; run_wd 1090
+check "php: a full listen queue on a working pool is saturated, not hung" bash -c '[[ ! -e $1 ]] && ! grep -q "restart --no-block" "$2"' _ "$ST/php8.5-fpm.service.hang" "$FAKE/calls"
 reset_fake
 live php8.5-fpm.service
 probe php 5 "no reply in 10 s"

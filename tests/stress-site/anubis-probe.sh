@@ -11,7 +11,7 @@
 #   are never challenged; AJAX reads are limited (anubis_aux: 60 at once,
 #   then 30 a minute), POSTs too (anubis_post: 200, then 60 a minute), and a
 #   look-alike X-Requested-With value is challenged;
-#   a solved challenge sets uss_pass-auth and the next pages pass;
+#   a solved challenge sets uss_pass-auth (IPv6: uss_pass-auth6) and the next pages pass;
 #   the cookie is bound to its /64 (it survives privacy-address rotation,
 #   not a move to another network) and a forged one is refused; one live
 #   challenge per /64;
@@ -34,10 +34,13 @@ bad() { F=$((F+1)); printf 'FAIL  %s   [%s]\n' "$1" "$2"; }
 
 NET=2001:db8:$(printf %x $((RANDOM % 65536)))
 DST=2001:db8:fffe::1
-ADDRS=("$DST")
+DST4=198.51.100.1
+SRC4=198.51.100.7
 cleanup() {
   local a
-  for a in "${ADDRS[@]}"; do ip -6 addr del "$a/128" dev lo 2>/dev/null || true; done
+  # by prefix: src runs in a subshell and cannot keep a list
+  for a in "$DST/128" $(ip -6 -o addr show dev lo | awk -v n="$NET:" 'index($4, n) == 1 { print $4 }'); do ip -6 addr del "$a" dev lo 2>/dev/null || true; done
+  for a in "$DST4" "$SRC4"; do ip addr del "$a/32" dev lo 2>/dev/null || true; done
   if [[ -f $NGINX_DIR/h5bp/anubis/seo-bots-probe.geo ]]; then
     rm -f "$NGINX_DIR/h5bp/anubis/seo-bots-probe.geo"; "$NGINX" -s reload 2>/dev/null || true
   fi
@@ -46,8 +49,9 @@ cleanup() {
 }
 trap cleanup EXIT
 ip -6 addr add "$DST/128" dev lo nodad 2>/dev/null || true
+for a in "$DST4" "$SRC4"; do ip addr add "$a/32" dev lo 2>/dev/null || true; done
 # src N -> a fresh address in its own /64 (scenario N)
-src() { local a; a=$NET:$(printf %x "$1")::1; ip -6 addr add "$a/128" dev lo nodad 2>/dev/null || true; ADDRS+=("$a"); printf %s "$a"; }
+src() { local a; a=$NET:$(printf %x "$1")::1; ip -6 addr add "$a/128" dev lo nodad 2>/dev/null || true; printf %s "$a"; }
 sleep 1
 
 # req SRC PATH [curl args...] -> prints the status code; body in $T/body
@@ -56,12 +60,23 @@ sleep 1
 # 403 test flake; the guest cache key holds the encoding, so warm-ups must
 # ask the same way as the checks.
 req() {
-  local s=$1 p=$2; shift 2
+  local s=$1 p=$2 d="[$DST]"; shift 2
+  [[ $s == *:* ]] || d=$DST4
   # @BUST: a new cache-busting query string per request (a guest MISS)
   [[ $p == @BUST ]] && p="/?probe=$RANDOM$RANDOM"
-  curl -sk --compressed --max-time 20 --interface "$s" --resolve "$XF:443:[$DST]" \
+  curl -sk --compressed --max-time 20 --interface "$s" --resolve "$XF:443:$d" \
        -o "$T/body" -D "$T/hdr" -w '%{http_code}' "$@" "https://$XF$p"
 }
+# solve SRC JAR -> solves the challenge from SRC with the browser's cookie
+# jar JAR (kept between addresses, like a browser's); prints the status
+solve() {
+  local s=$1 jar=$2 id rand diff nonce hash
+  req "$s" "/.within.website/?redir=%2Findex.php" -c "$jar" -b "$jar" >/dev/null
+  read -r id rand diff < <(perl -0ne 'm{id="anubis_challenge" type="application/json">(.*?)</script>}s or exit 1; $j=$1; ($i)=$j=~/"id":"([^"]+)"/; ($r)=$j=~/"randomData":"([^"]+)"/; ($d)=$j=~/"difficulty":(\d+)/; print "$i $r $d\n"' "$T/body") || return 0
+  read -r nonce hash < <(perl -MDigest::SHA=sha256_hex -e '($r,$d)=@ARGV; $z="0"x$d; for($n=0;;$n++){ $h=sha256_hex($r.$n); if(substr($h,0,$d) eq $z){print "$n $h\n"; last} }' "$rand" "$diff")
+  req "$s" "/.within.website/x/cmd/anubis/api/pass-challenge?id=$id&response=$hash&nonce=$nonce&redir=%2Findex.php&elapsedTime=900" -c "$jar" -b "$jar"
+}
+jar_val() { awk -v n="$2" '$6 == n { print $7 }' "$1"; }
 is_challenge() { grep -q 'id="anubis_challenge"' "$T/body"; }
 x_cache() { awk 'tolower($1) == "x-cache-status:" { gsub(/\r/, "", $2); print $2 }' "$T/hdr"; }
 # expire MARK -> makes every guest-cache entry whose key holds MARK expired
@@ -152,8 +167,10 @@ for p in /attachments/ /attachments/probe/ "/attachments/probe.1/edit" "/index.p
   c=$(req "$s" "$p"); [[ $c == 429 ]] && is_challenge && ok "$p is challenged (not a numbered attachment)" || bad "$p not challenged" "$c"
 done
 s=$(src 23)
+# random numbers: a 404 cached by an earlier run is a HIT and never limited
+r=$(( (RANDOM % 8000 + 1000) * 10000 ))
 curl -sk --compressed --max-time 120 --parallel --parallel-max 30 --interface "$s" --resolve "$XF:443:[$DST]" \
-  -o /dev/null -w '%{http_code}\n' "https://$XF/attachments/probe.[900000-901199]/" > "$T/res" 2>/dev/null
+  -o /dev/null -w '%{http_code}\n' "https://$XF/attachments/probe.[$r-$((r + 1199))]/" > "$T/res" 2>/dev/null
 n=$(grep -vc '^429$' "$T/res"); m=$(grep -c '^429$' "$T/res")
 if (( n >= 600 && m > 0 )); then ok "attachments over the limit get the challenge ($n of 1200 passed)"; else bad "attachment limit" "$n passed, $m challenged"; fi
 c=$(req "$s" "$STATIC"); [[ $c == 200 ]] && ok "... static files still load" || bad "static files over the attachment limit" "$c"
@@ -169,23 +186,43 @@ read -r ID RAND DIFF < <(perl -0ne 'm{id="anubis_challenge" type="application/js
   || bad "challenge page parses" "code $code"
 read -r NONCE HASH < <(perl -MDigest::SHA=sha256_hex -e '($r,$d)=@ARGV; $z="0"x$d; for($n=0;;$n++){ $h=sha256_hex($r.$n); if(substr($h,0,$d) eq $z){print "$n $h\n"; last} }' "${RAND:-x}" "${DIFF:-1}")
 c=$(req "$s" "/.within.website/x/cmd/anubis/api/pass-challenge?id=${ID:-}&response=$HASH&nonce=$NONCE&redir=$redir&elapsedTime=900" -c "$T/jar" -b "$T/jar")
-[[ $c == 302 ]] && grep -q 'uss_pass-auth' "$T/jar" && ok "solved challenge sets uss_pass-auth (302)" || bad "pass-challenge" "got $c"
-PASS=$(awk '$6=="uss_pass-auth"{print $7}' "$T/jar")
+PASS=$(jar_val "$T/jar" uss_pass-auth6)
+[[ $c == 302 && -n $PASS ]] && ok "solved challenge sets uss_pass-auth6 for an IPv6 client (302)" || bad "pass-challenge" "got $c"
 c=$(codes "$s" 10 / -H "Cookie: xf_session=probe; uss_pass-auth=$PASS")
 [[ $c != *429* ]] && ok "10 pages pass with the cookie" || bad "pass holder limited" "$c"
 c=$(codes "$s" 3 @BUST -H "Cookie: uss_pass-auth=$PASS")
 [[ $c != *429* ]] && ok "guest pass holder passes on MISSes" || bad "guest pass holder" "$c"
 # IPv6 privacy addresses rotate inside the /64: the cookie still holds.
-s4b=${s%::1}::2; ip -6 addr add "$s4b/128" dev lo nodad 2>/dev/null || true; ADDRS+=("$s4b")
+s4b=${s%::1}::2; ip -6 addr add "$s4b/128" dev lo nodad 2>/dev/null || true
 c=$(codes "$s4b" 6 / -H "Cookie: xf_session=probe; uss_pass-auth=$PASS")
 [[ $c != *429* ]] && ok "cookie holds for another address of the same /64" || bad "cookie lost on /64 rotation" "$c"
+
+# 4b. A dual-stack browser (1.22.77): one cookie jar, the connection's
+# address changes between IPv4 and IPv6.  One challenge per address family,
+# then none; each pass stays valid for its own address only.
+s=$(src 30); J=$T/dual; : > "$J"
+c=$(solve "$s" "$J")/$(solve "$SRC4" "$J")
+V6=$(jar_val "$J" uss_pass-auth6); V4=$(jar_val "$J" uss_pass-auth)
+[[ $c == 302/302 && -n $V4 && -n $V6 && $V4 != "$V6" ]] && ok "dual stack: a pass per address family in one browser" || bad "dual-stack passes" "got $c"
+out=
+for a in "$s" "$SRC4" "$s" "$SRC4" "$s" "$SRC4"; do out+="$(req "$a" / -b "$J" -c "$J" -H 'Cookie: xf_session=probe') $(req "$a" / -H "Cookie: xf_session=probe; uss_pass-auth=$V4; uss_pass-auth6=$V6") "; done
+[[ $out != *429* ]] && ok "dual stack: no challenge while the address changes 6 times" || bad "dual stack: challenged again" "$out"
+c=$(req "$s" / -H "Cookie: xf_session=probe; uss_pass-auth=$V4")
+[[ $c == 429 ]] && is_challenge && ok "dual stack: the IPv4 pass is refused from IPv6" || bad "IPv4 pass used from IPv6" "got $c"
+c=$(req "$SRC4" / -H "Cookie: xf_session=probe; uss_pass-auth=$V6; uss_pass-auth6=$V6")
+[[ $c == 429 ]] && is_challenge && ok "dual stack: the IPv6 pass is refused from IPv4" || bad "IPv6 pass used from IPv4" "got $c"
+c=$(req "$SRC4" / -H "Cookie: xf_session=probe; uss_pass-auth6=$V6" -H 'X-Pass-Family: 6')
+[[ $c == 429 ]] && ok "dual stack: a client's own X-Pass-Family is ignored" || bad "X-Pass-Family from a client" "got $c"
+# A pass an IPv6 client got under the one old name (before the update).
+c=$(codes "$s" 2 / -H "Cookie: xf_session=probe; uss_pass-auth=$V6")
+[[ $c != *429* ]] && ok "an IPv6 pass under the old cookie name still counts" || bad "old-name IPv6 pass" "$c"
 
 # 5. The cookie is bound to its address; a forged one is refused.
 s5=$(src 5)
 c=$(req "$s5" / -H "Cookie: xf_session=probe; uss_pass-auth=$PASS")
 [[ $c == 429 ]] && is_challenge && ok "cookie from another address gets the challenge" || bad "cookie replayed from another address" "got $c"
 chal_id() { req "$1" "/.within.website/?redir=%2F" >/dev/null; perl -0ne 'print $1 if /"id":"([^"]+)"/' "$T/body"; }
-s5b=${s5%::1}::2; ip -6 addr add "$s5b/128" dev lo nodad 2>/dev/null || true; ADDRS+=("$s5b")
+s5b=${s5%::1}::2; ip -6 addr add "$s5b/128" dev lo nodad 2>/dev/null || true
 i1=$(chal_id "$s5"); i2=$(chal_id "$s5b")
 [[ -n $i1 && $i1 == "$i2" ]] && ok "one live challenge per /64 (no store entry per rotated address)" || bad "challenge per /64" "$i1 vs $i2"
 s6=$(src 6)

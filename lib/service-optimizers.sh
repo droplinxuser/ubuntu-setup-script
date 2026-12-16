@@ -3679,8 +3679,11 @@ optimize_plan() {
       max_children=$(php_split_children "$max_children" "$plan_active_versions")
       plan_split_note=" (each of ${plan_active_versions} running PHP-FPM versions)"
     fi
+    local plan_listen
+    plan_listen=$(php_pool_listen "$(php_primary_version 2>/dev/null || true)" 2>/dev/null || true)
+    [[ -n $plan_listen ]] || plan_listen=/run/php/php-fpm.sock
     printf '  PHP-FPM:  max_children=%s%s max_requests=%s backlog=%s\n' \
-      "$max_children" "$plan_split_note" "$max_requests" "$backlog"
+      "$max_children" "$plan_split_note" "$max_requests" "$(php_listen_backlog "$max_children" "$plan_listen")"
     # Same helper as the ini writer, so the preview shows the JIT the run
     # would write (opcache.memory_consumption follows RAM/16, 128..512 MB).
     local plan_opcache_mb jit_mode jit_buffer_mb wp_roots
