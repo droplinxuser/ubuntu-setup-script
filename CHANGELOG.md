@@ -8,6 +8,16 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.79 (2026-12-16)
+
+server-configs-nginx 1.7.32.
+
+- **Windows a site opens can talk to it again.**  Every site now sends
+  `Cross-Origin-Opener-Policy: same-origin-allow-popups` instead of
+  `same-origin`, so a payment or "Sign in with" window on another site can
+  report back.  Sites that open ours are still isolated from it.  A hand
+  edit of `$coop_policy` in `nginx.conf` is no longer needed.
+
 ## 1.22.78 (2026-12-16)
 
 The shorter PHP queue now reaches a running server.  server-configs-nginx
