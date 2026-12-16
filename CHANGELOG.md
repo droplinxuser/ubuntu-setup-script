@@ -8,6 +8,15 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.82 (2026-12-16)
+
+server-configs-nginx 1.7.35.
+
+- **Voice messages can be recorded.**  Every site sent
+  `Permissions-Policy: microphone=()`, so a recorder could not start.  The
+  site's own pages may now ask for the microphone; the browser still asks
+  each visitor, and frames of other sites stay denied.
+
 ## 1.22.81 (2026-12-16)
 
 An open page keeps working when the browser moves from IPv4 to IPv6.

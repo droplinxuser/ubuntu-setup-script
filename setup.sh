@@ -42,7 +42,7 @@ umask 022
 export LC_ALL=C.UTF-8
 
 readonly SCRIPT_NAME="${0##*/}"
-readonly SCRIPT_VERSION="1.22.81"
+readonly SCRIPT_VERSION="1.22.82"
 # Congestion control and qdisc for the OS profile.  The profile is
 # hardware-derived on a fresh install and on --optimize alike (1.22.57,
 # tuning_env_reset): a TCP_CC/QDISC line in /etc/default/setup-tuning or
@@ -257,8 +257,8 @@ readonly LOG_ROOT="/var/www/logs"
 # of its files (tools/pin-trees.sh writes these four lines; lib/util.sh
 # pinned_tree_ok refuses a download that does not match).  Another ref or
 # URL from the environment is used unverified, with a warning.
-readonly CONFIG_REPO_PIN="a8d1d6403ed3037723dddffb225f8028e8272098"
-readonly CONFIG_TREE_SHA256="2a16596934d2cb42d4a4145d9f0e8202f5823ca6fd60fd26de03fcfe998acdf9"
+readonly CONFIG_REPO_PIN="3a7854a2d5599742959c6529cf157bb49edc9e7d"
+readonly CONFIG_TREE_SHA256="3ba9e6f57f5224d9a889447edaa1c33880e9339ba4cd4eb2b2fd2fa05b8cc881"
 readonly MYSQLBACKUP_REPO_PIN="8fa8d0166ea453a6a027ca9083a02446294d7a21"
 readonly MYSQLBACKUP_TREE_SHA256="5b3c6efd960c124aa380eb78f9f775b4dcb84bc64ac83a4afdf345531d105e7c"
 readonly CONFIG_REPO_DEFAULT_URL="https://github.com/droplinxuser/server-configs-nginx"
