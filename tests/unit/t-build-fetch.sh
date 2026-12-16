@@ -109,6 +109,48 @@ check "an alternate pinned earlier is used when it matches its pin" grep -qx 'rc
 out=$(run "$TMP/c4d" "fetch_first 'https://github.example/php-src-9.9.9.tar.gz|$TMP/c4d/php-src-9.9.9.tar.gz|'")
 check "a source list without any hash still pins on first use" test "$(cat "$TMP/c4d/sums/php-src-9.9.9.tar.gz" 2>/dev/null)" = "$(sha "$snap")"
 
+# 4b. 1.22.76: the mirror's SHA256SUMS decides before first use does, and a
+#     published hash that cannot be read ("?") never becomes first-use trust.
+lib='libq release'; LIBQ=$(sha "$lib")
+serve https://libq.example/libq-1.tar.gz "$lib"
+serve https://mirror/php/SHA256SUMS "$LIBQ  libq-1.tar.gz"
+out=$(run "$TMP/c4e" "fetch_first 'https://libq.example/libq-1.tar.gz|$TMP/c4e/libq-1.tar.gz|'")
+check "no published hash: a file matching the mirror's record is accepted" grep -qx 'rc=0' <<<"$out"
+check "...and the check is reported" grep -q 'libq-1.tar.gz: checked against the hash the project.s mirror recorded' <<<"$out"
+check "...without a first-use message" bash -c '[[ $1 != *"pinned on first use"* ]]' _ "$out"
+serve https://libq.example/libq-1.tar.gz "$evil"
+out=$(run "$TMP/c4f" "fetch_first 'https://libq.example/libq-1.tar.gz|$TMP/c4f/libq-1.tar.gz|'")
+check "no published hash: a file that differs from the mirror's record is refused (exit 65)" grep -qx 'rc=65' <<<"$out"
+check "...and is not pinned" test ! -e "$TMP/c4f/sums/libq-1.tar.gz"
+serve https://mirror/php/libq-1.tar.gz "$lib"
+out=$(run "$TMP/c4g" "fetch_first 'https://libq.example/libq-1.tar.gz|$TMP/c4g/libq-1.tar.gz|'")
+check "...unless the mirror's own copy matches: that one is used" test "$(cat "$TMP/c4g/libq-1.tar.gz" 2>/dev/null)" = "$lib"
+serve https://libq.example/libq-1.tar.gz "$lib"
+out=$(run "$TMP/c4h" "fetch_first 'https://libq.example/libq-1.tar.gz|$TMP/c4h/libq-1.tar.gz|?'")
+check "an unreadable published hash: the mirror's record stands in" grep -qx 'rc=0' <<<"$out"
+rm -f "$TMP/www/https___mirror_php_SHA256SUMS" "$TMP/www/https___mirror_php_libq-1.tar.gz"
+out=$(run "$TMP/c4i" "fetch_first 'https://libq.example/libq-1.tar.gz|$TMP/c4i/libq-1.tar.gz|?' 'https://github.example/php-src-9.9.9.tar.gz|$TMP/c4i/php-src-9.9.9.tar.gz|'")
+check "an unreadable published hash and no mirror record: refused, not trusted on first use" \
+  bash -c '[[ $1 == *rc=1* && ! -e $2/sums/libq-1.tar.gz && ! -e $2/libq-1.tar.gz && ! -e $2/php-src-9.9.9.tar.gz ]]' _ "$out" "$TMP/c4i"
+mkdir -p "$TMP/c4j/sums"; printf '%s' "$LIBQ" > "$TMP/c4j/sums/libq-1.tar.gz"
+out=$(run "$TMP/c4j" "fetch_first 'https://libq.example/libq-1.tar.gz|$TMP/c4j/libq-1.tar.gz|?'")
+check "an unreadable published hash: this host's earlier pin still counts" grep -qx 'rc=0' <<<"$out"
+# gh_digest tells "none published" from "cannot know".
+ghd() { # HTTP-code body-file|fail
+  run "$TMP/ghd" "curl() { [[ $1 == fail ]] && return 28; printf '%s\n%s' '$2' '$1'; }; printf '[%s]' \"\$(gh_digest o/r v1 a.tgz)\"" | sed -n 1p
+}
+check "gh_digest: the asset's digest" test "$(ghd 200 "{\"assets\":[{\"name\":\"a.tgz\",\"digest\":\"sha256:$GOOD\"}]}")" = "[$GOOD]"
+check "gh_digest: an asset without a digest, or no such release: empty" \
+  test "$(ghd 200 '{"assets":[{"name":"a.tgz","digest":null}]}')$(ghd 404 '{}')" = "[][]"
+check "gh_digest: rate limit, server error or no answer: unknown" \
+  test "$(ghd 403 '{}')$(ghd 429 '{}')$(ghd 502 'x')$(ghd fail '')" = "[?][?][?][?]"
+# The pinned phpredis pre-release carries its own hash.
+serve https://pecl.php.net/get/redis-6.4.0RC1.tgz "$evil"
+mkdir -p "$TMP/c4k/src"
+out=$(CONF=$ROOT/php-build.conf run "$TMP/c4k" "fetch_component redis 6.4.0RC1")
+check "phpredis: the pre-release php-build.conf pins is checked against its hash there" \
+  bash -c '[[ $1 == *rc=65* && ! -e $2/sums/redis-6.4.0RC1.tgz ]]' _ "$out" "$TMP/c4k"
+
 # 5. A pinned (first-use) file that changed upstream stops the build, and
 #    the next upstream source is not tried.
 serve https://lib.example/libx-1.tar.gz 'libx changed'

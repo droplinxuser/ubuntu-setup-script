@@ -1407,6 +1407,7 @@ cmd_build() { # X.Y [exact]
   libs_csv=$(IFS=,; printf '%s' "${LIBS[*]}")
   {
     printf 'recipe=%s\n' "$BUILD_RECIPE"
+    printf 'lib_recipe=%s\n' "$LIB_RECIPE"
     printf 'version=%s\n' "${VERS[php]}"
     printf 'series=%s\n' "$ver"
     while IFS= read -r line; do printf '%s=%s\n' "$line" "${VERS[$line]}"; done < <(components_for "$set")
@@ -2110,6 +2111,11 @@ cmd_check() {
   [[ -f $(vdir "$ver")/build.info ]] || { echo "no build"; return 10; }
   recipe=$(info_get "$ver" recipe)
   [[ ${recipe:-1} == "$BUILD_RECIPE" ]] || stale+="recipe ${recipe:-1} -> $BUILD_RECIPE, "
+  # The libraries' own recipe (1.22.76).  Until then only a full rebuild for
+  # another reason picked up a LIB_RECIPE bump.  A build that predates the
+  # record is left alone: what it lacks is checked below (opcache_symbols_ok).
+  have=$(info_get "$ver" lib_recipe)
+  [[ -z $have || $have == "$LIB_RECIPE" ]] || stale+="library recipe $have -> $LIB_RECIPE, "
   bcpu=$(info_get "$ver" cpu)
   cpu_fingerprint_matches "$bcpu" "$(info_get "$ver" cpu_info)" || stale+="cpu ${bcpu:-none} -> $(cpu_fingerprint), "
   set=$(want_exts "$ver" 2>/dev/null) || { echo "stale: no extension set recorded"; return 10; }

@@ -545,6 +545,9 @@ check "run_php_upgrade: verify, then the rollback decision" bash -c '(( $1 > 0 &
 check "run_php_upgrade: the target is enabled only after the rollback decision" bash -c '(( $1 > 0 && $1 < $2 ))' _ "$ln_hard" "$ln_enable"
 check "run_php_upgrade: the previous version is disabled after the target is enabled" bash -c '(( $1 > 0 && $1 < $2 ))' _ "$ln_enable" "$ln_disable"
 check "run_php_upgrade: older builds are retired after the commit" bash -c '(( $1 > 0 && $1 < $2 ))' _ "$ln_disable" "$ln_retire"
+ln_wd=$(line_no "$RUN_SRC" 'watchdog_ensure info')
+check "run_php_upgrade: the watchdog follows the new unit once the old one is settled (1.22.76)" \
+  bash -c '(( $1 > 0 && $1 < $2 ))' _ "$(line_no "$RUN_SRC" 'php_upgrade_single_unit "$target"')" "$ln_wd"
 check "run_php_upgrade: never masks a unit" not file_has "$RUN_SRC" "systemctl mask"
 check "run_php_upgrade: the refusals come before any build" \
   bash -c '(( $1 > 0 && $1 < $2 ))' _ "$(line_no "$RUN_SRC" 'mapfile -t refusals < <(php_upgrade_refusals)')" "$(line_no "$RUN_SRC" 'php_build_ensure "$target" build-only upgrade info')"

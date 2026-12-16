@@ -235,7 +235,7 @@ cannot be trimmed without a separate data directory and reindex), and
 | Valkey | SHA-256 from valkey-io/valkey-hashes; mismatch stops the build; pinned on first use (reported) only if that repo is unreachable. `latest` builds the newest release the repo lists |
 | Centrifugo | tarball must match `checksums.txt` AND GitHub's API SHA-256 for the asset; `checksums.txt` must match GitHub's digest (catches a swapped CDN/mirror file, not a compromised release). With cosign v3+ already installed (never installed by setup.sh) the `checksums.txt` Sigstore bundle must verify against the tag's release workflow. API unreachable: only a tarball this host verified before. Only the `centrifugo` member is extracted, as a regular file reporting the expected version |
 | LLVM | apt.llvm.org, key checked by fingerprint, pinned at priority 100 (never replaces an Ubuntu package); GitHub release tarball in `/opt/setup-llvm` as second source |
-| Libraries | published hashes where available (GitHub release digests, GNOME `.sha256sum`, OpenSSL `.sha256`, SQLite SHA3-256); otherwise pinned on first download |
+| Libraries | published hashes where available (GitHub release digests, GNOME `.sha256sum`, OpenSSL `.sha256`, SQLite SHA3-256); otherwise the hash the download mirror recorded for the same file (`setup-build-sources`, 1.22.76); only a file neither knows is pinned on first download (reported). A published hash that cannot be read (GitHub API down or rate-limited) is never replaced by first-use trust: the build stops and the running build stays |
 
 Every download has a second source, used when the first times out, stalls
 (under 1 KB/s for 30 s) or fails. The last source is the project mirror
@@ -684,7 +684,7 @@ Pool (`pool.d/www.conf`):
 | Setting | Value |
 |---|---|
 | `pm` | always `static` |
-| `pm.max_children` | logical CPUs x factor, capped by the memory plan (at most RAM/2 at 96 MB per worker, max 512).  Several running PHP-FPM versions split the pool; MariaDB/Valkey connection limits count every pool |
+| `pm.max_children` | logical CPUs x factor, at most one worker per 384 MB of RAM (half the RAM at 192 MB per worker, 1.22.76; never below 2, max 512).  Several running PHP-FPM versions split the pool; MariaDB/Valkey connection limits count every pool |
 | Workers-per-CPU factor | 1.0 with local MariaDB on flash; 1.5 on a shared/virtual CPU or remote database; 2.0 on spinning disks |
 | `pm.max_requests` | threads x 1024 |
 | `request_terminate_timeout` | 300s |
@@ -1573,7 +1573,7 @@ missing or denied URLs.
 | "Installation of system tables failed" (MariaDB) | Ubuntu 26.04 AppArmor; override is added. After an interrupted install run `--purge --mariadb` and re-run |
 | `smartd could not be enabled` | no SMART disk (VMs); warning only |
 | `429` on logins behind a proxy | enable real-IP (`/etc/nginx/scripts/cloudflare.sh`, `cloudflare.conf`); tune `http.d/limit_req.conf`, `h5bp/limit_req/*.conf` |
-| `429` on XenForo search/contact | `POST /search/search` and `POST /misc/contact` share the login limiter (20/min after a burst of 10); GET searches (`/search/search?keywords=...`, `/search/member`, `/search/N/older`) have their own bucket at that rate; `/search/N/` and other GETs unlimited. Needs real-IP behind Cloudflare |
+| `429` on XenForo search/contact | `POST /search/search` and `POST /misc/contact` share the login limiter (20/min after a burst of 10); GET searches (`/search/search?keywords=...`, `/search/member`, `/search/N/older`, also as `index.php?search/search` or `_xfRoute=`) have their own bucket at that rate; `/search/N/` and other GETs unlimited. Needs real-IP behind Cloudflare |
 | `429` instead of `403`/`404` | `h5bp/errors/limit_req_errors.conf`: after 10 denials or 10 missing files (separate buckets), 20/min each per address (IPv6 /64; loopback exempt). Pages with >~10 missing images hit it. Needs real-IP behind a proxy. PHP 404s not counted |
 | `524` behind Cloudflare on long admin jobs | Cloudflare waits 100 s (below Enterprise), PHP up to 300 s; the job usually finished. Use CLI/cron (`php cmd.php`, WP-CLI) or a DNS-only admin host name |
 | PHP-FPM slow log full of queued requests | timer starts at accept; check `listen queue` in `/fpm-status.php`, add workers or cache |

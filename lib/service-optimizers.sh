@@ -962,6 +962,9 @@ mariadb_deferred_live_check() { # cnf
     (( live == want )) && continue
     # The server rounds the pool ceiling up to its allocation extent.
     [[ $key == innodb_buffer_pool_size_max ]] && (( live > want && live - want < 67108864 )) && continue
+    # The drop-in's smallest full-text cache is 8M (8388608) and MariaDB's
+    # default is 8000000: the same cache, not a restart to ask for (1.22.76).
+    [[ $key == innodb_ft_cache_size ]] && (( live - want < 1048576 && want - live < 1048576 )) && continue
     [[ $key == innodb_ft_cache_size || $key == innodb_ft_total_cache_size ]] && MARIADB_FTS_PENDING=1
     # Counts and sub-MB sizes (innodb_open_files, write-ahead) as written.
     if (( live >= 1048576 || want >= 1048576 )); then

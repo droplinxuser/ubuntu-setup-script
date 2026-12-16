@@ -880,6 +880,10 @@ out=$(MARIADB_REDO_REPORTED=1 deferred_live 'innodb_log_buffer_size=33554432\nar
 check "deferred: ... once (not again after the online-apply line)" eq "$out" ""
 out=$(deferred_live 'innodb_ft_cache_size=16777216\ninnodb_ft_total_cache_size=640000000\n' '[mysqld]\n')
 check "deferred: a removed full-text key means the default" has "$out" "innodb_ft_cache_size 16M -> 7M"
+out=$(deferred_live 'innodb_ft_cache_size=8000000\n' '[mysqld]\ninnodb_ft_cache_size = 8M\n')
+check "deferred: an 8M full-text cache is MariaDB's 8,000,000-byte default, not a pending restart (1.22.76)" eq "$out" ""
+out=$(deferred_live 'innodb_ft_cache_size=8388608\ninnodb_ft_total_cache_size=640000000\n' '[mysqld]\n')
+check "deferred: ... nor the other way round" eq "$out" ""
 out=$(deferred_live '' "$cnf")
 check "deferred: an unreadable server is left alone" eq "$out" ""
 # 1.22.60: the list follows MARIADB_DEFERRED_KEYS, loose- keys included.

@@ -146,6 +146,17 @@ for p in "/attachments/?_xfRoute=threads/1/" "/attachments/?%5FxfRoute=threads/1
   c=$(req "$s" "$p"); [[ $c == 429 ]] && is_challenge && ok "$p is challenged (no route override, no other app's route)" || bad "$p not challenged" "$c"
 done
 c=$(req "$s" "/index.php?threads/1/&x=/attachments/"); [[ $c == 429 ]] && is_challenge && ok "a look-alike attachment URL is challenged" || bad "look-alike attachment URL" "$c"
+# 1.22.76 (nginx tree 1.7.30): only numbered attachments are resources, and
+# an address gets 600 resources at once, then 10 a second, then the challenge.
+for p in /attachments/ /attachments/probe/ "/attachments/probe.1/edit" "/index.php?attachments/x/threads/1/"; do
+  c=$(req "$s" "$p"); [[ $c == 429 ]] && is_challenge && ok "$p is challenged (not a numbered attachment)" || bad "$p not challenged" "$c"
+done
+s=$(src 23)
+curl -sk --compressed --max-time 120 --parallel --parallel-max 30 --interface "$s" --resolve "$XF:443:[$DST]" \
+  -o /dev/null -w '%{http_code}\n' "https://$XF/attachments/probe.[900000-901199]/" > "$T/res" 2>/dev/null
+n=$(grep -vc '^429$' "$T/res"); m=$(grep -c '^429$' "$T/res")
+if (( n >= 600 && m > 0 )); then ok "attachments over the limit get the challenge ($n of 1200 passed)"; else bad "attachment limit" "$n passed, $m challenged"; fi
+c=$(req "$s" "$STATIC"); [[ $c == 200 ]] && ok "... static files still load" || bad "static files over the attachment limit" "$c"
 # AJAX limit: 60 at once, then 30 a minute; over it, the challenge.
 s=$(src 18); n=$(first429 "$s" 80 "/index.php?members/1/tooltip" "${XHR[@]}")
 if (( n >= 60 && n < 80 )) && is_challenge; then ok "AJAX over the limit gets the challenge (after $n)"; else bad "AJAX limit" "first 429 after $n"; fi

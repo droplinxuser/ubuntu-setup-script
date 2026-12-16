@@ -1612,12 +1612,23 @@ php_children_from_tenths() {
 
 # Minimum pool size: the hardware target, never below two workers (a pool of
 # one cannot answer a second request while the first is in the database).
+# 1.22.76: held to what half the RAM carries at the plan's largest worker
+# allowance (192 MB, php_worker_allowance_mb), so one worker per 384 MB.  The
+# memory plan already capped PHP's share at half, but the writer started
+# every worker of a host with many CPUs and little RAM (16 on 4 GB).
+# From 384 MB per worker up nothing changes.
 php_children_floor() {
-  local ram_mb=$1 cpu=${2:-0} tenths
+  local ram_mb=$1 cpu=${2:-0} tenths n cap
   [[ $cpu =~ ^[0-9]+$ ]] && (( cpu > 0 )) || cpu=$(effective_cpus)
   (( cpu > 0 )) || cpu=1
   tenths=$(php_workers_per_cpu_tenths)
-  php_children_from_tenths "$cpu" "$tenths"
+  n=$(php_children_from_tenths "$cpu" "$tenths")
+  if [[ $ram_mb =~ ^[1-9][0-9]*$ ]]; then
+    cap=$(( ram_mb / 384 ))
+    (( cap < 2 )) && cap=2
+    (( n > cap )) && n=$cap
+  fi
+  printf '%s' "$n"
 }
 
 # nginx worker limits shared by tune_nginx_configs and the dry run.
@@ -1651,6 +1662,10 @@ nginx_worker_limits() {
   # count grew too: 42 workers x 65535 slots on 64 CPUs, 170 x 65535 on
   # 256, about 0.45 KB each that nginx touches at start (1.2-5 GB nobody
   # booked).  Hosts up to 12 CPUs (8 workers, 24576 each) are unchanged.
+  # The 8192 floor per worker wins from 49 CPUs up (33 workers or more), on
+  # purpose: connections are not spread evenly, and a worker that runs out
+  # refuses clients while others idle.  The total then passes 262144 (344064
+  # on 64 CPUs, about 150 MB).
   local per_conn=$(( nproc * per_core_conn )) total_cap=262144
   (( per_conn > total_cap / NGINX_WORKER_PROCESSES )) && per_conn=$(( total_cap / NGINX_WORKER_PROCESSES ))
   NGINX_WORKER_CONNECTIONS=$(tune_clamp "$per_conn" 8192 65535)

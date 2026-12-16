@@ -185,12 +185,13 @@ fetch_centrifugo() { # version
   # shellcheck disable=SC2034 # read by fetch_mirror in build-common
   FETCH_NAME=centrifugo
   # checksums.txt: GitHub's digest of it when the API answers, else the
-  # hash pinned on this host's first download (tofu_check).
+  # hash pinned on this host's first download or recorded by the mirror.
   ssum=$(gh_digest "$REPO" "v$v" "$sums")
   p=$(fetch_first "$rel/$sums|$SRC_CACHE/src/$sums|$ssum") || return 1
   want=$(awk -v f="$tar" '($2 == f || $2 == "*" f) && $1 ~ /^[0-9a-f]{64}$/ { print $1; exit }' "$p")
   [[ -n $want ]] || die "$sums lists no SHA-256 for $tar"
   gh=$(gh_digest "$REPO" "v$v" "$tar")
+  [[ $gh == '?' ]] && gh=""
   if [[ -n $gh ]]; then
     [[ $gh == "$want" ]] || die "$tar: GitHub's asset digest ($gh) differs from $sums ($want): refusing it"
     check='github+checksums'

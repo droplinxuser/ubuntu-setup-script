@@ -843,6 +843,18 @@ fetch_mirror() { # file [sha256]
   ( fetch_to "$BUILD_MIRROR/$FETCH_NAME/$base" "$file" "$want" )
 }
 
+# The SHA256SUMS of the mirror's release for this component (empty: no
+# mirror, or it does not answer).  Its daily run hashes every new upstream
+# archive from GitHub's network, so it is a second witness for a file whose
+# project publishes no hash.
+mirror_sums() {
+  [[ -n $BUILD_MIRROR && $BUILD_MIRROR != off && -n $FETCH_NAME ]] || return 0
+  http_get "$BUILD_MIRROR/$FETCH_NAME/SHA256SUMS" 2>/dev/null || true
+}
+
+# The third field of a source: the published SHA-256, empty (the project
+# publishes none), or "?" (it publishes one, but it cannot be read right
+# now: GitHub's API is down or rate-limits this address).
 fetch_first() {
   local s urls file sum
   if [[ $BUILD_OFFLINE == 1 ]]; then
@@ -852,7 +864,8 @@ fetch_first() {
     done
     say "offline rebuild: ${file##*/} is not cached; fetching the pinned version"
   fi
-  local rc hashed=0
+  local rc hashed=0 sums="" asked=0 pin seen
+  local -a srcs=()
   # 1.22.70: when any source of this file carries a published hash, an
   # alternate without one is never trusted on first use.  Before, a timeout
   # or a 404 at the hashed source (php.net, a GitHub release asset) moved on
@@ -863,14 +876,42 @@ fetch_first() {
   # may stand in, and only with the published hash.
   for s in "$@"; do
     IFS='|' read -r urls file sum <<<"$s"
-    [[ -n $sum ]] && hashed=1
+    [[ $sum =~ ^[0-9a-f]{64}$ ]] && hashed=1
   done
+  # 1.22.76: no published hash in hand and no earlier pin: the mirror's
+  # record of the same file decides instead of first use.  A hash that exists
+  # but cannot be read ("?") never turns into first-use trust: without the
+  # mirror's record or a pin the source is skipped, the build stops and the
+  # running build keeps serving.
   for s in "$@"; do
+    IFS='|' read -r urls file sum <<<"$s"
+    pin=$SRC_CACHE/sums/${file##*/}
+    if (( ! hashed )) && [[ ( -z $sum || $sum == '?' ) && ! -s $pin ]]; then
+      if (( ! asked )); then sums=$(mirror_sums); asked=1; fi
+      seen=$(awk -v f="${file##*/}" '($2 == f || $2 == "*" f) && $1 ~ /^[0-9a-f]+$/ && length($1) == 64 { print $1; exit }' <<<"$sums")
+      if [[ -n $seen ]]; then
+        sum=$seen
+        say "${file##*/}: checked against the hash the project's mirror recorded"
+      fi
+    fi
+    if [[ $sum == '?' ]]; then
+      if [[ -s $pin ]]; then sum=""
+      else
+        say "skipped ${urls%% *}: its published hash cannot be read now"
+        hashed=1
+        continue
+      fi
+    fi
+    srcs+=("$urls|$file|$sum")
+  done
+  for s in "${srcs[@]}"; do [[ $s == *'|' ]] || hashed=1; done
+  for s in "${srcs[@]}"; do
     IFS='|' read -r urls file sum <<<"$s"
     if [[ -z $sum ]] && (( hashed )) && [[ ! -s $SRC_CACHE/sums/${file##*/} ]]; then
       say "skipped ${urls%% *}: no published hash, and another source has one"
       continue
     fi
+    [[ -n $sum || -s $SRC_CACHE/sums/${file##*/} ]] || say "${file##*/}: no published hash and none on the mirror; pinned on first use"
     if ( fetch_to "$urls" "$file" "$sum" ); then printf '%s' "$file"; return 0; else rc=$?; fi
     if (( rc == INTEGRITY_RC )); then
       # A file that downloaded but does not match its checksum is never
@@ -883,7 +924,7 @@ fetch_first() {
     fi
     say "source failed: ${urls%% *}"
   done
-  for s in "$@"; do
+  for s in "${srcs[@]}"; do
     IFS='|' read -r urls file sum <<<"$s"
     [[ -z $sum ]] && (( hashed )) && [[ ! -s $SRC_CACHE/sums/${file##*/} ]] && continue
     if fetch_mirror "$file" "$sum"; then printf '%s' "$file"; return 0; fi
@@ -891,15 +932,22 @@ fetch_first() {
   die "every source failed for ${file##*/}"
 }
 
-# The SHA-256 GitHub publishes for a release asset (empty when the API is
-# unreachable or the asset has no digest).
+# The SHA-256 GitHub publishes for a release asset.  Empty: no such release
+# or asset, or an asset from before GitHub recorded digests.  "?": the API did
+# not answer or refused (rate limit), so whether there is one is unknown.
 gh_digest() { # repo tag asset
-  local json
+  local json code
   local -a auth=()
   [[ $BUILD_OFFLINE == 1 ]] && return 0
   [[ -n ${GITHUB_TOKEN:-} ]] && auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
-  json=$(curl -fsSL "${CURL_HTTPS[@]}" --retry 2 --connect-timeout 15 --max-time 60 "${auth[@]}" \
-    "https://api.github.com/repos/$1/releases/tags/$2" 2>/dev/null) || return 0
+  json=$(curl -sSL "${CURL_HTTPS[@]}" --retry 2 --connect-timeout 15 --max-time 60 -w '\n%{http_code}' "${auth[@]}" \
+    "https://api.github.com/repos/$1/releases/tags/$2" 2>/dev/null) || { printf '?'; return 0; }
+  code=${json##*$'\n'}; json=${json%$'\n'*}
+  case $code in
+    200) ;;
+    404) return 0 ;;
+    *) printf '?'; return 0 ;;
+  esac
   json_eval 'for my $x (ref $d eq "HASH" && ref $d->{assets} eq "ARRAY" ? @{$d->{assets}} : ()) {
       if (($x->{name} // "") eq $ARGV[0]) { my $s = $x->{digest} // ""; $s =~ s/^sha256://; print $s; last } }' "$json" "$3" \
     | grep -E '^[0-9a-f]{64}$' || true
@@ -1001,18 +1049,29 @@ fetch_component() { # name version -> path of the source archive
         fetch_first "https://www.php.net/distributions/php-$v.tar.xz|$c/php-$v.tar.xz|$sum" \
           "https://github.com/php/php-src/archive/refs/tags/php-$v.tar.gz|$c/php-src-php-$v.tar.gz|"
       else
-        say "php.net publishes no SHA-256 for php-$v (unreachable?); using the GitHub tag snapshot"
-        fetch_first "https://github.com/php/php-src/archive/refs/tags/php-$v.tar.gz|$c/php-src-php-$v.tar.gz|"
+        # php.net publishes one for every release: not seeing it means the
+        # site did not answer, never that first use is fine (1.22.76).
+        fetch_first "https://www.php.net/distributions/php-$v.tar.xz|$c/php-$v.tar.xz|?" \
+          "https://github.com/php/php-src/archive/refs/tags/php-$v.tar.gz|$c/php-src-php-$v.tar.gz|"
       fi ;;
     redis)
-      fetch_first "https://pecl.php.net/get/redis-$v.tgz|$c/redis-$v.tgz|" \
+      # The pinned pre-release (php-build.conf) has its hash beside it: the
+      # mirror follows stable releases only.
+      sum=""
+      if [[ -f $CONF && $v == "$(conf_get redis-php86)" ]]; then
+        sum=$(sed -nE 's/^REDIS_PHP86_SHA256=([0-9a-f]{64})[[:space:]]*$/\1/p' "$CONF" | tail -n 1)
+      fi
+      fetch_first "https://pecl.php.net/get/redis-$v.tgz|$c/redis-$v.tgz|$sum" \
         "https://github.com/phpredis/phpredis/archive/refs/tags/$v.tar.gz|$c/phpredis-$v.tar.gz|" ;;
     igbinary)
       fetch_first "https://pecl.php.net/get/igbinary-$v.tgz|$c/igbinary-$v.tgz|" \
         "https://github.com/igbinary/igbinary/archive/refs/tags/$v.tar.gz|$c/igbinary-gh-$v.tar.gz|" ;;
     openssl)
       sum=$(gh_digest openssl/openssl "openssl-$v" "openssl-$v.tar.gz")
-      [[ -n $sum || $BUILD_OFFLINE == 1 ]] || sum=$(http_get "https://www.openssl.org/source/openssl-$v.tar.gz.sha256" 2>/dev/null | grep -oE '^[0-9a-f]{64}' || true)
+      if [[ ! $sum =~ ^[0-9a-f]{64}$ && $BUILD_OFFLINE != 1 ]]; then
+        m=$(http_get "https://www.openssl.org/source/openssl-$v.tar.gz.sha256" 2>/dev/null | grep -oE '^[0-9a-f]{64}' || true)
+        [[ -n $m ]] && sum=$m
+      fi
       site_or_github "https://www.openssl.org/source/openssl-$v.tar.gz" openssl/openssl "openssl-$v" "openssl-$v.tar.gz" "$sum" ;;
     zlib)
       site_or_github "https://zlib.net/zlib-$v.tar.xz https://zlib.net/fossils/zlib-$v.tar.xz" madler/zlib "v$v" "zlib-$v.tar.xz" ;;
@@ -1040,6 +1099,7 @@ fetch_component() { # name version -> path of the source archive
     libxml2)
       sum=$(http_get "https://download.gnome.org/sources/libxml2/${v%.*}/libxml2-$v.sha256sum" 2>/dev/null \
         | awk -v f="libxml2-$v.tar.xz" '$2 == f { print $1 }' | grep -E '^[0-9a-f]{64}$' || true)
+      [[ -n $sum || $BUILD_OFFLINE == 1 ]] || sum='?'
       fetch_first "https://download.gnome.org/sources/libxml2/${v%.*}/libxml2-$v.tar.xz|$c/libxml2-$v.tar.xz|$sum" \
         "https://gitlab.gnome.org/GNOME/libxml2/-/archive/v$v/libxml2-v$v.tar.gz https://github.com/GNOME/libxml2/archive/refs/tags/v$v.tar.gz|$c/libxml2-src-$v.tar.gz|" ;;
     gmp)
@@ -1359,7 +1419,7 @@ llvm_github_install() { # major
   arch=X64; [[ $(uname -m) == aarch64 ]] && arch=ARM64
   asset=LLVM-$full-Linux-$arch.tar.xz
   sum=$(gh_digest llvm/llvm-project "llvmorg-$full" "$asset")
-  [[ -n $sum ]] || die "GitHub publishes no SHA-256 for $asset"
+  [[ $sum =~ ^[0-9a-f]{64}$ ]] || die "no SHA-256 for $asset from GitHub's API (none published, or the API did not answer)"
   mkdir -p "$SRC_CACHE/src"
   arc=$(fetch_first "https://github.com/llvm/llvm-project/releases/download/llvmorg-$full/$asset|$SRC_CACHE/src/$asset|$sum")
   rm -rf "${dest:?}.new"; mkdir -p "$dest.new"

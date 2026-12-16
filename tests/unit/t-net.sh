@@ -387,7 +387,7 @@ if [[ -f $SCN/http.d/limit_req.conf ]]; then
   check "limit_req raw map: /search/member is not limited" not_m "$re_raw" 'POST:/search/member?user_id=1'
   check "limit_req raw map: /misc/contact-us is not a match" not_m "$re_raw" 'POST:/misc/contact-us'
   check "limit_req: the credential zone at 20r/m plus the 403/404 (1.7.9), GET search (1.7.15) and health endpoint (1.7.22) zones" \
-    bash -c '[[ $(grep -cE "^[[:space:]]*limit_req_zone" "$1") -eq 5 ]] && grep -q "zone=limit_req_search:10m rate=20r/m;" "$1" && grep -q "zone=limit_req_login:16m rate=20r/m;" "$1" && grep -q "zone=limit_req_403:10m rate=20r/m;" "$1" && grep -q "zone=limit_req_404:10m rate=20r/m;" "$1" && grep -q "zone=limit_req_health:1m rate=60r/m;" "$1"' _ "$LR"
+    bash -c '[[ $(grep -cE "^[[:space:]]*limit_req_zone" "$1") -eq 5 ]] && grep -qF "limit_req_zone \$xf_search_key zone=limit_req_search:10m rate=20r/m;" "$1" && grep -q "zone=limit_req_login:16m rate=20r/m;" "$1" && grep -q "zone=limit_req_403:10m rate=20r/m;" "$1" && grep -q "zone=limit_req_404:10m rate=20r/m;" "$1" && grep -q "zone=limit_req_health:1m rate=60r/m;" "$1"' _ "$LR"
   check "limit_req: the uss fixture mirrors server-configs-nginx" cmp -s "$LR" "$ROOT/tests/fixtures/nginx/http.d/limit_req.conf"
   # 1.7.22: /setup-health.php, an uptime-monitor endpoint in each app's
   # server-level PHP include (php_chev.conf may sit inside another location,
@@ -439,8 +439,46 @@ if [[ -f $SCN/http.d/limit_req.conf ]]; then
     bash -c "$(declare -f xd); XD=\$1; ! xd /tags/src/ && ! xd /js/vendor/lib/src/x.js && ! xd /styles/x/src/y.css && ! xd /threads/src.1/ && ! xd /forum/" _ "$XD"
   check "security_xf: tier 1 and 3 still answer (data/x.php, x.php/y) and tier 2 still denies .git" \
     bash -c "$(declare -f xd); XD=\$1; xd /data/x.php && xd /x.php/y && xd /.git/config" _ "$XD"
-  check "xf2.conf: /search/search, /search/member and /search/N/older use limit_req_search; nothing else does" \
-    bash -c '[[ $(grep -c "limit_req zone=limit_req_search burst=10 nodelay;" "$1") -eq 3 ]] && grep -q "^    location /search/ {" "$1" && grep -q "^        location ~ \^/search/\[0-9\]+/older {" "$1" && [[ $(grep -rl limit_req_search "$2/h5bp" "$2/conf.d" | wc -l) -eq 1 ]]' _ "$X" "$SCN"
+  # 1.7.30: the search limit is keyed on the route in every URL form, where
+  # $args carries it (after try_files), and applied in the one uncached
+  # handler; the guest cache never takes a search, or it would skip it.
+  check "limit_req_search: applied once, in php_xf_handler.conf" \
+    bash -c 'grep -qx "limit_req zone=limit_req_search burst=10 nodelay;" "$1/h5bp/php_xf_handler.conf" && [[ $(grep -rl "zone=limit_req_search" "$1/h5bp" "$1/conf.d" | wc -l) -eq 1 ]]' _ "$SCN"
+  sk() { # METHOD:ARGS -> 0 when the request is counted
+    perl -e 'my $u = pop; my $in = 0; while (<STDIN>) { $in = 1 if /^map .*xf_search_key \{/; last if $in && /^\}/; next unless $in && /^\s*"~\*(.*)" \$limit_req_login_key;/; exit 0 if $u =~ /$1/i } exit 1' "$1" < "$LR"
+  }
+  sk_all() { local u; for u; do sk "$u" || { echo "not counted: $u"; return 1; }; done; }
+  sk_none() { local u; for u; do ! sk "$u" || { echo "counted: $u"; return 1; }; done; }
+  check "xf_search_key: path, index.php? and /? forms, a board in /forum/, member and older searches" \
+    sk_all 'GET:/search/search&keywords=a' 'GET:search/search&keywords=a' 'GET:/search/search' 'HEAD:search/search/' \
+      'GET:/forum/search/search&keywords=a' 'GET:/search/member&user_id=1' 'GET:search/member&user_id=1' 'GET:/search/12/older&before=3' 'GET:SEARCH/Search&q=1'
+  check "xf_search_key: _xfRoute and %-encoded spellings" \
+    sk_all 'GET:_xfRoute=search/search&keywords=a' 'GET:/&_xfRoute=search/search' 'GET:x=1&%5FxfRoute=%73earch/search' \
+      'GET:x=1&_xf%52oute=search%2Fsearch' 'GET:x=1&_xfRoute%00y=search/search' 'GET:+_xfRoute=search/search' 'GET:%73earch/search&keywords=a' 'GET:search/%73earch&keywords=a'
+  check "xf_search_key: forms, result pages and other pages are not counted" \
+    sk_none 'POST:/search/search&' 'GET:/search/123/&q=a' 'GET:/search/&type=post' 'GET:/threads/search-search.1/' 'GET:/threads/x.1/&page=2' \
+      'GET:threads/%C3%BC.1/' 'GET:page=2&x=%41' 'GET:/&ref=https%3A%2F%2Fsearch.example' 'GET:/search/searching' 'GET:' 'GET:/whats-new/posts/&skip=1'
+  nocache_re=$(sed -n '/^map \$request_uri \$xf_nocache_uri {/,/^}/p' "$SCN/http.d/fastcgi_cache.conf" | sed -n 's/^[[:space:]]*"~\*\(.*\)"[[:space:]]*1;$/\1/p')
+  nc_all() { local u; for u; do printf '%s\n' "$u" | grep -qiP -- "$nocache_re" || { echo "cacheable: $u"; return 1; }; done; }
+  nc_none() { local u; for u; do ! printf '%s\n' "$u" | grep -qiP -- "$nocache_re" || { echo "not cacheable: $u"; return 1; }; done; }
+  check "guest cache: searches and every _xfRoute request stay out of it" \
+    nc_all '/search/search?keywords=a' '/index.php?search/search&keywords=a' '/?search/member&user_id=1' '/search/12/older?before=1' '/forum/search/search' \
+      '/?_xfRoute=register' '/index.php?threads/x.1/&_xfRoute=misc/style' '/?a=1&_XFROUTE=login' '/whats-new/?x=1&%5FxfRoute=login' '/?.xfRoute=login' '/?%20_xfRoute=login' '/?_xf%52oute=login' '/?_xf%72oute=login' '/?_xfRoute%00x=login'
+  check "guest cache: result pages, threads and the front page stay in it" nc_none '/search/123/?q=a' '/threads/x.1/' '/' '/?threads/x.1/' '/forums/search.2/' '/forums/x.1/?prefix_id%5B0%5D=2' '/?ref=_xfRoute' '/?my_xfRoute=1'
+  # 1.7.30: what skips the Anubis challenge is narrow and limited.
+  AH=$SCN/h5bp/anubis/available/http.conf
+  axr() { # override:METHOD:URI -> 0 when XenForo's resource list exempts it
+    perl -e 'my $u = pop; my $in = 0; while (<STDIN>) { $in = 1 if /^map .*anubis_resource_xf \{/; last if $in && /^\}/; next unless $in && /^\s*"~(.*)" 1;/; exit 0 if $u =~ /$1/ } exit 1' "$1" < "$AH"
+  }
+  ax_all() { local u; for u; do axr "$u" || { echo "challenged: $u"; return 1; }; done; }
+  ax_none() { local u; for u; do ! axr "$u" || { echo "exempt: $u"; return 1; }; done; }
+  check "anubis: numbered attachments and feeds are exempt in both URL forms" \
+    ax_all '0:GET:/attachments/photo-jpg.123/' '0:GET:/attachments/123/' '0:HEAD:/attachments/a.b.9' '0:GET:/attachments/x.1/?hash=ab' \
+      '0:GET:/index.php?attachments/probe.1/' '0:GET:/forums/-/index.rss' '0:GET:/forums/x.2/index.rss?order=post_date'
+  check "anubis: other paths below /attachments/ are challenged" \
+    ax_none '0:GET:/attachments/' '0:GET:/attachments/upload?type=post' '0:GET:/attachments/x/threads/y.1/' '0:GET:/attachments/x.1/edit' '1:GET:/attachments/x.1/' '0:POST:/attachments/x.1/'
+  check "anubis: XenForo's resources are limited per address (anubis_res), in the page limit and the cached location" \
+    bash -c 'grep -q "^limit_req_zone \$anubis_res_key zone=anubis_res:10m rate=10r/s;" "$1/http.conf" && grep -qx "limit_req zone=anubis_res burst=600 nodelay;" "$1/xf_page_limit.conf" && grep -qx "    limit_req zone=anubis_res burst=600 nodelay;" "$1/xf_server.conf"' _ "${AH%/*}"
   check "ssl_engine.conf: keepalive_timeout stays 60s with a matching comment" \
     bash -c 'grep -qx "keepalive_timeout 60s;" "$1" && grep -q "60 s for TLS servers" "$1"' _ "$SCN/h5bp/tls/ssl_engine.conf"
   # 1.22.5: the TLS 1.3 0-RTT opt-in and its always-on plumbing are removed
@@ -470,6 +508,8 @@ if [[ -f $SCN/http.d/limit_req.conf ]]; then
     local i
     for ((i = 1; i <= $1; i++)); do printf '192.0.2.%s/32\r\n' "$i"; done > "$d/v4"
     for ((i = 1; i <= $2; i++)); do printf '2001:db8:%x::/48\n' "$i"; done > "$d/v6"
+    [[ -z ${CF_EXTRA4:-} ]] || printf '%s\n' "$CF_EXTRA4" >> "$d/v4"
+    [[ -z ${CF_EXTRA6:-} ]] || printf '%s\n' "$CF_EXTRA6" >> "$d/v6"
     printf '#!/bin/sh\nfor a; do u=$a; done\ncase $u in *ips-v4) cat %s/v4 ;; *ips-v6) cat %s/v6 ;; *) exit 22 ;; esac\n' "$d" "$d" > "$d/bin/curl"
     printf '#!/bin/sh\necho "nginx $*" >> %s/log\nexit %s\n' "$d" "$3" > "$d/nginx"
     printf '#!/bin/sh\necho "systemctl $*" >> %s/log\nexit 0\n' "$d" > "$d/systemctl"
@@ -508,6 +548,18 @@ if [[ -f $SCN/http.d/limit_req.conf ]]; then
     bash -c 'grep -qx rc=1 <<<"$1" && grep -qx OLD "$2"' _ "$out" "$TMP/cf-15-2-0-1/http.d/cloudflare.conf"
   check "cloudflare.sh: a truncated IPv4 list leaves the ranges file alone too" \
     bash -c 'grep -qx OLDRANGES "$1" && [[ $(ls -A "${1%/*}" | wc -l) -eq 2 ]]' _ "$TMP/cf-3-7-0-1/http.d/cloudflare_ranges_conf"
+  # 1.7.30: one implausibly wide range refuses the whole list.
+  cf_wide() { # v4-line v6-line -> 0 when refused and nothing changed
+    local o
+    o=$(CF_EXTRA4=$1 CF_EXTRA6=$2 cf_run 15 7 0 1)
+    grep -qx rc=1 <<<"$o" && grep -qx OLD "$TMP/cf-15-7-0-1/http.d/cloudflare.conf" \
+      && grep -qx OLDRANGES "$TMP/cf-15-7-0-1/http.d/cloudflare_ranges_conf" && ! grep -q "systemctl reload" <<<"$o"
+  }
+  check "cloudflare.sh: 0.0.0.0/0 in the list changes nothing" cf_wide 0.0.0.0/0 ""
+  check "cloudflare.sh: a /8, a /33, ::/0 and a /16 IPv6 range are refused too" \
+    eval 'cf_wide 198.51.100.0/8 "" && cf_wide 198.51.100.0/33 "" && cf_wide "" ::/0 && cf_wide "" 2001::/16'
+  out=$(CF_EXTRA4=198.51.100.0/12 CF_EXTRA6=2001:db8::/29 cf_run 15 7 0 1)
+  check "cloudflare.sh: the widest ranges Cloudflare announces (/12, /29) are accepted" grep -qx rc=0 <<<"$out"
   out=$(cf_run 15 7 1 1)
   check "cloudflare.sh: nginx -t failure restores the previous file, no reload" \
     bash -c 'grep -qx rc=1 <<<"$1" && grep -qx OLD "$2" && ! grep -q "systemctl reload" <<<"$1"' _ "$out" "$TMP/cf-15-7-1-1/http.d/cloudflare.conf"

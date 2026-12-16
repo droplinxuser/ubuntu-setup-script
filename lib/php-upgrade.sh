@@ -1787,6 +1787,9 @@ run_php_upgrade() {
   local units_rc=0
   php_upgrade_single_unit "$target" || units_rc=$?
   if (( units_rc == 0 )); then PHP_UPGRADE_UNITS_OK=yes; else PHP_UPGRADE_UNITS_OK=no; rc=1; fi
+  # The new version's unit gets its crash-restart drop-in and the old one's
+  # goes, as after an install or --optimize (1.22.76).
+  watchdog_ensure info || warn "Could not refresh the service watchdog"
   if (( ${#PHP_UPGRADE_SKIPPED[@]} > 0 )); then rc=1; fi
   if php_upgrade_writes_failed "$wfail_before"; then rc=1; fi
   php_upgrade_lock_release

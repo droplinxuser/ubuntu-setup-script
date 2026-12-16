@@ -1,0 +1,47 @@
+# Weekly full builds of PHP and Valkey from their newest releases (1.22.76).
+# ci.yml never compiles either: an upstream release that no longer builds, or
+# a source whose hash changed, used to show up first on a server's
+# --optimize.  (nginx is compiled by server-configs-nginx's CI.)
+name: Source builds
+
+on:
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [php, valkey]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Build PHP
+        if: matrix.component == 'php'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PHP_BUILD_CONF: ${{ github.workspace }}/php-build.conf
+          PHP_BUILD_EXTS: bcmath,ctype,curl,dom,exif,fileinfo,filter,gd,gmp,iconv,igbinary,intl,libxml,mbstring,mysqli,mysqlnd,opcache,openssl,pcntl,pdo,pdo_mysql,phar,posix,redis,session,simplexml,sodium,sqlite3,tokenizer,xml,xmlwriter,zip,zlib
+        run: |
+          series=$(sudo -E bash tools/php-build.sh series)
+          echo "PHP series: $series"
+          sudo -E bash tools/php-build.sh build "$series"
+
+      - name: Build Valkey
+        if: matrix.component == 'valkey'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          VALKEY_BUILD_CONF: ${{ github.workspace }}/valkey-build.conf
+        run: sudo -E bash tools/valkey-build.sh build
+
+      - name: Build log
+        if: failure()
+        run: sudo sh -c 'tail -n 150 /usr/local/lib/setup-php/logs/*.log /usr/local/lib/setup-valkey/logs/*.log 2>/dev/null' || true

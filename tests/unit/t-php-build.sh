@@ -1567,6 +1567,22 @@ check "check: a build that records no malloc= is stale on mimalloc" has "$(chkm 
 check "check: a glibc build (option removed in 1.22.5) is stale on mimalloc" has "$(chkm mimalloc glibc)" "malloc glibc -> mimalloc"
 check "check: a mimalloc build is current" has "$(chkm mimalloc mimalloc)" "rc=0"
 check "check: a jemalloc build (option removed in 1.22.5) is stale on mimalloc" has "$(chkm mimalloc jemalloc)" "malloc jemalloc -> mimalloc"
+# 1.22.76: the library recipe is recorded and compared.
+chkl() ( # recorded lib_recipe ("" = a build from before the record)
+  export CHK_ROOT=$TMP/chkl-$RANDOM CHK_L=$1
+  mkdir -p "$CHK_ROOT/8.4/sbin"
+  printf 'ctype\n' > "$CHK_ROOT/8.4/exts.want"
+  tool_run 'ROOT=$CHK_ROOT
+    [[ $CHK_L == current ]] && CHK_L=$LIB_RECIPE
+    printf "recipe=%s\ncpu=%s\nexts=ctype\nmalloc=mimalloc\n%s" "$BUILD_RECIPE" "$(cpu_fingerprint)" "${CHK_L:+lib_recipe=$CHK_L
+}" > "$ROOT/8.4/build.info"
+    rc=0; cmd_check 8.4 || rc=$?; echo "rc=$rc"'
+)
+check "check: libraries of another recipe are stale" has "$(chkl 1)" "library recipe 1 -> "
+check "check: libraries of this recipe are current" has "$(chkl current)" "rc=0"
+check "check: a build from before the record is not rebuilt for it" has "$(chkl "")" "rc=0"
+check "build: build.info records the library recipe" \
+  bash -c 'sed -n "/^cmd_build()/,/^}/p" "$1" | grep -qF "lib_recipe=%s"' _ "$ROOT/tools/php-build.sh"
 check "build: mimalloc goes into the program links only (EXTRA_LDFLAGS_PROGRAM, never opcache.so)" \
   bash -c 'grep -q "EXTRA_LDFLAGS_PROGRAM" "$1" && ! grep -q "LDFLAGS=.*mimalloc" "$1"' _ "$ROOT/tools/php-build.sh"
 

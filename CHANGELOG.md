@@ -8,6 +8,41 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.76 (2026-12-16)
+
+The open findings of the last audit: downloads without a hash, XenForo
+searches that slipped past the limit, and small tuning errors.  Pair:
+server-configs-nginx 1.7.30.
+
+- **A hash that cannot be read no longer means "trust it".**  When GitHub's
+  API was down or rate-limited, a release asset looked like one without a
+  published hash and was pinned on first use.  The build tools now tell the
+  two apart.  Without a published hash they use the one the download mirror
+  recorded for the same file; a hash that exists but cannot be read stops
+  the build, and the running build keeps serving.  php.net being
+  unreachable counts as that case too.  Only a file nobody has a hash for
+  is still pinned on first use, with a message.
+- **phpredis 6.4.0RC1 has its hash in `php-build.conf`**
+  (`REDIS_PHP86_SHA256`): the mirror follows stable releases only.
+- **Weekly CI builds of PHP and Valkey** (`.github/workflows/source-builds.yml`)
+  from their newest releases.  An upstream release that no longer builds
+  now shows up there, not on a server.
+- **XenForo searches are limited in every URL form**, escaped `_xfRoute`
+  pages are never cached, Anubis limits attachments and feeds, and
+  `cloudflare.sh` refuses an implausibly wide range (nginx tree 1.7.30).
+- **PHP builds record their library recipe.**  A change to how the
+  libraries are built now marks PHP builds as stale.  Builds from before
+  this release are left alone.
+- **Small servers with many CPUs start fewer PHP workers**: at most one per
+  384 MB of RAM, never below 2.  16 CPUs with 4 GB started 16 workers; now
+  10.  From 384 MB per worker up nothing changes.
+- **No more false "restart pending" for `innodb_ft_cache_size`.**  The 8 MB
+  floor was compared with MariaDB's 8,000,000-byte default.
+- **`--upgrade-php` refreshes the service watchdog**, so the new PHP unit has
+  its crash-restart settings at once, not from the next `--optimize`.
+- **Security probes** for a valid SNI with a foreign Host, `_xfRoute` pages
+  in the cache, and searches in each URL form.
+
 ## 1.22.75 (2026-12-16)
 
 The sign-in page of the Anubis dashboard is styled again.  Pair:

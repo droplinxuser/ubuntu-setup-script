@@ -3870,12 +3870,14 @@ check "php_children_floor: 2 per core on dedicated hardware" \
 HOST_SERVER_TYPE=vps
 check "php_children_floor: the same 2-per-core pin on a VPS" \
   test "$(php_children_floor 65536 16)" -eq 32
-check "php_children_floor: RAM does not lower the per-CPU count" \
-  test "$(php_children_floor 2048 16)" -eq 32
+check "php_children_floor: from 384 MB of RAM per worker the CPU count decides" \
+  test "$(php_children_floor 12288 16)" -eq 32
+check "php_children_floor: less RAM holds the pool to half of it at 192 MB a worker (1.22.76)" \
+  test "$(php_children_floor 8192 16)/$(php_children_floor 3900 16)/$(php_children_floor 2048 16)" = 21/10/5
 check "php_children_floor: two workers per logical CPU" \
   test "$(php_children_floor 65536 16)" -eq 32
-check "php_children_floor: a 1-2 core VPS keeps 2 per CPU" \
-  test "$(php_children_floor 1024 2)" -eq 4
+check "php_children_floor: a 1-2 core VPS keeps 2 per CPU, and never fewer than 2 workers" \
+  test "$(php_children_floor 2048 2)/$(php_children_floor 512 2)" = 4/2
 
 # --- --upgrade-php parsing and extension mapping (1.20.0) ------------------
 check "upgrade parse: --upgrade-php=8.6" \
@@ -5330,7 +5332,7 @@ host_is_vps() { (( ${stub_vps:-0} )); }
 check "nginx workers: 1 CPU dedicated"   test "$(nginx_wl 1 0)" = 2/65536/8192
 check "nginx workers: 12 CPU dedicated"  test "$(nginx_wl 12 0)" = 8/98304/24576
 check "nginx workers: 16 CPU dedicated (262144-slot total, 1.22.70)" test "$(nginx_wl 16 0)" = 10/131072/26214
-check "nginx workers: 64 CPU dedicated (262144-slot total)" test "$(nginx_wl 64 0)" = 42/524288/8192
+check "nginx workers: 64 CPU dedicated (the 8192 floor per worker wins from 49 CPUs)" test "$(nginx_wl 64 0)" = 42/524288/8192
 check "nginx workers: 256 CPU dedicated" test "$(nginx_wl 256 0)" = 170/524288/8192
 check "nginx workers: 2 vCPU VPS"        test "$(nginx_wl 2 1)" = 2/65536/8192
 check "nginx workers: 64 vCPU VPS"       test "$(nginx_wl 64 1)" = 42/262144/8192
@@ -7638,7 +7640,7 @@ unset -f pb_sdnotify_ok pb_sdnotify_case bc_strip_ok llvm_case shared_units_case
 
 # ---- 1.21.71: login limiter only, auth_basic, auto-commented directives
 check "server-configs fixture: the credential, 403/404, GET-search and health-endpoint zones only (generic GET/POST zones removed)" \
-  bash -c '[[ $(grep -cE "^[[:space:]]*limit_req_zone" "$1") -eq 5 ]] && grep -qE "zone=limit_req_login:" "$1" && grep -qE "zone=limit_req_health:1m " "$1" && grep -qE "zone=limit_req_search:" "$1" && ! grep -qE "limit_req_post_head|limit_req_get_perip|limit_req_whitelist" "$1"' \
+  bash -c '[[ $(grep -cE "^[[:space:]]*limit_req_zone" "$1") -eq 5 ]] && grep -qE "zone=limit_req_login:" "$1" && grep -qE "zone=limit_req_health:1m " "$1" && grep -qF "\$xf_search_key zone=limit_req_search:" "$1" && ! grep -qE "limit_req_post_head|limit_req_get_perip|limit_req_whitelist" "$1"' \
   _ "$FIXTURES/http.d/limit_req.conf"
 lr_tuned() {
   local T="$TMP/lr71"; rm -rf "$T"; mkdir -p "$T"; cp -a "$FIXTURES/." "$T/"

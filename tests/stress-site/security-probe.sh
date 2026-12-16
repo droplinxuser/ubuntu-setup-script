@@ -218,6 +218,20 @@ echo "################ Request smuggling / cache-key forgery"
 # a managed vhost with attacker-controlled content.
 code=$(curl -sk --max-time 20 -o /dev/null -w '%{http_code}' --resolve "evil.example:443:$IP" "https://evil.example/")
 case $code in 000|404|421|444) ok "unknown Host is not served ($code)";; *) bad "unknown Host is not served" "got $code";; esac
+# A valid SNI with a foreign Host (1.22.76): the certificate handshake of a
+# managed site must not open its pages under another name, nor store one.
+hostname_probe() { # [path] -> status; body in $T/body
+  curl -sk --max-time 20 -o "$T/body" -w '%{http_code}' --resolve "$GEN:443:$IP" \
+    -H 'Host: evil.example' "https://$GEN${1:-/}"
+}
+code=$(hostname_probe)
+if [[ $code =~ ^(000|400|404|421|444)$ ]] && ! grep -q 'evil\.example' "$T/body" 2>/dev/null; then ok "a valid SNI with a foreign Host is not served ($code)"
+else bad "a valid SNI with a foreign Host is not served" "got $code"; fi
+mark="/?fh=$RANDOM$RANDOM"
+hostname_probe "$mark" >/dev/null
+curl -sk --max-time 20 -o "$T/body" --resolve "$GEN:443:$IP" "https://$GEN$mark"
+if grep -q 'evil\.example' "$T/body"; then bad "a foreign Host leaves nothing in the site's cache" "evil.example in the page"
+else ok "a foreign Host leaves nothing in the site's cache"; fi
 # An absolute-form request target must not bypass the vhost router.
 code=$(curl -sk --max-time 20 -o /dev/null -w '%{http_code}' --resolve "$GEN:443:$IP" \
          "https://$GEN/" -H 'X-Forwarded-Host: evil.example' -H 'X-Real-IP: 127.0.0.1')
@@ -329,6 +343,13 @@ qenc="/index.php?%6cogin/&probe=$RANDOM"
 s1=$(cache_status "$XF" "$qenc"); s2=$(cache_status "$XF" "$qenc"); s3=$(cache_status "$XF" "$qenc")
 if [[ "$s1$s2$s3" != *HIT* && "$s1$s2$s3" != *MISS* ]]; then ok "xf query-string encoded route is never cached ($s1/$s2/$s3)"
 else bad "xf query-string encoded route is never cached" "$s1/$s2/$s3"; fi
+# 1.22.76: _xfRoute overrides XenForo's route, so a page asked for with it is
+# another page than its URL says: never stored, in any position or case.
+for r in "/?_xfRoute=login/&probe=$RANDOM" "/index.php?threads/x.1/&_xfRoute=login/&probe=$RANDOM" "/whats-new/?probe=$RANDOM&_xfRoute=misc/style"; do
+  s1=$(cache_status "$XF" "$r"); s2=$(cache_status "$XF" "$r"); s3=$(cache_status "$XF" "$r")
+  if [[ $s1$s2$s3 == BYPASSBYPASSBYPASS ]]; then ok "xf ${r%%probe=*}... is never cached"
+  else bad "xf ${r%%probe=*}... is never cached" "$s1/$s2/$s3"; fi
+done
 # ... and an encoded request is rendered on the uncached path, which keeps
 # XenForo's Set-Cookie (the guest-cache location hides it).
 sc=$(curl -sk --max-time 20 --path-as-is --resolve "$XF:443:127.0.0.1" -o /dev/null -D - "https://$XF/%77hats-new/?probe=$RANDOM" | tr -d '\r' | grep -ci '^set-cookie: [^=]*csrf=')
@@ -400,6 +421,19 @@ if has xf; then
   n=$(burst_first429 "$EXT_IP" "$XF" "/search/search?keywords=probe&t=post" 40)
   if (( n > 8 && n <= 20 )); then ok "xf GET searches are rate-limited per address (429 at attempt $n)"
   else bad "xf GET searches are rate-limited per address" "first 429 at attempt $n of 40 (want 9-20)"; fi
+  # 1.22.76 (nginx tree 1.7.30): the same search in XenForo's other URL forms
+  # draws on the same, now empty, bucket; other pages do not.
+  for p in '/index.php?search/search&keywords=probe' '/?search/search&keywords=probe' '/?_xfRoute=search/search&keywords=probe' \
+           '/whats-new/?x=1&%5FxfRoute=search%2Fsearch&keywords=probe' '/%73earch/search?keywords=probe' '/search/member?user_id=1'; do
+    c=
+    for _ in 1 2 3; do
+      c=$(curl -sk --max-time 10 --path-as-is --resolve "$XF:443:$EXT_IP" -o /dev/null -w '%{http_code}' "https://$XF$p")
+      [[ $c == 429 ]] && break
+    done
+    if [[ $c == 429 ]]; then ok "xf $p shares the search limit"; else bad "xf $p shares the search limit" "got $c"; fi
+  done
+  c=$(curl -sk --max-time 10 --resolve "$XF:443:$EXT_IP" -o /dev/null -w '%{http_code}' "https://$XF/whats-new/posts/?x=$RANDOM")
+  if [[ $c != 429 ]]; then ok "xf other pages stay reachable over the search limit ($c)"; else bad "xf other pages stay reachable over the search limit" "$c"; fi
   n=$(burst_first429 127.0.0.1 "$XF" "/search/search?keywords=probe&t=post" 30)
   if (( n == 0 )); then ok "loopback is exempt from the search limiter (30 searches, no 429)"
   else bad "loopback is exempt from the search limiter" "429 at attempt $n"; fi

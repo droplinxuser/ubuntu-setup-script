@@ -1,11 +1,23 @@
 # Full-stack stress test reports
 
 One section per audit cycle, newest first, from 1.22.0 on.  The current
-cycle report is `AUDIT-20261210-1.22.60.md`.  Older cycle reports and the
+cycle report is `AUDIT-20261216-1.22.76.md`.  Older cycle reports and the
 1.21.x sections of this file were removed from the tree;
 every one is still in git history, for example
 `git show b066be9:tests/stress-site/RESULTS.md` (sections back to 1.19.1)
 or `git show b066be9:tests/stress-site/AUDIT-20261130-1.22.36.md`.
+
+## 1.22.76 nginx tree A/B, settings, PHP queue — Xeon E-2236 (2026-12-16)
+
+Seeded XenForo, PHP 8.6 PGO, clock 3.6 GHz, interleaved rounds
+(AUDIT-20261216-1.22.76.md).
+
+| Change | Result | Decision |
+|---|---|---|
+| nginx tree 1.7.29 vs 1.7.30 (search key, `_xfRoute` spellings, Anubis resources) | -0.5 to +1.8 %, within noise | shipped |
+| `memory_limit` 128M instead of 512M | -0.5 to 0 %; pages peak at 12-35 MB | unchanged |
+| Valkey `io-threads` 2 / 4 | -0.3 to +0.8 % | unchanged |
+| `listen.backlog` 1536 instead of 49152 | normal load: -0.7 to +0.3 %; at 1.5x capacity 22,717 vs 8,608 pages answered in 60 s, back to normal after 3.7 vs 33.6 s | operator decision (502 past the queue) |
 
 ## 1.22.70 release A/B, Anubis 1.29.0 — Xeon E-2236 (2026-12-15)
 
