@@ -135,7 +135,7 @@ resolve_version() {
   want=$(want_spec)
   if [[ $want == latest ]]; then
     cache=$SRC_CACHE/resolve/centrifugo
-    if [[ -s $cache ]] && (( $(date +%s) - $(stat -c %Y "$cache") < RESOLVE_TTL )); then
+    if resolve_cache_fresh "$cache"; then
       v=$(cat "$cache")
     else
       v=$(centrifugo_latest || true)

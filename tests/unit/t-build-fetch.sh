@@ -276,5 +276,33 @@ check "php.net cache: the published SHA-256 of a new release is found" \
 check "php.net cache: no tool asks for the release JSON past php_release_json" \
   test "$(cat "$ROOT"/tools/*.sh "$ROOT"/lib/*.sh "$ROOT"/setup.sh | grep -c 'php\.net/releases/?json')" = 1
 
+# Saved lookups (1.22.85): a setup.sh run never uses one saved before it
+# started, and looks each version up only once.
+since_run() { # AGE-OF-SAVED-ANSWER SINCE-AGE(seconds ago, "" = unset) TOOL-CODE
+  local c=$TMP/since now since=""
+  rm -rf "$c"; mkdir -p "$c/resolve"; now=$(date +%s)
+  printf 8.5.13 > "$c/resolve/php-8.5"; printf 6.0.1 > "$c/resolve/centrifugo"
+  touch -d "@$((now - $1))" "$c/resolve/php-8.5" "$c/resolve/centrifugo"
+  [[ -z $2 ]] || since=$((now - $2))
+  SETUP_BUILD_RESOLVE_SINCE=$since bash -c '. "$1/tools/build-common.sh"; set +eE; trap - ERR
+    logger() { :; }; conf_get() { echo latest; }; SRC_CACHE=$2
+    latest_of() { echo x >> "$SRC_CACHE/asked"; echo 8.5.14; }
+    eval "$3"' _ "$ROOT" "$c" "$3" 2>/dev/null
+}
+check "saved lookup: one from before the run is looked up again" \
+  test "$(since_run 600 300 'resolve php 8.5')" = 8.5.14
+check "saved lookup: one made during the run is kept" \
+  test "$(since_run 100 300 'resolve php 8.5')" = 8.5.13
+check "saved lookup: a run asks upstream once per version" \
+  test "$(since_run 600 300 'resolve php 8.5 >/dev/null; resolve php 8.5 >/dev/null; grep -c x "$SRC_CACHE/asked"')" = 1
+check "saved lookup: a tool run by hand keeps its hour" \
+  test "$(since_run 600 "" 'resolve php 8.5')" = 8.5.13
+check "saved lookup: an hour is the limit inside a long run too" \
+  test "$(since_run 3700 7200 'resolve php 8.5')" = 8.5.14
+check "saved lookup: setup.sh sets the start of its run, whatever the shell exports" \
+  test "$(SETUP_BUILD_RESOLVE_SINCE=1 SETUP_TEST_SOURCE_ONLY=1 bash -c '. "$1/setup.sh" >/dev/null 2>&1; (( $(env | sed -n "s/^SETUP_BUILD_RESOLVE_SINCE=//p") > 1700000000 )) && echo ok' _ "$ROOT")" = ok
+check "saved lookup: every tool goes through resolve_cache_fresh" \
+  test -z "$(grep -n '< RESOLVE_TTL' "$ROOT"/tools/*.sh | grep -v 'm >= RESOLVE_SINCE' || true)"
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

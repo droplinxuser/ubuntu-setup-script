@@ -8,6 +8,22 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.85 (2026-12-17)
+
+`--optimize` looks up every version itself.  server-configs-nginx stays at
+1.7.35.
+
+- **A release could be missed for up to an hour.**  The build tools save each
+  version lookup for 60 minutes, and a run also used answers saved before it
+  started.  After a dry run shortly before the PHP release of 2026-12-17,
+  `--optimize` took the saved version, called the old build current and
+  ended without an error.  Every `setup.sh` run (`--optimize`, installs,
+  `--upgrade-php`) now ignores lookups older than itself, for nginx, PHP,
+  Valkey, Centrifugo and their libraries.  Within a run each version is still
+  looked up once, so the check and the build agree.
+- `php-build.sh check X.Y` and the other tools, run by hand, may still show an
+  answer up to an hour old.
+
 ## 1.22.84 (2026-12-17)
 
 `--optimize` finds a PHP release on the day it is published.  Run it on every

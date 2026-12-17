@@ -32,6 +32,11 @@ LLVM_OPT=${SETUP_BUILD_LLVM_OPT:-/opt/setup-llvm}
 export NEEDRESTART_SUSPEND=1
 # Upstream lookups are cached this long (seconds): GitHub, PECL, php.net.
 RESOLVE_TTL=${SETUP_BUILD_RESOLVE_TTL:-3600}
+# An answer saved before this moment is never used (epoch seconds).  setup.sh
+# sets it to the start of its run: --optimize once took a version saved by a
+# check 36 minutes earlier, and missed the release in between (1.22.85).
+RESOLVE_SINCE=${SETUP_BUILD_RESOLVE_SINCE:-0}
+[[ $RESOLVE_SINCE =~ ^[0-9]+$ ]] || RESOLVE_SINCE=0
 # nginx.org's release-signing keys (https://nginx.org/en/pgp_keys.html), as
 # NAME:FINGERPRINT.  NAME is the key file under https://nginx.org/keys/; the
 # key material is fetched (and cached under SRC_CACHE/keys for offline CPU
@@ -744,6 +749,14 @@ last_known() { # name [series]
   printf '%s' "$v"
 }
 
+# A saved lookup that may still be used: younger than RESOLVE_TTL and not older
+# than RESOLVE_SINCE.
+resolve_cache_fresh() { # file
+  local m
+  [[ -s $1 ]] && m=$(stat -c %Y "$1" 2>/dev/null) || return 1
+  (( m >= RESOLVE_SINCE && $(date +%s) - m < RESOLVE_TTL ))
+}
+
 # The version php-build.conf asks for (pin or cached "latest").  When no
 # source answers, the version the current build was made from is kept.
 resolve() { # name [php X.Y]
@@ -753,7 +766,7 @@ resolve() { # name [php X.Y]
     printf '%s' "$want"; return 0
   fi
   cache=$SRC_CACHE/resolve/$name${x:+-$x}
-  if [[ -s $cache ]] && (( $(date +%s) - $(stat -c %Y "$cache") < RESOLVE_TTL )); then
+  if resolve_cache_fresh "$cache"; then
     cat "$cache"; return 0
   fi
   v=$(latest_of "$name" "$x") || v=""

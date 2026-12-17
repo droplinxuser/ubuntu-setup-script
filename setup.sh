@@ -42,7 +42,7 @@ umask 022
 export LC_ALL=C.UTF-8
 
 readonly SCRIPT_NAME="${0##*/}"
-readonly SCRIPT_VERSION="1.22.84"
+readonly SCRIPT_VERSION="1.22.85"
 # Congestion control and qdisc for the OS profile.  The profile is
 # hardware-derived on a fresh install and on --optimize alike (1.22.57,
 # tuning_env_reset): a TCP_CC/QDISC line in /etc/default/setup-tuning or
@@ -311,6 +311,11 @@ readonly ES_END="# END setup.sh managed elasticsearch"
 export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
 export APT_LISTCHANGES_FRONTEND=none
+# The build tools save upstream version lookups for an hour.  A run looks every
+# version up itself once and then keeps that answer, so a release published
+# since an earlier check or dry run is never missed (1.22.85).
+SETUP_BUILD_RESOLVE_SINCE=$(date +%s)
+export SETUP_BUILD_RESOLVE_SINCE
 # Wait for a concurrent apt/dpkg run instead of failing outright (package
 # management tools often hold the lock briefly).
 APT_OPTS=(-y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold
