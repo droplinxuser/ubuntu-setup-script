@@ -521,7 +521,7 @@ last_known() { # name [series]
 # no suffix).
 php_newest_release() {
   local json v=""
-  if json=$(http_get "https://www.php.net/releases/?json" 2>/dev/null); then
+  if json=$(php_release_json 2>/dev/null); then
     v=$(json_eval 'my @v; if (ref $d eq "HASH") { for my $k (keys %$d) { my $x = ref $d->{$k} eq "HASH" ? $d->{$k}{version} // "" : ""; push @v, $x if $x =~ /^\d+\.\d+\.\d+$/ } }
       @v = sort { my @a = split /\./, $a; my @b = split /\./, $b; $a[0] <=> $b[0] || $a[1] <=> $b[1] || $a[2] <=> $b[2] } @v; print $v[-1] if @v;' "$json")
   fi

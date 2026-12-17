@@ -246,5 +246,35 @@ SETUP_CRASH_DIR=$CD bash -c '. "$1/tools/build-common.sh"; set +eE; trap - ERR; 
 check "build exit: a configure probe's apport report is removed" test ! -e "$CD/_var_cache_setup-php-build_build-8.5.AbC123_src-libsodium_conftest.0.crash"
 check "build exit: any other crash report is kept" test -e "$CD/_usr_sbin_mariadbd.0.crash"
 
+# php.net's CDN (1.22.84): the plain URL is answered with the release before,
+# or "Unknown version", for up to 30 days; only a query of its own per request
+# reaches the current JSON.  The fake answers the same way.
+cdn_run() { # CODE -> output of CODE behind that cache
+  PHP_BUILD_SOURCE_ONLY=1 bash -c '. "$1/tools/php-build.sh"; set +eE; trap - ERR
+    logger() { :; }
+    git_latest() { :; }
+    http_get() {
+      case $1 in
+        *"?json&version=8.5&t="[0-9]*) printf "{\"version\":\"8.5.14\"}" ;;
+        *"?json&version=8.5.14&t="[0-9]*) printf "{\"version\":\"8.5.14\",\"source\":[{\"filename\":\"php-8.5.14.tar.xz\",\"sha256\":\"%064d\"}]}" 7 ;;
+        *"?json&t="[0-9]*) printf "{\"8\":{\"version\":\"8.6.1\"}}" ;;
+        *"?json&version=8.5") printf "{\"version\":\"8.5.13\"}" ;;
+        *"?json") printf "{\"8\":{\"version\":\"8.6.0\"}}" ;;
+        *) printf "{\"error\":\"Unknown version\"}" ;;
+      esac
+    }
+    fetch_first() { printf "%s" "${1##*|}"; }
+    BUILD_OFFLINE=0 SRC_CACHE=$2
+    eval "$3"' _ "$ROOT" "$TMP" "$1" 2>/dev/null
+}
+check "php.net cache: the newest release of a series is the current one" \
+  test "$(cdn_run 'latest_of php 8.5')" = 8.5.14
+check "php.net cache: the newest series is the current one" \
+  test "$(cdn_run php_newest_release)" = 8.6.1
+check "php.net cache: the published SHA-256 of a new release is found" \
+  test "$(cdn_run 'fetch_component php 8.5.14')" = "$(printf '%064d' 7)"
+check "php.net cache: no tool asks for the release JSON past php_release_json" \
+  test "$(cat "$ROOT"/tools/*.sh "$ROOT"/lib/*.sh "$ROOT"/setup.sh | grep -c 'php\.net/releases/?json')" = 1
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

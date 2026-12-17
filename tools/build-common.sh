@@ -631,13 +631,22 @@ llvm_suite_ok() { # major: apt.llvm.org carries it for this Ubuntu release
     "https://apt.llvm.org/$c/dists/llvm-toolchain-$c-$1/Release"
 }
 
+# php.net's release JSON: of one series or version, or of every major.  Its
+# CDN keeps an answer for up to 30 days and is not purged on release day: on
+# 2026-12-17 every host was still told the previous version of its series, so
+# "check" said current and a security release was not built.  A query of its
+# own per request is never answered from that cache (1.22.84).
+php_release_json() { # [series|version]
+  http_get "https://www.php.net/releases/?json${1:+&version=$1}&t=$(date +%s)"
+}
+
 # The newest stable upstream version of a component.  Each lookup has a
 # second source where the project offers one.
 latest_of() {
   local name=$1 x=${2:-} v="" n json
   case $name in
     php)
-      if json=$(http_get "https://www.php.net/releases/?json&version=$x"); then
+      if json=$(php_release_json "$x"); then
         v=$(json_eval 'print $d->{version} // "" if ref $d eq "HASH";' "$json")
       fi
       [[ $v == "$x".* ]] || v=$(git_latest php/php-src "^php-(${x//./\\.}\\.[0-9]+)\$") ;;
@@ -1041,7 +1050,7 @@ fetch_component() { # name version -> path of the source archive
           "https://github.com/php/php-src/archive/refs/tags/php-$v.tar.gz|$c/php-src-php-$v.tar.gz|"
         return
       fi
-      json=$(http_get "https://www.php.net/releases/?json&version=$v" 2>/dev/null || true)
+      json=$(php_release_json "$v" 2>/dev/null || true)
       sum=$(json_eval 'for my $s (ref $d eq "HASH" && ref $d->{source} eq "ARRAY" ? @{$d->{source}} : ()) {
           print $s->{sha256} // "" if ($s->{filename} // "") eq "php-$ARGV[0].tar.xz" }' "${json:-null}" "$v" 2>/dev/null \
         | grep -E '^[0-9a-f]{64}$' || true)

@@ -8,6 +8,21 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.84 (2026-12-17)
+
+`--optimize` finds a PHP release on the day it is published.  Run it on every
+server with PHP: 8.2.37, 8.3.38, 8.4.29, 8.5.14 and 8.6.1 (2026-12-17) are
+security releases.  server-configs-nginx stays at 1.7.35.
+
+- **PHP security releases were missed for up to 30 days.**  The newest
+  version of a series comes from php.net's release JSON, and the CDN in front
+  of it keeps old answers that long.  Ten of ten servers checked after the
+  release were still told the version before, so `--optimize` reported the
+  build as current and rebuilt nothing.  The request now bypasses that cache,
+  for the version, its SHA-256 and the newest series.
+- PHP 8.1 gets no fix: it is end of life upstream.  Move such a server with
+  `--upgrade-php=X.Y` once its application supports a newer series.
+
 ## 1.22.83 (2026-12-17)
 
 `--domain ... sql=` imports work again, read `.lz4` and use several CPU
