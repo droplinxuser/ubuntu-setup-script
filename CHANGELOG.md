@@ -8,6 +8,32 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.86 (2026-12-18)
+
+`--optimize` no longer restarts live services by accident, and pauses the
+sites while MariaDB's own packages upgrade.  server-configs-nginx stays at
+1.7.35.
+
+- **Removing certbot could restart live services.**  `--optimize` purges
+  certbot once nothing uses it.  That one apt call did not suspend
+  needrestart, which then restarted every service still on an upgraded
+  library, MariaDB, PHP-FPM and nginx included, in the middle of the run.
+  needrestart is now suspended for the whole run, so every other apt call is
+  covered too (adding a feature on a live host had the same gap).  A new host
+  that serves nothing yet still gets its restarts after the first upgrade.
+- **A MariaDB package upgrade hit running sites.**  The package stops and
+  starts the server; PHP answered with database errors meanwhile, then every
+  worker reconnected at once.  `mariadb-client`, `mariadb-common` and
+  `mysql-common` restart it as well, through a dpkg trigger on `/etc/mysql`.
+  These packages are now downloaded first and upgraded on their own, with
+  PHP-FPM and nginx paused until MariaDB answers.  The report gives the length
+  of the pause, and the dry run announces it.
+- If the MariaDB packages fail to upgrade, the sites resume, the other package
+  upgrades are skipped and the run exits non-zero.  A failed download never
+  pauses anything.
+- `tools/fleet-update.sh` runs its own apt phase before `setup.sh`.  Use
+  `SKIP_APT=1` there to get the pause; `--optimize` upgrades the packages.
+
 ## 1.22.85 (2026-12-17)
 
 `--optimize` looks up every version itself.  server-configs-nginx stays at

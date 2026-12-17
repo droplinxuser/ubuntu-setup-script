@@ -252,6 +252,72 @@ apt_mirror_failover() {
   return 0
 }
 
+# The installed MariaDB packages a dist-upgrade would upgrade, one per line,
+# read from its simulation on stdin.  Not only mariadb-server: that package has
+# a dpkg trigger on /etc/mysql which restarts the server, and mariadb-client,
+# mariadb-common and mysql-common all ship files there.  "[" follows the name
+# only for an upgrade, never for a new package.
+mariadb_packages_due() {
+  awk '$1 == "Inst" && $3 ~ /^\[/ && $2 ~ /^(mariadb-|mysql-common(:|$)|galera-)/ { print $2 }'
+}
+
+# Upgrade the MariaDB packages PKG... on a live server (1.22.86).  Their
+# maintainer scripts stop and start MariaDB, and until now the sites kept
+# running: PHP answered with database errors, then every worker reconnected
+# while InnoDB was still loading.  The packages are downloaded while the sites
+# are up, PHP-FPM and nginx pause for the upgrade alone, and come back once the
+# server answers.  Returns 1 when the packages were not upgraded.
+mariadb_packages_upgrade() { # PKG...
+  local -a cmd=(apt-get install --only-upgrade "${APT_OPTS[@]}")
+  local -a auto=()
+  local rc=0 t0 secs paused=0 answers=0
+  if ! NEEDRESTART_SUSPEND=1 "${cmd[@]}" --download-only "$@"; then
+    warn "MariaDB packages: download failed; the sites were not paused"
+    opt_report "- **FAILED** MariaDB packages: download failed (see the run log); nothing was paused or upgraded"
+    return 1
+  fi
+  # "install" marks what it names as manually installed; the dependencies among
+  # them go back to automatic afterwards, so autoremove still sees them.
+  mapfile -t auto < <(apt-mark showauto "$@" 2>/dev/null || true)
+  # A server root cannot query now is not waited for with the sites down.
+  if mariadb_wait_ready 1; then answers=1; fi
+  t0=$(date +%s)
+  opt_pause_web_frontends "the MariaDB package upgrade"
+  if (( OPT_WEB_PAUSED_NGINX || ${#OPT_WEB_PAUSED_PHP[@]} > 0 )); then paused=1; fi
+  if ! NEEDRESTART_SUSPEND=1 "${cmd[@]}" "$@"; then
+    warn "MariaDB packages: upgrade failed; repairing dpkg state and retrying once"
+    NEEDRESTART_SUSPEND=1 dpkg --configure -a || warn "dpkg --configure -a reported an issue"
+    NEEDRESTART_SUSPEND=1 apt-get -f install --no-remove "${APT_OPTS[@]}" || warn "apt-get -f install reported an issue"
+    NEEDRESTART_SUSPEND=1 "${cmd[@]}" "$@" || rc=1
+  fi
+  # shellcheck disable=SC2034 # read by run_optimize (lib/restart.sh)
+  OPT_CUTOVER=1
+  wait_for_systemd || true
+  if (( answers )) && ! mariadb_wait_ready 300; then
+    warn "MariaDB does not answer after its package upgrade (journalctl -u mariadb)"
+    opt_report "- **FAILED** MariaDB does not answer after its package upgrade; check \`journalctl -u mariadb\`"
+    rc=1
+  fi
+  # Also after a failure: a site that can show its own error page, or that
+  # needs no database, must not stay down.
+  if ! opt_resume_web_frontends "the MariaDB package upgrade"; then
+    opt_report "- Web frontends: **FAILED** to resume after the MariaDB package upgrade; check nginx/PHP-FPM"
+    rc=1
+  fi
+  secs=$(( $(date +%s) - t0 ))
+  if (( ${#auto[@]} > 0 )); then
+    apt-mark auto "${auto[@]}" >/dev/null 2>&1 || warn "apt-mark auto failed for: ${auto[*]}"
+  fi
+  if (( rc )); then
+    opt_report "- **FAILED** MariaDB packages: the upgrade did not finish cleanly (see the run log)"
+  elif (( paused )); then
+    opt_report "- MariaDB packages upgraded ($*); PHP-FPM and nginx were paused for ${secs} s"
+  else
+    opt_report "- MariaDB packages upgraded ($*); no web tier to pause"
+  fi
+  return "$rc"
+}
+
 # Bring the OS packages up to date before any source build (1.22.44), the
 # sequence an operator ran by hand: update, upgrade, dist-upgrade, autoremove
 # --purge, autoclean, clean, then systemctl daemon-reload.  One function for
@@ -268,14 +334,17 @@ apt_mirror_failover() {
 #   nothing is restarted afterwards: services still mapping an upgraded
 #   library are only listed in the report (with a pending reboot), so a
 #   tuning run never restarts the web or data tier on its own.  A package's
-#   own maintainer script may still restart its service (mariadb-server,
-#   elasticsearch), as with any apt upgrade.
+#   own maintainer script may still restart its service (elasticsearch), as
+#   with any apt upgrade.
+# - MariaDB packages restart the server too, so they go first and on their own,
+#   with PHP-FPM and nginx paused (mariadb_packages_upgrade, 1.22.86).
 # - A failure repairs dpkg once and retries; if it still fails the report
 #   says so and the run goes on (the --optimize caller records rc=1).
 # SETUP_OPTIMIZE_APT=0 skips the step for one --optimize run.
 system_packages_update() { # install|optimize
   local mode=${1:-optimize} rc=0 n=0 ksta="" line
-  local -a outdated=()
+  local -a outdated=() mdb=()
+  local sim="" mdb_failed=0
   # Daemons on upgraded libraries are restarted automatically only on a host
   # that serves nothing yet.  A re-run of --basic (needed with every service
   # flag) on a live host used to restart MariaDB, nginx, PHP-FPM and Valkey
@@ -304,16 +373,30 @@ system_packages_update() { # install|optimize
     opt_report "- **FAILED** apt-get update ($(apt_update_failure_hint)); packages not upgraded"
     return 1
   fi
-  n=$(apt-get -s dist-upgrade 2>/dev/null | grep -c '^Inst ' || true)
+  sim=$(apt-get -s dist-upgrade 2>/dev/null || true)
+  n=$(grep -c '^Inst ' <<<"$sim" || true)
   info "OS packages: ${n} to install or upgrade"
-  if ! { NEEDRESTART_SUSPEND=1 apt-get upgrade "${APT_OPTS[@]}" \
+  if systemctl is-active --quiet mariadb 2>/dev/null; then
+    mapfile -t mdb < <(mariadb_packages_due <<<"$sim")
+  fi
+  if (( ${#mdb[@]} > 0 )); then
+    mariadb_packages_upgrade "${mdb[@]}" || mdb_failed=1
+  fi
+  if (( mdb_failed )); then
+    # A dist-upgrade now would retry MariaDB with the sites running.
+    rc=1
+    warn "OS packages: the other upgrades are skipped until the MariaDB packages upgrade cleanly"
+    opt_report "- OS packages: the other upgrades were skipped, because they would restart MariaDB under live sites"
+  elif ! { NEEDRESTART_SUSPEND=1 apt-get upgrade "${APT_OPTS[@]}" \
          && NEEDRESTART_SUSPEND=1 apt-get dist-upgrade "${APT_OPTS[@]}"; }; then
     warn "OS packages: upgrade failed; repairing dpkg state and retrying once"
     dpkg --configure -a || warn "dpkg --configure -a reported an issue"
     NEEDRESTART_SUSPEND=1 apt-get -f install --no-remove "${APT_OPTS[@]}" || warn "apt-get -f install reported an issue"
     NEEDRESTART_SUSPEND=1 apt-get dist-upgrade "${APT_OPTS[@]}" || rc=1
   fi
-  NEEDRESTART_SUSPEND=1 apt-get autoremove --purge "${APT_OPTS[@]}" || rc=1
+  if (( ! mdb_failed )); then
+    NEEDRESTART_SUSPEND=1 apt-get autoremove --purge "${APT_OPTS[@]}" || rc=1
+  fi
   apt-get -o DPkg::Lock::Timeout=300 autoclean -y || rc=1
   apt-get -o DPkg::Lock::Timeout=300 clean || rc=1
   wait_for_systemd || warn "systemd did not answer after the upgrade"
@@ -356,13 +439,17 @@ system_packages_update() { # install|optimize
 # The dry-run line for system_packages_update: the steps and how many
 # packages the cached lists say are due (read-only, no apt-get update).
 system_packages_update_plan_text() {
-  local n
+  local n sim pause_note=""
   if [[ ${SETUP_OPTIMIZE_APT:-1} == 0 ]]; then
     printf 'skipped for this run (SETUP_OPTIMIZE_APT=0)'
     return 0
   fi
-  n=$(apt-get -s dist-upgrade 2>/dev/null | grep -c '^Inst ' || true)
-  printf 'apt mirror failover (configured mirror, then archive.ubuntu.com and mirrors.edge.kernel.org); apt-get update, upgrade, dist-upgrade, autoremove --purge, autoclean, clean; systemctl daemon-reload (%s package(s) due by the cached lists; services on upgraded libraries are reported, not restarted; SETUP_OPTIMIZE_APT=0 skips the upgrade)' "${n:-0}"
+  sim=$(apt-get -s dist-upgrade 2>/dev/null || true)
+  n=$(grep -c '^Inst ' <<<"$sim" || true)
+  if systemctl is-active --quiet mariadb 2>/dev/null && [[ -n $(mariadb_packages_due <<<"$sim") ]]; then
+    pause_note='; MariaDB packages are due: PHP-FPM and nginx pause while they upgrade'
+  fi
+  printf 'apt mirror failover (configured mirror, then archive.ubuntu.com and mirrors.edge.kernel.org); apt-get update, upgrade, dist-upgrade, autoremove --purge, autoclean, clean; systemctl daemon-reload (%s package(s) due by the cached lists; services on upgraded libraries are reported, not restarted; SETUP_OPTIMIZE_APT=0 skips the upgrade%s)' "${n:-0}" "$pause_note"
 }
 
 # Wait (up to ~30 s) until PID 1 accepts systemctl calls again, e.g. after a
@@ -382,7 +469,7 @@ wait_for_systemd() {
 restart_outdated_services() {
   command -v needrestart >/dev/null 2>&1 || return 0
   wait_for_systemd || { warn "systemd did not answer after the upgrade; service restarts skipped (run needrestart -r a)"; return 0; }
-  NEEDRESTART_MODE=a needrestart -r a -q >/dev/null 2>&1 \
+  ( unset NEEDRESTART_SUSPEND; NEEDRESTART_MODE=a needrestart -r a -q ) >/dev/null 2>&1 \
     || warn "needrestart reported an issue restarting upgraded services (run needrestart -r a)"
 }
 

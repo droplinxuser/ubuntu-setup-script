@@ -6722,7 +6722,7 @@ mv "$cft/cf.ranges" "$cft/nginx/http.d/cloudflare.conf"
 # certbot retirement.  Only fixture roots are scanned.
 cf_tls_docker() { :; }   # never the host's Docker daemon
 apt_calls="$cft/apt.calls"
-apt-get() { printf '%s\n' "$*" >> "$apt_calls"; }
+apt-get() { printf 'NRS=%s %s\n' "${NEEDRESTART_SUSPEND:-}" "$*" >> "$apt_calls"; }
 dpkg-query() {
   [[ $* == *python3-certbot-nginx* ]] && return 1
   printf 'certbot install ok installed\npython3-certbot install ok installed\npython3-certbot-dns-x deinstall ok config-files\n'
@@ -6831,7 +6831,9 @@ check "certbot dry run: would purge and changes nothing" \
 OPT_REPORT=(); rm -f "$apt_calls"
 certbot_retire_if_unused 0
 check "certbot: purges only the installed certbot packages" \
-  test "$(cat "$apt_calls")" = "purge -y certbot python3-certbot"
+  test "$(cat "$apt_calls")" = "NRS=1 purge ${APT_OPTS[*]} certbot python3-certbot"
+check "certbot: the purge suspends needrestart, so no live service is restarted (1.22.86)" \
+  grep -q "^NRS=1 " "$apt_calls"
 moved_le=$(printf '%s\n' "${OPT_REPORT[@]}" | sed -nE 's/.*is kept in `([^`]*)`.*/\1/p')
 check "certbot: the tree is kept under the backup root (not /tmp, which boot empties)" \
   bash -c '[[ ! -e $1 && $2 == "$3"/setup-letsencrypt-*-*/le && -f $2/renewal/direct.test.conf ]]' _ "$cft/le" "$moved_le" "$cft/backups"

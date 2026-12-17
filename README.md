@@ -1136,8 +1136,11 @@ Steps:
    upgraded library are listed, plus "Reboot needed" when the kernel or core
    libraries changed (use `--restart-all` or reboot). The OPcache JIT
    huge-page mapping is ignored
-   (`/etc/needrestart/conf.d/setup-anon-hugepage.conf`). Maintainer scripts
-   may still restart `mariadb-server` or `elasticsearch`. A failure is
+   (`/etc/needrestart/conf.d/setup-anon-hugepage.conf`). MariaDB packages, which
+   restart the server, are downloaded first and upgraded on their own with
+   PHP-FPM and nginx paused, until MariaDB answers again; the report gives the
+   seconds. If that fails, the other upgrades are skipped. The maintainer
+   script may still restart `elasticsearch`. A failure is
    repaired once (`dpkg --configure -a`) and retried; if it persists, tuning
    continues and the run exits non-zero. `SETUP_OPTIMIZE_APT=0` skips it.
 1. **Source builds**: a stale build (release, recipe, CPU, extension set) is

@@ -1269,7 +1269,9 @@ certbot_retire_if_unused() {
       return 0
     fi
   fi
-  if DEBIAN_FRONTEND=noninteractive apt-get purge -y "${pkgs[@]}" >/dev/null 2>&1; then
+  # Without NEEDRESTART_SUSPEND the purge lets needrestart restart every service
+  # still on an upgraded library: MariaDB, PHP-FPM or nginx mid-run (1.22.86).
+  if NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get purge "${APT_OPTS[@]}" "${pkgs[@]}" >/dev/null 2>&1; then
     systemctl reset-failed certbot.service certbot.timer >/dev/null 2>&1 || true
     opt_report "- certbot: purged (${pkgs[*]}); nothing uses ${le}${moved:+; the old tree (account and keys) is kept in \`${moved}\`}. Leftover libraries go with the next \`apt autoremove\`"
   else

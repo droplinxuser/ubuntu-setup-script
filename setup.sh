@@ -42,7 +42,7 @@ umask 022
 export LC_ALL=C.UTF-8
 
 readonly SCRIPT_NAME="${0##*/}"
-readonly SCRIPT_VERSION="1.22.85"
+readonly SCRIPT_VERSION="1.22.86"
 # Congestion control and qdisc for the OS profile.  The profile is
 # hardware-derived on a fresh install and on --optimize alike (1.22.57,
 # tuning_env_reset): a TCP_CC/QDISC line in /etc/default/setup-tuning or
@@ -309,7 +309,13 @@ readonly ES_BEGIN="# BEGIN setup.sh managed elasticsearch"
 readonly ES_END="# END setup.sh managed elasticsearch"
 
 export DEBIAN_FRONTEND=noninteractive
-export NEEDRESTART_MODE=a
+# needrestart runs after every apt call and, in its automatic mode, restarts
+# each service that maps an upgraded library.  It is suspended for the whole
+# run, so no package step restarts a live service by accident (1.22.86: the
+# certbot purge in --optimize could).  restart_outdated_services lifts this on a
+# host that serves nothing yet.
+export NEEDRESTART_SUSPEND=1
+export NEEDRESTART_MODE=l
 export APT_LISTCHANGES_FRONTEND=none
 # The build tools save upstream version lookups for an hour.  A run looks every
 # version up itself once and then keeps that answer, so a release published

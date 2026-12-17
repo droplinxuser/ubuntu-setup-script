@@ -222,6 +222,7 @@ Optimize-only mode (Ubuntu 22.04, 24.04 or 26.04):
       Every run first upgrades the OS packages (apt-get update, upgrade,
       dist-upgrade, autoremove --purge, autoclean, clean; daemon-reload);
       services on upgraded libraries are reported, not restarted.
+      PHP-FPM and nginx pause while MariaDB packages upgrade (seconds).
       SETUP_OPTIMIZE_APT=0 skips that step for one run.  --optimize is the
       only update path (1.22.73: no automatic updates): it also rebuilds
       the compiled nginx/PHP/Valkey when a newer release exists, updates

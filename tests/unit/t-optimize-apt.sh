@@ -84,7 +84,11 @@ run_step() (
     return 0
   }
   dpkg() { echo "dpkg $*" >> "$LOG"; }
-  systemctl() { echo "systemctl $*" >> "$LOG"; }
+  # MariaDB counts as running only with the "db" mode (1.22.86).
+  systemctl() {
+    if [[ $1 == is-active ]]; then [[ $MODES == *" db "* ]]; return; fi
+    echo "systemctl $*" >> "$LOG"
+  }
   needrestart() {
     echo "needrestart NRS=${NEEDRESTART_SUSPEND-unset} $*" >> "$LOG"
     if [[ $MODES == *" outdated "* ]]; then
@@ -186,6 +190,117 @@ out=$(OPT_CLOSING_PASS=1 run_step)
 check "closing pass: the OS upgrade is skipped and says so" \
   bash -c '[[ $1 == *rc=0* && $1 == *"Skipped in the closing pass"* ]] && ! grep -q "dist-upgrade -" "$2"' _ "$out" "$LOG"
 check "closing pass: run_post_domain_optimize sets OPT_CLOSING_PASS" has "$(declare -f run_post_domain_optimize)" "OPT_CLOSING_PASS=1"
+
+# ---------------------------------------------------------------------------
+# MariaDB packages restart the server: they upgrade on their own, with the web
+# tier paused (1.22.86)
+# ---------------------------------------------------------------------------
+SIM_MDB='Inst libc6 [2.43-2] (2.43-3 Ubuntu)
+Inst mariadb-common [1:11.8.6-5] (1:11.8.8-0 Ubuntu) []
+Inst mariadb-server [1:11.8.6-5] (1:11.8.8-0 Ubuntu)
+Inst mysql-common [5.8] (5.9 Ubuntu)
+Inst galera-4 [26.4.1] (26.4.2 Ubuntu)
+Inst mariadb-plugin-new (1:11.8.8-0 Ubuntu)
+Inst php-mysql-common-x [1] (2 Ubuntu)
+Conf mariadb-server (1:11.8.8-0 Ubuntu)'
+check "mariadb_packages_due: every installed package that can restart MariaDB, and nothing else" \
+  test "$(mariadb_packages_due <<<"$SIM_MDB" | tr '\n' ' ')" = "mariadb-common mariadb-server mysql-common galera-4 "
+# mdb_step [MODE...]: the whole package step with MariaDB packages due.
+#   db           MariaDB is active        noweb         nothing to pause
+#   fail-dl      the download fails       fail-once     the first upgrade fails
+#   fail-mdb     every upgrade fails      dead          no answer afterwards
+#   nologin      root cannot query it     fail-resume   the web tier stays down
+mdb_step() (
+  MODES=" $* "
+  : > "$LOG"; rm -f "$TMP/upgraded" "$TMP/failed-once"
+  OPT_REPORT=() OPT_CUTOVER=0
+  step() { :; }; info() { :; }; warn() { echo "WARN $*" >> "$LOG"; }
+  sleep() { :; }
+  apt_update() { :; }; apt_mirror_failover() { :; }; configure_needrestart_ignore() { :; }
+  wait_for_systemd() { :; }; host_serves_traffic() { :; }; needrestart() { :; }
+  systemctl() {
+    if [[ $1 == is-active ]]; then [[ $MODES == *" db "* ]]; return; fi
+    echo "systemctl $*" >> "$LOG"
+  }
+  dpkg() { echo "dpkg $*" >> "$LOG"; }
+  apt-mark() { echo "apt-mark $*" >> "$LOG"; if [[ $1 == showauto ]]; then printf 'mysql-common\ngalera-4\n'; fi; }
+  mariadb_wait_ready() {
+    echo "wait $1" >> "$LOG"
+    [[ $MODES != *" nologin "* ]] || return 1
+    [[ ! -f $TMP/upgraded || $MODES != *" dead "* ]]
+  }
+  opt_pause_web_frontends() {
+    echo PAUSE >> "$LOG"
+    OPT_WEB_PAUSED_NGINX=1 OPT_WEB_PAUSED_PHP=(php8.5-fpm)
+    if [[ $MODES == *" noweb "* ]]; then OPT_WEB_PAUSED_NGINX=0 OPT_WEB_PAUSED_PHP=(); fi
+  }
+  opt_resume_web_frontends() { echo RESUME >> "$LOG"; [[ $MODES != *" fail-resume "* ]]; }
+  apt-get() {
+    case " $* " in
+      *" -s dist-upgrade "*) printf '%s\n' "$SIM_MDB"; return 0 ;;
+      *" --download-only "*) echo "download NRS=${NEEDRESTART_SUSPEND:-}" >> "$LOG"; [[ $MODES != *" fail-dl "* ]]; return ;;
+      *" --only-upgrade "*)
+        echo "mariadb-upgrade NRS=${NEEDRESTART_SUSPEND:-} ${*: -4}" >> "$LOG"
+        if [[ $MODES == *" fail-mdb "* ]]; then return 100; fi
+        if [[ $MODES == *" fail-once "* && ! -f $TMP/failed-once ]]; then : > "$TMP/failed-once"; return 100; fi
+        : > "$TMP/upgraded"; return 0 ;;
+    esac
+    echo "apt-get $1" >> "$LOG"
+  }
+  rc=0; system_packages_update ${MODE_ARG:-optimize} || rc=$?
+  printf 'rc=%s\n' "$rc"
+  printf '%s\n' "${OPT_REPORT[@]}"
+)
+# The calls that matter, in order, on one line.
+mdb_calls() { grep -E '^(download|PAUSE|RESUME|mariadb-upgrade|wait|apt-get (upgrade|dist-upgrade|autoremove))' "$LOG" | sed -E 's/ NRS=.*//' | tr '\n' ','; }
+
+out=$(mdb_step db)
+check "mariadb due: download, pause, upgrade, wait for the server, resume, then everything else" \
+  test "$(mdb_calls)" = "download,wait 1,PAUSE,mariadb-upgrade,wait 300,RESUME,apt-get upgrade,apt-get dist-upgrade,apt-get autoremove,"
+check "mariadb due: exactly the due MariaDB packages, needrestart suspended" \
+  grep -qx 'mariadb-upgrade NRS=1 mariadb-common mariadb-server mysql-common galera-4' "$LOG"
+check "mariadb due: dependencies stay marked as automatic" grep -qx 'apt-mark auto mysql-common galera-4' "$LOG"
+check "mariadb due: the report names the packages and the pause" \
+  bash -c '[[ $1 == *rc=0* && $1 == *"MariaDB packages upgraded (mariadb-common mariadb-server mysql-common galera-4); PHP-FPM and nginx were paused for "* ]]' _ "$out"
+out=$(mdb_step)
+check "mariadb not running: nothing is paused, the normal upgrade runs" \
+  test "$(mdb_calls)" = "apt-get upgrade,apt-get dist-upgrade,apt-get autoremove,"
+out=$(mdb_step db noweb)
+check "database-only host: upgraded, and the report says there was no web tier to pause" has "$out" "no web tier to pause"
+out=$(mdb_step db fail-dl)
+check "a failed download never pauses the sites and upgrades nothing" test "$(mdb_calls)" = "download,"
+check "... and the run reports it" bash -c '[[ $1 == *rc=1* && $1 == *"download failed"* ]]' _ "$out"
+out=$(mdb_step db fail-once)
+check "a failed upgrade is repaired and retried before the sites resume" \
+  bash -c '[[ $1 == *rc=0* ]] && [[ $2 == "download,wait 1,PAUSE,mariadb-upgrade,mariadb-upgrade,wait 300,RESUME,apt-get upgrade,"* ]] && grep -qx "dpkg --configure -a" "$3"' _ "$out" "$(mdb_calls)" "$LOG"
+out=$(mdb_step db fail-mdb)
+check "an upgrade that keeps failing resumes the sites and leaves MariaDB alone" \
+  test "$(mdb_calls)" = "download,wait 1,PAUSE,mariadb-upgrade,mariadb-upgrade,wait 300,RESUME,"
+check "... and the run fails and says what was skipped" \
+  bash -c '[[ $1 == *rc=1* && $1 == *"other upgrades were skipped"* ]]' _ "$out"
+out=$(mdb_step db dead)
+check "a server that does not come back: the sites resume and the run fails" \
+  bash -c '[[ $1 == *rc=1* && $1 == *"does not answer after its package upgrade"* && $2 == *RESUME,* ]]' _ "$out" "$(mdb_calls)"
+out=$(mdb_step db nologin)
+check "a server root cannot query is not waited for with the sites down" \
+  bash -c '[[ $1 == *rc=0* && $2 != *"wait 300"* ]]' _ "$out" "$(mdb_calls)"
+out=$(mdb_step db fail-resume)
+check "a web tier that does not resume fails the run" bash -c '[[ $1 == *rc=1* && $1 == *"FAILED** to resume"* ]]' _ "$out"
+out=$(MODE_ARG=install mdb_step db)
+check "--basic on a live host pauses the sites the same way" has "$(mdb_calls)" "PAUSE,mariadb-upgrade,wait 300,RESUME,"
+plan=$(systemctl() { :; }; apt-get() { printf '%s\n' "$SIM_MDB"; }; system_packages_update_plan_text)
+check "the dry run announces the pause" has "$plan" "PHP-FPM and nginx pause while they upgrade"
+plan=$(systemctl() { return 1; }; apt-get() { printf '%s\n' "$SIM_MDB"; }; system_packages_update_plan_text)
+check "... only where MariaDB runs" lacks "$plan" "pause while"
+
+# No apt call of a run may restart services through needrestart (1.22.86).
+check "setup.sh suspends needrestart for the whole run" test "$NEEDRESTART_SUSPEND $NEEDRESTART_MODE" = "1 l"
+check "the suspension reaches child processes" test "$(bash -c 'echo "$NEEDRESTART_SUSPEND"')" = 1
+: > "$LOG"
+( wait_for_systemd() { :; }; needrestart() { echo "NRS=${NEEDRESTART_SUSPEND-unset} MODE=$NEEDRESTART_MODE $*" >> "$LOG"; }
+  restart_outdated_services )
+check "a fresh install still restarts outdated services on purpose" grep -qx 'NRS=unset MODE=a -r a -q' "$LOG"
+check "... and the suspension is back afterwards" test "$NEEDRESTART_SUSPEND" = 1
 
 # ---------------------------------------------------------------------------
 # apt mirror failover (the real code on temp copies of both source formats)
