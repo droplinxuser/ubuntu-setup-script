@@ -8,6 +8,39 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.87 (2026-12-21)
+
+Valkey stops writing snapshots nobody reads, and the nightly backup yields to
+the sites.  server-configs-nginx stays at 1.7.35.
+
+- **Valkey wrote a full snapshot every 5 minutes for nothing.**  Under the
+  clean-stop guard (the source-built `valkey-server` unit) a snapshot is
+  loaded only when a clean stop wrote it in its last 120 s; after a crash the
+  older one is moved aside.  The 5-minute snapshots were therefore never
+  read, and each was a fork and a full write of the dataset, up to 12 an
+  hour on a busy cache.  That server now runs `save ""` with
+  `shutdown-on-sigterm save force`: every clean stop or restart still writes
+  the snapshot, so the cache and sessions survive restarts, reboots and
+  rebuilds as before.  The running server gets the settings online, before
+  any restart.  A packaged or adopted Valkey or Redis has no guard and keeps
+  `save 300 1`, since after a crash its last snapshot is all it has.  The
+  build tool still counts such a host as persisting data, so it never
+  downgrades below the version that wrote the snapshot.  Checked on a real
+  Valkey: no file while running, a fresh one at stop, the keys back after
+  the start.
+- **The nightly backup ran at full priority.**  The 03:03 job now runs under
+  `nice -n 10` and `ionice -c2 -n7` (best effort, lowest level; not the idle
+  class, which could stall the dump behind a busy disk and hold its
+  consistent snapshot open).  A copy of the new line outside the managed
+  block is removed like the old one.
+- Looked at and left as they are, with the measurements: the per-minute
+  XenForo job runner's `find` walks about 27,000 entries in 25-30 ms on a
+  large board, and pruning it gained nothing measurable; OPcache's file
+  cache for the CLI saves about 20 ms per site per minute.  The PHP-FPM
+  `request_terminate_timeout` of 300 s stays: the FULLTEXT migration relies
+  on it.  `innodb_io_capacity` and the PHP-FPM worker count need live
+  measurements before they change.
+
 ## 1.22.86 (2026-12-18)
 
 `--optimize` no longer restarts live services by accident, and pauses the

@@ -385,6 +385,7 @@ check "cron strip keeps an operator job" has "$STRIP_OUT" "/usr/local/bin/operat
 STRIP_IN=$(cat <<'EOF'
 0 0 * * * /usr/bin/find /var/www -mindepth 1 -exec chown www-data:www-data {} \;
 3 3 * * * /usr/local/bin/mysqlbkup.sh 1>> /var/www/logs/mariadb/backup.log 2>&1
+3 3 * * * /usr/bin/nice -n 10 /usr/bin/ionice -c2 -n7 /usr/local/bin/mysqlbkup.sh 1>> /var/www/logs/mariadb/backup-niced.log 2>&1
 3 4 * * * /usr/local/bin/mysqlbkup.sh && rsync -a /srv/dump backup-a.example:
 4 4 4 * * /usr/bin/mariadb-check -Aas | mail root
 # 4 4 4 * * /usr/bin/mariadb-check -Aas
@@ -394,6 +395,7 @@ EOF
 STRIP_OUT=$(printf '%s\n' "$STRIP_IN" | cron_strip_legacy_jobs)
 check "cron strip drops a bare find -exec ... \\; chown" lacks "$STRIP_OUT" "www-data:www-data {} \\;"
 check "cron strip drops a bare mysqlbkup.sh with redirects" lacks "$STRIP_OUT" "backup.log"
+check "cron strip drops a copied 1.22.87 low-priority backup line" lacks "$STRIP_OUT" "backup-niced.log"
 check "cron strip keeps an operator's chained mysqlbkup.sh" has "$STRIP_OUT" "mysqlbkup.sh && rsync"
 check "cron strip keeps a piped mariadb-check" has "$STRIP_OUT" "-Aas | mail root"
 check "cron strip keeps a commented line" has "$STRIP_OUT" "# 4 4 4 * * /usr/bin/mariadb-check"

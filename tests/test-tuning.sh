@@ -62,6 +62,9 @@ source "$ROOT/setup.sh"
 # deliberately exercise failure paths, so drop the trap; set -e still catches
 # genuinely unexpected errors.
 trap - ERR
+# The host running the suite may itself run setup.sh's valkey unit (1.22.87: that
+# switches the snapshot settings): every test assumes none unless it stubs one.
+valkey_unit_is_ours() { return 1; }
 # The redo-log floor (1.22.52) reads the data directory's free space: fixed
 # below the 4 GB threshold so the planner cases do not follow the test
 # machine's disk; the floor checks set DATADIR_FREE_MB themselves.

@@ -45,6 +45,9 @@ check() {
   if "$@"; then t_pass "$desc"; else t_fail "$desc"; fi
 }
 not() { ! "$@"; }
+# The host running the suite may itself run setup.sh's valkey unit (1.22.87: that
+# switches the snapshot settings): every test assumes none unless it stubs one.
+valkey_unit_is_ours() { return 1; }
 has() { [[ $1 == *"$2"* ]]; }
 lacks() { [[ $1 != *"$2"* ]]; }
 line_in() { grep -qxF -- "$2" "$1"; }
@@ -137,7 +140,7 @@ fake_live_cli() { printf '%s\n' "$*" >> "$live_log"; printf 'OK\n'; }
 check "V1: valkey_live_persist_on sends every snapshot setting" valkey_live_persist_on fake_live_cli -s /run/x.sock
 check "V1: CONFIG SET save carries the schedule as one argument" line_in "$live_log" '-s /run/x.sock CONFIG SET save 300 1'
 check "V1: the restart paths set the schedule on the live server first" \
-  bash -c 'sed -n "/^optimize_valkey_tune()/,/^}/p" "$1" | grep -q "valkey_live_persist_on \"\$cli\" \"\${live_ep\[@\]}\"" && sed -n "/^install_valkey()/,/^}/p" "$1" | grep -q "valkey_live_persist_on"' _ "$ALL_SRC_FILE"
+  bash -c 'sed -n "/^optimize_valkey_tune()/,/^}/p" "$1" | grep -q "valkey_live_persist_on \"\${pguard\[@\]}\" \"\$cli\" \"\${live_ep\[@\]}\"" && sed -n "/^install_valkey()/,/^}/p" "$1" | grep -q "valkey_live_persist_on"' _ "$ALL_SRC_FILE"
 fake_loading_cli() { printf 'LOADING Valkey is loading the dataset in memory\n'; }
 check "V1: a server loading its snapshot counts as up for the restart probe" valkey_pong fake_loading_cli -s /run/x.sock
 fake_err_cli() { printf 'ERR unknown\n'; }
@@ -178,6 +181,10 @@ check "A14: a conf with no save line persists (Valkey's default RDB schedule)" t
 check "A14: an explicit save \"\" with appendonly no does not persist" test "$(vk_tool 'save ""\nappendonly no\n')" = "0:"
 check "V1: RDB-only (save 300 1) persists but does not pin the series" test "$(vk_tool 'save 300 1\nappendonly no\n')" = "1:"
 check "V1: AOF still pins the series of the server that wrote it" test "$(vk_tool 'save 300 1\nappendonly yes\n')" = "1:9.0"
+check "G1: save \"\" with shutdown-on-sigterm save persists (a snapshot at every stop: no downgrade)" \
+  test "$(vk_tool 'save ""\nappendonly no\nshutdown-on-sigterm save force\n')" = "1:"
+check "G1: save \"\" with shutdown-on-sigterm nosave does not persist" \
+  test "$(vk_tool 'save ""\nappendonly no\nshutdown-on-sigterm nosave force\n')" = "0:"
 check "V1: with persistence the build never goes below the data writer (downgrade refused)" \
   bash -c 'b=$(sed -n "/^cmd_build()/,/^}/p" "$1"); grep -q "persists && w=\$(data_writer)" <<<"$b" && grep -q "is older than" <<<"$b"' _ "$ROOT/tools/valkey-build.sh"
 check "V1: the BOLT private server and verify_binary keep --save ''" \
@@ -472,6 +479,37 @@ check "F2: --optimize and --valkey share the predicate and report the kept polic
 # F5: finite stop timeout and a shutdown save that never blocks the exit
 # ---------------------------------------------------------------------------
 check "F5: Valkey gets shutdown-on-sigterm default force" has "$(valkey_persist_lines)" "shutdown-on-sigterm default force"
+
+# ---------------------------------------------------------------------------
+# G1 (1.22.87): no periodic snapshots under the clean-stop guard
+# ---------------------------------------------------------------------------
+out=$(valkey_persist_lines guarded)
+check "G1: guarded: no periodic snapshots (save \"\")" has "$out" 'save ""'
+check "G1: guarded: the shutdown saves by flag, never blocking the exit" has "$out" "shutdown-on-sigterm save force"
+check "G1: guarded: no 5-minute schedule" lacks "$out" "save 300 1"
+check "G1: unguarded keeps the schedule" has "$(valkey_persist_lines)" "save 300 1"
+out=$(valkey_persist_runtime_settings guarded)
+check "G1: guarded online settings send save with an empty value" line_in <(printf '%s\n' "$out") "save"
+check "G1: guarded online settings never send the quotes" lacks "$out" 'save ""'
+: > "$live_log"
+check "G1: valkey_live_persist_on --guarded sends every setting" valkey_live_persist_on --guarded fake_live_cli -s /run/x.sock
+check "G1: CONFIG SET save gets an empty argument" line_in "$live_log" '-s /run/x.sock CONFIG SET save '
+check "G1: CONFIG SET shutdown-on-sigterm save force" line_in "$live_log" '-s /run/x.sock CONFIG SET shutdown-on-sigterm save force'
+g1_guard() ( G1_RC=$2; valkey_unit_is_ours() { return "$G1_RC"; }; valkey_rdb_guarded "$1" )
+check "G1: our valkey unit is guarded" g1_guard valkey 0
+check "G1: a packaged valkey unit is not" not g1_guard valkey 1
+check "G1: redis is never guarded" not g1_guard redis 0
+vf=$TMP/g1.conf
+printf 'port 6379\n' > "$vf"
+( valkey_unit_is_ours() { return 0; }; valkey_apply_config "$vf" valkey 512 allkeys-lru /run/valkey/valkey.sock adopt socket ) >/dev/null 2>&1
+check "G1: the guarded file gets save \"\"" line_in "$vf" 'save ""'
+check "G1: the guarded file gets the shutdown save" line_in "$vf" 'shutdown-on-sigterm save force'
+check "G1: the guarded file has one save line" test "$(grep -c '^save ' "$vf")" = 1
+printf 'port 6379\n' > "$vf"
+( valkey_unit_is_ours() { return 1; }; valkey_apply_config "$vf" valkey 512 allkeys-lru /run/valkey/valkey.sock adopt socket ) >/dev/null 2>&1
+check "G1: an unguarded file keeps save 300 1" line_in "$vf" 'save 300 1'
+check "G1: --optimize passes the guard to both live paths" \
+  test "$(sed -n '/^optimize_valkey_tune()/,/^}/p' "$ALL_SRC_FILE" | grep -c 'valkey_live_persist_on "${pguard\[@\]}"')" = 2
 : > "$live_log"
 valkey_live_persist_on fake_live_cli -s /run/x.sock
 check "F5: the live server gets it with the snapshot settings" line_in "$live_log" '-s /run/x.sock CONFIG SET shutdown-on-sigterm default force'

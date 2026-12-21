@@ -1839,13 +1839,30 @@ VALKEY_SAVE_SCHEDULE="300 1"
 # exit (`shutdown-on-sigterm default force`): a stop or reboot then never
 # hangs on a cache; the clean-stop guard (tools/valkey-build.sh post) sees
 # the stale snapshot and the next start begins empty.
-valkey_persist_lines() {
+#
+# 1.22.87: a server under that guard (the source-built valkey-server unit)
+# takes no periodic snapshots: `save ""` and `shutdown-on-sigterm save
+# force`.  The guard loads only a snapshot a clean stop wrote in its last
+# 120 s, so the 5-minute ones were never read; each was a fork and a full
+# write of the dataset (12 an hour on a busy cache) for nothing.  The
+# shutdown still saves, now because the flag says so rather than because a
+# schedule exists, so a clean restart keeps the cache and sessions as
+# before.  A packaged or adopted server has no guard and keeps the schedule:
+# after a crash its last snapshot is all it has.
+valkey_rdb_guarded() { [[ ${1:-} == valkey ]] && valkey_unit_is_ours; }
+valkey_persist_lines() { # [guarded]
+  if [[ ${1:-} == guarded ]]; then
+    printf '%s\n' 'save ""' 'appendonly no' 'rdbcompression yes' \
+      'rdb-save-incremental-fsync yes' 'stop-writes-on-bgsave-error no' 'shutdown-on-sigterm save force'
+    return 0
+  fi
   printf '%s\n' "save ${VALKEY_SAVE_SCHEDULE}" 'appendonly no' 'rdbcompression yes' \
     'rdb-save-incremental-fsync yes' 'stop-writes-on-bgsave-error no' 'shutdown-on-sigterm default force'
 }
 # The runtime-settable part, for CONFIG SET before a restart or instead of one.
-valkey_persist_runtime_settings() {
-  valkey_persist_lines | grep -v '^appendonly '
+# `save ""` goes out as `save` with an empty value (CONFIG SET save "").
+valkey_persist_runtime_settings() { # [guarded]
+  valkey_persist_lines "${1:-}" | grep -v '^appendonly ' | sed 's/^save ""$/save/'
 }
 
 # 0 when the operator's persistence of an adopted cache is kept (1.22.5
@@ -2000,7 +2017,11 @@ install_valkey() {
     valkey_build_start info "$socket" || { warn "Valkey did not start (journalctl -u valkey-server)"; return 1; }
   elif [[ $(file_md5 "$conf") != "$before" ]]; then
     if [[ -S $socket ]] && ! grep -qx '# setup.sh kept operator persistence' "$conf"; then
-      valkey_live_persist_on "$VALKEY_CLI_BIN" -s "$socket" || true
+      if valkey_rdb_guarded valkey; then
+        valkey_live_persist_on --guarded "$VALKEY_CLI_BIN" -s "$socket" || true
+      else
+        valkey_live_persist_on "$VALKEY_CLI_BIN" -s "$socket" || true
+      fi
     fi
     systemctl restart valkey-server
   fi
@@ -2029,7 +2050,8 @@ install_valkey() {
 # "protected-mode no" is upgraded without contradictory duplicates.
 # Operator directives outside the managed set survive.
 #
-# Persistence (1.22.5): RDB snapshots every 5 minutes (valkey_persist_lines)
+# Persistence (1.22.5): RDB snapshots every 5 minutes (valkey_persist_lines;
+# 1.22.87: only at shutdown under the clean-stop guard)
 # into dbfilename (dump.rdb unless the file names another) under dir (the
 # file's own, else /var/lib/KIND), no AOF.  An adopted server's RDB data is
 # therefore kept, not switched off as before.
@@ -2076,7 +2098,7 @@ valkey_apply_config() {
     if [[ -n $keep_persist ]]; then
       printf '%s\n' '# setup.sh kept operator persistence' "$keep_persist"
     else
-      valkey_persist_lines
+      if valkey_rdb_guarded "$kind"; then valkey_persist_lines guarded; else valkey_persist_lines; fi
     fi
     printf '%s\n' "dir ${dir}" "dbfilename ${dbfile}"
     case $tcp in
@@ -2184,12 +2206,14 @@ valkey_pong() { local cli=$1; shift; "$cli" "$@" ping 2>/dev/null | grep -qE "^(
 # CONFIG SET the snapshot schedule on the running server (CLI [ARGS...]),
 # so the shutdown of the restart that follows writes dump.rdb and the new
 # process reloads it.  Non-zero when one setting was refused.
-valkey_live_persist_on() { # cli [endpoint args...]
-  local cli=$1 k v; shift
+valkey_live_persist_on() { # [--guarded] cli [endpoint args...]
+  local mode='' cli k v
+  [[ ${1:-} == --guarded ]] && { mode=guarded; shift; }
+  cli=$1; shift
   while read -r k v; do
     [[ -n $k ]] || continue
     "$cli" "$@" CONFIG SET "$k" "$v" 2>/dev/null | grep -qx OK || return 1
-  done < <(valkey_persist_runtime_settings)
+  done < <(valkey_persist_runtime_settings "$mode")
   return 0
 }
 

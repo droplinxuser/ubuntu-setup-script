@@ -261,6 +261,8 @@ check "cron: default is ANALYZE, logged to the setup log dir" has "$c" "4 4 4 * 
 check "cron: no /dev/null for the check any more" lacks "$(grep mariadb-check "$CRONF")" "/dev/null"
 check "cron: exactly one mariadb-check line" eq "$(grep -c mariadb-check "$CRONF")" 1
 check "cron: the backup line is kept" has "$c" "/usr/local/bin/mysqlbkup.sh"
+check "cron: the backup runs at low CPU and disk priority (1.22.87)" has "$c" "3 3 * * * /usr/bin/nice -n 10 /usr/bin/ionice -c2 -n7 /usr/local/bin/mysqlbkup.sh 1>> "
+check "cron: exactly one backup line after the priority change" eq "$(grep -c mysqlbkup.sh "$CRONF")" 1
 check "cron: operator lines outside the block are kept" has "$c" 'MAILTO=""'
 check "cron: the check log is covered by the managed logrotate glob" \
   has "$(declare -f configure_logrotate)" '/var/www/logs/*/*.log'

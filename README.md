@@ -170,7 +170,7 @@ What `--basic` does:
 | DNS | drop-in with `8.8.8.8`, `1.1.1.1`, `Domains=~.` (default route, not just fallback) |
 | Packages | mirror failover (configured mirror, then `archive.ubuntu.com`, `mirrors.edge.kernel.org`; see `--optimize` step 0), then the `--optimize` package step: `apt-get update`, `upgrade`, `dist-upgrade`, `autoremove --purge`, `autoclean`, `clean`, `systemctl daemon-reload`, needrestart restarts. A failed `apt-get update` stops the install. Installs basic tools, `cron`, `logrotate` (never `unattended-upgrades`) |
 | OS profile | sysctl, PAM limits, governor, THP `madvise`, udev I/O rules (see [Hardware profile](#hardware-profile)) |
-| Root crontab | `/var/www` ownership repair (skips logs and `wp-config.php`); Cloudflare IP refresh; MariaDB backup at 03:03; monthly online `mariadb-check -a` (log: `/var/www/logs/mariadb/check.log`); `wp-cron.php` every 5 min |
+| Root crontab | `/var/www` ownership repair (skips logs and `wp-config.php`); Cloudflare IP refresh; MariaDB backup at 03:03 (low CPU and disk priority: `nice -n 10`, `ionice -c2 -n7`); monthly online `mariadb-check -a` (log: `/var/www/logs/mariadb/check.log`); `wp-cron.php` every 5 min |
 | Firewall (UFW) | deny in, allow out, `ufw limit` on every effective SSH port, 80/443 open |
 | State | originals saved under `/var/lib/setup.sh` for `--purge basic` |
 
@@ -859,7 +859,7 @@ series.
 | Unit | `valkey-server.service` (alias `valkey.service`), `Type=notify`, `User=valkey`, `ProtectSystem=strict`, `NoNewPrivileges`, `MemoryDenyWriteExecute`, `NoExecPaths=/` with limited `ExecPaths`, `LimitNOFILE=524288` |
 | Config | `/etc/valkey/valkey.conf` (seeded if missing) |
 | Network | socket only: `unixsocket /run/valkey/valkey.sock` mode 770, `port 0`, loopback bind, `protected-mode` |
-| Persistence | RDB every 5 min when a key changed (`save 300 1`) and at clean shutdown, `appendonly no`; survives restarts, reboots and rebuilds. After a crash, OOM kill or power loss the cache starts empty (snapshot moved to `dump.rdb.unclean-<UTC>`, 2 kept). `TimeoutStopSec=300` and `shutdown-on-sigterm default force` keep a final save from hanging a stop |
+| Persistence | RDB at every clean stop or restart (`shutdown-on-sigterm save force`), no periodic snapshots (`save ""`: only a clean stop's snapshot is ever loaded), `appendonly no`; survives restarts, reboots and rebuilds. A packaged or adopted server keeps `save 300 1`. After a crash, OOM kill or power loss the cache starts empty (snapshot moved to `dump.rdb.unclean-<UTC>`, 2 kept). `TimeoutStopSec=300` and `shutdown-on-sigterm default force` keep a final save from hanging a stop |
 | `maxclients` | PHP workers x 4 + 2000, minimum 10000 |
 | Other | `tcp-backlog`, `hz 10`, lazy-free |
 

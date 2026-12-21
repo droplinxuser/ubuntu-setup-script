@@ -27,7 +27,8 @@
 #                                  valkey_apply_config owns the managed keys
 #
 # Version policy.  Valkey keeps RDB snapshots by default (1.22.5: save 300 1,
-# appendonly no).  An RDB written by an older Valkey loads in every newer
+# appendonly no; 1.22.87 under the clean-stop guard: save "" with
+# shutdown-on-sigterm save, a snapshot at every stop only).  An RDB written by an older Valkey loads in every newer
 # one, so RDB never pins the series: the newest release is safe to run.
 # Only a downgrade is unsafe (an older server cannot load a newer RDB/AOF),
 # so a host whose valkey.conf persists data (save or appendonly) never goes
@@ -164,13 +165,16 @@ restart_checked() {
 
 # True when valkey.conf keeps data across restarts (RDB snapshots or AOF).
 # A conf with no `save` line runs Valkey's default RDB schedule, so it
-# persists; only an explicit `save ""` turns RDB off (1.22.5).
+# persists; only an explicit `save ""` turns RDB off (1.22.5).  1.22.87: a
+# `save ""` with `shutdown-on-sigterm save` (setup.sh's choice under the
+# clean-stop guard) still writes dump.rdb at every stop, so it persists.
 persists() {
-  local save aof
+  local save aof sig
   [[ -f $VALKEY_CONF ]] || return 1
   save=$(awk '$1 == "save" { n++; $1 = ""; v = $0 } END { if (n == 0) print "default"; else { gsub(/^ +|"/, "", v); print v } }' "$VALKEY_CONF")
   aof=$(awk '$1 == "appendonly" { v = $2 } END { print v }' "$VALKEY_CONF")
-  [[ -n $save || ${aof,,} == yes ]]
+  sig=$(awk '$1 == "shutdown-on-sigterm" { $1 = ""; v = $0 } END { print tolower(v) }' "$VALKEY_CONF")
+  [[ -n $save || ${aof,,} == yes || " $sig " == *" save "* ]]
 }
 
 # "source:version" of the server whose data a persisting host keeps: our

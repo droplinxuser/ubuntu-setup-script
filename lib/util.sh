@@ -816,6 +816,7 @@ cron_strip_legacy_jobs() {
     $6 == "/usr/bin/find" && $7 ~ /^\/var\/www\/?$/ && cmd ~ /chown/ { next }
     $6 == "/usr/bin/mariadb-check" { next }
     $6 == "/usr/local/bin/mysqlbkup.sh" { next }
+    $6 == "/usr/bin/nice" && cmd ~ /^[[:space:]]*\/usr\/bin\/nice -n 10 \/usr\/bin\/ionice -c2 -n7 \/usr\/local\/bin\/mysqlbkup\.sh/ { next }
     { print }
   '
 }
@@ -917,7 +918,9 @@ write_cron() {
   fi
   if cron_mariadb_configured; then
     mariadb_cron=1
-    lines+=("3 3 * * * /usr/local/bin/mysqlbkup.sh 1>> ${LOG_ROOT}/mariadb/backup.log 2>> ${LOG_ROOT}/mariadb/backup-err.log")
+    # 1.22.87: at low CPU and disk priority (best-effort class, lowest level, not idle: an idle-class dump could
+    # stall behind a busy disk and hold its --single-transaction snapshot open for hours)
+    lines+=("3 3 * * * ${CRON_BACKUP_PRIO} /usr/local/bin/mysqlbkup.sh 1>> ${LOG_ROOT}/mariadb/backup.log 2>> ${LOG_ROOT}/mariadb/backup-err.log")
     lines+=("$(mariadb_check_cron_line)")
   fi
   # WordPress cron: only when the hardening step disabled WP-Cron in at least

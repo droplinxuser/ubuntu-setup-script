@@ -2783,8 +2783,15 @@ optimize_valkey_tune() {
   fi
   local keep_persist=0
   grep -qx "# setup.sh kept operator persistence" "$conf" && keep_persist=1
-  if (( ! keep_persist )); then
+  # 1.22.87: under the clean-stop guard only the shutdown snapshot is ever loaded (valkey_rdb_guarded)
+  local pguard=() pmode=''
+  if valkey_rdb_guarded "$kind"; then pguard=(--guarded); pmode=guarded; fi
+  if (( ! keep_persist )) && [[ -n $pmode ]]; then
+    opt_report "- Persistence: an RDB snapshot on every clean stop or restart (\`shutdown-on-sigterm save force\`, \`$(valkey_conf_get "$conf" dir)/$(valkey_conf_get "$conf" dbfilename)\`), so the cache and sessions survive restarts, reboots and rebuilds; no periodic snapshots (\`save \"\"\`): only a clean stop's snapshot is ever loaded, so they cost a fork and a full write each for nothing"
+  elif (( ! keep_persist )); then
     opt_report "- Persistence: RDB snapshot every 5 minutes when a key changed (\`save ${VALKEY_SAVE_SCHEDULE}\`, \`$(valkey_conf_get "$conf" dir)/$(valkey_conf_get "$conf" dbfilename)\`) and on every clean restart, so the cache and sessions survive restarts, reboots and rebuilds; a failed snapshot never stops writes"
+  fi
+  if (( ! keep_persist )); then
     opt_report "- Snapshot loaded only after a clean stop: after a crash, an OOM kill, kill -9 or a power loss the ${kind} starts empty (the older snapshot is moved aside to \`$(valkey_conf_get "$conf" dbfilename).unclean-<UTC time>\`, the 2 newest kept), so stale entries never contradict the database; a stop waits at most 300 s for the final save"
   fi
   valkey_cow_report "$max_mb"
@@ -2860,10 +2867,10 @@ optimize_valkey_tune() {
         opt_report "- Online \`CONFIG SET ${k} ${v}\` failed; a restart is required"
         break
       fi
-    done < <(valkey_runtime_settings "$max_mb" "$policy"; (( keep_persist )) || valkey_persist_runtime_settings)
+    done < <(valkey_runtime_settings "$max_mb" "$policy"; (( keep_persist )) || valkey_persist_runtime_settings "$pmode")
     # The running server gets the snapshot schedule before any port change,
     # so a restart that follows still saves on shutdown (F22).
-    if (( ! keep_persist )) && ! valkey_live_persist_on "$cli" "${live_ep[@]}"; then
+    if (( ! keep_persist )) && ! valkey_live_persist_on "${pguard[@]}" "$cli" "${live_ep[@]}"; then
       opt_report "- **WARNING**: the running ${kind} refused the snapshot settings (CONFIG SET save); a restart may not save the cache first"
     fi
     # The port changes online only when no restart is forced (a socket
@@ -2900,7 +2907,7 @@ optimize_valkey_tune() {
   if (( active )); then
     # The running server gets the snapshot schedule first, so its shutdown
     # writes dump.rdb and the restarted one reloads the cache and sessions.
-    if (( ! keep_persist )) && ! valkey_live_persist_on "$cli" "${live_ep[@]}"; then
+    if (( ! keep_persist )) && ! valkey_live_persist_on "${pguard[@]}" "$cli" "${live_ep[@]}"; then
       opt_report "- **WARNING**: the running ${kind} did not take the snapshot settings before the restart; its shutdown may not save the cache (it then restarts empty)"
     fi
     valkey_tune_restart "$unit" "$conf_dir" "$kind" "${kind}-systemd" valkey_restart_probe "$cli" "$socket_path" \

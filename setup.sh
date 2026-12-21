@@ -42,7 +42,7 @@ umask 022
 export LC_ALL=C.UTF-8
 
 readonly SCRIPT_NAME="${0##*/}"
-readonly SCRIPT_VERSION="1.22.86"
+readonly SCRIPT_VERSION="1.22.87"
 # Congestion control and qdisc for the OS profile.  The profile is
 # hardware-derived on a fresh install and on --optimize alike (1.22.57,
 # tuning_env_reset): a TCP_CC/QDISC line in /etc/default/setup-tuning or
@@ -303,6 +303,8 @@ readonly CRON_WP_CRON='/usr/bin/find /var/www -maxdepth 6 -type f -name wp-confi
 # inside the minute; XenForo's own job lock prevents overlapping runners.
 # No "%" may appear here: crontab treats it as a newline.
 readonly CRON_XF_JOBS='/usr/bin/find /var/www -maxdepth 6 -type f -path "*/src/config.php" ! -path "*/mysql_database/*" ! -path "*/backup*/*" ! -path "*/.old/*" -exec /usr/bin/dirname {} \; | while IFS= read -r d; do r=$(/usr/bin/dirname "$d"); [ -f "$r/cmd.php" ] && [ -f "$d/XF.php" ] && /usr/sbin/runuser -u www-data -- /usr/bin/php "$r/cmd.php" xf:run-jobs --max-execution-time=50 >/dev/null 2>&1; done'
+# The nightly backup's priority prefix (1.22.87, write_cron).
+readonly CRON_BACKUP_PRIO='/usr/bin/nice -n 10 /usr/bin/ionice -c2 -n7'
 readonly MARIADB_BEGIN="# BEGIN setup.sh managed mariadb"
 readonly MARIADB_END="# END setup.sh managed mariadb"
 readonly ES_BEGIN="# BEGIN setup.sh managed elasticsearch"
