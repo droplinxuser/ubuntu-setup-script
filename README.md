@@ -1013,10 +1013,12 @@ Choices (never secrets) are stored in `/etc/default/setup-tuning`
   the board publishes) and `<prefix>_typing` (browsers publish, no presence);
   `json_object` only, no join/leave, tokens required.
   `websocket.message_size_limit` is 16384 when every board runs add-on 1.1.2+,
-  else 65536.
+  else 65536.  `http_stream` is on (request body 16384): add-on 1.23.11+ asks
+  there once per page for the online numbers.
 - **nginx**: `include h5bp/location/xf_centrifugo.conf;` between
   `# BEGIN/END setup.sh centrifugo` markers in each add-on vhost's 443 block:
-  `/connection/websocket`, GET only, via `h5bp/proxy_ws_lean.conf`.  A block
+  `/connection/websocket` (GET only) and `/connection/http_stream` (POST only),
+  via `h5bp/proxy_ws_lean.conf`.  A block
   with its own such location is left alone.  Changes are tested with
   `nginx -t`, rolled back on failure, then one reload.
 - **XenForo**: between `// BEGIN/END setup.sh centrifugo` in `src/config.php`,

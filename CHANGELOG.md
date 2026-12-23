@@ -8,6 +8,18 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.88 (2026-12-23)
+
+Faster first online numbers with USS Accelerator 1.23.11 and newer.  Needs
+server-configs-nginx 1.7.36.
+
+- **Centrifugo: HTTP streaming is on** (`http_stream`, request body 16384).
+  The add-on asks there once per page for the online numbers with one POST,
+  so they no longer wait for the WebSocket.  Tokens and origins are checked
+  as on the WebSocket, and nginx passes only the exact path, POST only.  The
+  first run after the update restarts Centrifugo once; browsers reconnect by
+  themselves.
+
 ## 1.22.87 (2026-12-21)
 
 Valkey stops writing snapshots nobody reads, and the nightly backup yields to

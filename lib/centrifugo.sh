@@ -516,6 +516,10 @@ centrifugo_render_config() {
   done
   printf '\n    ]\n  },\n'
   printf '  "websocket": { "message_size_limit": %s },\n' "$(centrifugo_ws_message_limit)"
+  # HTTP streaming (1.22.88): the add-on (1.23.11+) asks once per page for the
+  # online numbers over one POST, before its WebSocket is up.  Same token and
+  # Origin checks; nginx passes the exact path (server-configs-nginx 1.7.36).
+  printf '  "http_stream": { "enabled": true, "max_request_body_size": 16384 },\n'
   printf '  "http_api": {\n    "key": "%s",\n    "insecure": false\n  },\n' "$CF_API_KEY"
   printf '  "admin": { "enabled": false },\n  "prometheus": { "enabled": false },\n'
   printf '  "health": { "enabled": true },\n  "swagger": { "enabled": false },\n'

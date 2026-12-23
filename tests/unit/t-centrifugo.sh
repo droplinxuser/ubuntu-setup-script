@@ -575,7 +575,7 @@ CJ=$TMP/config.json
 centrifugo_render_config > "$CJ"
 check "config: valid JSON" eq "$(cfj "$CJ" 'print 1')" 1
 check "config: exactly the expected top-level keys" \
-  eq "$(cfj "$CJ" 'print join(",", sort keys %$d)')" "admin,channel,client,debug,health,http_api,http_server,log,prometheus,swagger,usage_stats,websocket"
+  eq "$(cfj "$CJ" 'print join(",", sort keys %$d)')" "admin,channel,client,debug,health,http_api,http_server,http_stream,log,prometheus,swagger,usage_stats,websocket"
 check "config: both listeners on 127.0.0.1, ws 8000, internal 8001 (a string, as v6 types it)" \
   bash -c '[[ $(perl -MJSON::PP -e "local \$/; my \$d = decode_json(<>); my \$h = \$d->{http_server}; print join(q(,), @\$h{qw(address port internal_address internal_port)})" "$1") == "127.0.0.1,8000,127.0.0.1,8001" ]] && grep -qF "\"internal_port\": \"8001\"" "$1"' _ "$CJ"
 check "config: client and API insecure flags are false" \
@@ -595,6 +595,8 @@ check "config: the main namespace is server-publish only with presence; the typi
   "1,1,0,0,0,json_object;0,0,1,0,0,json_object"
 check "config: a browser message is capped at 16384 bytes (websocket.message_size_limit)" \
   eq "$(cfj "$CJ" 'print $d->{websocket}{message_size_limit}')" 16384
+check "config: HTTP streaming is on, its request body capped at 16384 bytes (1.22.88)" \
+  eq "$(cfj "$CJ" 'print $d->{http_stream}{enabled} ? 1 : 0, ",", $d->{http_stream}{max_request_body_size}')" 1,16384
 check "config: the main namespace keeps a 32-message, 120 s history with force_recovery (reconnect recovery, 1.22.73); the typing twin keeps none" \
   eq "$(cfj "$CJ" 'my $n = $d->{channel}{namespaces}; print join(",", $n->[0]{force_recovery} ? 1 : 0, $n->[0]{history_size}, $n->[0]{history_ttl}, exists $n->[1]{history_size} ? 1 : 0)')" "1,32,120s,0"
 check "config: nothing grants a client publish/subscribe without a token" not grep -q 'for_client' "$CJ"

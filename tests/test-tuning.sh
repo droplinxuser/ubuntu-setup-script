@@ -7993,6 +7993,8 @@ check_tree "centrifugo nginx: upstream xf_centrifugo is 127.0.0.1:8000, no keepa
   bash -c 'b=$(awk "/^upstream xf_centrifugo/,/^}/" "$1/http.d/xf_centrifugo.conf"); grep -qE "^ +server 127\.0\.0\.1:8000;" <<<"$b" && ! grep -q keepalive <<<"$b"' _ "$NGINX_TREE"
 check_tree "centrifugo nginx: one exact GET-only location with the lean include and no header of its own" \
   bash -c 'f=$1/h5bp/location/xf_centrifugo.conf; grep -qx "location = /connection/websocket {" "$f" && grep -qx "    limit_except GET { deny all; }" "$f" && grep -qx "    include h5bp/proxy_ws_lean.conf;" "$f" && grep -qx "    proxy_pass http://xf_centrifugo;" "$f" && ! grep -qE "^[^#]*proxy_set_header" "$f"' _ "$NGINX_TREE"
+check_tree "centrifugo nginx: HTTP streaming is one exact POST-only location with a 16k body (1.7.36)" \
+  bash -c 'b=$(awk "/^location = \/connection\/http_stream \{/,/^}/" "$1/h5bp/location/xf_centrifugo.conf"); grep -qx "    limit_except POST { deny all; }" <<<"$b" && grep -qx "    client_max_body_size 16k;" <<<"$b" && grep -qx "    proxy_pass http://xf_centrifugo;" <<<"$b"' _ "$NGINX_TREE"
 check_tree "centrifugo nginx: proxy_ws_lean.conf sends exactly proxy_ws.conf's headers" \
   bash -c 'diff <(grep -E "^proxy_set_header" "$1/h5bp/proxy_ws.conf") <(grep -E "^proxy_set_header" "$1/h5bp/proxy_ws_lean.conf") >/dev/null' _ "$NGINX_TREE"
 check_tree "centrifugo nginx: the lean tunnel buffer is 8k, no proxy_buffers / busy size" \
