@@ -8,6 +8,12 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.90 (2026-12-24)
+
+- **Fixed: 1.22.89 still installed server-configs-nginx 1.7.36.**  Its pin had
+  not been moved, so the new level for style sheets was written and never
+  read.  The pin is now 1.7.37 (tools/pin-trees.sh).
+
 ## 1.22.89 (2026-12-24)
 
 Smaller XenForo style sheets.  Needs server-configs-nginx 1.7.37; with an
