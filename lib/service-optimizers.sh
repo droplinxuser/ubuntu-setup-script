@@ -49,8 +49,10 @@ php_fpm_reload_verified() { # X.Y
 }
 # php_queue_live PATH: the accept queue's current limit (ss Send-Q), empty
 # when nothing listens there.
+# awk reads to the end: leaving early killed ss with SIGPIPE about one time in
+# four, and pipefail made that a failure of the whole run (1.22.89).
 php_queue_live() {
-  ss -xlH 2>/dev/null | awk -v p="$1" '$5 == p { print $4; exit }'
+  ss -xlH 2>/dev/null | awk -v p="$1" '$5 == p && !n++ { print $4 }'
 }
 # php_queue_resize PID PATH N: listen() again with N on the Unix socket PATH
 # that process PID has open (pidfd_getfd, Linux 5.6+; the syscall numbers are

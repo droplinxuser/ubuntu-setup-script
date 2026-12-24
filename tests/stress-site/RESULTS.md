@@ -7,6 +7,30 @@ every one is still in git history, for example
 `git show b066be9:tests/stress-site/RESULTS.md` (sections back to 1.19.1)
 or `git show b066be9:tests/stress-site/AUDIT-20261130-1.22.36.md`.
 
+## 1.22.89 style sheet compression — Xeon E-2236 (2026-12-24)
+
+XenForo 2.3.14 with a Redis CSS cache, one 346 KB sheet, HTTPS on loopback,
+clock pinned at 3.6 GHz, 5 rounds with rotated order, wrk 4 threads / 5 s,
+medians, no errors.  "All plain" means PHP never gets `gzip`, so nginx
+compresses every answer.
+
+| Request | ready gzip (today) | all plain, Brotli 1 | all plain, Brotli 5 |
+|---|---:|---:|---:|
+| sheet size | 48.4 KB | 58-68 KB | 43.5 KB |
+| guest, cached, 64 conn: req/s | 28,391 | 4,580 | 1,021 |
+| guest, cached: p50 / p99 | 1.66 / 3.31 ms | 11.9 / 26.1 ms | 61.1 / 104 ms |
+| guest, cached: nginx CPU | 0.11 ms | 1.59 ms | 7.71 ms |
+| member, not cached, 32 conn: req/s | 1,116 | 860 | 503 |
+| member, not cached: p50 / p99 | 28.5 / 33.4 ms | 36.9 / 45.0 ms | 61.6 / 89.2 ms |
+| one request, unloaded, member | 5.8 ms | 7.5 ms | 12.5 ms |
+| guest home page: req/s | 41,939 | 40,892 | 39,053 (ranges overlap) |
+
+- **Rejected:** Brotli 5 for every sheet: 5 KB less for 96 % less throughput.
+- **Shipped:** level 5 only where nginx compresses a sheet anyway (no ready
+  gzip copy yet).  With and without it, 5 rounds, sheets with a ready copy and
+  the home page: guest sheet 28,693 / 28,890 req/s, uncached sheet 1,118 /
+  1,115, guest home 42,783 / 42,019; all ranges overlap.
+
 ## 1.22.83 `sql=` import, old and new — EPYC 7401P, 12 threads (2026-12-16)
 
 Private MariaDB 11.8.6 on 6 cores / 12 threads, NVMe.  Synthetic forum dump:

@@ -8,6 +8,29 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.89 (2026-12-24)
+
+Smaller XenForo style sheets.  Needs server-configs-nginx 1.7.37; with an
+older tree the new file is written and not read.
+
+- **Style sheets (`/css.php`) that nginx compresses itself get Brotli level
+  5**, everything else stays at level 1.  The Redis cache add-on keeps
+  a ready gzip copy of each large sheet, which is sent as is.  Until that copy
+  exists, just after a style change, a member's request was answered with
+  Brotli level 1, and Cloudflare may keep that answer for a year: 58-68 KB for
+  a sheet that is 48 KB with gzip and 43 KB with level 5.  The level is in
+  `snippets/brotli_css.conf`, which goes away with `http.d/brotli.conf` when
+  the nginx binary has no Brotli.
+- **Measured** (Xeon E-2236, clock pinned at 3.6 GHz, 5 rotated rounds): no
+  measurable change for guest pages and for sheets with a ready gzip copy.
+  Level 5 for every request was rejected.  Table in
+  tests/stress-site/RESULTS.md.
+- A copy Cloudflare already holds stays as it is until the style changes or
+  the cache is purged.
+- **Fixed: reading PHP's queue could fail by chance.**  `php_queue_live`
+  stopped reading `ss` early, which ended it with SIGPIPE in 49 of 200 tries
+  on the test host; under `pipefail` that can end the run (exit 141).
+
 ## 1.22.88 (2026-12-23)
 
 Faster first online numbers with USS Accelerator 1.23.11 and newer.  Needs

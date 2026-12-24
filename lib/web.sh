@@ -3268,6 +3268,25 @@ nginx_brotli_level() {
   printf '%s' "$level"
 }
 
+# Level for XenForo's style sheets (/css.php) alone, 1.22.89: at least 5.
+# Only sheets PHP sends plain are compressed here: the cache add-on's ready
+# gzip copy passes as is.  Cloudflare may keep such an answer for a year, so
+# size counts: 58-68 KB at level 1, 43 KB at level 5 (gzip copy: 48 KB), for
+# about 5 ms more, once.  RESULTS.md 1.22.89.
+nginx_brotli_css_level() {
+  local level
+  level=$(nginx_brotli_level)
+  (( level >= 5 )) || level=5
+  printf '%s' "$level"
+}
+
+# Move a Brotli file this script wrote to /tmp (never deleted); 1 when there
+# is none.  Prints the new place.
+nginx_brotli_retire() {
+  [[ -f $1 ]] && grep -q '^# Managed by setup.sh' "$1" 2>/dev/null || return 1
+  preserve_to_tmp "$1" 2>/dev/null || true
+}
+
 ensure_nginx_compression() {
   local target=${1:-/etc/nginx}
   local conf="${target}/nginx.conf"
@@ -3320,12 +3339,25 @@ EOT
       chmod 644 "${target}/http.d/brotli.conf"
       changed=1
     fi
+    # Read by `location = /css.php` in h5bp/xf2.conf through a wildcard
+    # include, so a tree without this file loads as well.
+    mkdir -p "${target}/snippets"
+    tmp=$(tmp_file)
+    printf '# Managed by setup.sh: Brotli level of the style sheets (/css.php).\nbrotli_comp_level %s;\n' \
+      "$(nginx_brotli_css_level)" > "$tmp"
+    if commit_if_changed "${target}/snippets/brotli_css.conf" "$tmp"; then
+      chmod 644 "${target}/snippets/brotli_css.conf"
+      changed=1
+    fi
   elif (( brc == 1 )) && [[ -f "${target}/http.d/brotli.conf" ]] \
        && grep -q '^# Managed by setup.sh' "${target}/http.d/brotli.conf" 2>/dev/null; then
     # This binary does not know the brotli directives; the managed stanza
     # would fail the whole tree.  Moved to /tmp (never deleted).
     moved=$(preserve_to_tmp "${target}/http.d/brotli.conf" 2>/dev/null || true)
     [[ -n $moved ]] && info "Moved http.d/brotli.conf to ${moved}: the nginx binary has no Brotli"
+    changed=1
+  fi
+  if (( brc == 1 )) && moved=$(nginx_brotli_retire "${target}/snippets/brotli_css.conf"); then
     changed=1
   fi
 
@@ -3343,6 +3375,7 @@ EOT
         sed 's/^/  /' "$testlog" >&2 || true
         moved=$(preserve_to_tmp "${target}/http.d/brotli.conf" 2>/dev/null || true)
         [[ -n $moved ]] && info "Moved rejected compression file to ${moved}"
+        nginx_brotli_retire "${target}/snippets/brotli_css.conf" >/dev/null || true
         NGINX_BROTLI_OK=0
         changed=1
         if ! nginx_test_tree "$conf" >/dev/null 2>&1; then

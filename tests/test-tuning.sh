@@ -4196,6 +4196,15 @@ rm -f "$bt/http.d/brotli_conf"
 ( NGINX_TEST_BIN=nb_filter ensure_nginx_compression "$bt" ) >/dev/null 2>&1 || true
 check "brotli.conf without a template has no brotli_static" not grep -q 'brotli_static' "$bt/http.d/brotli.conf"
 check "brotli.conf without a template still turns dynamic Brotli on" grep -qx 'brotli on;' "$bt/http.d/brotli.conf"
+# 1.22.89: the style sheets have a level of their own, in a file only
+# location = /css.php reads.
+check "nginx_brotli_css_level is 5, and follows a higher SETUP_BROTLI_LEVEL" \
+  test "$(nginx_brotli_css_level)/$(SETUP_BROTLI_LEVEL=7 nginx_brotli_css_level)/$(SETUP_BROTLI_LEVEL=2 nginx_brotli_css_level)" = 5/7/5
+check "snippets/brotli_css.conf sets level 5 for the style sheets" grep -qx 'brotli_comp_level 5;' "$bt/snippets/brotli_css.conf"
+check "http.d/brotli.conf keeps level 1 beside it" grep -qx 'brotli_comp_level 1;' "$bt/http.d/brotli.conf"
+( NGINX_TEST_BIN=nb_dynamic ensure_nginx_compression "$bt" ) >/dev/null 2>&1 || true
+check "without static Brotli both managed files go" \
+  bash -c '! test -e "$1/http.d/brotli.conf" && ! test -e "$1/snippets/brotli_css.conf"' _ "$bt"
 unset bt; unset -f nb_filter
 unset -f zt_no_install nb_static nb_dynamic nb_rc
 
@@ -5390,6 +5399,9 @@ if (( EUID == 0 )) && command -v ss >/dev/null && [[ -r /proc/net/unix ]]; then
   for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -n $(php_queue_live "$qsock") ]] && break; sleep 0.2; done
   q0=$(php_queue_live "$qsock"); php_queue_resize "$qpid" "$qsock" 300 || true
   check "PHP queue: a running process's socket really changes (4096 -> 300)" test "$q0/$(php_queue_live "$qsock")" = 4096/300
+  qbad=0
+  for _ in {1..60}; do ( php_queue_live "$qsock" >/dev/null ) || qbad=$(( qbad + 1 )); done
+  check "PHP queue: reading a live queue never fails (ss is not cut off)" test "$qbad" = 0
   kill "$qpid" 2>/dev/null || true; wait "$qpid" 2>/dev/null || true
 fi
 unset -f queue_case
