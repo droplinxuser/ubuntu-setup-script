@@ -7,6 +7,24 @@ every one is still in git history, for example
 `git show b066be9:tests/stress-site/RESULTS.md` (sections back to 1.19.1)
 or `git show b066be9:tests/stress-site/AUDIT-20261130-1.22.36.md`.
 
+## 1.22.91: Centrifugo's addresses refuse other methods without a log line (2026-12-25)
+
+server-configs-nginx 1.7.37 (`limit_except`, 403) against 1.7.38 (`return
+405`).  Xeon E-2236, `set-clock.sh 3600`, a separate nginx 1.31.11 per arm with
+one worker on its own core, a stub behind it instead of Centrifugo, 24
+keep-alive connections, 5 rounds of 2 s with the order swapped each round.
+Medians:
+
+| request to /connection/http_stream | arm | req/s | p50 | p99 |
+|---|---|---|---|---|
+| POST (served) | 1.7.37 | 47,406 | 504 us | 555 us |
+| POST (served) | 1.7.38 | 46,660 | 512 us | 560 us |
+| GET (refused) | 1.7.37 | 86,231 | 277 us | 298 us |
+| GET (refused) | 1.7.38 | 110,663 | 216 us | 235 us |
+
+A served request costs about 0.3 us more; each page asks once.  The refused
+requests wrote 140 MB of error log on 1.7.37 and nothing on 1.7.38.
+
 ## 1.22.89 style sheet compression — Xeon E-2236 (2026-12-24)
 
 XenForo 2.3.14 with a Redis CSS cache, one 346 KB sheet, HTTPS on loopback,

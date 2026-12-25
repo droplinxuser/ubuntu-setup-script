@@ -8,6 +8,16 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.91 (2026-12-25)
+
+- **Pin server-configs-nginx 1.7.38**: a request with the wrong method to
+  Centrifugo's two public addresses gets a 405 and no longer writes "access
+  forbidden by rule" to the error log.  What the addresses accept is unchanged.
+- **Measured** (Xeon E-2236, clock pinned at 3.6 GHz, one nginx worker, 5
+  rotated rounds): refused requests 86,231 -> 110,663 a second, the add-on's
+  own POST 47,406 -> 46,660 (-1.6 %, 0.3 microseconds each).  Table in
+  tests/stress-site/RESULTS.md.
+
 ## 1.22.90 (2026-12-24)
 
 - **Fixed: 1.22.89 still installed server-configs-nginx 1.7.36.**  Its pin had

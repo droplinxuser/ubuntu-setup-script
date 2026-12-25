@@ -4,7 +4,8 @@
 # `deny all`.  nginx logs "access forbidden by rule" at error level for each
 # `deny` hit, so scanner probes filled the error log; a `return 404` logs
 # nothing and is still counted by the 404 limiter.  Method restrictions
-# (limit_except ... { deny all; }) are not paths and keep their 403.
+# (limit_except ... { deny all; }) are not paths and keep their 403; the two
+# Centrifugo locations answer 405 with `return` instead (1.7.38).
 # No root, no services and no system changes are required.
 # Usage: bash tests/unit/t-forbidden-404.sh   (NGINX_TREE: server-configs-nginx
 # checkout; default ./server-configs-nginx (CI) or ../server-configs-nginx;
