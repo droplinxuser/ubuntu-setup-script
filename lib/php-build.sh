@@ -1219,6 +1219,9 @@ php_build_php_ini_text() { # X.Y fpm|cli
   fi
 }
 
+# log_level (1.22.93): warning, the level at which FPM reports a worker that was
+# ended by a signal (a crash), a full pool and a slow request.  At "error" a
+# crash left no trace here, only a kernel line.
 php_build_fpm_conf_text() { # X.Y
   local ver=$1
   cat <<EOF
@@ -1227,7 +1230,7 @@ ${PHP_BUILD_MARK}: PHP ${ver} FPM global settings.
 [global]
 pid = /run/php/php${ver}-fpm.pid
 error_log = /var/www/logs/php/php-fpm.log
-log_level = error
+log_level = warning
 
 emergency_restart_threshold = 100
 emergency_restart_interval = 1m

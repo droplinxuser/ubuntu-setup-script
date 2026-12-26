@@ -7,6 +7,24 @@ every one is still in git history, for example
 `git show b066be9:tests/stress-site/RESULTS.md` (sections back to 1.19.1)
 or `git show b066be9:tests/stress-site/AUDIT-20261130-1.22.36.md`.
 
+## 1.22.93: mimalloc 3.7.2 and phpredis 6.3.0 against 3.7.3 and 6.4.0 (2026-12-26)
+
+Xeon E-2236, clock pinned at 3.6 GHz, the same PHP 8.5.14 built twice (no
+PGO), private php-fpm with 12 workers, a XenForo thread page of 207 KB through
+nginx on loopback, 5 rounds with rotated order, medians, no errors.  The older
+versions ran with `log_level = warning`, the newer with `error`.
+
+| | 3.7.3 + 6.4.0 | 3.7.2 + 6.3.0 |
+|---|---:|---:|
+| 12 connections: req/s | 109 | 110 |
+| p50 | 108.9 ms | 108.3 ms |
+| p99 | 114.1 ms | 116.7 ms (ranges overlap) |
+| one connection: p50 | 68.7 ms | 68.5 ms |
+| memory of 12 workers (PSS) | 230 MB | 237 MB |
+
+No difference in speed.  A worker ended by SIGSEGV left a line in the log at
+`warning` and none at `error`.
+
 ## 1.22.92: Brotli level 2 instead of 1 (2026-12-26)
 
 Xeon E-2236, `set-clock.sh 3600`, a separate nginx (4 workers on their own

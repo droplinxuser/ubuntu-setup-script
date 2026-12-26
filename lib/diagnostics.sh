@@ -1294,7 +1294,7 @@ run_diagnostics() {
   mapfile -t log_files < <(find /var/www/logs -type f \( -name '*.log' -o -name '*.json' \) 2>/dev/null | sort)
   diag_tail_files 200 "${log_files[@]:0:120}"
 
-  diag_sh "log sizes" 'du -sh /var/www/logs/* /var/log/php* /var/log/mysql /var/www/*/error.log /var/www/*/access.log 2>/dev/null | 2>/dev/null | sort -h || true'
+  diag_sh "log sizes" 'du -sh /var/www/logs/* /var/log/php* /var/log/mysql /var/www/error.log /var/www/*/*error.log /var/www/*/access.log 2>/dev/null | 2>/dev/null | sort -h || true'
   diag_sh "web root ownership" 'ls -ld /var/www /var/www/logs /var/www/logs/* /var/www/mysql_database 2>/dev/null || true'
   diag_sh "log tree ownership" 'find /var/www/logs -maxdepth 2 -printf "%M %u:%g %p\n" 2>/dev/null | sort || true'
   diag_sh "logrotate debug" 'if command -v logrotate >/dev/null 2>&1 && [ -f /etc/logrotate.d/setup-logs ]; then logrotate -d /etc/logrotate.d/setup-logs; else echo "logrotate or /etc/logrotate.d/setup-logs is not installed"; fi'

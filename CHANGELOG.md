@@ -8,6 +8,28 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.93 (2026-12-26)
+
+After a PHP-FPM worker crashed once on a live host: in the allocator, on an
+address overwritten with 1.  The cause is not proven (a write to freed memory,
+or a flipped bit on a host without ECC memory).  The build was two days old
+and held a mimalloc and a phpredis that were four days old.
+
+- **New releases of mimalloc, phpredis and igbinary wait 14 days** before
+  "latest" takes them (`RELEASE_WAIT_DAYS` in php-build.conf, 0 = at once).
+  The age comes from GitHub's feed of tags; without an answer the version of
+  the current build stands.  PHP, OpenSSL, curl, nginx and the other libraries
+  never wait: they carry security fixes.  PHP 8.6 takes phpredis at once, as
+  older ones do not compile there.  A host that already runs a younger release
+  goes back to the settled one with the next `--optimize` (PHP is rebuilt).
+- **PHP-FPM logs crashed workers**: `log_level = warning` (was error).  A
+  worker ended by a signal, a full pool and a slow request now leave a line in
+  `/var/www/logs/php/php-fpm.log`.
+- **Log rotation covers `/var/www/error.log` and `/var/www/*/*error.log`**
+  (was `/var/www/*/error.log`): a proxy's log had grown to 245 MB.
+- **Measured** (tests/stress-site/RESULTS.md): the settled versions serve a page
+  as fast as the newest ones.
+
 ## 1.22.92 (2026-12-26)
 
 - **Brotli level 2 for what nginx compresses itself** (was 1): the pages of

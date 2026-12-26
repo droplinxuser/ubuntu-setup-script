@@ -291,6 +291,7 @@ check "nginx unit source calls nofile_unit" has "$(declare -f nginx_unit_text)" 
 check "php unit text: LimitNOFILE from the plan" has "$(php_build_unit_text 8.5)" $'\nLimitNOFILE=524288\n'
 check "php unit source calls nofile_unit" has "$(declare -f php_build_unit_text)" 'nofile_unit php'
 check "php-fpm.conf rlimit_files from the plan constant" has "$(php_build_fpm_conf_text 8.5)" $'\nrlimit_files = 524288\n'
+check "php-fpm.conf: log_level warning, so a crashed worker is logged (1.22.93)" has "$(php_build_fpm_conf_text 8.5)" $'\nlog_level = warning\n'
 check "pool rlimit_files from the plan constant" has "$(declare -f tune_php_fpm_version)" 'NOFILE_PHP_RLIMIT_FILES'
 check "mariadb base block open_files_limit from the plan" has "$(declare -f mariadb_write_base_block)" 'nofile_internal mariadb'
 cnf="$TMP/50-server.cnf"

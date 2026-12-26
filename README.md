@@ -28,7 +28,7 @@ Measured results are in `tests/stress-site/RESULTS.md`, history in `CHANGELOG.md
 | `setup.sh` | Driver: arguments, validation, dispatch; sources `lib/*.sh` |
 | `lib/` | Modules: `common`, `cli`, `validate` (incl. 4 GB rule), `util`, `os`, `overrides` (tuning reset, drift audit), `web`, `services`, `nginx-build`, `php-build`, `valkey-build`, `centrifugo-build`, `centrifugo`, `php-upgrade`, `purge`, `runner`, `optimize`, `security`, `service-optimizers`, `diagnostics`, `restart`, `payloads` |
 | `tools/{nginx,php,valkey,centrifugo}-build.sh`, `tools/build-common.sh` | Build tools, installed under `/usr/local/lib/setup-*` (`centrifugo-build.sh` only fetches and verifies a binary); `build-common.sh`: downloads, verification, CPU fingerprint, build lock, CPU-change chain |
-| `nginx-build.conf`, `php-build.conf`, `valkey-build.conf` | Component versions (`latest` or a pin) |
+| `nginx-build.conf`, `php-build.conf`, `valkey-build.conf` | Component versions (`latest` or a pin); `RELEASE_WAIT_DAYS` in `php-build.conf`: how long a new mimalloc, phpredis or igbinary must have been out (14 days) |
 | `centrifugo-build.conf` | Centrifugo release (exact v6 version or `latest`) and the major setup.sh renders config for |
 | `configs/system/`, `configs/mariadb/`, `configs/php/` | DNS/sysctl/limits, MariaDB, PHP-FPM templates |
 | `tests/test-tuning.sh`, `tests/test-dry-run-matrix.sh`, `tests/unit/t-*.sh` | Unit tests, CLI/dry-run matrix, per-module tests (all in CI) |
@@ -1634,7 +1634,7 @@ missing or denied URLs.
 | `/etc/elasticsearch/elasticsearch.yml`, `jvm.options.d/zz-setup-optimize.options` | Elasticsearch |
 | `/etc/systemd/system/<unit>.service.d/limits.conf` | fd/memlock drop-ins (MariaDB, Elasticsearch) |
 | `/etc/sysctl.d/90-setup-network.conf`, `/etc/security/limits.d/99-setup.conf`, `/etc/udev/rules.d/60-setup-io.rules`, `setup-io-tuning.service` | OS profile |
-| `/var/www/logs/<service>/` | all service logs (`/etc/logrotate.d/setup-logs`); a PHP-FPM pool's own slow log elsewhere: `/etc/logrotate.d/setup-php-fpm-slow` |
+| `/var/www/logs/<service>/` | all service logs (`/etc/logrotate.d/setup-logs`, which also rotates `/var/www/error.log`, `/var/www/*/*error.log` and `/var/www/*/access.log`); a PHP-FPM pool's own slow log elsewhere: `/etc/logrotate.d/setup-php-fpm-slow` |
 | `/usr/local/bin/mysqlbkup.sh`, `/etc/mysqlbkup.cnf`, `/root/mysqltuner.pl` | cron helpers, tools |
 | `/var/log/setup-optimize-*.md`, `/var/log/setup-php-upgrade-*.md`, `diagnostics.log`, `setup_*.log` | reports and logs |
 

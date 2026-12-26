@@ -304,5 +304,62 @@ check "saved lookup: setup.sh sets the start of its run, whatever the shell expo
 check "saved lookup: every tool goes through resolve_cache_fresh" \
   test -z "$(grep -n '< RESOLVE_TTL' "$ROOT"/tools/*.sh | grep -v 'm >= RESOLVE_SINCE' || true)"
 
+# Waiting time of a fresh release (1.22.93): mimalloc, redis and igbinary are
+# taken from GitHub's tag feed once RELEASE_WAIT_DAYS old.
+atom_entry() { # tag days-old
+  printf '  <entry>\n    <id>tag:github.com,2008:Repository/1/%s</id>\n    <updated>%s</updated>\n    <title>Release %s</title>\n  </entry>\n' \
+    "$1" "$(date -u -d "@$(( $(date +%s) - $2 * 86400 ))" +%Y-%m-%dT%H:%M:%SZ)" "$1"
+}
+wait_run() { # CONF-LINE FEED(0|1) LAST-KNOWN TOOL-CODE [php-build]
+  local tool=build-common
+  [[ -z ${5:-} ]] || tool=php-build
+  { printf '<feed>\n  <id>tag:github.com,2008:https://github.com/x/releases</id>\n  <updated>2020-01-01T00:00:00Z</updated>\n'
+    atom_entry v3.7.3 4; atom_entry v2.5.6 4; atom_entry v3.7.2 26; atom_entry v2.5.5 26; atom_entry v3.7.1 33; printf '</feed>\n'
+  } > "$TMP/mimalloc.atom"
+  { printf '<feed>\n'; atom_entry 6.4.0 4; atom_entry 6.4.0RC3 20; atom_entry 6.3.0 400; printf '</feed>\n'; } > "$TMP/phpredis.atom"
+  printf '%s\nREDIS_PHP86_VERSION=6.4.0RC1\n' "$1" > "$TMP/wait.conf"
+  PHP_BUILD_SOURCE_ONLY=1 bash -c '. "$1/tools/$6.sh"; set +eE; trap - ERR
+    CONF=$2/wait.conf t_known=$4 t_feed=$3
+    logger() { :; }
+    http_get() {
+      case $1 in
+        *microsoft/mimalloc/tags.atom) [[ $t_feed == 1 ]] && cat "$TMPD/mimalloc.atom" ;;
+        *phpredis/phpredis/tags.atom)  [[ $t_feed == 1 ]] && cat "$TMPD/phpredis.atom" ;;
+        *rest/r/redis/allreleases.xml) printf "<r><v>6.4.0</v><s>stable</s></r><r><v>6.3.0</v><s>stable</s></r>" ;;
+        *) return 1 ;;
+      esac
+    }
+    git_latest() { case $1 in microsoft/mimalloc) echo 3.7.3 ;; openssl/openssl) echo 4.1.1 ;; esac; }
+    last_known() { printf "%s" "$t_known"; }
+    eval "$5"' _ "$ROOT" "$TMP" "$2" "$3" "$4" "$tool" 2>/dev/null
+}
+export TMPD=$TMP
+check "waiting time: a 4-day-old mimalloc is not taken, the newest settled one is" \
+  test "$(wait_run '' 1 '' 'latest_of mimalloc')" = 3.7.2
+check "waiting time: phpredis too, and never a release candidate" \
+  test "$(wait_run '' 1 '' 'latest_of redis 8.5')" = 6.3.0
+check "waiting time: RELEASE_WAIT_DAYS=3 takes the 4-day-old one" \
+  test "$(wait_run 'RELEASE_WAIT_DAYS=3' 1 '' 'latest_of mimalloc')" = 3.7.3
+check "waiting time: RELEASE_WAIT_DAYS=0 (with a comment) turns it off" \
+  test "$(wait_run 'RELEASE_WAIT_DAYS=0  # at once' 1 '' 'latest_of mimalloc')" = 3.7.3
+check "waiting time: an invalid value means the default" \
+  test "$(wait_run 'RELEASE_WAIT_DAYS=soon' 1 '' 'latest_of mimalloc')" = 3.7.2
+check "waiting time: 08 is eight days, not an octal error" \
+  test "$(wait_run 'RELEASE_WAIT_DAYS=08' 1 '' 'latest_of mimalloc')" = 3.7.2
+check "waiting time: without the feed the built version stands" \
+  test "$(wait_run '' 0 3.7.1 'latest_of mimalloc')" = 3.7.1
+check "waiting time: nothing old enough: the built version stands" \
+  test "$(wait_run 'RELEASE_WAIT_DAYS=900' 1 3.7.1 'latest_of mimalloc')" = 3.7.1
+check "waiting time: without the feed and without a build the newest is taken" \
+  test "$(wait_run '' 0 '' 'latest_of mimalloc')" = 3.7.3
+check "waiting time: OpenSSL never waits" \
+  test "$(wait_run '' 1 '' 'latest_of openssl')" = 4.1.1
+check "waiting time: php-build on 8.5 waits for phpredis" \
+  test "$(wait_run '' 1 '' 'latest_of redis 8.5' php)" = 6.3.0
+check "waiting time: php-build on 8.6 does not (6.3.0 does not compile there)" \
+  test "$(wait_run '' 1 6.4.0 'latest_of redis 8.6' php)" = 6.4.0
+check "waiting time: the shipped php-build.conf sets 14 days" \
+  grep -qx 'RELEASE_WAIT_DAYS=14' "$ROOT/php-build.conf"
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

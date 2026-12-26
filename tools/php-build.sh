@@ -583,8 +583,9 @@ latest_of() {
       # stable release of at least REDIS_PHP86_VERSION exists, 8.6+ builds
       # that pre-release (6.4.0RC1); 8.5 and older keep the stable channel.
       # A stable 6.4.0 or newer wins as soon as PECL publishes it.
-      v=$(bc_latest_of redis 2>/dev/null || true)
+      # 8.6+ needs 6.4.0 to compile at all, so it does not wait (1.22.93).
       if [[ -n ${2:-} ]] && ver_ge "$2" 8.6; then
+        v=$(RELEASE_WAIT_OFF=1 bc_latest_of redis "$2" 2>/dev/null || true)
         local pre base
         pre=$(conf_get redis-php86)
         base=${pre%%[A-Za-z]*}          # 6.4.0RC1 -> 6.4.0
@@ -606,6 +607,8 @@ latest_of() {
             fi
           fi
         fi
+      else
+        v=$(bc_latest_of redis "${2:-}" 2>/dev/null || true)
       fi ;;
     openssl)
       # PHP 8.1 does not compile against OpenSSL 4 (ERR_NUM_ERRORS and other

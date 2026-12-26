@@ -81,7 +81,7 @@ check "malloc_linked: a binary that fails silently is refused" not bc "malloc_li
 # ---------------------------------------------------------------------------
 check "build-common: latest_of jemalloc is an unknown component" not bc 'git_latest() { echo 5.3.0; }; latest_of jemalloc'
 check "build-common: the mimalloc plumbing stays (builder, lookup, download)" \
-  bash -c 'grep -q "^mimalloc_build()" "$1" && grep -q "mimalloc) v=\$(git_latest microsoft/mimalloc" "$1" && grep -q "github.com/microsoft/mimalloc/archive" "$1"' _ "$ROOT/tools/build-common.sh"
+  bash -c 'grep -q "^mimalloc_build()" "$1" && grep -q "waiting_version mimalloc" "$1" && grep -q "v=\$(git_latest microsoft/mimalloc" "$1" && grep -q "github.com/microsoft/mimalloc/archive" "$1"' _ "$ROOT/tools/build-common.sh"
 check "php: no jemalloc build case and no libjemalloc in STATIC_LIBS_RE" \
   bash -c '! grep -nE "jemalloc_build|libjemalloc" "$1" && ! grep -nA1 -E "^[[:space:]]+jemalloc\)[[:space:]]*$" "$1" | grep -vE "jemalloc\)|opt_removed|^--$" | grep -q .' _ "$ROOT/tools/php-build.sh"
 check "nginx: no allocator code at all (no malloc_setup, MALLOC link, malloc_linked or malloc= record)" \

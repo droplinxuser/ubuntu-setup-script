@@ -106,7 +106,7 @@ configure_logrotate() {
 # copytruncate is used so services do not need a reopen signal. Rotation runs
 # as root; per-service `su` lines would fail on a basic-only install where the
 # valkey/elasticsearch users do not exist yet.
-/var/www/logs/*/*.log /var/www/logs/elasticsearch/*.json /var/www/*/error.log /var/www/*/access.log {
+/var/www/logs/*/*.log /var/www/logs/elasticsearch/*.json /var/www/error.log /var/www/*/*error.log /var/www/*/access.log {
     daily
     maxsize 1G
     rotate 14

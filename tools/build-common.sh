@@ -645,8 +645,56 @@ php_release_json() { # [series|version]
   http_get "https://www.php.net/releases/?json${1:+&version=$1}&t=$(date +%s)"
 }
 
+# Versions with a waiting time (1.22.93): the allocator and the two Redis
+# modules run inside every PHP worker, where a fault of a fresh release ends
+# requests on every site, and they rarely carry a security fix.  Such a
+# release is built once it has been out for RELEASE_WAIT_DAYS (php-build.conf,
+# default 14, 0 = at once).  PHP, OpenSSL, curl, nginx and the image and XML
+# libraries are never held back.  A pinned version is built as it is.
+RELEASE_WAIT_DEFAULT=14
+release_wait_days() {
+  local v=""
+  [[ -f $CONF ]] && v=$(sed -nE "s/^RELEASE_WAIT_DAYS=[[:space:]]*([0-9]{1,3})[[:space:]]*(#.*)?\r?\$/\\1/p" "$CONF" | tail -n 1)
+  printf "%s" "${v:-$RELEASE_WAIT_DEFAULT}"
+}
+
+# The highest version of OWNER/REPO that is at least that many days old, from
+# GitHub's feed of the newest tags (git ls-remote knows no dates, the API has
+# an hourly limit).  Nothing when the feed does not answer or lists none.
+settled_version() { # owner/repo tag-regex(one group)
+  local days feed limit
+  days=$(release_wait_days)
+  feed=$(http_get "https://github.com/$1/tags.atom" 2>/dev/null) || return 0
+  limit=$(date -u -d "@$(( $(date +%s) - 10#$days * 86400 ))" +%Y-%m-%dT%H:%M:%SZ)
+  awk -v limit="$limit" '
+    /<entry>/ { id = ""; up = "" }
+    /<id>/ { id = $0; sub(/.*<id>/, "", id); sub(/<\/id>.*/, "", id); sub(/^.*\//, "", id) }
+    /<updated>/ { up = $0; sub(/.*<updated>/, "", up); sub(/<\/updated>.*/, "", up) }
+    /<\/entry>/ { if (id != "" && up != "" && up <= limit) print id }' <<<"$feed" \
+    | sed -nE "s/$2/\\1/p" | sort -V | tail -n 1
+}
+
+# The version of a component with a waiting time: the settled one; else (no
+# answer, or nothing old enough) what the current build was made from.  Empty:
+# the caller looks the newest release up as before (a first build offline from
+# GitHub's feed must not fail).
+waiting_version() { # name [series]
+  local v="" repo re
+  case $1 in
+    mimalloc) repo=microsoft/mimalloc re='^v([0-9]+\.[0-9]+\.[0-9]+)$' ;;
+    redis)    repo=phpredis/phpredis  re='^([0-9]+\.[0-9]+\.[0-9]+)$' ;;
+    igbinary) repo=igbinary/igbinary  re='^([0-9]+\.[0-9]+\.[0-9]+)$' ;;
+    *) return 0 ;;
+  esac
+  [[ -z ${RELEASE_WAIT_OFF:-} ]] && (( 10#$(release_wait_days) > 0 )) || return 0
+  v=$(settled_version "$repo" "$re" || true)
+  [[ -n $v ]] || v=$(last_known "$1" "${2:-}" || true)
+  printf "%s" "$v"
+}
+
 # The newest stable upstream version of a component.  Each lookup has a
-# second source where the project offers one.
+# second source where the project offers one.  redis, igbinary and mimalloc
+# wait first (waiting_version).
 latest_of() {
   local name=$1 x=${2:-} v="" n json
   case $name in
@@ -665,7 +713,8 @@ latest_of() {
       else v=$n
       fi ;;
     redis|igbinary)
-      v=$(http_get "https://pecl.php.net/rest/r/$name/allreleases.xml" 2>/dev/null \
+      v=$(waiting_version "$name" "$x")
+      [[ -n $v ]] || v=$(http_get "https://pecl.php.net/rest/r/$name/allreleases.xml" 2>/dev/null \
         | grep -oE '<r><v>[0-9]+\.[0-9]+\.[0-9]+</v><s>stable</s>' \
         | sed -E 's#<r><v>([^<]+)</v>.*#\1#' | sort -V | tail -n 1)
       if [[ -z $v ]]; then
@@ -709,7 +758,9 @@ latest_of() {
         | sed -E "s/^libiconv-|\.tar\.gz\$//g" | sort -V | tail -n 1) ;;
     zlib-ng)  v=$(git_latest zlib-ng/zlib-ng '^([0-9]+\.[0-9]+\.[0-9]+)$') ;;
     # The PHP build's allocator (the only one since 1.22.5).
-    mimalloc) v=$(git_latest microsoft/mimalloc '^v([0-9]+\.[0-9]+\.[0-9]+)$') ;;
+    mimalloc)
+      v=$(waiting_version mimalloc "$x")
+      [[ -n $v ]] || v=$(git_latest microsoft/mimalloc '^v([0-9]+\.[0-9]+\.[0-9]+)$') ;;
     # nginx: the highest version nginx.org publishes, which is the mainline
     # branch (odd minor; the stable branch is always numbered lower).  Then
     # the release-X.Y.Z tags of nginx/nginx on GitHub.
