@@ -124,8 +124,8 @@ is_current() {
 install_binaries() {
   local bin
   log "Extracting..."
-  tar --extract --xz --file "$WORK_DIR/$ARCHIVE" --directory "$WORK_DIR" \
-    --no-same-owner --strip-components=2 \
+  tar --no-same-owner --extract --xz --file "$WORK_DIR/$ARCHIVE" \
+    --directory "$WORK_DIR" --strip-components=2 \
     --wildcards '*/bin/ffmpeg' '*/bin/ffprobe'
 
   for bin in ffmpeg ffprobe; do
