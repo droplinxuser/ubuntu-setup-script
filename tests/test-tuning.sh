@@ -4156,15 +4156,15 @@ check "php_children_floor gives a 2-core box 4 workers at the pinned factor" \
 check "the pool writer uses php_children_floor and no explicit option" \
   bash -c 'b=$(sed -n "/^tune_php_fpm_version()/,/^}/p" "$1"); grep -q "max_children=\$(php_children_floor " <<<"$b" && ! grep -q "explicit_option php_" <<<"$b"' _ "$ALL_SRC"
 
-# Brotli level: explicit, else 1 (1.22.5) on every host size.
+# Brotli level: explicit, else 2 (1.22.92) on every host size.
 effective_cpus() { printf 16; }
 check "nginx_brotli_level honours SETUP_BROTLI_LEVEL" \
   test "$(SETUP_BROTLI_LEVEL=7 nginx_brotli_level)" = 7
 check "nginx_brotli_level ignores an invalid SETUP_BROTLI_LEVEL" \
-  test "$(SETUP_BROTLI_LEVEL=99 nginx_brotli_level)" = 1
+  test "$(SETUP_BROTLI_LEVEL=99 nginx_brotli_level)" = 2
 effective_cpus() { printf 2; }
-check "nginx_brotli_level is 1 on a 2 CPU host too" \
-  test "$(nginx_brotli_level)" = 1
+check "nginx_brotli_level is 2 on a 2 CPU host too" \
+  test "$(nginx_brotli_level)" = 2
 effective_cpus() { printf 16; }
 # 1.22: nginx is compiled with Brotli as a static module and without zstd.
 # Compression installs nothing and writes no load_module.
@@ -4191,7 +4191,7 @@ printf 'brotli on;\nbrotli_comp_level 5;\nbrotli_types text/css;\n' > "$bt/http.
 printf '# Managed by setup.sh: dynamic Brotli from http.d/brotli_conf.\nbrotli on;\nbrotli_comp_level 4;\n' > "$bt/http.d/brotli.conf"
 ( NGINX_TEST_BIN=nb_filter ensure_nginx_compression "$bt" ) >/dev/null 2>&1 || true
 check "brotli.conf from the template keeps dynamic Brotli at the profile level" \
-  bash -c 'grep -qx "brotli on;" "$1" && grep -qx "brotli_comp_level 1;" "$1"' _ "$bt/http.d/brotli.conf"
+  bash -c 'grep -qx "brotli on;" "$1" && grep -qx "brotli_comp_level 2;" "$1"' _ "$bt/http.d/brotli.conf"
 rm -f "$bt/http.d/brotli_conf"
 ( NGINX_TEST_BIN=nb_filter ensure_nginx_compression "$bt" ) >/dev/null 2>&1 || true
 check "brotli.conf without a template has no brotli_static" not grep -q 'brotli_static' "$bt/http.d/brotli.conf"
@@ -4201,7 +4201,7 @@ check "brotli.conf without a template still turns dynamic Brotli on" grep -qx 'b
 check "nginx_brotli_css_level is 5, and follows a higher SETUP_BROTLI_LEVEL" \
   test "$(nginx_brotli_css_level)/$(SETUP_BROTLI_LEVEL=7 nginx_brotli_css_level)/$(SETUP_BROTLI_LEVEL=2 nginx_brotli_css_level)" = 5/7/5
 check "snippets/brotli_css.conf sets level 5 for the style sheets" grep -qx 'brotli_comp_level 5;' "$bt/snippets/brotli_css.conf"
-check "http.d/brotli.conf keeps level 1 beside it" grep -qx 'brotli_comp_level 1;' "$bt/http.d/brotli.conf"
+check "http.d/brotli.conf keeps level 2 beside it" grep -qx 'brotli_comp_level 2;' "$bt/http.d/brotli.conf"
 ( NGINX_TEST_BIN=nb_dynamic ensure_nginx_compression "$bt" ) >/dev/null 2>&1 || true
 check "without static Brotli both managed files go" \
   bash -c '! test -e "$1/http.d/brotli.conf" && ! test -e "$1/snippets/brotli_css.conf"' _ "$bt"

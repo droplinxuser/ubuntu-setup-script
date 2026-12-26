@@ -7,6 +7,36 @@ every one is still in git history, for example
 `git show b066be9:tests/stress-site/RESULTS.md` (sections back to 1.19.1)
 or `git show b066be9:tests/stress-site/AUDIT-20261130-1.22.36.md`.
 
+## 1.22.92: Brotli level 2 instead of 1 (2026-12-26)
+
+Xeon E-2236, `set-clock.sh 3600`, a separate nginx (4 workers on their own
+cores, one port per level, plain HTTP on loopback) in front of the host's own
+PHP-FPM, `Accept-Encoding: br, gzip`, PHP curl_multi as the load, 5 rounds with
+rotated order, medians, no errors.
+
+A XenForo 2.3 thread page made by PHP (172 KB plain), 24 connections:
+
+| level | bytes | req/s | range | p50 | p99 | nginx CPU | one request alone |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Brotli 1 (before) | 33,236 | 167 | 161-169 | 142 ms | 155 ms | 0.95 ms | 44.3 ms |
+| **Brotli 2** | 26,199 | 166 | 164-167 | 144 ms | 155 ms | 1.58 ms | 44.6 ms |
+| Brotli 3 | 25,536 | 165 | 164-165 | 144 ms | 159 ms | 1.77 ms | 44.8 ms |
+| Brotli 5 | 22,133 | 157 | 156-157 | 152 ms | 172 ms | 4.17 ms | 46.4 ms |
+| gzip 4 | 26,887 | 164 | 164-166 | 145 ms | 159 ms | 1.81 ms | - |
+
+Files from disk, compression only, 32 connections:
+
+| level | thread page | req/s | core-compiled.js | req/s |
+|---|---:|---:|---:|---:|
+| 1 | 37,246 | 6,650 | 69,824 | 3,997 |
+| 2 | 26,203 | 4,406 | 57,693 | 2,232 |
+| 3 | 25,537 | 3,966 | 56,740 | 2,039 |
+| 4 | 24,314 | 2,593 | 55,142 | 1,379 |
+| 5 | 22,133 | 1,632 | 51,664 | 854 |
+| 6 | 21,889 | 951 | 51,143 | 579 |
+
+Not measured: TLS, and which encoding a CDN passes on to the browser.
+
 ## 1.22.91: Centrifugo's addresses refuse other methods without a log line (2026-12-25)
 
 server-configs-nginx 1.7.37 (`limit_except`, 403) against 1.7.38 (`return

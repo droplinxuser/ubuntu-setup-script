@@ -428,7 +428,7 @@ Environment options:
 
 | Variable | Default | Effect |
 |---|---|---|
-| `SETUP_BROTLI_LEVEL` | 1, fixed | ignored and reported; Brotli is always level 1, gzip the fallback.  No zstd: Cloudflare asks origins for `br, gzip` only |
+| `SETUP_BROTLI_LEVEL` | 2, fixed | ignored and reported; Brotli is always level 2, gzip the fallback.  No zstd: Cloudflare asks origins for `br, gzip` only |
 | `SETUP_NGINX_COMPRESSION=0` | on | turns the managed compression profile off |
 | `SETUP_XF_JOB_CRON=0` | on | removes the managed crontab entry running `cmd.php xf:run-jobs` each minute as www-data for every XenForo root; persisted as `XF_JOB_CRON` |
 | `SETUP_NGINX_BUILD_BOLT=0` | 1 | skip the BOLT pass of `--optimize` |

@@ -42,7 +42,7 @@ umask 022
 export LC_ALL=C.UTF-8
 
 readonly SCRIPT_NAME="${0##*/}"
-readonly SCRIPT_VERSION="1.22.91"
+readonly SCRIPT_VERSION="1.22.92"
 # Congestion control and qdisc for the OS profile.  The profile is
 # hardware-derived on a fresh install and on --optimize alike (1.22.57,
 # tuning_env_reset): a TCP_CC/QDISC line in /etc/default/setup-tuning or
@@ -187,7 +187,7 @@ SSL_REJECT_UNKNOWN_SNI="${SETUP_SSL_REJECT_UNKNOWN_SNI:-${SSL_REJECT_UNKNOWN_SNI
 # (default) a managed block at the end of each XenForo src/config.php keeps
 # XenForo's gzip for guests -- the FastCGI guest cache stores that compressed
 # body, so a hit costs no compression -- and turns it off for visitors with a
-# session cookie, whose pages nginx compresses (Brotli level 1, gzip level 4).
+# session cookie, whose pages nginx compresses (Brotli level 2, gzip level 4).
 # SETUP_XF_MEMBER_GZIP=xenforo removes the block; the choice is persisted in
 # /etc/default/setup-tuning.  Since server-configs-nginx 1.6.56 the uncached
 # nginx handler withholds Accept-Encoding from PHP, so uncached pages are

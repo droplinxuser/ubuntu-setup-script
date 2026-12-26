@@ -562,7 +562,7 @@ xf_gzip_block() {
 // BEGIN setup.sh enableGzip (XF_MEMBER_GZIP=nginx in /etc/default/setup-tuning)
 // Guests: XenForo compresses (level 9) and the guest cache stores that body.
 // Logged-in visitors: XenForo sends plain HTML and nginx compresses it
-// (Brotli level 1, gzip level 4), which costs far less PHP CPU per page.
+// (Brotli level 2, gzip level 4), which costs far less PHP CPU per page.
 $config['enableGzip'] = !isset($_COOKIE[($config['cookie']['prefix'] ?? 'xf_') . 'session']);
 // END setup.sh enableGzip
 EOF

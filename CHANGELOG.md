@@ -8,6 +8,19 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.92 (2026-12-26)
+
+- **Brotli level 2 for what nginx compresses itself** (was 1): the pages of
+  signed-in members are 21 % smaller at the same throughput.  Style sheets
+  stay at level 5, gzip at 4.  Pages from the guest cache keep XenForo's own
+  gzip and do not change.
+- **Measured** (Xeon E-2236, clock pinned at 3.6 GHz, 5 rotated rounds, a real
+  XenForo thread page): 33.2 -> 26.2 KB, 167 -> 166 requests a second (ranges
+  overlap), p99 155 ms both.  Script files that nginx has to compress go from
+  3,997 to 2,232 a second; a CDN in front asks for each of them rarely.  Table
+  in tests/stress-site/RESULTS.md.
+- An existing host gets it with the next `setup.sh --optimize`.
+
 ## 1.22.91 (2026-12-25)
 
 - **Pin server-configs-nginx 1.7.38**: a request with the wrong method to

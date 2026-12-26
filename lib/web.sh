@@ -3252,18 +3252,19 @@ nginx_static_brotli() {
   [[ $v =~ $re ]]
 }
 
-# Dynamic Brotli level: SETUP_BROTLI_LEVEL when valid, otherwise 1 (1.22.5).
+# Dynamic Brotli level: SETUP_BROTLI_LEVEL when valid, otherwise 2 (1.22.92).
 # One owner for the install, --optimize and dry-run values.
 nginx_brotli_level() {
   local level=${SETUP_BROTLI_LEVEL:-}
   if ! [[ $level =~ ^([1-9]|1[01])$ ]]; then
     # Every compressible response, static assets included (no siblings).
-    # 1.22.5, XenForo behind Cloudflare, pinned clock, two interleaved
-    # rounds: level 1 served 4.2-4.7 % more uncached req/s than level 4 on
-    # every tier (p99 equal or lower) for about 16 % more bytes to the
-    # proxy (11.1 vs 9.5 KB per home page).
-    # Compression competes with PHP for the same cores on every host size.
-    level=1
+    # 1.22.92, a real XenForo thread page, pinned clock, five rotated
+    # rounds: level 2 sends 26.2 KB instead of 33.2 at level 1 (-21 %) for
+    # the same req/s (166 and 167, ranges overlap) and 0.4 ms more alone.
+    # Level 3 saves 0.7 KB more; level 5 costs 6 % of the req/s, as level 4
+    # did in 1.22.5 (4.2-4.7 %): compression competes with PHP for the cores.
+    # RESULTS.md 1.22.92.
+    level=2
   fi
   printf '%s' "$level"
 }
