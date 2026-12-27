@@ -1317,7 +1317,7 @@ optimize_mariadb() {
 
 # Live cache working set in MB, read from the running Valkey.  Used by
 # the planner so maxmemory can never be sized below data that is already
-# stored (or its 20% headroom).  Returns non-zero when no server is reachable.
+# stored (or its headroom).  Returns non-zero when no server is reachable.
 # Run a command against the local Valkey, preferring the Unix socket.
 # Returns non-zero when no client is installed or the server is unreachable.
 valkey_live_cli() {
@@ -1434,7 +1434,7 @@ valkey_current_maxmemory_mb() {
 # as evicting.  A volatile-* cache that has already evicted keys since it
 # started (INFO stats evicted_keys > 0) is full of TTL keys, not of data it
 # cannot drop: it fills any size like an LRU cache, so it counts as evicting
-# too.  Otherwise each run would read used == maxmemory and raise it by 20%.
+# too.  Otherwise each run would read used == maxmemory and double it.
 valkey_policy_evicts() {
   local conf policy="" evicted
   conf=$(valkey_active_conf)
@@ -1466,35 +1466,41 @@ valkey_policy_evicts() {
 #   CURRENT   maxmemory in force now (0 = none/unknown)
 #   HARD_CAP  the most the host can give the cache
 #   EVICTS    1 when the policy evicts any key (allkeys-*)
-#   BAND      0 turns the keep band off (the second pass on a scaled-down
-#             share must not hand back what the split took); default 1
+#   BAND      0 on the second pass, after the split scaled the share down:
+#             the keep band is off and the target is data+20%, the share
+#             the plan never cuts live data below; default 1
 #   EVICTED   INFO evicted_keys of the running cache; -1 (default) = unknown
-# The target is data+20% (needed), never below PLANNED.  Prints "MB REASON":
+# The target is twice the data (needed; 1.22.95, data+20% before), never
+# below PLANNED.  Prints "MB REASON":
 #   full    an evicting cache whose data reaches 83..102% of CURRENT.  Such a
 #           cache fills any size it is given, so its used_memory says how big
 #           it is, not how big it needs to be: CURRENT is kept, never raised
-#           (512 -> 614 -> 736 ... every run) and never cut;
+#           (512 -> 1024 -> 2048 ... every run) and never cut;
 #           `--valkey ram=` grows it.  Below PLANNED it takes PLANNED.
 #           A cache that has evicted nothing since it started (EVICTED 0)
 #           is not full: its data fits under the limit, so it is sized like
-#           any other cache (data+20%).  A real LRU cache that then fills the
+#           any other cache (twice its data).  A real LRU cache that then fills the
 #           larger size starts evicting and is kept from the next run on, so
 #           this cannot ratchet; it only stops a near-full cache of data
 #           without a TTL (sessions) from being held at the limit.
 #           The plan passes -1 for a cache up less than a day: the counter
 #           restarts with it, and a full cache reloads its RDB at the limit.
-#   plan    PLANNED already covers data+20%
-#   raised  data+20% above PLANNED (a non-evicting cache follows its data
+#   plan    PLANNED already covers the target
+#   raised  the target is above PLANNED (a non-evicting cache follows its data
 #           both ways, a full one included: its keys cannot be evicted, so
 #           at the limit writes fail)
-#   capped  data+20% beyond HARD_CAP
-# A CURRENT within [max(PLANNED, data+10%), target*1.1] is kept with the
-# plan/raised reason, so drift either way does not rewrite maxmemory on
-# every run: data may grow until only 10% headroom is left.
+#   capped  the target is beyond HARD_CAP
+# A CURRENT from the target to 10% above it is kept with the plan/raised
+# reason, so a slightly lower peak after a restart does not rewrite it.  It
+# is never kept below the target: a run leaves at least twice the peak (the
+# plan takes the room above data+20% back when the services do not fit).
+# A cache below 83% follows a higher peak on the next run, one that evicted
+# earlier too; it stops growing once it fills its size.
 valkey_guard_maxmemory_mb() {
   local planned=$1 used=${2:-0} current=${3:-0} hard_cap=${4:-0} evicts=${5:-1} band=${6:-1} evicted=${7:--1}
   [[ $evicted =~ ^-?[0-9]+$ ]] || evicted=-1
-  local needed=$(( used * 120 / 100 )) want reason lo
+  local needed=$(( used * 2 )) want reason
+  (( band )) || needed=$(( used * 120 / 100 ))
   if (( evicts && evicted != 0 && current > 0 && used * 100 >= current * 83 \
         && used * 100 <= current * 102 )); then
     if (( current > hard_cap )); then
@@ -1512,10 +1518,8 @@ valkey_guard_maxmemory_mb() {
     printf '%s capped' "$hard_cap"
     return 0
   fi
-  lo=$(( used * 110 / 100 ))
-  (( lo < planned )) && lo=$planned
   if (( band && current > 0 && current <= hard_cap \
-        && current >= lo && current <= want + want / 10 )); then
+        && current >= want && current <= want + want / 10 )); then
     printf '%s %s' "$current" "$reason"
     return 0
   fi
@@ -2690,19 +2694,19 @@ optimize_valkey_tune() {
       opt_report "- Cache is full (in use=${used_mb}mb of maxmemory=${max_mb}mb, evicting policy): keeping maxmemory=${max_mb}mb; \`--valkey ram=<size>\` grows it"
       ;;
     capped)
-      opt_report "- maxmemory capped at ${max_mb}mb (live data needs $(( used_mb * 120 / 100 ))mb; add RAM or reduce the working set)"
+      opt_report "- maxmemory capped at ${max_mb}mb (twice the peak use is $(( used_mb * 2 ))mb; add RAM or reduce the working set)"
       ;;
     raised)
       opt_report "- maxmemory raised to ${max_mb}mb (in use=${used_mb}mb; refusing to evict live data)"
       ;;
     shrunk)
-      opt_report "- maxmemory lowered from ${OPT_VALKEY_PREV_MB:-0}mb to ${max_mb}mb (data=${used_mb}mb, the larger of used_memory and its peak; target data+20%, 128 MB minimum, within the memory plan)"
+      opt_report "- maxmemory lowered from ${OPT_VALKEY_PREV_MB:-0}mb to ${max_mb}mb (data=${used_mb}mb, the larger of used_memory and its peak; target twice that, 128 MB minimum, within the memory plan)"
       ;;
     young)
-      opt_report "- maxmemory kept at ${max_mb}mb (in use=${used_mb}mb): the cache started less than a day ago, so its peak has not seen a full day; a run after a day sizes it to data+20% (128 MB minimum)"
+      opt_report "- maxmemory kept at ${max_mb}mb (in use=${used_mb}mb): the cache started less than a day ago, so its peak has not seen a full day; a run after a day sizes it to twice its peak use (128 MB minimum)"
       ;;
     unmeasured)
-      opt_report "- maxmemory kept at ${max_mb}mb: the cache could not be measured (stopped or not answering); a run with it up sizes it to data+20% (128 MB minimum)"
+      opt_report "- maxmemory kept at ${max_mb}mb: the cache could not be measured (stopped or not answering); a run with it up sizes it to twice its peak use (128 MB minimum)"
       ;;
     explicit)
       # An operator size is written verbatim; say so when it is below the
@@ -2717,7 +2721,7 @@ optimize_valkey_tune() {
       ;;
     *)
       if (( used_mb > 0 )); then
-        opt_report "- Live working set=${used_mb}mb; maxmemory=${max_mb}mb (data+20%, 128 MB minimum; a size up to 10% above that is kept)"
+        opt_report "- Peak use=${used_mb}mb; maxmemory=${max_mb}mb (twice the peak, 128 MB minimum, less when the memory plan is tight; a size up to 10% above that is kept)"
       fi
       ;;
   esac
@@ -3780,7 +3784,7 @@ optimize_plan() {
       full)   cache_note=" (cache is full; kept, --valkey ram=<size> grows it)" ;;
       raised) cache_note=" (raised to keep live data)" ;;
       shrunk) cache_note=" (lowered from ${OPT_VALKEY_PREV_MB:-0}MB)" ;;
-      capped) cache_note=" (capped; live data needs more)" ;;
+      capped) cache_note=" (capped; twice the peak use does not fit)" ;;
       young)  cache_note=" (kept: started less than a day ago)" ;;
       unmeasured) cache_note=" (kept: not measurable)" ;;
     esac

@@ -832,7 +832,7 @@ plan_memory_budget() {
   local maria_alloc=0 valkey_alloc=0 es_alloc=0
   local maria_fixed=0 valkey_fixed=0 es_fixed=0
   local data="" current_pool=0 kept_pool=0 maria_capped=0
-  local cache_used="" cache_current=0 cache_evicts=1 cache_evicted=-1 cache_cap=0 cache_plan="" cache_keep_mb=0
+  local cache_used="" cache_current=0 cache_evicts=1 cache_evicted=-1 cache_cap=0 cache_plan="" cache_keep_mb=0 cache_min_mb=0
   local es_store="" es_kept=0 current_heap=0 es_cap=0
   local remaining data_pool targets_sum alloc_total excess dec
   local explicit=""
@@ -1031,7 +1031,7 @@ plan_memory_budget() {
     fi
   fi
 
-  # Valkey target: its data (used_memory, or the peak since start) plus 20%,
+  # Valkey target: twice its data (used_memory, or the peak since start),
   # 128 MB minimum; see valkey_guard_maxmemory_mb for full and
   # non-evicting caches.  The RAM-proportional floor only when no maxmemory
   # is in force and nothing can be measured.
@@ -1092,7 +1092,7 @@ plan_memory_budget() {
       # The most the host can give the cache: the whole usable budget.
       cache_cap=$usable
       (( cache_cap < 256 )) && cache_cap=256
-      # Existing data is sized as data+20% (the guard below) with a 128 MB
+      # Existing data is sized as twice its peak (the guard below) with a 128 MB
       # minimum, so an idle cache no longer holds RAM/64 it does not use.
       # A cache that cannot be measured, or started less than a day ago,
       # keeps its current maxmemory (it may still be raised); with no
@@ -1113,7 +1113,7 @@ plan_memory_budget() {
       # 1.22.70: an evicting cache that has evicted keys over a full day
       # gets at least the RAM-proportional floor an install gives it.  The
       # guard keeps a full cache at its current size, so one sized down to
-      # data+20% on a quiet day and filled later stayed at that size for
+      # its target on a quiet day and filled later stayed at that size for
       # good, evicting, unless the operator ran --valkey ram=.  It now
       # regrows to RAM/64 (128 MB to 1 GB); above that `ram=` still decides.
       if (( cache_measured && ! cache_young && cache_evicts && cache_evicted > 0 \
@@ -1123,16 +1123,18 @@ plan_memory_budget() {
         (( ram_floor > cache_cap )) && ram_floor=$cache_cap
         (( ram_floor > floor_mb )) && floor_mb=$ram_floor
       fi
+      cache_min_mb=$(( cache_used * 120 / 100 ))
+      (( cache_min_mb < floor_mb )) && cache_min_mb=$floor_mb
       cache_plan=$(valkey_guard_maxmemory_mb "$floor_mb" "$cache_used" "$cache_current" "$cache_cap" "$cache_evicts" 1 "$cache_evicted")
       valkey_target=${cache_plan%% *}
       OPT_VALKEY_GUARD=${cache_plan##* }
-      # Above the floor, live + 20% is the ordinary target, not a rescue.
+      # Above the floor, twice the data is the ordinary target, not a rescue.
       if [[ $OPT_VALKEY_GUARD == raised ]]; then
         OPT_VALKEY_GUARD=live
       fi
       # The current size was kept because the cache is young or could not
-      # be measured, not because data+20% asked for it: name that, or the
-      # report says "data+20% ... up to 10% above that is kept" next to a
+      # be measured, not because its data asked for it: name that, or the
+      # report says "twice the peak ... up to 10% above that is kept" next to a
       # 998 MB maxmemory holding 20 MB (a cache apt had just restarted).
       if [[ $OPT_VALKEY_GUARD == plan ]] && (( cache_keep_mb > 0 && valkey_target == cache_keep_mb )); then
         if (( ! cache_measured )); then
@@ -1265,6 +1267,17 @@ plan_memory_budget() {
   # overcommit check reports the difference.
   local maria_cap=$data_pool
   (( maria_fixed == 0 && maria_target > maria_cap )) && maria_target=$maria_cap
+  # 1.22.95: the cache's room above its data +20% (the doubling, the keep
+  # band) is a wish, not a need.  When the targets do not fit it goes first,
+  # and only as much as the plan is over, so doubling never costs MariaDB or
+  # Elasticsearch memory they had under the +20% rule.
+  if (( has_cache && ! valkey_fixed && cache_min_mb > 0 && valkey_target > cache_min_mb )); then
+    over=$(( maria_target + valkey_target + es_fp_target - data_pool ))
+    if (( over > 0 )); then
+      dec=$(( valkey_target - cache_min_mb )); (( dec > over )) && dec=$over
+      valkey_target=$(( valkey_target - dec ))
+    fi
+  fi
   flex_pool=$(( data_pool - fixed_sum ))
   (( flex_pool < 0 )) && flex_pool=0
   targets_sum=$(( maria_target + valkey_target + es_fp_target ))

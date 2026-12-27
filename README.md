@@ -834,13 +834,16 @@ Hardware profile (`99-setup-optimize.cnf`):
 
 | Option | Default | Effect |
 |---|---|---|
-| `ram=SIZE` | data +20%, minimum 128 MB | `maxmemory`; explicit values are used verbatim |
+| `ram=SIZE` | twice the peak use, minimum 128 MB | `maxmemory`; explicit values are used verbatim |
 | `policy=NAME` | `allkeys-lru` | `maxmemory-policy`. `noeviction` is not accepted (an adopted server keeping AOF, `appendonly yes`, keeps its own). Never `volatile-*` for sessions (their TTL makes them evicted first); size `ram=` to hold sessions plus cache |
 
-Auto `ram=`: data is the larger of `used_memory` and its peak.  It shrinks
-online when more than 10% too large, except: an `allkeys-*` cache 83-102% full
-that has evicted keys since it started keeps its size (one up a day or
-more that evicted nothing gets data+20%); a `volatile-*` cache that has evicted keys is treated the same;
+Auto `ram=`: twice the peak use (the larger of `used_memory` and its peak
+since the cache started), set online on every `--optimize`.  When the services do
+not all fit, the room above the peak +20% is given up first.  A size up
+to 10% above the target is kept.  Exceptions: an `allkeys-*` cache 83-102% full
+that has evicted keys since it started keeps its size, or grows to the RAM/64
+floor below when smaller (one up a day or
+more that evicted nothing gets twice its peak); a `volatile-*` cache that has evicted keys is treated the same;
 a stopped cache or one up less than a day never shrinks.  With no maxmemory
 in force on such a cache, the floor is RAM/64 clamped to 128 MB..1 GB.
 
@@ -1199,7 +1202,7 @@ Steps:
    spinning disks (see the hardware table). Hand-sized pools are normalised;
    the report shows before/after and memory returned.
 5. **MariaDB, Valkey, Elasticsearch** from the shared 80%-of-RAM plan:
-   - Data first: MariaDB data+index +5%, Valkey working set +20%,
+   - Data first: MariaDB data+index +5%, Valkey twice its peak use,
      Elasticsearch heap store/4 plus store +5% page cache. Explicit sizes are
      reserved verbatim, PHP gets the rest, and overflow is trimmed from
      Elasticsearch, then Valkey, then MariaDB. Oversized pools/maxmemory are
@@ -1399,7 +1402,7 @@ directory (NVMe / SSD / HDD), host class (`dedi`/`vps`).
 | PHP-FPM | `pm = static`; `pm.max_children` = CPUs x blocking factor (1.0 local DB on flash, 1.5 shared/virtual CPU or remote DB, 2.0 HDD), bounded by RAM; hand-sized pools are normalised to it. `pm.max_requests = threads x 1024`, `listen.backlog` = 128 per worker on a Unix socket (requests past it get 502 at once, 1.22.77), `request_terminate_timeout 300s`, slow log 10 s, `rlimit_files 524288`; unit `LimitNOFILE=524288`, `UMask=0027`, `KillSignal=SIGQUIT`. `opcache.max_accelerated_files` = PHP files in vhost roots x 1.5 (16384..128256), written as PHP's prime (32531, 65407 or 130987; 130987 if no root). `memory_limit`, OPcache, JIT and realpath sizes from one RAM profile (shared with the dry run) |
 | MariaDB | pool = live data +5% (min 128 MB, shrunk online); io_capacity by disk x host; thread pool; connections from the PHP pool; table caches from connections; Aria cache `clamp(RAM/128, 16, 256) MB`. Non-pool memory (log buffer, Aria cache, 32 MB key buffer, `thread_pool_size` x (2.5 MB + `tmp_table_size`/2)) comes from the room PHP leaves, never from PHP workers; if short, `tmp_table_size`/`max_heap_table_size` are capped (16 MB steps, min 16 MB), the rest is reported and stays in the 20% OS margin |
 | Elasticsearch | heap = store/4 (512 MB..25% RAM..31 GB); `node.processors` = CPUs; search threads cpus/2 (max 16), write cpus/4 (max 8); `xpack.ml.enabled: false` |
-| Valkey | maxmemory = live +20% (min 128 MB, shrunk online when >10% larger); fresh install with nothing to measure: `clamp(RAM/64, 128 MB, 1 GB)`; maxclients from the PHP pool; io-threads 1 (fixed) |
+| Valkey | maxmemory = 2 x peak use (min 128 MB, at least peak +20% when the plan is tight; set online); fresh install with nothing to measure: `clamp(RAM/64, 128 MB, 1 GB)`; maxclients from the PHP pool; io-threads 1 (fixed) |
 | nginx | `worker_processes` = **2/3 of CPUs** (`worker_cpu_affinity auto` commented out, with the reason, under a CPU quota, a reduced cpuset or multiple NUMA nodes); `worker_connections = clamp(cpus x 2048, 8192, 65535)`, `worker_rlimit_nofile = clamp(cpus x 8192, 65536, 524288)` (VPS: 1024/4096 per core); **no PHP upstream keepalive** (an idle FastCGI connection pins a worker); `open_file_cache max = clamp(RAM_MB x 8, 10000, 200000)` within `rlimit - connections`; FastCGI buffers and cache zones by RAM; cache disk budget 50% RAM nginx-only, 30% with PHP, 25% full stack, max half the cache filesystem's free space, never below a populated cache's live size; a zone no vhost or include uses (and that holds no objects) gets only 64M on disk and an 8m key zone, so the budget goes to the zones in use (1.22.60; a zone named by a variable keeps the even split); `directio 16m` (4m on HDD); Brotli 1 and gzip 4 (3 on 1-2 CPUs), fixed |
 | Kernel / PHP | with 4 GB+ and PHP: `vm.nr_hugepages = (OPcache MB + JIT MB + 1)/2 + 8` (8..512) and `opcache.huge_code_pages=1`; booked in the memory plan |
 | Kernel | `somaxconn`/SYN backlog `cpus x 4096` (VPS 2048, max 65536); conntrack `RAM_MB x 16` (VPS 8); `tcp_rmem`/`tcp_wmem` default 85 KB <4 GB, 128 KB <16 GB, else 256 KB; `netdev_budget 600/8000 us` (dedicated, 8+ CPUs); `vm.dirty_background_bytes = clamp(RAM/100, 64 MB, 512 MB)`, `vm.dirty_bytes` 4x (less on HDD); `vm.min_free_kbytes` 1% RAM (16 MB floor <4 GB, 256 MB cap); `vm.swappiness` 1 (HDD 10); `kernel.shmmax = min(1 GiB, RAM/4)`; `ip_local_reserved_ports` = 3306, 6379, 9000, 9200, 9300 and the sshd ports (ephemeral 1024-65535); BBR + fq (a NIC not on fq yet is reported and switches at reboot); `tcp_notsent_lowat` 16384; 1M-nofile PAM limits. `ip_forward`/`forwarding = 0` is skipped on forwarding hosts (bridge, Docker/LXD, WireGuard/Tailscale); IPv6 `autoconf`/`accept_ra = 0` on hosts using router advertisements |

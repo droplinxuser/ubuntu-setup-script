@@ -3718,7 +3718,7 @@ elasticsearch_current_heap_mb() { printf '0'; }
 OPT_DETECTED=(nginx php:8.5 mariadb valkey elastic)
 plan_memory_budget
 check "live Valkey working set raises the cache budget with headroom" \
-  test "$OPT_VALKEY_LIVE_MB" -eq 5000 -a "$OPT_VALKEY_BUDGET_MB" -ge 5500
+  test "$OPT_VALKEY_LIVE_MB" -eq 5000 -a "$OPT_VALKEY_BUDGET_MB" -eq 10000
 valkey_live_used_mb() { return 0; }
 
 # Priority allocation adapts to the installed set: MariaDB+Valkey only has no
@@ -4678,26 +4678,26 @@ check "an invalid SETUP_STORAGE_CLASS is ignored" \
 # ---------------------------------------------------------------------------
 # Arguments: planned, used, current maxmemory, hard cap, evicting policy
 # (allkeys-*), optional keep band.
-check "cache guard: the plan stands when live data has its 20% headroom" \
+check "cache guard: the plan stands when it already covers twice the data" \
   test "$(valkey_guard_maxmemory_mb 434 100 434 22249 1)" = "434 plan"
 check "cache guard: a full evicting cache keeps its current maxmemory" \
   test "$(valkey_guard_maxmemory_mb 434 512 512 22249 1)" = "512 full"
 check "cache guard: used_memory slightly above maxmemory still counts as full" \
   test "$(valkey_guard_maxmemory_mb 434 520 512 22249 1)" = "512 full"
-check "cache guard: a full cache below the plan takes the plan, not used+20%" \
+check "cache guard: a full cache below the plan takes the plan, not twice its data" \
   test "$(valkey_guard_maxmemory_mb 434 400 400 22249 1)" = "434 plan"
 check "cache guard: a full noeviction cache follows its data (keys cannot be evicted)" \
-  test "$(valkey_guard_maxmemory_mb 434 512 512 22249 0)" = "614 raised"
+  test "$(valkey_guard_maxmemory_mb 434 512 512 22249 0)" = "1024 raised"
 check "cache guard: noeviction data above maxmemory still gets headroom" \
-  test "$(valkey_guard_maxmemory_mb 434 600 512 22249 0)" = "720 raised"
+  test "$(valkey_guard_maxmemory_mb 434 600 512 22249 0)" = "1200 raised"
 check "cache guard: data above the current maxmemory is given headroom" \
-  test "$(valkey_guard_maxmemory_mb 434 600 512 22249 1)" = "720 raised"
+  test "$(valkey_guard_maxmemory_mb 434 600 512 22249 1)" = "1200 raised"
 check "cache guard: an unlimited or unknown maxmemory follows live data" \
-  test "$(valkey_guard_maxmemory_mb 434 3000 0 22249 1)" = "3600 raised"
-check "cache guard: a half-empty cache is sized to live data, not kept" \
-  test "$(valkey_guard_maxmemory_mb 434 1000 2000 22249 1)" = "1200 raised"
-check "cache guard: a near-full cache that evicted nothing is sized to data+20%" \
-  test "$(valkey_guard_maxmemory_mb 216 212 216 22249 1 1 0)" = "254 raised"
+  test "$(valkey_guard_maxmemory_mb 434 3000 0 22249 1)" = "6000 raised"
+check "cache guard: a mostly empty cache is sized to twice its data, not kept" \
+  test "$(valkey_guard_maxmemory_mb 434 1000 4000 22249 1)" = "2000 raised"
+check "cache guard: a near-full cache that evicted nothing is sized to twice its data" \
+  test "$(valkey_guard_maxmemory_mb 216 212 216 22249 1 1 0)" = "424 raised"
 check "cache guard: a near-full cache that has evicted keeps its size" \
   test "$(valkey_guard_maxmemory_mb 216 212 216 22249 1 1 5)" = "216 full"
 check "cache guard: unknown evictions keep the full rule" \
@@ -4710,26 +4710,32 @@ check "cache guard: a maxmemory above the hard cap is not kept" \
   test "$(valkey_guard_maxmemory_mb 434 30000 30000 22249 1)" = "22249 capped"
 check "cache guard: a scaled-down share never evicts a full cache" \
   test "$(valkey_guard_maxmemory_mb 300 1000 1000 1638 1)" = "1000 full"
-check "cache guard: a maxmemory up to 10% above data+20% is kept (no drift rewrite)" \
-  test "$(valkey_guard_maxmemory_mb 128 500 640 22249 1)" = "640 raised"
+check "cache guard: a maxmemory up to 10% above twice the data is kept (no drift rewrite)" \
+  test "$(valkey_guard_maxmemory_mb 128 500 1100 22249 1)" = "1100 raised"
 check "cache guard: a maxmemory up to 10% above the 128 MB minimum is kept" \
   test "$(valkey_guard_maxmemory_mb 128 10 140 22249 1)" = "140 plan"
-check "cache guard: just above the keep band shrinks to data+20%" \
-  test "$(valkey_guard_maxmemory_mb 128 500 661 22249 1)" = "600 raised"
+check "cache guard: just above the keep band shrinks to twice the data" \
+  test "$(valkey_guard_maxmemory_mb 128 500 1101 22249 1)" = "1000 raised"
 check "cache guard: the scaled second pass (band off) never keeps a larger current" \
   test "$(valkey_guard_maxmemory_mb 128 500 640 22249 1 0)" = "600 raised"
 check "cache guard: an evicting cache at 83%+ of maxmemory is full: kept, never raised" \
   test "$(valkey_guard_maxmemory_mb 128 115 128 22249 1)" = "128 full"
-check "cache guard: noeviction growth past data+10% headroom is raised to data+20%" \
-  test "$(valkey_guard_maxmemory_mb 128 120 128 22249 0)" = "144 raised"
-check "cache guard: noeviction drift with 10%+ headroom left is not rewritten" \
-  test "$(valkey_guard_maxmemory_mb 128 540 600 22249 0)" = "600 raised"
+check "cache guard: a maxmemory just under twice the data is raised, not kept" \
+  test "$(valkey_guard_maxmemory_mb 128 500 999 22249 1)" = "1000 raised"
+check "cache guard: the scaled second pass keeps data+20%, not twice the data" \
+  test "$(valkey_guard_maxmemory_mb 300 500 2048 22249 1 0 0)" = "600 raised"
+check "cache guard: the scaled second pass keeps a share above data+20%" \
+  test "$(valkey_guard_maxmemory_mb 700 500 2048 22249 1 0 0)" = "700 plan"
+check "cache guard: noeviction growth is raised to twice the data" \
+  test "$(valkey_guard_maxmemory_mb 128 120 128 22249 0)" = "240 raised"
+check "cache guard: noeviction drift inside the keep band is not rewritten" \
+  test "$(valkey_guard_maxmemory_mb 128 540 1150 22249 0)" = "1150 raised"
 check "cache guard: an evicting cache sampled at 90% is not ratcheted up" \
   test "$(valkey_guard_maxmemory_mb 128 460 512 22249 1)" = "512 full"
 check "cache guard: a cache at 98% of maxmemory is full" \
   test "$(valkey_guard_maxmemory_mb 128 490 500 22249 1)" = "500 full"
 # Feeding the result back in must not move it: that is the "second run
-# changes nothing" property (the old code grew 512 -> 614 -> 737 ...).
+# changes nothing" property (a full cache must not grow 512 -> 1024 -> 2048 ...).
 guard_stable() {
   local first second
   first=$(valkey_guard_maxmemory_mb "$@")
@@ -4737,13 +4743,13 @@ guard_stable() {
   [[ ${second%% *} == "${first%% *}" ]]
 }
 check "cache guard: a second pass keeps a full cache's size" guard_stable 434 512 512 22249 1
-check "cache guard: a second pass keeps a noeviction cache's data+20%" guard_stable 434 512 512 22249 0
+check "cache guard: a second pass keeps a noeviction cache's doubled size" guard_stable 434 512 512 22249 0
 check "cache guard: a second pass keeps a raised size" guard_stable 434 3000 0 22249 1
 check "cache guard: a second pass keeps a capped size" guard_stable 434 30000 0 22249 0
 
 # The real valkey_policy_evicts (the suite stubs it globally above), with the
 # configuration and INFO stats stubbed: a volatile-* cache that has evicted
-# TTL keys is an LRU-like cache and must not ratchet 512 -> 614 -> 736 ...
+# TTL keys is an LRU-like cache and must not ratchet 512 -> 1024 -> 2048 ...
 policy_evicts_case() {
   local stub_policy=$1 stub_evicted=$2
   (
@@ -4799,15 +4805,15 @@ valkey_policy_evicts() { printf '1'; }
 OPT_DETECTED=(nginx php:8.4 mariadb valkey elastic)
 OPT_INSTALL_PLAN=0
 plan_memory_budget
-check "plan: a full 512 MB cache keeps 512 MB instead of growing to 614" \
+check "plan: a full 512 MB cache keeps 512 MB instead of doubling on every run" \
   test "$OPT_VALKEY_BUDGET_MB" -eq 512 -a "$OPT_VALKEY_GUARD" = full
 plan_memory_budget
 check "plan: a second run changes nothing" test "$OPT_VALKEY_BUDGET_MB" -eq 512
 
 valkey_live_evicted_keys() { printf '0'; }
 plan_memory_budget
-check "plan: a 512 MB cache at its limit that evicted nothing gets data+20% (614 MB)" \
-  test "$OPT_VALKEY_BUDGET_MB" -eq 614
+check "plan: a 512 MB cache at its limit that evicted nothing gets twice its data (1024 MB)" \
+  test "$OPT_VALKEY_BUDGET_MB" -eq 1024
 valkey_live_uptime_s() { printf '600'; }
 plan_memory_budget
 check "plan: a cache restarted 10 minutes ago at its limit keeps 512 MB (evicted_keys restarts at 0 with it)" \
@@ -4817,8 +4823,8 @@ valkey_live_evicted_keys() { printf '5'; }
 
 valkey_policy_evicts() { printf '0'; }
 plan_memory_budget
-check "plan: a full noeviction cache follows its data (512 -> 614 MB)" \
-  test "$OPT_VALKEY_BUDGET_MB" -eq 614
+check "plan: a full noeviction cache follows its data (512 -> 1024 MB)" \
+  test "$OPT_VALKEY_BUDGET_MB" -eq 1024
 valkey_policy_evicts() { printf '1'; }
 
 valkey_live_used_mb() { printf '300'; }
@@ -4828,8 +4834,8 @@ check "plan: a full evicting 300 MB cache regrows to the RAM floor (27812/64 = 4
   test "$OPT_VALKEY_BUDGET_MB" -eq 434
 valkey_live_evicted_keys() { printf '0'; }
 plan_memory_budget
-check "plan: ... but not one that evicted nothing (data+20% = 360 MB)" \
-  test "$OPT_VALKEY_BUDGET_MB" -eq 360
+check "plan: ... but not one that evicted nothing (twice its data = 600 MB)" \
+  test "$OPT_VALKEY_BUDGET_MB" -eq 600
 valkey_live_evicted_keys() { printf '5'; }
 valkey_live_uptime_s() { printf '600'; }
 plan_memory_budget
@@ -4838,19 +4844,19 @@ valkey_live_uptime_s() { printf '86400'; }
 
 valkey_live_used_mb() { printf '100'; }
 plan_memory_budget
-check "plan: a mostly empty cache shrinks to data+20% (128 MB minimum), not the RAM floor" \
-  test "$OPT_VALKEY_BUDGET_MB" -eq 128 -a "$OPT_VALKEY_GUARD" = shrunk
+check "plan: a mostly empty cache shrinks to twice its data (200 MB), not the RAM floor" \
+  test "$OPT_VALKEY_BUDGET_MB" -eq 200 -a "$OPT_VALKEY_GUARD" = shrunk
 valkey_live_used_mb() { printf '400'; }
 valkey_current_maxmemory_mb() { printf '900'; }
 plan_memory_budget
-check "plan: a half-empty 900 MB cache shrinks to 400 MB + 20% = 480 MB" \
-  test "$OPT_VALKEY_BUDGET_MB:$OPT_VALKEY_GUARD:$OPT_VALKEY_PREV_MB" = 480:shrunk:900
+check "plan: a half-empty 900 MB cache shrinks to 2 x 400 MB = 800 MB" \
+  test "$OPT_VALKEY_BUDGET_MB:$OPT_VALKEY_GUARD:$OPT_VALKEY_PREV_MB" = 800:shrunk:900
 valkey_live_uptime_s() { printf '600'; }
 valkey_live_evicted_keys() { printf '5'; }
 plan_memory_budget
 check "plan: a cache restarted 10 minutes ago keeps its 900 MB (cold, not small)" \
   test "$OPT_VALKEY_BUDGET_MB" -eq 900
-check "plan: the kept size of a young cache is reported as young, not as data+20%" \
+check "plan: the kept size of a young cache is reported as young, not as twice its data" \
   test "$OPT_VALKEY_GUARD" = young
 valkey_live_uptime_s() { printf '86400'; }
 valkey_live_evicted_keys() { printf '5'; }
@@ -4862,10 +4868,10 @@ check "plan: the kept size of an unmeasurable cache is reported as unmeasured" \
   test "$OPT_VALKEY_GUARD" = unmeasured
 valkey_data_size_mb() { printf '1000'; }
 plan_memory_budget
-check "plan: a stopped cache whose snapshot needs more is raised (1000 MB + 20%)" \
-  test "$OPT_VALKEY_BUDGET_MB" -eq 1200
+check "plan: a stopped cache whose snapshot needs more is raised (2 x 1000 MB)" \
+  test "$OPT_VALKEY_BUDGET_MB" -eq 2000
 valkey_data_size_mb() { printf '0'; }
-# After a shrink to data+20%, a noeviction cache follows its growth; an
+# After a shrink, a noeviction cache follows its growth; an
 # evicting one fills its size and is kept (no ratchet).
 valkey_live_used_mb() { printf '460'; }
 valkey_current_maxmemory_mb() { printf '480'; }
@@ -4874,8 +4880,8 @@ check "plan: an evicting cache refilled to 96% keeps its 480 MB" \
   test "$OPT_VALKEY_BUDGET_MB:$OPT_VALKEY_GUARD" = 480:full
 valkey_policy_evicts() { printf '0'; }
 plan_memory_budget
-check "plan: a noeviction cache sized to data+20% follows growth (460 MB -> 552 MB)" \
-  test "$OPT_VALKEY_BUDGET_MB" -eq 552
+check "plan: a noeviction cache follows its growth (460 MB -> 920 MB)" \
+  test "$OPT_VALKEY_BUDGET_MB" -eq 920
 valkey_policy_evicts() { printf '1'; }
 # The peak since start is the data: a quiet-hour sample does not cut a cache
 # below its busy-hour need.
@@ -4883,14 +4889,14 @@ valkey_live_used_mb() { printf '100'; }
 valkey_live_peak_mb() { printf '400'; }
 valkey_current_maxmemory_mb() { printf '900'; }
 plan_memory_budget
-check "plan: data is the peak (400 MB), so 900 MB shrinks to 480 MB, not 128" \
-  test "$OPT_VALKEY_BUDGET_MB" -eq 480
+check "plan: data is the peak (400 MB), so 900 MB shrinks to 800 MB, not 200" \
+  test "$OPT_VALKEY_BUDGET_MB" -eq 800
 valkey_live_peak_mb() { printf '0'; }
 valkey_live_used_mb() { printf '400'; }
-valkey_current_maxmemory_mb() { printf '520'; }
+valkey_current_maxmemory_mb() { printf '870'; }
 plan_memory_budget
-check "plan: 520 MB is inside the keep band (480 + 10%) and stays" \
-  test "$OPT_VALKEY_BUDGET_MB" -eq 520
+check "plan: 870 MB is inside the keep band (800 + 10%) and stays" \
+  test "$OPT_VALKEY_BUDGET_MB" -eq 870
 valkey_live_used_mb() { printf '0'; }
 valkey_current_maxmemory_mb() { printf '0'; }
 plan_memory_budget
@@ -4907,6 +4913,43 @@ valkey_live_used_mb() { return 1; }
 plan_memory_budget
 check "plan: a cache with nothing to measure keeps the RAM floor" \
   test "$OPT_VALKEY_BUDGET_MB" -eq 434
+
+# 1.22.95: on a host with room the cache gets exactly twice its peak use,
+# both ways, and neither the MariaDB pool nor PHP pays for it.
+mem_total_mb() { printf '32009'; }
+mariadb_data_size_mb() { printf '9000'; }
+valkey_live_used_mb() { printf '165'; }
+valkey_live_peak_mb() { printf '226'; }
+valkey_live_evicted_keys() { printf '65220'; }
+valkey_current_maxmemory_mb() { printf '2048'; }
+plan_memory_budget
+check "plan: twice the 226 MB peak (452 MB), not twice the 165 MB in use" \
+  test "$OPT_VALKEY_BUDGET_MB:$OPT_VALKEY_GUARD" = 452:shrunk
+check "plan: ... and the MariaDB pool keeps its data +5%" test "$OPT_MARIADB_BUDGET_MB" -eq 9450
+valkey_current_maxmemory_mb() { printf '271'; }
+valkey_live_evicted_keys() { printf '0'; }
+plan_memory_budget
+check "plan: a size the +20% rule left (271 MB) is raised to twice the peak" \
+  test "$OPT_VALKEY_BUDGET_MB:$OPT_VALKEY_GUARD" = 452:live
+# A plan that is over gives up the doubling first, by just what it is over:
+# the database keeps its whole target, and a second run changes nothing.
+mariadb_data_size_mb() { printf '17000'; }
+valkey_live_peak_mb() { printf '4000'; }
+valkey_current_maxmemory_mb() { printf '4800'; }
+plan_memory_budget
+check "plan: a tight host keeps the MariaDB pool at data +5% (17850 MB)" \
+  test "$OPT_MARIADB_BUDGET_MB" -eq 17850 -a "$OPT_MEM_OVERCOMMIT_MB" -eq 0
+check "plan: ... and the cache gets what is left, between data +20% and twice" \
+  test "$OPT_VALKEY_BUDGET_MB" -gt 4800 -a "$OPT_VALKEY_BUDGET_MB" -lt 8000
+tight_mb=$OPT_VALKEY_BUDGET_MB
+valkey_current_maxmemory_mb() { printf '%s' "$tight_mb"; }
+plan_memory_budget
+check "plan: ... and a second run keeps both sizes" \
+  test "$OPT_VALKEY_BUDGET_MB:$OPT_MARIADB_BUDGET_MB" = "$tight_mb:17850"
+mem_total_mb() { printf '27812'; }
+mariadb_data_size_mb() { printf '2000'; }
+valkey_live_peak_mb() { printf '0'; }
+valkey_live_evicted_keys() { printf '5'; }
 
 # An explicit --valkey ram= is never touched by the live-data guard.
 valkey_live_used_mb() { printf '5000'; }
@@ -4942,7 +4985,8 @@ plan_memory_budget 2>/dev/null
 check "a squeezed plan never shrinks a full cache below its data" \
   test "$OPT_VALKEY_BUDGET_MB" -eq 1000 -a "$OPT_VALKEY_GUARD" = full
 # A database larger than RAM fills the data pool, so PHP is at its floor and
-# cannot pay for what the guard gives back to the cache (400 MB used -> 480);
+# cannot pay for what the guard gives back to the cache (400 MB used
+# -> 480);
 # MariaDB gives it up instead and the healthy host plans without overcommit.
 mem_total_mb() { printf '27812'; }
 effective_cpus() { printf '16'; }

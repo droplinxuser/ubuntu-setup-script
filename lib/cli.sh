@@ -104,7 +104,7 @@ Services (optional; only the ones listed are installed):
                back to the local outbound IPv4
                e.g. bind=127.0.0.1,2.3.4.5  or  bind=127.0.0.1,IPV4
   --valkey    [ram=2g] [policy=allkeys-lru]
-      ram        maxmemory (default: live working set +20%, 128 MB minimum,
+      ram        maxmemory (default: twice the peak use, 128 MB minimum,
                  from the shared memory plan); with sessions in Valkey, size
                  it to hold sessions plus cache
       policy     maxmemory-policy (default allkeys-lru; noeviction was

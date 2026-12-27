@@ -8,6 +8,27 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.95 (2026-12-27)
+
+- **Valkey gets twice its peak use**: `--optimize` (and `--valkey` without
+  `ram=`) sets `maxmemory` to 2 x the larger of `used_memory` and its peak
+  since the cache started, 128 MB minimum (peak +20 % before).  A size already
+  there is kept only from the target to 10 % above it.  It is set online: no
+  restart, no lost cache.
+- A larger size set by hand (`CONFIG SET` or an edited `valkey.conf`) is
+  brought back to twice the peak on the next run, as before to peak +20 %.
+- When the services do not all fit in the memory plan, the cache's room above
+  peak +20 % is given up first, so the doubling never costs MariaDB or
+  Elasticsearch memory they had before.
+- Unchanged: a full `allkeys-*` cache that has evicted keys keeps its size
+  (its peak is its limit, so doubling would repeat on every run; it still
+  regrows to RAM/64), and a cache up less than a day never shrinks.
+- **Benchmark** (Xeon E-2236 at 3.6 GHz, private Valkey, 1 KB values, 50
+  connections, 93 MB peak: limit 111 against 186 MB, median of 8 rounds): SET
+  137.0k against 136.9k and GET 136.5k against 136.6k requests/s, p50 0.18 ms
+  and p99 0.25 ms in both.  With 1.6 times more keys the old limit evicted
+  434,000 of them during the test, the new one none.
+
 ## 1.22.94 (2026-12-27)
 
 - **Error pages in a softer palette**: 401, 403, 404, 500, 502, 503 and 504
