@@ -512,7 +512,7 @@ rule (it cannot be tested from the server).
   Members are challenged once too; browsers without JavaScript cannot pass.
 - Built per host from
   [`droplinxuser/anubis-compiled`](https://github.com/droplinxuser/anubis-compiled)
-  branch `uss` (upstream 1.29.0-pre1, a pre-release, stripped of branding,
+  branch `main` (upstream 1.29.1, stripped of branding,
   WebAssembly challenges, unused store backends, gRPC and Kubernetes YAML;
   settings compiled in) with a temporary Go toolchain; archives pinned by
   SHA-256 in `anubis-build.conf`.  Only the static binary (about 21 MB,

@@ -8,6 +8,18 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.97 (2026-12-27)
+
+- **Anubis 1.29.1, built with Go 1.27.5** (security fixes in Go; upstream's
+  code is unchanged).  Benchmark (test server, clock fixed at 3.6 GHz, 12
+  rounds, a second copy of the old build as control): challenge page 51,812 to
+  51,396 requests/s (-0.7 % per round, control +0.1 %), one connection 9,911
+  to 9,845, pass check 119,560 to 118,430 (-0.5 %, control +0.8 %); p50 486
+  to 488 µs.  No difference beyond the noise.
+- The fork has one branch, `main`, and merges upstream's new commits once a
+  day when they build and pass the tests.  Servers still build only the commit
+  pinned in `anubis-build.conf`.
+
 ## 1.22.96 (2026-12-27)
 
 Needs server-configs-nginx 1.7.39.  Anubis is rebuilt on the next
