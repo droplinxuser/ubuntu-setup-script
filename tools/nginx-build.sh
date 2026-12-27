@@ -124,7 +124,9 @@ BUILD_COMMON=${NGINX_BUILD_COMMON:-$(dirname "$SELF")/build-common.sh}
 # and the Anubis monitor (red accent, charcoal, off-white, slate).
 # 12 = 1.22.71: the error pages, the challenge page and the monitor move to
 # the Facebook palette (blue #1877F2, grey #F0F2F5, dark #18191A).
-BUILD_RECIPE=12
+# 13 = 1.22.94: the error pages take the softer grey and slate palette (light
+# #CED4D9 / #F3F5F7 / #3B5272, dark #181A1B / #222426 / #3C659A).
+BUILD_RECIPE=13
 NGINX_FALLBACK_DEFAULT=1.31.10
 if [[ $CI == 1 ]]; then
   COMPONENTS=(nginx aws-lc pcre2 zlib-ng brotli ngx-brotli)
@@ -429,15 +431,17 @@ error_page_html() { # code
 <meta name="robots" content="noindex">
 <title>$code $title</title>
 <style>
-:root{color-scheme:light dark;--b:#f0f2f5;--c:#fff;--f:#1c1e21;--m:#65676b;--h:#e4e6eb;--a:#1877f2;--s:0 2px 4px rgba(0,0,0,.1),0 8px 16px rgba(0,0,0,.1)}
-@media(prefers-color-scheme:dark){:root{--b:#18191a;--c:#242526;--f:#e4e6eb;--m:#b0b3b8;--h:#3a3b3c;--a:#2d88ff;--s:0 2px 12px rgba(0,0,0,.5)}}
-body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px 16px;box-sizing:border-box;background:var(--b);color:var(--f);font:16px/1.5 -apple-system,"Segoe UI",Helvetica,Arial,sans-serif;text-align:center}
-main{max-width:440px;padding:40px 28px 32px;background:var(--c);border-radius:8px;box-shadow:var(--s)}
-b{display:block;font-size:clamp(64px,20vw,96px);font-weight:700;line-height:1;color:var(--a)}
-h1{margin:20px 0 8px;font-size:22px;font-weight:700}
-p{margin:0 0 28px;color:var(--m)}
-a{display:inline-block;min-width:96px;margin:6px;padding:10px 20px;border-radius:6px;background:var(--h);color:var(--f);font-weight:600;text-decoration:none}
-a:first-child{background:#166fe5;color:#fff}
+:root{color-scheme:light dark;--b:#ced4d9;--c:#f3f5f7;--f:#212b36;--m:#37424e;--a:#3b5272;--p:#3b5272;--h:#c3c9d0;--e:#0000000d}
+@media(prefers-color-scheme:dark){:root{--b:#181a1b;--c:#222426;--f:#c6cbd2;--m:#b3b7bd;--a:#8fb0dc;--p:#3c659a;--h:#36383a;--e:#ffffff0f}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:16px;background:var(--b);color:var(--f);font:16px/1.5 system-ui,sans-serif;text-align:center}
+main{width:100%;max-width:440px;padding:32px 24px;background:var(--c);border-radius:12px;box-shadow:0 0 0 1px var(--e)}
+b{display:block;font-size:clamp(64px,20vw,96px);line-height:1;color:var(--a)}
+h1{margin:16px 0 8px;font-size:22px;line-height:1.3}
+p{margin:0 0 24px;color:var(--m)}
+nav{display:flex;flex-wrap:wrap;justify-content:center;gap:8px}
+a{padding:8px 12px;border-radius:8px;background:var(--h);color:var(--f);font:600 14px/20px system-ui,sans-serif;text-decoration:none}
+a:first-child{background:var(--p);color:#eff2f5}
 a:hover{filter:brightness(.95)}
 </style>
 </head>

@@ -8,6 +8,23 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.94 (2026-12-27)
+
+- **Error pages in a softer palette**: 401, 403, 404, 500, 502, 503 and 504
+  use calm grey and slate instead of white and bright blue (dark: neutral grey
+  with a muted blue).  The card has a thin edge instead of a shadow, the
+  buttons are 36px high with the same gap on all sides, and the page fits
+  screens from 280px.  It still follows the device's dark mode and loads
+  nothing.  The page is 16 bytes smaller than before (404: 1,479 bytes, 818
+  gzipped).
+- **Benchmark** (Xeon E-2236 at 3.6 GHz, one worker, old and new build of the
+  same nginx 1.31.11, 12 rounds, median change per round): 404 +0.7 %, 404
+  gzipped +1.6 %, 502 -1.1 %, a 4 KB file +1.0 % at 63 connections; the old
+  build against itself -1.1 to -0.1 %.  One connection: -0.9 to +0.2 %; p99
+  latency within 2 %.  No measurable difference.
+- **nginx build recipe 13**: the pages are compiled in, so every host rebuilds
+  nginx once on its next `--optimize`.
+
 ## 1.22.93 (2026-12-26)
 
 After a PHP-FPM worker crashed once on a live host: in the allocator, on an
