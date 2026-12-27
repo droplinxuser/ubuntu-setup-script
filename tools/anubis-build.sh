@@ -15,6 +15,8 @@
 #   /run/anubis/anubis.sock              0660 in an anubis 0750 directory; www-data
 #                                        is in group anubis (nginx only)
 #   /run/anubis/metrics.sock             Prometheus metrics, same mode (1.22.67)
+#   /var/lib/anubis/metrics.prom         the metrics totals, kept across restarts
+#                                        (anubis 0700/0600; 1.22.96)
 #   NGINX/h5bp/anubis/seo-bots.geo       search-engine crawler ranges (each --optimize)
 #   /var/cache/setup-anubis/seo/         the last good list of each engine
 #
@@ -55,6 +57,11 @@ UNIT=anubis
 UNIT_FILE=$UNIT_DIR/$UNIT.service
 RUN_DIR=/run/anubis
 SOCK=$RUN_DIR/anubis.sock
+METRICS_SOCK=${ANUBIS_BUILD_METRICS_SOCK:-$RUN_DIR/metrics.sock}
+STATE_DIR=${ANUBIS_BUILD_STATE_DIR:-/var/lib/anubis}
+STATE_FILE=$STATE_DIR/metrics.prom
+SINCE=anubis_metrics_since_timestamp_seconds
+UNIT_LINKS=${ANUBIS_BUILD_UNIT_LINKS:-/run/systemd/units}
 NGINX_DIR=${ANUBIS_BUILD_NGINX:-/etc/nginx}
 NGINX_BIN=${ANUBIS_BUILD_NGINX_BIN:-/usr/local/sbin/nginx}
 GEO_FILE=$NGINX_DIR/h5bp/anubis/seo-bots.geo
@@ -144,6 +151,13 @@ Environment=SOCKET_MODE=0660 GOMAXPROCS=$procs GOMEMLIMIT=${mem}MiB GOGC=200
 # counters exist either way; this only adds the listener.  No pprof: that
 # needs the policy's metrics debug switch, which the gate never sets.
 Environment=METRICS_BIND=$RUN_DIR/metrics.sock METRICS_BIND_NETWORK=unix
+# The totals survive a restart (1.22.96): written every minute and at a stop
+# to the one directory the service may write to.  The start times of these
+# units come from systemd's own links in /run/systemd/units.
+StateDirectory=anubis
+StateDirectoryMode=0700
+Environment=METRICS_STATE_FILE=$STATE_FILE
+Environment="METRICS_UNITS=anubis.service nginx.service php*-fpm.service mariadb.service valkey-server.service"
 Restart=always
 RestartSec=2
 LimitNOFILE=65536
@@ -258,6 +272,28 @@ ensure_key() {
   fi
   chown root:anubis "$KEY_FILE"; chmod 0640 "$KEY_FILE"
 }
+# A build older than 1.22.96 keeps its totals in memory only: take them over
+# once, before the restart that would lose them.  Never fails the update.
+# The directory belongs to the service user, so that user writes the file:
+# root following a name in there could be led to another file by a link.
+# (After a rollback to such an older build the file stays as it was; what that
+# build counts is not added to it.)
+seed_state() {
+  local began text
+  [[ ! -e $STATE_FILE && -S $METRICS_SOCK ]] || return 0
+  getent passwd anubis >/dev/null || return 0
+  text=$(curl -fsS --max-time 5 --unix-socket "$METRICS_SOCK" http://anubis/metrics 2>/dev/null \
+    | grep -E '^(# (HELP|TYPE) )?anubis_') || return 0
+  # Counted since that build started (systemd's link of the running unit).
+  began=$(stat -c %Y "$UNIT_LINKS/invocation:$UNIT.service" 2>/dev/null || date +%s)
+  install -d -m 0700 -o anubis -g anubis "$STATE_DIR" || return 0
+  # shellcheck disable=SC2016 # expanded by the inner shell
+  if printf '%s\n# TYPE %s gauge\n%s %s\n' "$text" "$SINCE" "$SINCE" "$began" \
+      | runuser -u anubis -- sh -c 'umask 077; cat > "$1.new" && mv -f "$1.new" "$1"' _ "$STATE_FILE"; then
+    say "Anubis: metrics totals taken over from the running build"
+  fi
+  return 0
+}
 healthy() { # the check endpoint answers 401 to a request without a pass
   local _ code
   for _ in 1 2 3 4 5 6 7 8 9 10; do
@@ -297,6 +333,7 @@ do_ensure() {
   fi
   systemctl enable "$UNIT.service" >/dev/null 2>&1 || true
   if (( restart )) || ! systemctl is-active --quiet "$UNIT.service"; then
+    seed_state
     systemctl restart "$UNIT.service" || true
   fi
   if ! healthy; then
@@ -392,11 +429,11 @@ cmd_remove() {
     systemctl disable --now "$UNIT.service" >/dev/null 2>&1 || true
     rm -f "$UNIT_FILE"; systemctl daemon-reload || true
   fi
-  rm -rf "$ROOT" "$SRC_CACHE" "$ETC_DIR" "$RUN_DIR"
+  rm -rf "$ROOT" "$SRC_CACHE" "$ETC_DIR" "$RUN_DIR" "$STATE_DIR"
   rm -f "$GEO_FILE"
   getent passwd anubis >/dev/null && userdel anubis 2>/dev/null || true
   getent group anubis >/dev/null && groupdel anubis 2>/dev/null || true
-  say "Anubis removed (unit, binaries, key, crawler list)"
+  say "Anubis removed (unit, binaries, key, metrics totals, crawler list)"
 }
 
 cmd_status() {

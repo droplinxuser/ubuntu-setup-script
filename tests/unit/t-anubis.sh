@@ -73,6 +73,10 @@ for l in User=anubis RuntimeDirectory=anubis RuntimeDirectoryMode=0750 RestrictA
 done
 check "unit: metrics on a Unix socket next to the gate's (1.22.67)" \
   line "$U" "Environment=METRICS_BIND=/run/anubis/metrics.sock METRICS_BIND_NETWORK=unix"
+check "unit: the metrics totals are kept in the one directory it may write to (1.22.96)" \
+  bash -c 'for l in StateDirectory=anubis StateDirectoryMode=0700 Environment=METRICS_STATE_FILE=/var/lib/anubis/metrics.prom; do grep -qxF "$l" <<<"$1" || exit 1; done' _ "$U"
+check "unit: the uptimes cover Anubis, nginx, every PHP version, MariaDB and Valkey (1.22.96)" \
+  line "$U" 'Environment="METRICS_UNITS=anubis.service nginx.service php*-fpm.service mariadb.service valkey-server.service"'
 check "unit: no network family, no writable path, no capability" \
   bash -c '! grep -qE "AF_INET|ReadWritePaths|AmbientCapabilities=.+|CapabilityBoundingSet=.+" <<<"$1"' _ "$U"
 
@@ -119,6 +123,24 @@ check "build: the Go build is deprioritized like the other builds (OOM score, io
   bash -c 'grep -q "^    build_deprioritize$" "$1"' _ "$ROOT/tools/anubis-build.sh"
 check "ensure: a rollback restores the previous build.info with the binary" \
   bash -c 'grep -q "cp -pf \"\$INFO\" \"\$INFO.prev\"" "$1" && grep -q "mv -f \"\$INFO.prev\" \"\$INFO\"" "$1"' _ "$ROOT/tools/anubis-build.sh"
+
+# seed_state: totals of a build that kept them in memory only (1.22.96)
+seed() { # DIR: a fake curl prints DIR/answer
+  ( export ANUBIS_BUILD_STATE_DIR=$1/state ANUBIS_BUILD_METRICS_SOCK=$1/sock ANUBIS_BUILD_UNIT_LINKS=$1 SEED=$1
+    tool eval 'getent() { :; }; install() { mkdir -p "${!#}"; }; runuser() { shift 3; "$@"; }
+      curl() { [[ -s $SEED/answer ]] && cat "$SEED/answer"; }; seed_state' ) 2>/dev/null
+}
+SD=$TMP/seed; mkdir -p "$SD"; touch -d @1700000000 "$SD/invocation:anubis.service"
+seed "$SD"; check "seed: no running build, nothing written" test ! -e "$SD/state/metrics.prom"
+perl -MIO::Socket::UNIX -e 'IO::Socket::UNIX->new(Local => $ARGV[0], Listen => 1) or die' "$SD/sock"
+seed "$SD"; check "seed: no answer, nothing written" test ! -e "$SD/state"
+printf '%s\n' '# HELP anubis_x X' '# TYPE anubis_x counter' 'anubis_x{a="b"} 5' '# TYPE go_x gauge' 'go_x 1' > "$SD/answer"
+seed "$SD"; check "seed: only Anubis totals, with the time they began" \
+  test "$(grep -v "^#" "$SD/state/metrics.prom" | tr '\n' ',')" = 'anubis_x{a="b"} 5,anubis_metrics_since_timestamp_seconds 1700000000,'
+printf 'anubis_x{a="b"} 9\n' > "$SD/answer"
+seed "$SD"; check "seed: totals already kept are never replaced" grep -qxF 'anubis_x{a="b"} 5' "$SD/state/metrics.prom"
+check "seed: the file is written as the service user, not as root" \
+  bash -c 'f=$(sed -n "/^seed_state()/,/^}/p" "$1"); grep -q "runuser -u anubis --" <<<"$f" && ! grep -qE "chown|chmod|mktemp|>> " <<<"$f"' _ "$ROOT/tools/anubis-build.sh"
 
 # ------------------------------------------------------------ lib/anubis.sh
 export SETUP_TEST_SOURCE_ONLY=1 SETUP_STATE_DIR=$TMP/state SETUP_TUNING_FILE=$TMP/setup-tuning

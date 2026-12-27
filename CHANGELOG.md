@@ -8,6 +8,27 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.96 (2026-12-27)
+
+Needs server-configs-nginx 1.7.39.  Anubis is rebuilt on the next
+`--optimize`.
+
+- **Anubis: the challenge and error pages take the colours of nginx's error
+  pages**, light and dark, with the same card, buttons and gaps.  The page is
+  2.5 KB smaller (10.8 to 8.3 KB).  The metrics page follows.
+- **Anubis: the metrics totals survive a restart.**  They are kept in
+  `/var/lib/anubis/metrics.prom`, written every minute and at a stop, and
+  added when the metrics are read, so a request costs nothing more.  A crash
+  loses at most a minute; a damaged file is set aside.  This update takes the
+  totals of the running build over.
+- **The metrics page shows the uptime of Anubis, nginx, PHP, MariaDB, Valkey
+  and the operating system**, from systemd's own records; the service gets no new rights
+  except its own directory.
+- Benchmark (test server, clock fixed at 3.6 GHz, 12 rounds, a second copy of
+  the old build as control): challenge page 52,387 to 51,932 requests/s
+  (-0.9 % per round, control +0.8 %), one connection 9,489 to 10,131, pass
+  check 131,700 to 131,926; p50 461 to 457 µs.  No difference beyond the noise.
+
 ## 1.22.95 (2026-12-27)
 
 - **Valkey gets twice its peak use**: `--optimize` (and `--valkey` without

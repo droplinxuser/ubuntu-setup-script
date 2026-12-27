@@ -525,7 +525,8 @@ rule (it cannot be tested from the server).
 - Monitor (1.22.67; a dashboard since 1.22.68): every gated site answers
   `GET /setup-anubis-metrics` with a dashboard of Anubis's counters
   (challenges issued and solved, solve rate and time, gate decisions, CPU
-  and memory, charted while the page is open), behind basic auth.  The login is made on the first
+  and memory, charted while the page is open) and the uptime of Anubis,
+  nginx, PHP, MariaDB, Valkey and the operating system, behind basic auth.  The login is made on the first
   run with `anubis=on` and kept: user `metrics`, password in
   `/root/anubis-metrics.txt` (0600), SHA-512 hash in
   `/etc/nginx/htpasswd/anubis-metrics` (0640, nginx's group).  Delete both
@@ -533,6 +534,11 @@ rule (it cannot be tested from the server).
   challenged, not logged, GET/HEAD only, 60 a minute per address after 30.
   Behind Cloudflare the URL works as is (the response is `no-store`); a
   Cloudflare browser check may come first.
+- The totals survive a restart (1.22.96): Anubis writes them to
+  `/var/lib/anubis/metrics.prom` (Prometheus text, readable by the service
+  only) every minute and at each stop, so only a crash can lose up to the last
+  minute.  A damaged file is set aside as `metrics.prom.bad`.  Delete the file
+  while Anubis is stopped to start again at zero.
 - Each `--optimize` (Anubis on) refreshes the crawler list and rebuilds
   when the pinned commit or CPU level changed; nothing does it between runs.
 - Anubis down: nginx fails open (2 s timeouts), 2 requests a second after a
@@ -541,10 +547,10 @@ rule (it cannot be tested from the server).
 - nginx caches a "valid" verdict 5 minutes per cookie and address
   (`/home/anubis_cache`, 4 MB zone); refusals are never stored.
 - `anubis=off` (or `--purge nginx`) removes the gate, unit, binary, key,
-  crawler list, verdict cache and metrics login.
+  metrics totals, crawler list, verdict cache and metrics login.
 - Requires nginx with `auth_request` (build recipe 9) and nginx tree 1.7.10
   (1.7.11 for the limits above, 1.7.23 for the metrics page, 1.7.31 for the
-  IPv6 pass cookie).
+  IPv6 pass cookie, 1.7.39 for the uptimes).
 
 ### PHP (`--php`)
 
