@@ -1056,8 +1056,9 @@ ACP instead (`xf=off`), copy from the credentials file:
 | `ussAccRealtimeWsUrl` | empty (same origin: `wss://<forum host>/connection/websocket`) |
 | `ussAccRealtimeChannelPrefix` | one of the `prefix=` namespaces |
 
-Then enable ACP > Options > USS Accelerator > Realtime (`ussAccRealtime`)
-yourself; setup.sh does not.
+They are on the tab "Live updates" of ACP > Options > USS Accelerator.  The
+add-on uses them as soon as they are saved; since its version 1.41.0 there is
+no extra switch.
 
 **Not enabled.**  SSE, uni-directional transports, `/emulation`, `/api` and
 `/health` are not proxied; admin UI, Prometheus, Swagger, debug and

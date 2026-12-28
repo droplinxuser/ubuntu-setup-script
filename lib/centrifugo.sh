@@ -920,7 +920,7 @@ centrifugo_credentials_text() {
   printf '  ussAccRealtimeSecret          %s\n' "$CF_HMAC_SECRET"
   printf '  ussAccRealtimeWsUrl           (empty: same origin)\n'
   for p in $(centrifugo_list "$CENTRIFUGO_PREFIXES"); do printf '  ussAccRealtimeChannelPrefix   %s\n' "$p"; done
-  printf '\nThen: ACP > Options > USS Accelerator > enable Realtime (ussAccRealtime).\n'
+  printf '\nThe add-on uses them as soon as they are saved (tab Live updates); there is no extra switch.\n'
   printf 'Cloudflare: enable WebSockets for the zone; a proxy host in front of this\n'
   printf 'origin needs the same /connection/websocket pass-through.\n'
 }

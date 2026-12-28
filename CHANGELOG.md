@@ -8,6 +8,14 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.98 (2026-12-29)
+
+Texts only: nothing to install for it.
+
+- The Centrifugo credentials file and the README no longer tell the admin to
+  enable `ussAccRealtime`: USS Accelerator removed that option in 1.41.0 and
+  uses the connection as soon as its values are set.
+
 ## 1.22.97 (2026-12-27)
 
 - **Anubis 1.29.1, built with Go 1.27.5** (security fixes in Go; upstream's
