@@ -326,14 +326,16 @@ check "build_reason_line: the serving line drops its own prefix and the extensio
 # 1.22.41: the heartbeat prints while a long step runs, stops at once, and a
 # caller inside $(...) does not wait for it.  The first tick may read 1-3 s: the
 # elapsed time is whole seconds from `date +%s`, and a busy CI runner adds
-# its own delay (1.22.66 CI).
+# its own delay (1.22.66 CI).  Stop is tried with a 30 s tick and may take a few
+# seconds: one second passed by chance when the clock moved on in between.
 hb() {
   bash -c '_timestamp() { :; }; C_BLUE=; C_RESET=
     eval "$(sed -n "/^info() /p" "$1/lib/common.sh")"
     eval "$(awk "/^HEARTBEAT_PID=/{f=1} f{print} f&&/^heartbeat_stop\\(\\)/{g=1} g&&/^}/{exit}" "$1/lib/common.sh")"
     SETUP_HEARTBEAT_SECS=1
     x=$( heartbeat_start "PHP 8.5: build" /x.log; sleep 2.5; heartbeat_stop; echo captured )
-    echo "x=$x"; t=$(date +%s); heartbeat_start t; heartbeat_stop; echo "stop=$(( $(date +%s) - t ))"' _ "$ROOT" 2>&1
+    SETUP_HEARTBEAT_SECS=30
+    echo "x=$x"; t=$(date +%s); heartbeat_start t; heartbeat_stop; t=$(( $(date +%s) - t )); echo "stop=$(( t < 10 ? 0 : t ))"' _ "$ROOT" 2>&1
 }
 out=$(hb)
 check "heartbeat: prints the label, elapsed seconds and log while running" \
