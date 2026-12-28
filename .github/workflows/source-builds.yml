@@ -31,16 +31,18 @@ jobs:
           PHP_BUILD_CONF: ${{ github.workspace }}/php-build.conf
           PHP_BUILD_EXTS: bcmath,ctype,curl,dom,exif,fileinfo,filter,gd,gmp,iconv,igbinary,intl,libxml,mbstring,mysqli,mysqlnd,opcache,openssl,pcntl,pdo,pdo_mysql,phar,posix,redis,session,simplexml,sodium,sqlite3,tokenizer,xml,xmlwriter,zip,zlib
         run: |
-          series=$(sudo -E bash tools/php-build.sh series)
+          # sudo-rs (Ubuntu 26.04) ignores -E: each variable by name
+          keep=GITHUB_TOKEN,PHP_BUILD_CONF,PHP_BUILD_EXTS
+          series=$(sudo --preserve-env="$keep" bash tools/php-build.sh series)
           echo "PHP series: $series"
-          sudo -E bash tools/php-build.sh build "$series"
+          sudo --preserve-env="$keep" bash tools/php-build.sh build "$series"
 
       - name: Build Valkey
         if: matrix.component == 'valkey'
         env:
           GITHUB_TOKEN: ${{ github.token }}
           VALKEY_BUILD_CONF: ${{ github.workspace }}/valkey-build.conf
-        run: sudo -E bash tools/valkey-build.sh build
+        run: sudo --preserve-env=GITHUB_TOKEN,VALKEY_BUILD_CONF bash tools/valkey-build.sh build
 
       - name: Build log
         if: failure()
