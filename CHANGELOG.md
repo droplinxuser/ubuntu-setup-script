@@ -8,6 +8,16 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.99 (2026-12-30)
+
+Tools only: `setup.sh` changes nothing on a server for it.
+
+- **`tools/ffmpeg-update.sh` installs one pinned FFmpeg** (release 9.1, checked
+  by SHA-256) instead of the newest daily build of the day.  Servers updated on
+  different days had different builds, and one of those wrote video files in
+  another way.  Cron jobs that ran it can go.  A new version comes with a change
+  of the pin, after the video tests have passed with it.
+
 ## 1.22.98 (2026-12-29)
 
 Texts only: nothing to install for it.
