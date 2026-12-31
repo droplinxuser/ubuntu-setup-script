@@ -361,6 +361,7 @@ for n in NGINX_UNIT_FILE CERTBOT_DIR CERTBOT_BACKUP_ROOT CERTBOT_ETC PHP_BUILD_N
 done
 check "no empty pipeline stage (| 2>/dev/null |)" bash -c '! grep -rnF "| 2>/dev/null |" "$1"/lib "$1"/tools' _ "$ROOT"
 big="{\"v\":\"ok\",\"pad\":\"$(head -c 200000 /dev/zero | tr '\0' x)\"}"
+# shellcheck disable=SC1090
 check "json_eval reads a text over 128 KiB" test "$(source <(sed -n '/^json_eval()/,/^}/p' "$ROOT/tools/build-common.sh"); json_eval 'print $d->{v};' "$big")" = ok
 sed_in_place_fail() { ( sed_in_place() { return 1; }; f=$TMP/r.log; echo x > "$f"; redact_diagnostics "$f" ); }
 check "diagnostics: a failed redaction is a failure" bash -c '[[ $1 != 0 ]]' _ "$(sed_in_place_fail; echo $?)"
