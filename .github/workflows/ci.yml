@@ -12,14 +12,31 @@ jobs:
         uses: actions/checkout@v5
 
       # The paired nginx tree: tests/test-tuning.sh asserts what it ships
-      # (NGINX_TREE).  Checked out inside the workspace because actions/checkout
-      # cannot write next to it.
+      # (NGINX_TREE).  The commit setup.sh pins, not main: that is what a server
+      # gets (1.22.100).  Checked out inside the workspace because
+      # actions/checkout cannot write next to it.
+      - name: Read the nginx tree pin
+        id: pin
+        run: |
+          pin=$(sed -nE 's/^readonly CONFIG_REPO_PIN="([0-9a-f]{40})"$/\1/p' setup.sh)
+          [ -n "$pin" ] || { echo "::error::CONFIG_REPO_PIN not found in setup.sh"; exit 1; }
+          echo "nginx=$pin" >> "$GITHUB_OUTPUT"
+
       - name: Checkout server-configs-nginx
         uses: actions/checkout@v5
         with:
           repository: droplinxuser/server-configs-nginx
-          ref: main
+          ref: ${{ steps.pin.outputs.nginx }}
           path: server-configs-nginx
+
+      # The hash a server checks after the download.
+      - name: The pinned tree matches its SHA-256
+        run: |
+          want=$(sed -nE 's/^readonly CONFIG_TREE_SHA256="([0-9a-f]{64})"$/\1/p' setup.sh)
+          t=$(mktemp -d)
+          git -C server-configs-nginx archive HEAD | tar -xf - -C "$t"
+          got=$(bash -c 'source lib/util.sh; tree_content_sha256 "$1"' _ "$t")
+          [ -n "$want" ] && [ "$got" = "$want" ] || { echo "::error::pinned nginx tree is $got, setup.sh says $want"; exit 1; }
 
       # Real server addresses must never be committed (see
       # tools/check-public-ips.sh); checked in both repositories.
@@ -89,7 +106,7 @@ jobs:
               tests/stress-site/setup-stress-site.sh tests/stress-site/run-stress.sh \
               tests/stress-site/run-stress-remote.sh tests/stress-site/collect-metrics.sh tools/diff_configs.sh \
               tests/bench-php-matrix/switch-php-arm.sh tests/bench-php-matrix/bench-php-sources.sh \
-              tools/fleet-update.sh \
+              tools/fleet-update.sh tools/pin-trees.sh tools/ffmpeg-update.sh \
               tests/bench-php-matrix/switch-nginx-arm.sh tests/bench-php-matrix/switch-valkey-arm.sh \
               tests/bench-php-matrix/bench-valkey.sh tests/bench-centrifugo/*.sh \
               tests/deploy-audit/*.sh tools/check-public-ips.sh tools/check-names.sh; do echo "$f"; done

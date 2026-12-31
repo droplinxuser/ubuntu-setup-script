@@ -11,7 +11,13 @@
 #                                (pair it with a commit REF: GitHub keeps a
 #                                commit's archive bytes for a given commit)
 #   FORCE_SNAPD_PURGE=1          purge snapd even when snap packages exist
-#   SKIP_APT=1                   skip the apt phase (retry only setup.sh)
+#   SKIP_APT=1                   leave snapd alone (retry only setup.sh)
+#   SKIP_APT=0                   also upgrade the packages here, before
+#                                setup.sh.  Not on a host with MariaDB: its
+#                                packages restart the server under the running
+#                                sites, while --optimize pauses them and
+#                                survives a dropped session (default since
+#                                1.22.100: --optimize upgrades the packages)
 #   DRY_RUN_ONLY=1               stop after the optimize dry run for review
 #   REBOOT=1                     reboot at the end when /var/run/reboot-required
 #   MIN_FREE_MB=6144             free space needed on / (the source builds
@@ -39,7 +45,7 @@ set -Eeuo pipefail
 
 REF=${REF:-main}
 FORCE_SNAPD_PURGE=${FORCE_SNAPD_PURGE:-0}
-SKIP_APT=${SKIP_APT:-0}
+SKIP_APT=${SKIP_APT:-}
 DRY_RUN_ONLY=${DRY_RUN_ONLY:-0}
 REBOOT=${REBOOT:-0}
 MIN_FREE_MB=${MIN_FREE_MB:-6144}
@@ -92,7 +98,7 @@ fi
 say "Logs"
 printf 'Full log : %s\nDry run  : %s\nOptimize : %s\n' "$LOG" "$DRY_LOG" "$OPT_LOG"
 
-if (( ! SKIP_APT )); then
+if [[ $SKIP_APT != 1 ]]; then
   say "Removing snapd (if installed and unused)"
   if dpkg-query -W -f='${Status}' snapd 2>/dev/null | grep -q 'install ok installed'; then
     snap_count=0
@@ -108,7 +114,11 @@ if (( ! SKIP_APT )); then
   else
     echo "snapd is not installed"
   fi
+else
+  say "SKIP_APT=1: snapd left alone"
+fi
 
+if [[ $SKIP_APT == 0 ]]; then
   say "APT update"
   apt-get -o DPkg::Lock::Timeout=300 -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
   say "APT upgrade"
@@ -124,7 +134,7 @@ if (( ! SKIP_APT )); then
   say "systemd daemon-reload"
   systemctl daemon-reload
 else
-  say "SKIP_APT=1: skipping the apt phase"
+  say "Packages: left to setup.sh --optimize (sites paused while MariaDB upgrades)"
 fi
 
 say "Fetching setup.sh (${REF})"

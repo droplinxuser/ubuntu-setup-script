@@ -35,7 +35,9 @@ Measured results are in `tests/stress-site/RESULTS.md`, history in `CHANGELOG.md
 | `tests/stress-site/` | Synthetic test site, load harness, results |
 | `tools/sql-import.pl` | Loads a `--domain sql=` dump over several MariaDB connections |
 | `tools/diff_configs.sh` | Compare both repos' canonical configs with live `/etc` |
-| `tools/fleet-update.sh` | Safe logged update: non-interactive APT, snapd guard, free-space check, fresh checkout, `--optimize` dry run then apply (transient unit), reboot notice |
+| `tools/fleet-update.sh` | Safe logged update: snapd guard, free-space check, fresh checkout, `--optimize` dry run then apply (transient unit), reboot notice |
+| `tools/pin-trees.sh` | Writes the commit and SHA-256 of the nginx tree and of mysqlbackup into `setup.sh` (after their push) |
+| `tools/ffmpeg-update.sh` | Installs one pinned FFmpeg release, checked by SHA-256 |
 | `tools/check-public-ips.sh` | CI: fails on a public IPv4 in a tracked file unless in `tools/public-ip-allowlist.txt` |
 | `SECURITY-PERFORMANCE.md` | What is hardened, what is left to the operator, large-site checklist |
 
@@ -739,7 +741,7 @@ forwards `Set-Cookie` (XenForo's JavaScript fetches a fresh `xf_csrf` from
 
 **Compression.**  Uncached pages (members, guest bypass, `admin.php`,
 `job.php`) are compressed by nginx: `h5bp/php_xf_handler.conf` gives PHP an
-empty `Accept-Encoding`, and nginx applies Brotli 1 (gzip 4 otherwise).  This
+empty `Accept-Encoding`, and nginx applies Brotli 2 (gzip 4 otherwise).  This
 lives in the nginx tree, so new installs have it and existing hosts get it on
 `--optimize`.  As a second guard (`XF_MEMBER_GZIP=nginx`, default) each
 `src/config.php` ends with a linted managed block,
@@ -1330,11 +1332,13 @@ The audit is read-only; "non-managed files that still define a managed
 sysctl" is informational (the managed profile wins at boot).
 
 Fleet rollout: `tools/fleet-update.sh` runs one host end to end
-(non-interactive APT with confold, lock timeout and `NEEDRESTART_MODE=l`;
-snapd guard; free-space check; timestamped backup of the old checkout;
+(packages are left to `--optimize`, which pauses the sites while MariaDB is
+upgraded; snapd guard; free-space check; timestamped backup of the old checkout;
 verified tarball extraction; dry run and real run with separate logs, the
 real run as transient unit `setup-fleet-optimize` so a dropped SSH session
-cannot stop it; reboot notice). Switches: `REF=`, `SKIP_APT=1`,
+cannot stop it; reboot notice). Switches: `REF=`, `SKIP_APT=1`
+(leave snapd alone), `SKIP_APT=0` (upgrade the packages first, as before
+1.22.100; not with MariaDB on the host),
 `DRY_RUN_ONLY=1`, `FORCE_SNAPD_PURGE=1`, `REBOOT=1`, `MIN_FREE_MB=` (default
 6144, min 2048), `DETACH=0`.
 
@@ -1410,9 +1414,9 @@ directory (NVMe / SSD / HDD), host class (`dedi`/`vps`).
 | MariaDB | pool = live data +5% (min 128 MB, shrunk online); io_capacity by disk x host; thread pool; connections from the PHP pool; table caches from connections; Aria cache `clamp(RAM/128, 16, 256) MB`. Non-pool memory (log buffer, Aria cache, 32 MB key buffer, `thread_pool_size` x (2.5 MB + `tmp_table_size`/2)) comes from the room PHP leaves, never from PHP workers; if short, `tmp_table_size`/`max_heap_table_size` are capped (16 MB steps, min 16 MB), the rest is reported and stays in the 20% OS margin |
 | Elasticsearch | heap = store/4 (512 MB..25% RAM..31 GB); `node.processors` = CPUs; search threads cpus/2 (max 16), write cpus/4 (max 8); `xpack.ml.enabled: false` |
 | Valkey | maxmemory = 2 x peak use (min 128 MB, at least peak +20% when the plan is tight; set online); fresh install with nothing to measure: `clamp(RAM/64, 128 MB, 1 GB)`; maxclients from the PHP pool; io-threads 1 (fixed) |
-| nginx | `worker_processes` = **2/3 of CPUs** (`worker_cpu_affinity auto` commented out, with the reason, under a CPU quota, a reduced cpuset or multiple NUMA nodes); `worker_connections = clamp(cpus x 2048, 8192, 65535)`, `worker_rlimit_nofile = clamp(cpus x 8192, 65536, 524288)` (VPS: 1024/4096 per core); **no PHP upstream keepalive** (an idle FastCGI connection pins a worker); `open_file_cache max = clamp(RAM_MB x 8, 10000, 200000)` within `rlimit - connections`; FastCGI buffers and cache zones by RAM; cache disk budget 50% RAM nginx-only, 30% with PHP, 25% full stack, max half the cache filesystem's free space, never below a populated cache's live size; a zone no vhost or include uses (and that holds no objects) gets only 64M on disk and an 8m key zone, so the budget goes to the zones in use (1.22.60; a zone named by a variable keeps the even split); `directio 16m` (4m on HDD); Brotli 1 and gzip 4 (3 on 1-2 CPUs), fixed |
+| nginx | `worker_processes` = **2/3 of CPUs** (`worker_cpu_affinity auto` commented out, with the reason, under a CPU quota, a reduced cpuset or multiple NUMA nodes); `worker_connections = clamp(cpus x 2048, 8192, 65535)`, `worker_rlimit_nofile = clamp(cpus x 8192, 65536, 524288)` (VPS: 1024/4096 per core); **no PHP upstream keepalive** (an idle FastCGI connection pins a worker); `open_file_cache max = clamp(RAM_MB x 8, 10000, 200000)` within `rlimit - connections`; FastCGI buffers and cache zones by RAM; cache disk budget 50% RAM nginx-only, 30% with PHP, 25% full stack, max half the cache filesystem's free space, never below a populated cache's live size; a zone no vhost or include uses (and that holds no objects) gets only 64M on disk and an 8m key zone, so the budget goes to the zones in use (1.22.60; a zone named by a variable keeps the even split); `directio 16m` (4m on HDD); Brotli 2 and gzip 4 (3 on 1-2 CPUs), fixed |
 | Kernel / PHP | with 4 GB+ and PHP: `vm.nr_hugepages = (OPcache MB + JIT MB + 1)/2 + 8` (8..512) and `opcache.huge_code_pages=1`; booked in the memory plan |
-| Kernel | `somaxconn`/SYN backlog `cpus x 4096` (VPS 2048, max 65536); conntrack `RAM_MB x 16` (VPS 8); `tcp_rmem`/`tcp_wmem` default 85 KB <4 GB, 128 KB <16 GB, else 256 KB; `netdev_budget 600/8000 us` (dedicated, 8+ CPUs); `vm.dirty_background_bytes = clamp(RAM/100, 64 MB, 512 MB)`, `vm.dirty_bytes` 4x (less on HDD); `vm.min_free_kbytes` 1% RAM (16 MB floor <4 GB, 256 MB cap); `vm.swappiness` 1 (HDD 10); `kernel.shmmax = min(1 GiB, RAM/4)`; `ip_local_reserved_ports` = 3306, 6379, 9000, 9200, 9300 and the sshd ports (ephemeral 1024-65535); BBR + fq (a NIC not on fq yet is reported and switches at reboot); `tcp_notsent_lowat` 16384; 1M-nofile PAM limits. `ip_forward`/`forwarding = 0` is skipped on forwarding hosts (bridge, Docker/LXD, WireGuard/Tailscale); IPv6 `autoconf`/`accept_ra = 0` on hosts using router advertisements |
+| Kernel | `somaxconn`/SYN backlog `cpus x 4096` (VPS 2048, max 65536); conntrack `RAM_MB x 16` (VPS 8); `tcp_rmem`/`tcp_wmem` default 85 KB <4 GB, 128 KB <16 GB, else 256 KB; `netdev_budget 600/8000 us` (dedicated, 8+ CPUs); `vm.dirty_background_bytes = clamp(RAM/100, 64 MB, 512 MB)`, `vm.dirty_bytes` 4x (less on HDD); `vm.min_free_kbytes` 1% RAM (16 MB floor <4 GB, 256 MB cap); `vm.swappiness` 1 (HDD 10); `kernel.shmmax = min(1 GiB, RAM/4)`; `ip_local_reserved_ports` = 3306, 6379, 8000, 8001, 9000, 9200, 9300 and the sshd ports (ephemeral 1024-65535); BBR + fq (a NIC not on fq yet is reported and switches at reboot); `tcp_notsent_lowat` 16384; 1M-nofile PAM limits. `ip_forward`/`forwarding = 0` is skipped on forwarding hosts (bridge, Docker/LXD, WireGuard/Tailscale); IPv6 `autoconf`/`accept_ra = 0` on hosts using router advertisements |
 | File descriptors | each unit's `LimitNOFILE` is sized with the service's own limit: nginx `worker_connections x 2 + open_file_cache + 64` (≥ `worker_rlimit_nofile`), PHP `rlimit_files 524288`, Valkey `maxclients + 32`, MariaDB `open_files_limit` as `mariadbd` computes it (min 524288), Elasticsearch 65535; rounded up to a power of two, floor 524288 (nginx, PHP, Valkey) / 1048576 (MariaDB, Elasticsearch), capped at `fs.nr_open` when above the floor. `fs.file-max` = RAM_MB x 1024 (1M..10M) or the units' sum if larger; `fs.nr_open` the same, ≥ 2x the largest unit. Not written when the system value is already higher (stock Ubuntu). Verify block lists each unit |
 | Host | swap RAM/2, 1..8 GiB (VPS 4); CPU governor on dedicated hardware only (previous one kept for `--purge`; a leftover `cpufrequtils` package whose whole configuration is `GOVERNOR="performance"` is removed, any other configuration keeps it); THP `madvise`; `fstrim.timer` on flash; per-disk scheduler/readahead: NVMe `none`, flash `mq-deadline`/128k, HDD `mq-deadline`/1024k; flash md/dm arrays readahead 128k; HDD arrays, loop and zram untouched; rules re-triggered only for non-empty whole disks |
 
@@ -1577,7 +1581,7 @@ missing or denied URLs.
   for critical data (a later-sorting drop-in, see the MariaDB section; default 2 can lose ~1 s on an OS crash); TLS, UFW source
   rules and per-client accounts for remote access; off-site encrypted,
   tested backups; binlogs for point-in-time recovery; replicas at scale.
-- **Valkey:** socket only (`port 0`); RDB every 5 min keeps sessions across
+- **Valkey:** socket only (`port 0`); an RDB snapshot at every clean stop keeps sessions across
   clean restarts (not crashes). Size `--valkey ram=` for sessions plus cache
   (`allkeys-lru` may evict them; never `volatile-*`, which evicts session
   keys first). Separate AOF instance for queues/locks; ACLs per app.

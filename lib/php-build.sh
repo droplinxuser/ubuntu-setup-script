@@ -1220,7 +1220,8 @@ php_build_php_ini_text() { # X.Y fpm|cli
 }
 
 # log_level (1.22.93): warning, the level at which FPM reports a worker that was
-# ended by a signal (a crash), a full pool and a slow request.  At "error" a
+# ended by a signal (a crash) and a slow request.  A full static pool logs no
+# line; watch the listen queue in the FPM status instead.  At "error" a
 # crash left no trace here, only a kernel line.
 php_build_fpm_conf_text() { # X.Y
   local ver=$1

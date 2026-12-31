@@ -979,7 +979,7 @@ redact_diagnostics() {
     -e 's/([Xx]-[Aa][Pp][Ii]-[Kk]ey:[[:space:]]*)[^[:space:]]+/\1***/g' \
     -e "s/(IDENTIFIED BY ')[^']*(')/\1***\2/g" \
     -e 's/(IDENTIFIED BY ")[^"]*(")/\1***\2/g' \
-    "$file" || true
+    "$file"
 }
 
 # The optional Anubis challenge (lib/anubis.sh): the tool's status, the
@@ -1294,7 +1294,7 @@ run_diagnostics() {
   mapfile -t log_files < <(find /var/www/logs -type f \( -name '*.log' -o -name '*.json' \) 2>/dev/null | sort)
   diag_tail_files 200 "${log_files[@]:0:120}"
 
-  diag_sh "log sizes" 'du -sh /var/www/logs/* /var/log/php* /var/log/mysql /var/www/error.log /var/www/*/*error.log /var/www/*/access.log 2>/dev/null | 2>/dev/null | sort -h || true'
+  diag_sh "log sizes" 'du -sh /var/www/logs/* /var/log/php* /var/log/mysql /var/www/error.log /var/www/*/*error.log /var/www/*/access.log 2>/dev/null | sort -h || true'
   diag_sh "web root ownership" 'ls -ld /var/www /var/www/logs /var/www/logs/* /var/www/mysql_database 2>/dev/null || true'
   diag_sh "log tree ownership" 'find /var/www/logs -maxdepth 2 -printf "%M %u:%g %p\n" 2>/dev/null | sort || true'
   diag_sh "logrotate debug" 'if command -v logrotate >/dev/null 2>&1 && [ -f /etc/logrotate.d/setup-logs ]; then logrotate -d /etc/logrotate.d/setup-logs; else echo "logrotate or /etc/logrotate.d/setup-logs is not installed"; fi'
@@ -1312,7 +1312,8 @@ run_diagnostics() {
   diag_sh "setup state" 'find /var/lib/setup.sh -maxdepth 2 -type f -printf "%p %s bytes\n" 2>/dev/null | sort'
   diag_sh "cache and data sizes" 'du -sh /var/lib/mysql /var/lib/mariadb /var/lib/elasticsearch /var/cache/nginx /home/nginx_cache* /var/cache/php/opcache 2>/dev/null | sort -h || true'
 
-  redact_diagnostics "$DIAG_FILE"
+  # An unredacted report is never published; on_exit removes it (1.22.100).
+  redact_diagnostics "$DIAG_FILE" || die "Could not redact the report (disk full?); nothing was written to ${out}"
 
   {
     printf '\n\n===== diagnostics complete =====\n'

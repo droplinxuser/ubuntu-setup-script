@@ -1747,7 +1747,7 @@ nginx_centrifugo_sockets() {
   fi
 }
 
-# gzip level 4, 3 on 1-2 CPUs (Brotli is 1 since 1.22.5).  There is
+# gzip level 4, 3 on 1-2 CPUs (Brotli: nginx_brotli_level).  There is
 # no override (SETUP_GZIP_LEVEL was removed in 1.22.5 and is not read).
 nginx_gzip_level() {
   # gzip is the fallback for the few clients without Brotli.

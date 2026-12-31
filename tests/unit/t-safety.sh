@@ -151,7 +151,7 @@ for fn in nginx_build_purge valkey_build_purge centrifugo_build_purge php_build_
 done
 # Every path variable a library takes from the environment is unset by the
 # driver outside the unit tests.
-unset_cmd=$(sed -n '/^  unset NGINX_ROOT /,/NEEDRESTART_SETUP_CONF$/p' "$ROOT/setup.sh")
+unset_cmd=$(sed -n '/^  unset NGINX_ROOT /,/SETUP_PURGE_UNIT_DIR$/p' "$ROOT/setup.sh")
 unset_list=$(tr -s ' \\\n' '\n' <<<"$unset_cmd")
 missing=""
 while IFS= read -r v; do
@@ -164,7 +164,7 @@ check "setup.sh: exported NGINX_ROOT and SETUP_WATCHDOG_SRC are dropped (got '${
 check "setup.sh: the unset runs only outside the unit tests and matrix dry runs" \
   bash -c '[[ $(grep -B1 "^  unset NGINX_ROOT " "$1" | head -n1) == "if (( ! SETUP_KEEP_TEST_PATHS )); then" ]]' _ "$ROOT/setup.sh"
 # 1.22.58: the dry-run matrix's fixture paths survive only a --dry-run.
-guard_cmd=$(sed -n '/^SETUP_KEEP_TEST_PATHS=0$/,/NEEDRESTART_SETUP_CONF$/p' "$ROOT/setup.sh")$'\nfi'
+guard_cmd=$(sed -n '/^SETUP_KEEP_TEST_PATHS=0$/,/SETUP_PURGE_UNIT_DIR$/p' "$ROOT/setup.sh")$'\nfi'
 out=$(env -u SETUP_TEST_SOURCE_ONLY SETUP_TEST_DRY_FIXTURE=1 NGINX_BIN=/fx/nginx bash -c "$guard_cmd"'; printf "%s" "${NGINX_BIN:-}"' _ --dry-run --centrifugo 2>/dev/null || true)
 check "setup.sh: SETUP_TEST_DRY_FIXTURE=1 keeps fixture paths for a --dry-run (got '${out}')" test "$out" = /fx/nginx
 out=$(env -u SETUP_TEST_SOURCE_ONLY SETUP_TEST_DRY_FIXTURE=1 NGINX_BIN=/fx/nginx bash -c "$guard_cmd"'; printf "%s" "${NGINX_BIN:-}"' _ --centrifugo 2>/dev/null || true)
@@ -328,6 +328,42 @@ out=$(pinned_tree_ok T "$PT/a" main pin1 "$h1" https://u https://u 2>&1) && rc=0
 check "pin: an operator ref is used, with an unverified warning" bash -c '[[ $1 == 0 && $2 == *"not the release pin"* ]]' _ "$rc" "$out"
 out=$(pinned_tree_ok T "$PT/a" pin1 pin1 "$h1" https://fork https://u 2>&1) && rc=0 || rc=$?
 check "pin: another URL at the pin is used unverified, with a warning" bash -c '[[ $1 == 0 && $2 == *"not the release pin"* ]]' _ "$rc" "$out"
+
+# 1.22.100: a second signal cannot cut the recovery in the EXIT handlers.
+sig_probe() { # handler name -> what it did after a signal in the middle
+  bash -c 'eval "$1"; set -Ee; trap "exit 130" INT; trap "exit 143" TERM; trap "exit 129" HUP; trap "exit 141" PIPE
+    eval "$2"; trap probe EXIT; kill -TERM $$; sleep 1' _ \
+    "probe() { $(sed -n "/^$1()/,/^}/p" "$2" | sed -n '2,/set +e/p'); kill -INT \$\$; kill -HUP \$\$; false; echo resumed; }" : 2>/dev/null || true
+}
+check "signals: on_exit finishes after a second signal" test "$(sig_probe on_exit "$ROOT/lib/restart.sh")" = resumed
+check "signals: the --run-service guard as well" test "$(sig_probe run_service_exit_guard "$ROOT/lib/runner.sh")" = resumed
+
+# A switch cut off in its handover ends: the saved log pipes are closed first.
+check "signals: on_exit closes the handover log copies before it waits for the log" \
+  bash -c 'b=$(sed -n "/^on_exit()/,/^}/p" "$1"); [[ $b == *"php_upgrade_window_end || true"*"trap - INT TERM HUP"*"finish_run_log"* ]]' _ "$ROOT/lib/restart.sh"
+
+# 1.22.100: fleet-update.sh leaves the packages to --optimize.
+FU=$ROOT/tools/fleet-update.sh
+check "fleet-update: apt upgrades only with SKIP_APT=0" \
+  bash -c 'awk "/^if \[\[ \\\$SKIP_APT == 0 \]\]; then/{on=1} /^else/{on=0} /^[^#]*apt-get.*(upgrade|autoremove)/{if(!on){bad=1}; n++} END{exit !(n && !bad)}" "$1"' _ "$FU"
+check "fleet-update: that is not the default" grep -qxF 'SKIP_APT=${SKIP_APT:-}' "$FU"
+
+# The documents name the level the code sets.
+bl=$(nginx_brotli_level)
+check "docs: README and SECURITY-PERFORMANCE.md name Brotli level $bl" \
+  bash -c 'grep -q "applies Brotli $2 " "$1/README.md" && grep -q "Brotli $2 and gzip" "$1/README.md" && grep -q "dynamic Brotli $2 " "$1/SECURITY-PERFORMANCE.md"' _ "$ROOT" "$bl"
+
+# 1.22.100: every absolute path default a caller's shell could replace is
+# unset by setup.sh, or listed here with a reason to stay.
+unset_list=$(sed -n '/^if (( ! SETUP_KEEP_TEST_PATHS ))/,/^fi/p' "$ROOT/setup.sh")
+for n in NGINX_UNIT_FILE CERTBOT_DIR CERTBOT_BACKUP_ROOT CERTBOT_ETC PHP_BUILD_NGINX SETUP_WWW_ROOT SETUP_PURGE_UNIT_DIR; do
+  check "env: $n is unset at start" grep -qwF "$n" <<<"$unset_list"
+done
+check "no empty pipeline stage (| 2>/dev/null |)" bash -c '! grep -rnF "| 2>/dev/null |" "$1"/lib "$1"/tools' _ "$ROOT"
+big="{\"v\":\"ok\",\"pad\":\"$(head -c 200000 /dev/zero | tr '\0' x)\"}"
+check "json_eval reads a text over 128 KiB" test "$(source <(sed -n '/^json_eval()/,/^}/p' "$ROOT/tools/build-common.sh"); json_eval 'print $d->{v};' "$big")" = ok
+sed_in_place_fail() { ( sed_in_place() { return 1; }; f=$TMP/r.log; echo x > "$f"; redact_diagnostics "$f" ); }
+check "diagnostics: a failed redaction is a failure" bash -c '[[ $1 != 0 ]]' _ "$(sed_in_place_fail; echo $?)"
 
 printf '\nTOTAL pass=%d fail=%d skip=%d\n' "$PASS" "$FAIL" "$SKIP"
 [[ $FAIL -eq 0 ]]

@@ -555,6 +555,11 @@ run_optimize() {
 
 on_exit() {
   local rc=$?
+  # From here on nothing may stop the recovery below: a second Ctrl-C ran the
+  # `exit 130` trap inside this handler and left nginx or PHP stopped, and a
+  # warn to a dead run log did the same through PIPE or errexit (1.22.100).
+  trap '' INT TERM HUP PIPE
+  set +e
   heartbeat_stop
   # A hard failure mid-run (set -e, a die, or a provider console reset) would
   # otherwise leave no diagnostic report.  Write what was collected so far.
@@ -588,6 +593,15 @@ on_exit() {
     rm -f -- "$WRITE_FAIL_LOG" || true
   fi
   release_run_lock
+  # A PHP switch cut off in its handover still holds copies of the run-log
+  # pipe; the wait for the log's tee below would never end (1.22.100).
+  if (( ${PHP_UPGRADE_WINDOW_TEE:-0} )); then
+    php_upgrade_window_end || true
+    trap '' PIPE
+  fi
+  # Nothing is left to recover.  A build that outlived the Ctrl-C holds the
+  # log open until it ends: another signal may end that wait.
+  trap - INT TERM HUP
   finish_run_log "$rc"
   return "$rc"
 }

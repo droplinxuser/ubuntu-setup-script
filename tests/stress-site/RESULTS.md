@@ -7,6 +7,39 @@ every one is still in git history, for example
 `git show b066be9:tests/stress-site/RESULTS.md` (sections back to 1.19.1)
 or `git show b066be9:tests/stress-site/AUDIT-20261130-1.22.36.md`.
 
+## 1.22.100: nginx tree 1.7.41 against 1.7.40 (2027-01-01)
+
+Xeon E-2236 test host, clock not pinned.  Three private nginx copies (2
+workers each, own network namespace, HTTPS on loopback): 1.7.40, 1.7.41 and a
+second copy of 1.7.40 as control.  Real XenForo copy with Anubis in front.  6
+rounds with rotated order, medians; difference per value against 1.7.40.
+
+| | 1.7.40 req/s | 1.7.41 | control | p50 | 1.7.41 | control |
+|---|---:|---:|---:|---:|---:|---:|
+| stored guest page | 57,685 | +2.1 % | +3.7 % | 0.56 ms | -3.3 % | -4.9 % |
+| member, thread | 149 | -0.9 % | +1.2 % | 79.3 ms | +0.2 % | -0.4 % |
+| member, forum | 170 | +0.5 % | -0.2 % | 70.0 ms | +0.1 % | +0.4 % |
+| guest page made by PHP | 161 | -1.5 % | -0.5 % | 74.6 ms | +1.0 % | +0.2 % |
+| profile card (AJAX) | 742 | -0.2 % | -0.3 % | 16.0 ms | -0.1 % | +0.1 % |
+| challenge page | 16,265 | -0.7 % | +1.8 % | 1.86 ms | +0.2 % | -1.8 % |
+| POST (PHP stand-in) | 21,805 | -0.5 % | +0.2 % | 1.36 ms | +0.5 % | -1.5 % |
+| static file | 9,090 | +0.4 % | +0.3 % | 3.65 ms | -1.6 % | +4.4 % |
+
+p99 of the PHP pages moved between -7 % and +4 % for both copies.  With 2,000
+stored pages, 1,000 challenges and 40 member pages a second at the same time (3
+rounds), Valkey GET (270,514 requests/s, +0.5 %, control +1.1 %) and MariaDB at
+2,000 queries a second did not change either.  All within the noise.
+
+One hostile request, time to the answer:
+
+| | 1.7.40 | 1.7.41 |
+|---|---:|---:|
+| login POST with 6,000 slashes | 1,918 ms | 17 ms |
+| 16 KB address of `?&` | 424 ms | 15 ms |
+| cookie of spaces and `%` (7 KB), 16 connections | 66 req/s | about 10,400 req/s |
+
+The `setup.sh` part of 1.22.100 changes no tuning value and was not benchmarked.
+
 ## 1.22.93: mimalloc 3.7.2 and phpredis 6.3.0 against 3.7.3 and 6.4.0 (2026-12-26)
 
 Xeon E-2236, clock pinned at 3.6 GHz, the same PHP 8.5.14 built twice (no

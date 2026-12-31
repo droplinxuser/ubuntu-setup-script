@@ -42,7 +42,7 @@ umask 022
 export LC_ALL=C.UTF-8
 
 readonly SCRIPT_NAME="${0##*/}"
-readonly SCRIPT_VERSION="1.22.99"
+readonly SCRIPT_VERSION="1.22.100"
 # Congestion control and qdisc for the OS profile.  The profile is
 # hardware-derived on a fresh install and on --optimize alike (1.22.57,
 # tuning_env_reset): a TCP_CC/QDISC line in /etc/default/setup-tuning or
@@ -68,7 +68,7 @@ elif [[ ${SETUP_TEST_DRY_FIXTURE:-0} == 1 && " $* " == *" --dry-run "* ]]; then
   SETUP_KEEP_TEST_PATHS=1
 fi
 if (( ! SETUP_KEEP_TEST_PATHS )); then
-  unset NGINX_ROOT NGINX_BUILD_ROOT NGINX_BIN NGINX_LINK NGINX_BUILD_CACHE NGINX_SYSTEMD_DIR NGINX_TMPFILES \
+  unset NGINX_ROOT NGINX_BUILD_ROOT NGINX_BIN NGINX_LINK NGINX_UNIT_FILE NGINX_BUILD_CACHE NGINX_SYSTEMD_DIR NGINX_TMPFILES \
         PHP_BUILD_ROOT PHP_BUILD_CACHE PHP_BUILD_UNIT_DIR PHP_BUILD_ETC PHP_ACTIVE_FILE PHP_BUILD_TMPFILES \
         PHP_BUILD_TMPFILES_POOLS PHP_BUILD_LINK_BIN PHP_BUILD_LINK_SBIN PHP_BUILD_USR_BIN PHP_BUILD_BACKUP_DIR \
         PHP_BUILD_ALT_LINK PHP_BUILD_SCAN_CACHE PHP_BUILD_LIB \
@@ -82,7 +82,8 @@ if (( ! SETUP_KEEP_TEST_PATHS )); then
         SETUP_PURGE_REDIS_TMPFILES SETUP_PURGE_REDIS_CLI_LINK SETUP_PHP_SESSIONCLEAN_DIR SETUP_PHP_SESSIONCLEAN_LIST \
         SETUP_CLOUD_HOSTNAME_CFG SETUP_BUILD_LOCK SETUP_RUN_LOCK SETUP_TUNING_FILE SETUP_BUILD_CPU_ATTEMPTS \
         APP_CACHE_CONFS APT_AUTO_UPGRADES_FILE APT_MIRROR_ARCHIVE_LIST APT_MIRROR_SECURITY_LIST APT_MIRROR_SOURCES \
-        APT_SOURCES_ROOT NEEDRESTART_SETUP_CONF
+        APT_SOURCES_ROOT NEEDRESTART_SETUP_CONF \
+        CERTBOT_DIR CERTBOT_BACKUP_ROOT CERTBOT_ETC PHP_BUILD_NGINX SETUP_WWW_ROOT SETUP_PURGE_UNIT_DIR
 fi
 # Unit tests (SETUP_TEST_SOURCE_ONLY=1) never read the host's pins: a
 # provisioned test host with STORAGE_CLASS=, TCP_CC= ... recorded made the
@@ -257,8 +258,8 @@ readonly LOG_ROOT="/var/www/logs"
 # of its files (tools/pin-trees.sh writes these four lines; lib/util.sh
 # pinned_tree_ok refuses a download that does not match).  Another ref or
 # URL from the environment is used unverified, with a warning.
-readonly CONFIG_REPO_PIN="fcef05b53c70779fc28d1a53fd47118f53447cfc"
-readonly CONFIG_TREE_SHA256="bfadceb4322ae20ea73b77a43220324183315b3888dcd3b523b6658eb090dee0"
+readonly CONFIG_REPO_PIN="fd7cfa8d4ce8f10c8a4ad0a40ec57e2fc4c562a9"
+readonly CONFIG_TREE_SHA256="1acc5fcd4fc20cae0d07fc9e9ab5ef6c48a9dae0089ab78f728f602345975a59"
 readonly MYSQLBACKUP_REPO_PIN="8fa8d0166ea453a6a027ca9083a02446294d7a21"
 readonly MYSQLBACKUP_TREE_SHA256="5b3c6efd960c124aa380eb78f9f775b4dcb84bc64ac83a4afdf345531d105e7c"
 readonly CONFIG_REPO_DEFAULT_URL="https://github.com/droplinxuser/server-configs-nginx"

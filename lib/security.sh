@@ -104,9 +104,35 @@ write_wp_config_helper() {
 $mode = $argv[1] ?? '';
 $conf = $argv[2] ?? '';
 function wp_cfg_read($path) { return is_file($path) ? file_get_contents($path) : false; }
+// The file with every comment blanked at the same length, so an offset found
+// here is the offset in the file.  A commented-out define() used to be taken
+// for the active one: the new database password went into the comment, the
+// check read it back from there, and the site was down (1.22.100).
+function wp_cfg_code($c) {
+  if (function_exists('token_get_all')) {
+    // PHP's own lexer: comments, text outside <?php and heredoc bodies.
+    $r = ''; $doc = false;
+    foreach (token_get_all($c) as $t) {
+      if (!is_array($t)) { $r .= $t; continue; }
+      if ($t[0] === T_START_HEREDOC) $doc = true;
+      if ($t[0] === T_END_HEREDOC) $doc = false;
+      $r .= $doc || in_array($t[0], [T_COMMENT, T_DOC_COMMENT, T_INLINE_HTML], true) ? preg_replace('/[^\n]/', ' ', $t[1]) : $t[1];
+    }
+    return strlen($r) === strlen($c) ? $r : '';
+  }
+  $r = preg_replace_callback(
+    '~\'(?:[^\'\\\\]|\\\\.)*+\'|"(?:[^"\\\\]|\\\\.)*+"|/\*.*?(?:\*/|\z)|(?://|\#(?!\[))(?:(?!\?>)[^\n])*+~s',
+    function ($m) { return $m[0][0] === "'" || $m[0][0] === '"' ? $m[0] : preg_replace('/[^\n]/', ' ', $m[0]); }, $c);
+  return is_string($r) && strlen($r) === strlen($c) ? $r : '';
+}
+// The first active define() of $k (PHP keeps the first): [text, offset] or null.
+function wp_cfg_find($c, $k) {
+  $pat = "/(?<![\w>:$])define\s*\(\s*(['\"])".preg_quote($k, '/')."\\1\s*,(?:'(?:[^'\\\\]|\\\\.)*+'|\"(?:[^\"\\\\]|\\\\.)*+\"|[^;'\"])*?\)\s*;/s";
+  return preg_match($pat, wp_cfg_code($c), $m, PREG_OFFSET_CAPTURE) ? $m[0] : null;
+}
 function wp_cfg_get($c, $k) {
-  if ($c === false) return '';
-  if (preg_match("/define\s*\(\s*(['\"])".preg_quote($k, '/')."\\1\s*,\s*(['\"])(.*?)\\2\s*\)/s", $c, $m)) return $m[3];
+  if ($c === false || !($d = wp_cfg_find($c, $k))) return '';
+  if (preg_match("/^define\s*\(\s*(['\"])".preg_quote($k, '/')."\\1\s*,\s*(['\"])(.*)\\2\s*(?:,[^'\"]*)?\)\s*;$/s", $d[0], $m)) return $m[3];
   return '';
 }
 // This runs as root inside a directory the PHP user owns.  A predictable
@@ -139,7 +165,7 @@ switch ($mode) {
     break;
   case 'prefix':
     $c = wp_cfg_read($conf);
-    if ($c !== false && preg_match('/\$table_prefix\s*=\s*[\'"](.*?)[\'"]/', $c, $m)) echo $m[1];
+    if ($c !== false && preg_match('/\$table_prefix\s*=\s*[\'"](.*?)[\'"]/', wp_cfg_code($c), $m)) echo $m[1];
     break;
   case 'set':
     $k = $argv[3] ?? ''; $v = $argv[4] ?? ''; $literal = ($argv[5] ?? '') === 'literal';
@@ -148,10 +174,10 @@ switch ($mode) {
     $c = wp_cfg_read($conf); if ($c === false) exit(1);
     $val = $literal ? $v : "'".str_replace("'", "\\'", $v)."'";
     $line = "define( '".$k."', ".$val." );";
-    $pat = "/define\s*\(\s*(['\"])".preg_quote($k, '/')."\\1\s*,\s*[^;]*?\s*\)\s*;/s";
-    if (preg_match($pat, $c)) {
-      if (preg_match($pat, $c, $m) && trim($m[0]) === $line) { echo "unchanged"; break; }
-      $c = preg_replace($pat, $line, $c, 1);
+    if (wp_cfg_code($c) === '') exit(1);
+    if ($d = wp_cfg_find($c, $k)) {
+      if ($d[0] === $line) { echo "unchanged"; break; }
+      $c = substr_replace($c, $line, $d[1], strlen($d[0]));
     } else {
       $marker = "/\/\*\s*That's all, stop editing!/";
       if (preg_match($marker, $c)) {
@@ -168,14 +194,14 @@ switch ($mode) {
     $c = wp_cfg_read($conf); if ($c === false) exit(1);
     $need = false;
     foreach ($keys as $k) {
+      if (!wp_cfg_find($c, $k)) continue;  // nothing to replace: no reason to change the others
       $v = wp_cfg_get($c, $k);
       if ($v === '' || stripos($v, 'put your unique phrase here') !== false) { $need = true; break; }
     }
     if (!$need) { echo "ok"; break; }
     foreach ($keys as $k) {
-      $pat = "/define\s*\(\s*(['\"])".preg_quote($k, '/')."\\1\s*,\s*[^;]*?\s*\)\s*;/s";
       $line = "define( '".$k."', '".bin2hex(random_bytes(32))."' );";
-      if (preg_match($pat, $c)) $c = preg_replace($pat, $line, $c, 1);
+      if ($d = wp_cfg_find($c, $k)) $c = substr_replace($c, $line, $d[1], strlen($d[0]));
     }
     if (!wp_cfg_write($conf, $c)) exit(1);
     echo "rotated";
@@ -245,7 +271,7 @@ harden_wordpress_db() {
   for grant_host in localhost 127.0.0.1 ::1; do
     grant_sql+="CREATE USER IF NOT EXISTS '${esc_user}'@'${grant_host}' IDENTIFIED BY '${esc_pass}';
 ALTER USER '${esc_user}'@'${grant_host}' IDENTIFIED BY '${esc_pass}';
-GRANT ALL PRIVILEGES ON \`${esc_db}\`.* TO '${esc_user}'@'${grant_host}';
+GRANT ALL PRIVILEGES ON \`${esc_db//_/\\_}\`.* TO '${esc_user}'@'${grant_host}';
 "
   done
   if ! mariadb <<SQL

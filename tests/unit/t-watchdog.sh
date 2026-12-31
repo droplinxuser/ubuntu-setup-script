@@ -784,6 +784,8 @@ watchdog_purge_targets nginx >/dev/null
 check "purge nginx: its drop-in goes" not test -e "$d_ng"
 check "purge nginx: PHP's stays" test -f "$d_php"
 check "purge nginx: the timer stays while PHP/Valkey are enabled" test -f "$SD/setup-service-watchdog.timer"
+OPT[php.ver]=8.4; watchdog_purge_targets php >/dev/null; unset "OPT[php.ver]"
+check "purge php ver=8.4: 8.5's drop-in stays" test -f "$d_php"
 # Purge the remaining services -> nothing enabled -> everything goes.
 echo disabled > "$TMP/en/php8.5-fpm.service"; echo disabled > "$TMP/en/valkey-server.service"
 watchdog_purge_targets php valkey >/dev/null

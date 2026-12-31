@@ -203,5 +203,38 @@ else
   t_skip "o-w: runuser as the pool user (needs root and a nobody account)"
 fi
 
+# 1.22.100: the wp-config helper edits the active define(), never a comment.
+if command -v php >/dev/null 2>&1; then
+  write_wp_config_helper; WH=$WP_HELPER
+  wp_try() { # config text -> "get before|set rc|value PHP sees|commented line kept"
+    local f=$TMP/wpc/wp-config.php rc=0 was
+    mkdir -p "$TMP/wpc"; printf '<?php\n%s\n' "$1" > "$f"
+    was=$(php "$WH" get "$f" DB_PASSWORD)
+    WP_CFG_VALUE='New;p)w#1' php "$WH" set "$f" DB_PASSWORD "" >/dev/null 2>&1 || rc=$?
+    printf '%s|%s|%s|%s' "$was" "$rc" "$(php -r 'error_reporting(0); include $argv[1]; echo DB_PASSWORD;' "$f")" "$(grep -c old "$f")"
+  }
+  A="define( 'DB_PASSWORD', 'cur;r)ent' );"
+  C="define('DB_PASSWORD', 'old');"
+  for case in "//|// $C" "#|# $C" "block|/* $C */" "doc block|/**
+ * $C
+ */"; do
+    check "wp-config: ${case%%|*} comment before the active define" test "$(wp_try "${case#*|}"$'\n'"$A")" = 'cur;r)ent|0|New;p)w#1|1'
+    check "wp-config: ${case%%|*} comment after it" test "$(wp_try "$A"$'\n'"${case#*|}")" = 'cur;r)ent|0|New;p)w#1|1'
+  done
+  check "wp-config: a // inside a string is no comment" test "$(wp_try "define('WP_HOME','http://a.example'); $A")" = 'cur;r)ent|0|New;p)w#1|0'
+  check "wp-config: an apostrophe in a comment opens no string" test "$(wp_try "// don't touch"$'\n'"$A")" = 'cur;r)ent|0|New;p)w#1|0'
+  check "wp-config: an apostrophe in a heredoc opens no string" test "$(wp_try "\$m = <<<EOT"$'\n'"Don't"$'\n'"EOT;"$'\n'"define('DB_PASSWORD','ab//c#d');")" = 'ab//c#d|0|New;p)w#1|0'
+  printf '%s\n' '<?php' '$m = <<<EOT' "Don't" "$C" 'EOT;' > "$TMP/wpc/salts.php"
+  for k in AUTH_KEY SECURE_AUTH_KEY LOGGED_IN_KEY NONCE_KEY AUTH_SALT SECURE_AUTH_SALT LOGGED_IN_SALT NONCE_SALT; do printf "define('%s', 'ab//c#%s-0123456789abcdef0123456789');\n" "$k" "$k" >> "$TMP/wpc/salts.php"; done
+  was=$(md5sum < "$TMP/wpc/salts.php")
+  check "wp-config: valid salts next to a heredoc are not rotated" test "$(php "$WH" salts "$TMP/wpc/salts.php")|$(md5sum < "$TMP/wpc/salts.php")" = "ok|$was"
+  check "wp-config: ?> ends a // comment" test "$(wp_try "// x ?><?php $A")" = 'cur;r)ent|0|New;p)w#1|0'
+else
+  t_skip "wp-config helper (no php)"
+fi
+esc_db=my_site_db
+check "the WordPress grant escapes _ (a wildcard in GRANT)" test "ON \`${esc_db//_/\\_}\`" = 'ON `my\_site\_db`'
+check "... in the SQL it sends" bash -c 'sed -n "/^harden_wordpress_db()/,/^}/p" "$1/lib/security.sh" | grep -qF "{esc_db//_/"' _ "$ROOT"
+
 printf '\nTOTAL pass=%d fail=%d skip=%d\n' "$PASS" "$FAIL" "$SKIP"
 [[ $FAIL -eq 0 ]]

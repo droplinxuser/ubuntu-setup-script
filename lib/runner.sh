@@ -167,6 +167,9 @@ print_plan() {
 # (opt_pause_web_frontends) and did not get to resume.
 run_service_exit_guard() {
   local rc=$?
+  # As in on_exit: a second signal must not cut the resume short (1.22.100).
+  trap '' INT TERM HUP PIPE
+  set +e
   if (( ${OPT_WEB_PAUSED_NGINX:-0} )) || (( ${#OPT_WEB_PAUSED_PHP[@]} > 0 )); then
     opt_resume_web_frontends "an interrupted install step" || true
   fi

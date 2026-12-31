@@ -1089,7 +1089,8 @@ watchdog_purge_targets() { # PURGE_ORDER...
       # state goes with the unit file (wd_units no longer lists it).
       centrifugo) rm -f -- "$WD_STATE_DIR"/centrifugo.service.* 2>/dev/null || true ;;
       php)
-        for f in "$WATCHDOG_SYSTEMD_DIR"/php*-fpm.service.d/"$WATCHDOG_DROPIN"; do
+        # --purge --php ver=X.Y: that version only (1.22.100).
+        for f in "$WATCHDOG_SYSTEMD_DIR"/php${OPT[php.ver]:-*}-fpm.service.d/"$WATCHDOG_DROPIN"; do
           [[ -f $f ]] || continue
           u=${f%/*}; u=${u##*/}; u=${u%.d}
           _watchdog_rm_dropin "$u" || true

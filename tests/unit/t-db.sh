@@ -1038,5 +1038,22 @@ if command -v logrotate >/dev/null 2>&1; then
 fi
 check "fpm slow logs: configure_logrotate writes the extra rule for the PHP pools" \
   has "$(declare -f configure_logrotate)" 'logrotate_fpm_slow_write /etc/logrotate.d /etc/logrotate.conf /etc/php/*/fpm/pool.d/*.conf'
+# 1.22.100: an unchanged drop-in and another live buffer pool.
+printf '[mysqld]\ninnodb_buffer_pool_size = 4096M\n' > "$TMP/pool.cnf"
+pool_probe() { # live MB, "ok" when SET works
+  ( LIVE=$1; SETS=$2; OPT_REPORT=(); : > "$TMP/pool.sets"
+    mariadb() { case "$*" in *"SET GLOBAL"*) printf '%s\n' "$*" >> "$TMP/pool.sets"; [[ $SETS == ok ]] || return 1 ;;
+      *) if [[ -s $TMP/pool.sets && $SETS == ok ]]; then echo 4294967296; else echo $(( LIVE * 1048576 )); fi ;; esac; }
+    my_print_defaults() { printf '%s\n' --innodb_buffer_pool_size=4096M ${LATER:+--innodb-buffer-pool-size=$LATER}; }
+    mariadb_pool_live_check "$TMP/pool.cnf"
+    printf '%s|%s' "$(wc -l < "$TMP/pool.sets")" "${OPT_REPORT[*]:-}" )
+}
+check "pool: a live pool that matches is left alone" bash -c '[[ $1 == "0|" ]]' _ "$(pool_probe 4096 ok)"
+check "pool: ... within its chunk rounding" bash -c '[[ $1 == "0|" ]]' _ "$(pool_probe 4200 ok)"
+check "pool: a larger live pool is set online" bash -c '[[ $1 == "1|"*"was 16384MB, not the 4096MB"*"no restart"* ]]' _ "$(pool_probe 16384 ok)"
+check "pool: a size set by a later option file is kept" bash -c '[[ $1 == "0|"*"another MariaDB option file sets innodb_buffer_pool_size=32G"* ]]' _ "$(LATER=32G pool_probe 32768 ok)"
+check "pool: ... also when the drop-in itself changed" bash -c 'sed -n "/^optimize_mariadb()/,/^}/p" "$1" | grep -A1 -F "if (( pool_set )) && mariadb_pool_overridden \"\$cnf\"; then pool_set=0; fi" | grep -qF "SET GLOBAL innodb_buffer_pool_size"' _ "$ROOT/lib/service-optimizers.sh"
+check "pool: a refused SET is reported, no restart" bash -c '[[ $1 == "1|"*"is 1024MB"*"none forced"* ]]' _ "$(pool_probe 1024 no)"
+
 printf '\nTOTAL: %d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

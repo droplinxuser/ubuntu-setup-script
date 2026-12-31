@@ -805,7 +805,7 @@ check "sshd port discovery always returns at least one numeric port" ssh_ports_o
 # outbound connection before the service rebinds it.  The Anubis metrics port
 # (8240) is no longer reserved: Anubis support was removed in 1.21.62.
 check "ip_local_reserved_ports covers the service ports" \
-  bash -c 'sed -n "/^configure_sysctl()/,/^}/p" "$1" | grep -E "^[[:space:]]*reserved_ports=" | grep -qF "3306 6379 9000 9200 9300"' _ "$ROOT/lib/os.sh"
+  bash -c 'sed -n "/^configure_sysctl()/,/^}/p" "$1" | grep -E "^[[:space:]]*reserved_ports=" | grep -qF "3306 6379 8000 8001 9000 9200 9300"' _ "$ROOT/lib/os.sh"
 check "ip_local_reserved_ports no longer reserves the Anubis metrics port" \
   bash -c 'sed -n "/^configure_sysctl()/,/^}/p" "$1" | grep -E "^[[:space:]]*reserved_ports=" | grep -q "8240" && exit 1; exit 0' _ "$ROOT/lib/os.sh"
 
@@ -7165,8 +7165,8 @@ check_tree "no unix: peer is trusted for forwarded headers" \
 # unlisted, and that rule is the first regex of the map.
 check_tree "a Cookie header with a control character is never guest-cacheable" \
   bash -c 'awk "/^map \\\$http_cookie \\\$guest_cookie_unlisted/{f=1} f && /\"~/{print; exit}" "$1/http.d/fastcgi_cache.conf" | grep -qF "\"~[\\x00-\\x08\\x0a-\\x1f\\x7f]\" 1;"' _ "$NGINX_TREE"
-check_tree "the XenForo proxy cache never stores an origin 403 or 429" \
-  bash -c 'a=$(grep -n "proxy_cache_valid *403 429 0s;" "$1/h5bp/xf_proxy_pass.conf" | cut -d: -f1); b=$(grep -n "proxy_cache_valid *any" "$1/h5bp/xf_proxy_pass.conf" | cut -d: -f1); [[ -n $a && -n $b && $a -lt $b ]]' _ "$NGINX_TREE"
+check_tree "the XenForo proxy cache never stores an origin 403, 406 or 429" \
+  bash -c 'a=$(grep -n "proxy_cache_valid *403 406 429 0s;" "$1/h5bp/xf_proxy_pass.conf" | cut -d: -f1); b=$(grep -n "proxy_cache_valid *any" "$1/h5bp/xf_proxy_pass.conf" | cut -d: -f1); [[ -n $a && -n $b && $a -lt $b ]]' _ "$NGINX_TREE"
 check_tree "the credential limiter keys IPv6 clients per /64" \
   bash -c 'grep -qF "\"~(?s)^(?<login_v6_net>.{8}).{8}\\z\" \$login_v6_net;" "$1/http.d/limit_req.conf" && grep -qE "^ *default +\\\$limit_req_login_addr;" "$1/http.d/limit_req.conf"' _ "$NGINX_TREE"
 

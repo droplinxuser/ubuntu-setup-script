@@ -371,7 +371,7 @@ check "B19(a): a WordPress with WP_REDIS_PREFIX is not" lacks "$out" "b2/wp-conf
 check "B19(a): a XenForo without a namespace is reported" has "$out" "has no \`\$config['cache']['namespace']\`"
 check "B19(b): XenForo sessions in the cache are reported" has "$out" "['sessions'] = true"
 check "B19(b): ... with the RDB snapshot and ram= guidance" \
-  bash -c '[[ $1 == *"5-minute RDB snapshot"* && $1 == *"--valkey ram="* ]]' _ "$out"
+  bash -c '[[ $1 == *"written at a clean stop"* && $1 == *"--valkey ram="* ]]' _ "$out"
 APP_WP=("${APP_WP[0]}") APP_XF=()
 out=$(report_of)
 check "B19(a): a single site needs no prefix" lacks "$out" "share this cache"
@@ -380,7 +380,7 @@ OPT_REPORT=()
 chevereto_session_dirs() { :; }
 chevereto_session_hint /run/valkey/valkey.sock
 check "B19(c): the Chevereto hint carries the RDB + allkeys-lru guidance" \
-  bash -c '[[ $1 == *"5-minute RDB snapshot"* && $1 == *"allkeys-lru may evict"* && $1 != *noeviction* && $1 != *"volatile-lru"* ]]' _ "${OPT_REPORT[*]}"
+  bash -c '[[ $1 == *"written at a clean stop"* && $1 == *"allkeys-lru may evict"* && $1 != *noeviction* && $1 != *"volatile-lru"* ]]' _ "${OPT_REPORT[*]}"
 OPT_REPORT=()
 
 # ---------------------------------------------------------------------------
@@ -1474,6 +1474,21 @@ check "purge: the socket link and its tmpfiles file go" \
   bash -c '[[ ! -e $1 && ! -L $2 ]]' _ "$RL/tmpfiles/setup-redis-socket.conf" "$RL/old-redis.sock"
 check "purge: redis-cli no longer runs valkey-cli" not test -L "$RL/bin/redis-cli"
 
+
+# 1.22.100: the running server is compared with the plan, not only the file.
+drift_cli() { case "$*" in *"CONFIG GET maxmemory") printf 'maxmemory\n%s\n' "$LIVE_MM" ;; *"CONFIG GET maxmemory-policy") printf 'maxmemory-policy\n%s\n' "$LIVE_POL" ;; esac; }
+LIVE_MM=536870912 LIVE_POL=allkeys-lru
+check "drift: a server that runs the plan reports none" test -z "$(valkey_live_drift 512 allkeys-lru drift_cli -s /run/x.sock)"
+LIVE_MM=4294967296
+check "drift: another live maxmemory is named" test "$(valkey_live_drift 512 allkeys-lru drift_cli)" = "maxmemory 4096mb, not 512mb"
+LIVE_MM=536870912 LIVE_POL=noeviction
+check "drift: another live policy is named" test "$(valkey_live_drift 512 allkeys-lru drift_cli)" = "policy noeviction, not allkeys-lru"
+LIVE_MM='NOAUTH Authentication required.' LIVE_POL='NOAUTH Authentication required.'
+check "drift: a server that refuses CONFIG GET reports none" test -z "$(valkey_live_drift 512 allkeys-lru drift_cli)"
+tune_body=$(sed -n '/^optimize_valkey_tune()/,/^}/p' "$ALL_SRC_FILE")
+check "drift: the already-optimized return needs a server without drift" \
+  grep -qF '(( TUNE_DIRTY == 0 )) && [[ -z $drift ]]' <<<"$tune_body"
+check "CONFIG SET: an error reply is not called applied" grep -qF '[[ $reply == OK ]] || refused+=' <<<"$tune_body"
 
 printf '\nTOTAL pass=%d fail=%d\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]

@@ -8,6 +8,47 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.100 (2027-01-01)
+
+nginx tree 1.7.41 (from 1.7.39) and fixes from a full audit.
+
+nginx tree (1.7.40 and 1.7.41):
+
+- **Ways past the Anubis challenge are closed**: a header that made Anubis
+  answer an error, and AJAX requests to XenForo threads, forums, posts, profiles
+  and tags.  Requests with a pass, profile cards, previews and POSTs are as before.
+- **One request can no longer replace a stored XenForo page by an image** for
+  every guest, and one long address or cookie no longer holds an nginx worker
+  for 1.5 s.
+- The login limit can no longer be avoided with thousands of slashes, and counts
+  `_xfRoute=` in the query.
+
+setup.sh:
+
+- **WordPress: the active `define()` is edited, never a commented-out one.**  An
+  old `// define('DB_PASSWORD', ...)` above the real one took the new password,
+  and the site lost its database.  The database grant escapes `_`, which is a
+  wildcard there.
+- **A second Ctrl-C or a dropped session cannot stop the recovery** that starts
+  paused websites again or rolls a PHP switch back.
+- **`--optimize` compares the running Valkey and MariaDB with their files.**
+  Another live `maxmemory`, policy or buffer pool was reported as "already
+  optimized".  It is set online, never by a restart; a size from a MariaDB file of
+  your own is kept and reported.  A value Valkey refuses is named.
+- **`tools/fleet-update.sh` leaves the packages to `--optimize`**, which pauses
+  the sites while MariaDB is upgraded.  `SKIP_APT=0` gives the old way.
+- **CI tests the nginx tree that `setup.sh` pins**, not its `main`, and checks
+  its SHA-256.
+- Smaller: `--diagnostics` lists log sizes again and never publishes a report it
+  could not redact; a full disk cannot cut the Centrifugo secrets; ports 8000 and
+  8001 are reserved; `--purge --php ver=` keeps the restart rule of the other
+  versions; seven more path variables are ignored from the caller's shell; no
+  swap warning for snapshots Valkey no longer takes; large GitHub answers are
+  read; README and SECURITY-PERFORMANCE.md name the current Brotli level,
+  snapshots and search limit.
+
+Benchmark of the nginx tree: tests/stress-site/RESULTS.md.
+
 ## 1.22.99 (2026-12-30)
 
 Tools only: `setup.sh` changes nothing on a server for it.

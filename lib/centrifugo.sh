@@ -314,10 +314,12 @@ centrifugo_secrets_write() {
   [[ -f $CENTRIFUGO_SECRETS ]] && cur=$(<"$CENTRIFUGO_SECRETS")$'\n'
   [[ $cur == "$body" ]] && return 0
   ( umask 077
-    printf '%s' "$body" > "${CENTRIFUGO_SECRETS}.new"
-    chown root:root "${CENTRIFUGO_SECRETS}.new"
-    chmod 600 "${CENTRIFUGO_SECRETS}.new"
-    mv -f "${CENTRIFUGO_SECRETS}.new" "$CENTRIFUGO_SECRETS" )
+    # Chained: errexit is off under a caller's `||`, and a full disk put a cut
+    # file over the secrets (1.22.100).
+    { printf '%s' "$body" > "${CENTRIFUGO_SECRETS}.new" \
+        && chown root:root "${CENTRIFUGO_SECRETS}.new" && chmod 600 "${CENTRIFUGO_SECRETS}.new" \
+        && mv -f "${CENTRIFUGO_SECRETS}.new" "$CENTRIFUGO_SECRETS"; } \
+      || { rm -f "${CENTRIFUGO_SECRETS}.new"; exit 1; } )
 }
 
 centrifugo_secret_new() { openssl rand -hex 48; }
@@ -930,9 +932,11 @@ centrifugo_write_credentials() {
   [[ -f $CENTRIFUGO_CREDENTIALS ]] && cur=$(<"$CENTRIFUGO_CREDENTIALS")$'\n'
   if [[ $cur == "$body" ]]; then cf_note "credentials unchanged (${CENTRIFUGO_CREDENTIALS})"; return 0; fi
   ( umask 077
-    printf '%s' "$body" > "${CENTRIFUGO_CREDENTIALS}.new"
-    chown root:root "${CENTRIFUGO_CREDENTIALS}.new"; chmod 600 "${CENTRIFUGO_CREDENTIALS}.new"
-    mv -f "${CENTRIFUGO_CREDENTIALS}.new" "$CENTRIFUGO_CREDENTIALS" )
+    { printf '%s' "$body" > "${CENTRIFUGO_CREDENTIALS}.new" \
+        && chown root:root "${CENTRIFUGO_CREDENTIALS}.new" && chmod 600 "${CENTRIFUGO_CREDENTIALS}.new" \
+        && mv -f "${CENTRIFUGO_CREDENTIALS}.new" "$CENTRIFUGO_CREDENTIALS"; } \
+      || { rm -f "${CENTRIFUGO_CREDENTIALS}.new"; exit 1; } ) \
+    || { warn "Could not write ${CENTRIFUGO_CREDENTIALS} (disk full?); the old file is kept"; return 1; }
   cf_note "credentials written to ${CENTRIFUGO_CREDENTIALS} (0600; the values are never printed)"
 }
 

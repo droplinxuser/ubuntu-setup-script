@@ -615,8 +615,9 @@ http_get() { # url [out]
 # perl prints nothing, like an unreachable source.
 json_eval() { # code json [args...]
   local code=$1 json=$2; shift 2
-  perl -MJSON::PP -e 'my $t = shift; my $d = eval { JSON::PP->new->allow_nonref->decode($t) }; exit 0 unless defined $d; '"$code" \
-    "$json" "$@" 2>/dev/null || true
+  # On stdin: Linux refuses one argument over 128 KiB (1.22.100).
+  printf '%s' "$json" | perl -MJSON::PP -e 'my $t = do { local $/; <STDIN> }; my $d = eval { JSON::PP->new->allow_nonref->decode($t) }; exit 0 unless defined $d; '"$code" \
+    "$@" 2>/dev/null || true
 }
 
 # Highest tag of a GitHub repository matching ERE (group 1 is the version),

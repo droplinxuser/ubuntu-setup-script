@@ -769,6 +769,44 @@ mariadb_pool_resize_short() {
   (( live_mb * 100 < target_mb * 98 ))
 }
 
+# The drop-in is unchanged, but the running pool may not be what it says (a
+# SET GLOBAL by hand, or a run cut off before its own): set it online, both
+# ways, never by a restart (1.22.100).  The server rounds the pool to its
+# chunks, so 128 MB or 3 % apart counts as equal.
+mariadb_pool_live_mb() {
+  mariadb -N -B -e 'SELECT @@innodb_buffer_pool_size' 2>/dev/null | awk '{printf "%d", $1 / 1024 / 1024}' || true
+}
+# An option file read after the drop-in may set another pool size on purpose:
+# that one is what every restart gives, so it is reported, never undone.
+# Success when there is one.
+mariadb_pool_overridden() { # cnf
+  local eff
+  eff=$(my_print_defaults --mysqld 2>/dev/null | sed -nE 's/^--(loose-)?innodb[_-]buffer[_-]pool[_-]size=//p' | tail -n1 || true)
+  if [[ -n $eff && $eff != "$(sed -nE 's/^[[:space:]]*innodb_buffer_pool_size[[:space:]]*=[[:space:]]*([^[:space:]#]+).*/\1/p' "$1" | tail -n1)" ]]; then
+    opt_report "- **WARNING**: another MariaDB option file sets innodb_buffer_pool_size=${eff}, over the drop-in $1; the running pool is left alone"
+    return 0
+  fi
+  return 1
+}
+mariadb_pool_live_check() { # cnf
+  local want live slack now
+  want=$(cnf_key_bytes "$1" innodb_buffer_pool_size)
+  if mariadb_pool_overridden "$1"; then return 0; fi
+  live=$(mariadb_pool_live_mb)
+  [[ $want =~ ^[0-9]+$ && $live =~ ^[0-9]+$ ]] || return 0
+  want=$(( want / 1048576 ))
+  slack=$(( want * 3 / 100 )); (( slack >= 128 )) || slack=128
+  (( live > want + slack || live + slack < want )) || return 0
+  mariadb -e "SET GLOBAL innodb_buffer_pool_size = $(( want * 1048576 ))" 2>/dev/null || true
+  now=$(mariadb_pool_live_mb)
+  if [[ $now =~ ^[0-9]+$ ]] && (( now <= want + slack && now + slack >= want )); then
+    opt_report "- MariaDB: the running buffer pool was ${live}MB, not the ${want}MB of the drop-in; set online (no restart)"
+  else
+    opt_report "- MariaDB: the running buffer pool is ${now:-$live}MB, the drop-in says ${want}MB; it applies online later or at the next restart (none forced)"
+  fi
+  return 0
+}
+
 # Stop the request-serving tiers before a MariaDB restart, then bring them
 # back in dependency order (PHP first, nginx last).  Only services that were
 # active are touched; an OS-only or DB-only host is unaffected.
@@ -1225,6 +1263,7 @@ optimize_mariadb() {
         pool_set=0
       fi
     fi
+    if (( pool_set )) && mariadb_pool_overridden "$cnf"; then pool_set=0; fi
     if { (( pool_set == 0 )) || mariadb -e "SET GLOBAL innodb_buffer_pool_size = $(( size_mb * 1024 * 1024 ))" 2>/dev/null; } \
        && mariadb_apply_online_keys "$cnf_old" "$cnf"; then
       online_mb=$(mariadb -N -B -e 'SELECT @@innodb_buffer_pool_size' 2>/dev/null \
@@ -1256,7 +1295,7 @@ optimize_mariadb() {
   if [[ -n $cnf_before && $cnf_before == "$cnf_after" ]] && (( base_changed == 0 )); then
     if (( unit_changed == 0 )); then
       opt_report "- Restart: skipped (configuration already optimized)"
-      if (( active )); then mariadb_query_cache_live_check "$cnf"; mariadb_deferred_live_check "$cnf"; fi
+      if (( active )); then mariadb_pool_live_check "$cnf"; mariadb_query_cache_live_check "$cnf"; mariadb_deferred_live_check "$cnf"; fi
       return 0
     fi
     # Only the systemd fd drop-in changed.  Restarting a live database cuts
@@ -1265,7 +1304,7 @@ optimize_mariadb() {
     # let the drop-in apply on the next planned restart.
     if [[ $limit_before =~ ^[0-9]+$ ]] && (( limit_before >= 65536 )); then
       opt_report "- Restart: deferred (LimitNOFILE=${limit_before} is already sufficient; the drop-in applies on the next restart)"
-      if (( active )); then mariadb_query_cache_live_check "$cnf"; mariadb_deferred_live_check "$cnf"; fi
+      if (( active )); then mariadb_pool_live_check "$cnf"; mariadb_query_cache_live_check "$cnf"; mariadb_deferred_live_check "$cnf"; fi
       return 0
     fi
   fi
@@ -1677,7 +1716,7 @@ valkey_restart_recover() {
 # F4) and allkeys-lru may evict them under memory pressure, so
 # maxmemory must hold sessions plus cache (1.22.5; never volatile-*: session
 # keys carry a TTL, so volatile-* evicts them first).
-VALKEY_SESSIONS_NOTE="sessions in Valkey survive clean restarts and reboots through the RDB snapshot (written at shutdown and by the 5-minute RDB snapshot; after a crash or power loss the cache starts empty, sessions included); under memory pressure allkeys-lru may evict them, so size maxmemory (\`--valkey ram=\`) to hold sessions plus cache"
+VALKEY_SESSIONS_NOTE="sessions in Valkey survive clean restarts and reboots through the RDB snapshot (written at a clean stop; after a crash or power loss the cache starts empty, sessions included); under memory pressure allkeys-lru may evict them, so size maxmemory (\`--valkey ram=\`) to hold sessions plus cache"
 chevereto_session_hint() {
   local socket=$1
   opt_report "  Chevereto: \`'CHEVERETO_SESSION_SAVE_HANDLER' => 'redis', 'CHEVERETO_SESSION_SAVE_PATH' => 'unix://${socket}',\` in app/env.php keeps sessions here (each site's state is in the Chevereto sessions check)"
@@ -2599,6 +2638,23 @@ valkey_tcp_decide() { # conf kind cli socket [tcp-option] [active]
   return 0
 }
 
+# What the running server uses instead of the planned maxmemory and policy,
+# e.g. "maxmemory 4096mb, not 512mb"; nothing when both match or it does not
+# answer.  Valkey and Redis report maxmemory in bytes.
+valkey_live_drift() { # max_mb policy cli [endpoint args...]
+  local max_mb=$1 policy=$2 cli=$3 live out=""
+  shift 3
+  live=$("$cli" "$@" CONFIG GET maxmemory 2>/dev/null | tail -n1 || true)
+  if [[ $live =~ ^[0-9]+$ ]] && (( live != max_mb * 1048576 )); then
+    out="maxmemory $(( live / 1048576 ))mb, not ${max_mb}mb"
+  fi
+  live=$("$cli" "$@" CONFIG GET maxmemory-policy 2>/dev/null | tail -n1 || true)
+  if [[ $live =~ ^(allkeys|volatile)-[a-z]+$|^noeviction$ ]] && [[ $live != "$policy" ]]; then
+    out+="${out:+, }policy ${live}, not ${policy}"
+  fi
+  printf '%s' "$out"
+}
+
 # Bring the live TCP listener in line with the file (`port 0` = socket
 # only) without a restart (1.22.5).  Valkey 7.2+ accepts CONFIG SET port
 # (port 0 closes the listener; connected clients stay); when it is refused
@@ -2800,7 +2856,11 @@ optimize_valkey_tune() {
   if (( ! keep_persist )); then
     opt_report "- Snapshot loaded only after a clean stop: after a crash, an OOM kill, kill -9 or a power loss the ${kind} starts empty (the older snapshot is moved aside to \`$(valkey_conf_get "$conf" dbfilename).unclean-<UTC time>\`, the 2 newest kept), so stale entries never contradict the database; a stop waits at most 300 s for the final save"
   fi
-  valkey_cow_report "$max_mb"
+  # A server under the clean-stop guard takes no background snapshot, so it
+  # never forks one; only a kept operator schedule does (1.22.100).
+  if grep -qx '# setup.sh kept operator persistence' "$conf" || ! valkey_rdb_guarded "$kind"; then
+    valkey_cow_report "$max_mb"
+  fi
   if grep -qx '# setup.sh kept operator bind' "$conf"; then
     opt_report "- Kept the existing \`bind\` line: this ${kind} serves clients on a non-loopback address"
   fi
@@ -2843,7 +2903,20 @@ optimize_valkey_tune() {
   # restart's rollback.
   opt_backup "/etc/systemd/system/${unit}.service.d" "${kind}-systemd"
 
-  if (( active )) && (( TUNE_DIRTY == 0 )) \
+  # The running server listens where its current config says.  An adopted
+  # config may keep an operator bind/port, so the CLI default (127.0.0.1:6379)
+  # is not always this server; the installer pings the socket for the same
+  # reason.
+  local -a live_ep=()
+  [[ -n $socket_before && -S $socket_before ]] && live_ep=(-s "$socket_before")
+  # An unchanged file says nothing about the running server: a CONFIG SET by
+  # hand, or a run cut off between the file and the SET, left another
+  # maxmemory live while every later run said "already optimized" (1.22.100).
+  local drift=""
+  (( active )) && drift=$(valkey_live_drift "$max_mb" "$policy" "$cli" "${live_ep[@]}")
+  [[ -z $drift ]] || opt_report "- The running ${kind} differs from ${conf}: ${drift}; applying online"
+
+  if (( active )) && (( TUNE_DIRTY == 0 )) && [[ -z $drift ]] \
      && [[ $conf_before == "$conf_after" ]] && (( socket_changed == 0 )); then
     if (( group_changed )); then
       restart_php_workers_for_group "$group"
@@ -2858,21 +2931,19 @@ optimize_valkey_tune() {
   # with it, so a tuning run must not restart a busy cache just to add
   # timeout/hz/lazyfree defaults; the snapshot schedule and the port are
   # applied online too (1.22.5).
-  # The running server listens where its current config says.  An adopted
-  # config may keep an operator bind/port, so the CLI default (127.0.0.1:6379)
-  # is not always this server; the installer pings the socket for the same
-  # reason.
-  local -a live_ep=()
-  [[ -n $socket_before && -S $socket_before ]] && live_ep=(-s "$socket_before")
+  local reply refused=""
   if (( active )); then
     online_ok=1
     while read -r k v; do
       [[ -n $k ]] || continue
-      if ! "$cli" "${live_ep[@]}" CONFIG SET "$k" "$v" >/dev/null 2>&1; then
+      if ! reply=$("$cli" "${live_ep[@]}" CONFIG SET "$k" "$v" 2>/dev/null); then
         online_ok=0
         opt_report "- Online \`CONFIG SET ${k} ${v}\` failed; a restart is required"
         break
       fi
+      # The CLI exits 0 on an error reply (NOAUTH under requirepass, an option
+      # this release does not know): report it, never restart a cache for it.
+      [[ $reply == OK ]] || refused+="${refused:+, }${k}"
     done < <(valkey_runtime_settings "$max_mb" "$policy"; (( keep_persist )) || valkey_persist_runtime_settings "$pmode")
     # The running server gets the snapshot schedule before any port change,
     # so a restart that follows still saves on shutdown (F22).
@@ -2906,7 +2977,11 @@ optimize_valkey_tune() {
       restart_php_workers_for_group "$group"
       opt_report "- PHP-FPM restarted to inherit the ${group} group"
     fi
-    opt_report "- Applied online via CONFIG SET (no restart; cache retained)"
+    if [[ -n $refused ]]; then
+      opt_report "- **WARNING**: the running ${kind} refused CONFIG SET for ${refused}; the values in ${conf} apply at its next restart (none forced)"
+    else
+      opt_report "- Applied online via CONFIG SET (no restart; cache retained)"
+    fi
     return 0
   fi
 
