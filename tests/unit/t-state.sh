@@ -263,7 +263,7 @@ check "warning: a host with every service at its floor is too small" has "$(cat 
 # --purge --others NAME
 # ---------------------------------------------------------------------------
 purge_others_plan() { # NAME...
-  ( PURGE_TARGETS=() OTHERS=("$@"); ENABLED=([others]=1); build_purge_order && printf '%s' "${PURGE_ORDER[*]}" ) 2>&1
+  ( PURGE_TARGETS=() OTHERS=("$@"); ENABLED=(["others"]=1); build_purge_order && printf '%s' "${PURGE_ORDER[*]}" ) 2>&1
 }
 for name in smartmon typo; do
   rc=0; out=$(purge_others_plan "$name") || rc=$?
