@@ -810,7 +810,9 @@ IMAGEMAGICK_POLICY='<policymap>
 imagemagick_policy() { # SRC
   local h=$1/MagickCore/policy-private.h c
   c=$(printf '%s' "$IMAGEMAGICK_POLICY" | tr -d '\n' | sed 's/"/\\"/g')
-  POLICY=$c perl -0pi -e 's/\*ZeroConfigurationPolicy\s*=\s*\\\s*\n\s*"<policymap>\s*\\\s*\n\s*<\/policymap>";/*ZeroConfigurationPolicy = "$ENV{POLICY}";/' "$h" 2>/dev/null || true
+  # The attribute behind the name came with 7.1.2-39; any other change of the
+  # line still stops the build.
+  POLICY=$c perl -0pi -e 's/(\*ZeroConfigurationPolicy(?:\s+magick_attribute\(\(__unused__\)\))?)\s*=\s*\\\s*\n\s*"<policymap>\s*\\\s*\n\s*<\/policymap>";/$1 = "$ENV{POLICY}";/' "$h" 2>/dev/null || true
   if ! grep -qF '<policy domain=\"coder\" rights=\"none\" pattern=\"*\"/>' "$h" 2>/dev/null; then
     echo "ImageMagick: the built-in policy in ${h##*/} has another form; not building without the compiled-in policy" >&2
     return 1

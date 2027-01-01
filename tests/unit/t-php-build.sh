@@ -1669,6 +1669,17 @@ im_policy_ok() {
     && ! grep -qF '"<policymap> \' "$imh"
 }
 check "imagick: the allowlist policy is compiled into ImageMagick (web raster coders only; delegates, @file refused)" im_policy_ok
+cat > "$imh" <<'EOF'
+#if defined(MAGICKCORE_ZERO_CONFIGURATION_SUPPORT)
+static const char
+  *ZeroConfigurationPolicy magick_attribute((__unused__)) = \
+"<policymap> \
+</policymap>";
+#endif
+EOF
+out=$(tool_run "imagemagick_policy '$TMP/im' && echo rc=0 || echo rc=1")
+check "imagick: also where the name carries the unused attribute (7.1.2-39), which stays" \
+  bash -c '[[ $1 == 0 ]] && grep -qF "*ZeroConfigurationPolicy magick_attribute((__unused__)) = \"<policymap><policy domain=" "$2"' _ "$(im_policy_ok; echo $?)" "$imh"
 printf 'static const char *ZeroConfigurationPolicy = "<policymap version=2></policymap>";\n' > "$imh"
 out=$(tool_run "imagemagick_policy '$TMP/im' && echo rc=0 || echo rc=1")
 check "imagick: a source whose built-in policy changed form stops the build (never ships without it)" \

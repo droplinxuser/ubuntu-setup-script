@@ -8,6 +8,14 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.103 (2027-01-01)
+
+- `--php ext=imagick`: ImageMagick 7.1.2-39 builds again. That release added an
+  attribute to the line the compiled-in security policy replaces, so the build
+  stopped (the running PHP stayed in place) and `--optimize` ended with exit 1.
+  Checked with real builds of 7.1.2-38 and 7.1.2-39: both refuse the same
+  formats, paths and `@file` arguments, also with a permissive user policy.
+
 ## 1.22.102 (2027-01-01)
 
 nginx tree 1.7.43 (from 1.7.42) and fixes from a second audit.
