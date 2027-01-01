@@ -8,6 +8,16 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.101 (2027-01-01)
+
+nginx tree 1.7.42 (from 1.7.41); `setup.sh` itself is unchanged.
+
+- **The address of a page no longer reaches Anubis when it shows the
+  challenge.**  On XenForo an address with an encoded space got an error instead
+  of the challenge, and one with an encoded line break could add headers, or a
+  second request, to the one Anubis received.  Servers with `anubis=on` get
+  the fix with `--optimize`.
+
 ## 1.22.100 (2027-01-01)
 
 nginx tree 1.7.41 (from 1.7.39) and fixes from a full audit.

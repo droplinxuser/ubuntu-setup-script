@@ -7,6 +7,19 @@ every one is still in git history, for example
 `git show b066be9:tests/stress-site/RESULTS.md` (sections back to 1.19.1)
 or `git show b066be9:tests/stress-site/AUDIT-20261130-1.22.36.md`.
 
+## 1.22.101: nginx tree 1.7.42 against 1.7.41 (2027-01-01)
+
+Xeon E-2236 test host, clock not pinned.  Only the location that fetches the
+Anubis challenge changed, so only that was measured: one private nginx (2
+workers, plain HTTP on loopback, a stand-in for Anubis), 4 keep-alive
+connections, 3 rotated rounds of 5 s, means.
+
+| | 1.7.41 | 1.7.42 | control |
+|---|---:|---:|---:|
+| challenge page, requests/s | 62,712 | 63,009 | 64,616 |
+
+No difference beyond noise.
+
 ## 1.22.100: nginx tree 1.7.41 against 1.7.40 (2027-01-01)
 
 Xeon E-2236 test host, clock not pinned.  Three private nginx copies (2
