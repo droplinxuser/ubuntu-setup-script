@@ -259,8 +259,8 @@ readonly LOG_ROOT="/var/www/logs"
 # of its files (tools/pin-trees.sh writes these four lines; lib/util.sh
 # pinned_tree_ok refuses a download that does not match).  Another ref or
 # URL from the environment is used unverified, with a warning.
-readonly CONFIG_REPO_PIN="9a8c87ed5b84febe944c86ea65883dac2145e54e"
-readonly CONFIG_TREE_SHA256="05c1a6d32af2c362abf5ab456cba615a4798b1f750a0366da102d48c2a1e37c5"
+readonly CONFIG_REPO_PIN="49255929f7bf613ed9333d5e27aa58603f3b3da8"
+readonly CONFIG_TREE_SHA256="b98beb9c5847673b66e4fed2b34624ca82780657308d53b91396dd0c2103c8cd"
 readonly MYSQLBACKUP_REPO_PIN="8fa8d0166ea453a6a027ca9083a02446294d7a21"
 readonly MYSQLBACKUP_TREE_SHA256="5b3c6efd960c124aa380eb78f9f775b4dcb84bc64ac83a4afdf345531d105e7c"
 readonly CONFIG_REPO_DEFAULT_URL="https://github.com/droplinxuser/server-configs-nginx"
