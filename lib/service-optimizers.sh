@@ -812,26 +812,31 @@ mariadb_pool_live_check() { # cnf
 # active are touched; an OS-only or DB-only host is unaffected.
 # Stop nginx, then every active PHP-FPM unit; WHY names the reason in the log
 # (default: the MariaDB restart; --restart-all passes its own).
+# Each tier is recorded before its stop: a signal during the stop ends this
+# run while systemd still finishes the stop job, and the EXIT handlers start
+# only what is recorded.  A unit that kept running is taken off again.
 # shellcheck disable=SC2120
 opt_pause_web_frontends() {
   local why=${1:-the MariaDB restart} unit
   OPT_WEB_PAUSED_NGINX=0
   OPT_WEB_PAUSED_PHP=()
   if systemctl is-active --quiet nginx 2>/dev/null; then
+    OPT_WEB_PAUSED_NGINX=1
     if systemctl stop nginx 2>/dev/null; then
-      OPT_WEB_PAUSED_NGINX=1
       info "Paused nginx before ${why}"
     else
+      if systemctl is-active --quiet nginx 2>/dev/null; then OPT_WEB_PAUSED_NGINX=0; fi
       warn "Could not stop nginx before ${why}"
     fi
   fi
   while IFS= read -r unit; do
     [[ -n $unit ]] || continue
     systemctl is-active --quiet "$unit" 2>/dev/null || continue
+    OPT_WEB_PAUSED_PHP+=("$unit")
     if systemctl stop "$unit" 2>/dev/null; then
-      OPT_WEB_PAUSED_PHP+=("$unit")
       info "Paused ${unit} before ${why}"
     else
+      if systemctl is-active --quiet "$unit" 2>/dev/null; then unset 'OPT_WEB_PAUSED_PHP[-1]'; fi
       warn "Could not stop ${unit} before ${why}"
     fi
   done < <(list_active_php_units)
@@ -3252,8 +3257,8 @@ optimize_elastic() {
   if grep -qE '^[[:space:]]*(http\.host|transport\.host)[[:space:]]*:' "$yml"; then
     active_bind=1
   fi
-  net_host=$(sed -nE 's/^[[:space:]]*network\.host[[:space:]]*:[[:space:]]*//p' "$yml" 2>/dev/null | head -n1 \
-    | sed -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//')
+  # Every address of the bind: one value or a list, with or without a comment.
+  net_host=$(elasticsearch_yaml_hosts "$yml" 'network[.]host' | paste -sd' ' -)
 
   # Keep a setup-managed node's base block in sync; a hand-managed node is
   # left alone so --optimize never hijacks an operator's cluster name or bind.
@@ -3271,8 +3276,8 @@ optimize_elastic() {
   if (( active_bind )); then
     opt_report "- Commented active http.host/transport.host; network.host controls the bind"
   fi
-  if [[ -n $net_host && $net_host != localhost && $net_host != 127.0.0.1 \
-        && $net_host != "::1" && $net_host != "[::1]" ]] \
+  if [[ -n $net_host ]] \
+     && grep -qvxE 'localhost|127\.0\.0\.1|::1|\[::1\]' <<<"${net_host// /$'\n'}" \
      && grep -qE '^[[:space:]]*xpack\.security\.enabled[[:space:]]*:[[:space:]]*false' "$yml" 2>/dev/null; then
     # Status only: the security audit raises the single warning when the
     # ports are not restricted (it used to be printed here as well).
@@ -3772,7 +3777,7 @@ optimize_plan() {
   printf '  %s\n' "$(memory_plan_summary Memory)"
   printf '  CPU mitigations: %s\n' "$(cpu_mitigations_plan_text)"
   if (( ${OPT_MEM_OVERCOMMIT_MB:-0} > 0 )); then
-    printf '  WARNING: service floors and reserved memory exceed the budget by %sMB; this host is too small for the selected services\n' \
+    printf '  WARNING: service floors and reserved memory exceed the budget by %sMB (cause: see the memory plan warning)\n' \
       "$OPT_MEM_OVERCOMMIT_MB"
   fi
   if [[ " ${OPT_DETECTED[*]} " == *" nginx "* ]]; then

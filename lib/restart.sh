@@ -244,15 +244,9 @@ optimize_converge_dns_ufw() { # [resolver-drop-in]
 # the entries for the installed services, so a host whose block was removed
 # by --purge basic also gets its backups and log-owner job back.
 optimize_cron() {
-  local cur backup=""
   if ! command -v crontab >/dev/null 2>&1; then
     opt_report "- Cron: skipped (crontab is not installed)"
     return 0
-  fi
-  cur=$(crontab -l 2>/dev/null || true)
-  if [[ -n $cur ]]; then
-    backup=$(tmp_file)
-    printf '%s\n' "$cur" > "$backup"
   fi
   if write_cron; then
     if (( CRON_UPDATED )); then
@@ -260,9 +254,9 @@ optimize_cron() {
     else
       opt_report "- Cron: managed block already current (not rewritten)"
     fi
-    # The backup only matters when the crontab was actually replaced.
-    if [[ -n $backup ]] && (( CRON_UPDATED )); then
-      opt_report "- Cron: previous crontab saved to \`${backup}\`"
+    # The backup (cron_install) only matters when the crontab was replaced.
+    if [[ -n $CRON_SAVED ]] && (( CRON_UPDATED )); then
+      opt_report "- Cron: previous crontab saved to \`${CRON_SAVED}\`"
     fi
     return 0
   fi
@@ -537,6 +531,8 @@ run_optimize() {
   # the host runs now (nginx/TLS library, PHP JIT, Valkey) and the
   # vhost certificate expiry.  Nothing is changed.
   opt_report_verify || true
+
+  if (( rc == 0 )); then watchdog_cpu_attempts_clear opt_report "- "; fi
 
   local report
   opt_report_tuning_drift

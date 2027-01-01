@@ -623,5 +623,50 @@ check "purge: detection and the MariaDB cron honour the marker" \
   bash -c '[[ $1 == *"service_purged mariadb mariadb"* && $1 == *"service_purged elastic elasticsearch"* && $2 == *"service_purged mariadb mariadb"* ]]' _ \
   "$(declare -f detect_installed_services)" "$(declare -f cron_mariadb_configured)"
 
+# ---------------------------------------------------------------------------
+# 1.22.102: validate_all refuses or limits what fails later
+# ---------------------------------------------------------------------------
+if [[ -f /usr/share/zoneinfo/Europe/Paris ]]; then
+  check "time=: a zone is accepted" validate_timezone Europe/Paris
+  check "time=: an alias is accepted" validate_timezone UTC
+  for tz in Asia America/Argentina leapseconds tzdata.zi Europe/Nowhere; do
+    check "time=${tz} is refused (no compiled zone)" not validate_timezone "$tz"
+  done
+fi
+va() ( # RAM-MB ARGS... -> warnings, then "rc=N valkey=V elastic=E mariadb=M"
+  ram=$1; shift
+  mem_total_mb() { printf '%s' "$ram"; }
+  legacy_121_reason() { return 1; }
+  validate_timezone() { return 0; }
+  ENABLED=() OPT=() DOMAINS=() DOMAIN_APP=() DOMAIN_DB=() DOMAIN_DB_USER=() DOMAIN_DB_PASS=() DOMAIN_SQL=()
+  parse_args --dry-run "$@"
+  validate_all 2>&1
+  printf 'rc=0 valkey=%s elastic=%s mariadb=%s\n' "${OPT[valkey.ram]:-}" "${OPT[elastic.ram]:-}" "${OPT[mariadb.size]:-}"
+)
+out=$(va 7900 --basic --valkey ram=64g --elastic ram=64g 2>&1) || true
+check "ram=: Valkey is held to 80% of RAM and the Elasticsearch heap to 50%" has "$out" "rc=0 valkey=6320m elastic=3950m"
+check "ram=: both limits are reported" \
+  bash -c '[[ $1 == *"--valkey ram=64g is above 80%"* && $1 == *"--elastic ram=64g is above 50%"* ]]' _ "$out"
+out=$(va 7900 --basic --valkey ram=6320m --elastic ram=3950m 2>&1) || true
+check "ram=: values at the limit are used as given, without a warning" \
+  bash -c '[[ $1 == *"rc=0 valkey=6320m elastic=3950m"* && $1 != *"above"* ]]' _ "$out"
+out=$(va 7900 --basic --valkey ram=auto --elastic 2>&1) || true
+check "ram=: auto stays auto" has "$out" "rc=0 valkey=auto elastic=auto"
+out=$(va 64000 --domain site-a.example www.site-a.example app=xf 2>&1) || true
+check "--domain: www.X beside X is refused" \
+  bash -c '[[ $1 == *"already covers www.site-a.example"* && $1 != *"rc=0"* ]]' _ "$out"
+out=$(va 64000 --domain www.site-a.example site-b.example 2>&1) || true
+check "--domain: a www name alone is accepted" has "$out" "rc=0"
+out=$(va 64000 --domain site-a.example db=x1 user=shared pass=one-pw site-b.example db=x2 user=shared pass=two-pw 2>&1) || true
+check "--domain: one user= with two passwords is refused, and no password is shown" \
+  bash -c '[[ $1 == *"user='"'shared'"' is given twice"* && $1 != *"rc=0"* && $1 != *-pw* ]]' _ "$out"
+out=$(va 64000 --domain site-a.example db=x1 user=shared pass=one site-b.example db=x2 user=shared pass=one 2>&1) || true
+check "--domain: one user= with one password is accepted" has "$out" "rc=0"
+out=$(va 64000 --basic --mariadb user=demo pass=one --domain site-a.example db=x1 user=demo pass=two 2>&1) || true
+check "--domain: the --mariadb admin with another password is refused" \
+  bash -c '[[ $1 == *"is given twice"* && $1 != *"rc=0"* ]]' _ "$out"
+out=$(va 64000 --basic --mariadb user=demo pass=one --domain site-a.example db=x1 user=demo pass=one 2>&1) || true
+check "--domain: the --mariadb admin with its own password is accepted" has "$out" "rc=0"
+
 printf '\nTOTAL pass=%d fail=%d\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]

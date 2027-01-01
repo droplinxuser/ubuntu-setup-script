@@ -338,6 +338,86 @@ sig_probe() { # handler name -> what it did after a signal in the middle
 check "signals: on_exit finishes after a second signal" test "$(sig_probe on_exit "$ROOT/lib/restart.sh")" = resumed
 check "signals: the --run-service guard as well" test "$(sig_probe run_service_exit_guard "$ROOT/lib/runner.sh")" = resumed
 
+# A signal while a tier is being stopped: systemd finishes the stop job after
+# its client is gone, and the EXIT handler still brings that tier back.  Only
+# the tiers that ran before the pause are started.
+PW=$TMP/pause; mkdir -p "$PW/bin"
+cat > "$PW/bin/systemctl" <<'EOS'
+#!/bin/bash
+# Unit states in $PW_S; a stop job outlives the client that asked for it.
+u=${*: -1}; u=${u%.service}; s=$PW_S/$u
+case $1 in
+  is-active) [[ $(cat "$s" 2>/dev/null) == active ]] ;;
+  list-units) for f in "$PW_S"/php*; do [[ $(cat "$f") == active ]] && echo "${f##*/}.service loaded active running x"; done; exit 0 ;;
+  stop)
+    echo "stop $u" >> "$PW_S/calls"
+    [[ $u == "${PW_REFUSE:-}" ]] && exit 1
+    setsid bash -c ': > "$1.job"; sleep 0.5; echo inactive > "$1"; mv "$1.job" "$1.done"' _ "$s" >/dev/null 2>&1 &
+    until [[ -e $s.job || -e $s.done ]]; do sleep 0.05; done
+    if [[ $u == "${PW_AT:-}" ]]; then
+      if [[ $PW_TO == group ]]; then kill -TERM 0; else kill -TERM "$PW_PID"; fi
+    fi
+    until [[ -e $s.done ]]; do sleep 0.05; done ;;
+  start)
+    echo "start $u" >> "$PW_S/calls"
+    while [[ -e $s.job ]]; do sleep 0.05; done
+    echo active > "$s" ;;
+esac
+EOS
+chmod 755 "$PW/bin/systemctl"
+pause_sig() { # unit-stopped-at-the-signal group|pid exit-handler nginx-before -> rc and the states after
+  local s rc=0
+  s=$(mktemp -d "$PW/s.XXXXXX")
+  printf '%s\n' "$4" > "$s/nginx"; echo active > "$s/php8.5-fpm"; echo inactive > "$s/php8.4-fpm"
+  PATH="$PW/bin:$PATH" PW_S=$s PW_AT=$1 PW_TO=$2 setsid -w bash -c '
+    export PW_PID=$$ SETUP_TEST_SOURCE_ONLY=1
+    source "$1/setup.sh"; trap - ERR
+    trap "$2" EXIT; trap "exit 143" TERM
+    opt_pause_web_frontends; exit 0' _ "$ROOT" "$3" >/dev/null 2>&1 || rc=$?
+  # The stop job may end after the run did.
+  while compgen -G "$s/*.job" >/dev/null; do sleep 0.05; done
+  printf '%s nginx=%s php=%s old=%s' "$rc" "$(cat "$s/nginx")" "$(cat "$s/php8.5-fpm")" "$(cat "$s/php8.4-fpm")"
+}
+for to in group pid; do
+  for u in nginx php8.5-fpm; do
+    check "signals: TERM to the $to while $u is being stopped: both tiers run again" \
+      test "$(pause_sig "$u" "$to" on_exit active)" = "143 nginx=active php=active old=inactive"
+  done
+done
+check "signals: ... in an install step as well (run_service's guard)" \
+  test "$(pause_sig php8.5-fpm group run_service_exit_guard active)" = "143 nginx=active php=active old=inactive"
+check "signals: ... an nginx stopped before the run stays stopped" \
+  test "$(pause_sig php8.5-fpm group on_exit inactive)" = "143 nginx=inactive php=active old=inactive"
+pause_refused() { # unit whose stop fails while it keeps running -> what is recorded
+  local s
+  s=$(mktemp -d "$PW/s.XXXXXX")
+  echo active > "$s/nginx"; echo active > "$s/php8.5-fpm"
+  ( export PATH="$PW/bin:$PATH" PW_S=$s PW_REFUSE=$1
+    opt_pause_web_frontends >/dev/null 2>&1
+    printf 'nginx=%s php=%s' "$OPT_WEB_PAUSED_NGINX" "${OPT_WEB_PAUSED_PHP[*]}" )
+}
+check "pause: an nginx that did not stop is not recorded" test "$(pause_refused nginx)" = "nginx=0 php=php8.5-fpm.service"
+check "pause: a PHP-FPM that did not stop is not recorded" test "$(pause_refused php8.5-fpm)" = "nginx=1 php="
+
+# The remote-bind line of --optimize names every address of network.host.
+es_bind_line() { # elasticsearch.yml lines -> the report line
+  ( yml=$TMP/es-bind.yml; printf '%s\n' "$@" 'xpack.security.enabled: false' > "$yml"
+    elasticsearch_write_managed_yaml() { :; }; es_ufw_exposure() { printf 'restricted:192.0.2.9'; }
+    opt_report() { printf '%s\n' "$*"; }
+    ES_MANAGED_HOST="" active_bind=0
+    eval "es_bind() { $(sed -n '/^optimize_elastic()/,/^}/p' "$ROOT/lib/service-optimizers.sh" \
+      | sed -n '/^  net_host=/,/^  elasticsearch_write_systemd_limits/p' | sed '$d'); }"
+    es_bind | grep '^- Remote bind' || true )
+}
+check "es bind: a block list is reported with every address" \
+  has "$(es_bind_line 'network.host:' '  - 127.0.0.1' '  - 192.0.2.5')" 'network.host=127.0.0.1 192.0.2.5,'
+check "es bind: a flow list as well" \
+  has "$(es_bind_line 'network.host: ["127.0.0.1", "192.0.2.5"]')" 'network.host=127.0.0.1 192.0.2.5,'
+check "es bind: a comment is not part of the address" \
+  has "$(es_bind_line 'network.host: "192.0.2.5" # forum')" 'network.host=192.0.2.5,'
+check "es bind: loopback only is no remote bind" \
+  test -z "$(es_bind_line 'network.host: ["127.0.0.1", "::1"] # local')$(es_bind_line 'network.host: "localhost"')$(es_bind_line 'cluster.name: x')"
+
 # A switch cut off in its handover ends: the saved log pipes are closed first.
 check "signals: on_exit closes the handover log copies before it waits for the log" \
   bash -c 'b=$(sed -n "/^on_exit()/,/^}/p" "$1"); [[ $b == *"php_upgrade_window_end || true"*"trap - INT TERM HUP"*"finish_run_log"* ]]' _ "$ROOT/lib/restart.sh"

@@ -3597,11 +3597,14 @@ origin_cert_key_type() { printf 'ec'; }
 # Writes a self-signed ECDSA P-256 pair (fullchain.pem, privkey.pem) for CN
 # with SAN into DIR: beside the old pair and renamed over it, so a failed
 # openssl leaves the old pair in place.  0 on success, 1 on failure.
+# X.509 limits a CN to 64 characters: a longer name gets the neutral "origin"
+# and stays in the SAN, the part clients check.
 self_signed_pair_write() { # dir cn san
-  local dir=$1
+  local dir=$1 cn=$2
+  (( ${#cn} <= 64 )) || cn=origin
   install -d -m 700 "$dir"
   if (umask 077; openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
-        -sha256 -days 397 -subj "/CN=$2" -addext "subjectAltName=$3" \
+        -sha256 -days 397 -subj "/CN=${cn}" -addext "subjectAltName=$3" \
         -keyout "$dir/privkey.pem.new" -out "$dir/fullchain.pem.new" >/dev/null 2>&1); then
     chmod 600 "$dir/privkey.pem.new"
     chmod 644 "$dir/fullchain.pem.new"

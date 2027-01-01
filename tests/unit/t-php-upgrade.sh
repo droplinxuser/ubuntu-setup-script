@@ -435,6 +435,43 @@ check "prepare-phase rollback: no unit is stopped or restarted" file_lacks "$RB2
 out=$(RB_OLD="" rb "$TMP/rollback-none" handover) || true
 check "rollback without a previous version fails" has "$out" "rc=1"
 
+# A Ctrl-C or TERM during the switch's own rollback (run_php_upgrade clears
+# the in-flight flag first, so on_exit does not repeat it): the rollback
+# finishes, the previous version serves, and the signals work again after it.
+rbsig() ( # listener|verify SIGNAL -> rc=, output in the stub log
+  local d=$TMP/rollback-signal-$1-$2 body
+  rm -rf "$d"; sandbox "$d"; stub_host; mk_build 9.7; mk_build 9.8
+  : > "$STUB_LOG"
+  body=$(sed -n '/^run_php_upgrade()/,/^}/p' "$ROOT/lib/php-upgrade.sh")
+  if [[ $1 == listener ]]; then
+    body="start_rc=1; $(sed -n '/^  if (( start_rc != 0 )); then/,/^  fi/p' <<<"$body")"
+  else
+    body="PHP_UPGRADE_VERIFY_HARD=1; $(sed -n '/^  if (( PHP_UPGRADE_VERIFY_HARD )); then/,/^  fi/p' <<<"$body")"
+  fi
+  php_upgrade_restore_trees() { :; }
+  php_upgrade_prepare_runtime() { :; }
+  php_upgrade_nginx_restore() { :; }
+  php_upgrade_write_report() { printf 'report'; }
+  eval "$(declare -f systemctl | sed '1s/systemctl/stub_systemctl/')"
+  systemctl() {
+    stub_systemctl "$@"
+    if [[ $* == "stop php9.8-fpm" ]]; then kill -s "$SIG" "$BASHPID"; fi
+  }
+  SIG=$2 UPGRADE_PHP=9.8 PHP_UPGRADE_OLD_VERSION=9.7 STUB_ACTIVE=php9.7-fpm
+  PHP_UPGRADE_PHASE=handover PHP_UPGRADE_IN_FLIGHT=1 PHP_UPGRADE_WINDOW_TEE=0 PHP_UPGRADE_SAVED_TRAPS=""
+  eval "rbsig_branch() { local target=9.8 cur=9.7 report start_rc=0; $body"$'\n}'
+  trap 'exit 130' INT; trap 'exit 143' TERM
+  rbsig_branch >/dev/null 2>&1 || printf 'rc=%s %s' "$?" "$(trap -p TERM)"
+)
+for b in listener verify; do
+  for sg in INT TERM; do
+    out=$(rbsig "$b" "$sg") || true
+    check "rollback after a failed $b check: $sg does not stop it" \
+      file_has "$TMP/rollback-signal-$b-$sg/stub.log" "systemctl restart php9.7-fpm"
+    check "... the run ends with 1, with its signal traps back" test "$out" = "rc=1 trap -- 'exit 143' SIGTERM"
+  done
+done
+
 # ---------------------------------------------------------------------------
 # After the commit: the old unit is disabled, one unit serves
 # ---------------------------------------------------------------------------

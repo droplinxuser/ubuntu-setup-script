@@ -1731,6 +1731,8 @@ run_php_upgrade() {
   # on_exit rolls back while PHP_UPGRADE_IN_FLIGHT is set, and HUP and PIPE
   # are ignored (output through the window tee, php_upgrade_window_begin) so
   # a closed SSH session cannot stop the switch, or its rollback, halfway.
+  # The two rollbacks below also ignore INT and TERM: they clear the flag
+  # first, so on_exit would not bring the old version back after a Ctrl-C.
   step "Switching PHP ${cur} -> ${target}"
   PHP_UPGRADE_SAVED_TRAPS=$(trap -p HUP PIPE)
   PHP_UPGRADE_PHASE=handover
@@ -1743,12 +1745,15 @@ run_php_upgrade() {
   php_upgrade_start_wait "$target" || start_rc=$?
   if (( start_rc != 0 )); then
     warn "PHP ${target} did not come up on its listeners; rolling back"
+    trap '' INT TERM
     PHP_UPGRADE_IN_FLIGHT=0
     php_upgrade_rollback || warn "Rollback to PHP ${cur} did not complete"
     report=$(php_upgrade_write_report "$target" 1)
     warn "Report: ${report}"
     php_upgrade_lock_release
     php_upgrade_window_end
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     handled_return 1
     return 1
   fi
@@ -1762,12 +1767,15 @@ run_php_upgrade() {
   php_upgrade_verify "$target" || rc=1
   if (( PHP_UPGRADE_VERIFY_HARD )); then
     warn "PHP ${target} failed verification; rolling back"
+    trap '' INT TERM
     PHP_UPGRADE_IN_FLIGHT=0
     php_upgrade_rollback || warn "Rollback to PHP ${cur} did not complete"
     report=$(php_upgrade_write_report "$target" 1)
     warn "Report: ${report}"
     php_upgrade_lock_release
     php_upgrade_window_end
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     handled_return 1
     return 1
   fi

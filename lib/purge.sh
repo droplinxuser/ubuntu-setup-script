@@ -132,12 +132,11 @@ purge_basic() {
     info "Leaving pre-existing swap configuration unchanged"
   fi
 
-  local cur tmp rc=0
+  local cur new rc=0
   cur=$(crontab -l 2>/dev/null || true)
   if [[ -n $cur ]]; then
-    tmp=$(tmp_file)
-    printf '%s\n' "$cur" | cron_strip_managed | cron_strip_legacy_jobs > "$tmp" || true
-    if crontab "$tmp"; then
+    if new=$(printf '%s\n' "$cur" | cron_strip_managed | cron_strip_legacy_jobs) \
+       && cron_install "$new" "$cur"; then
       info "Removed managed and legacy cron entries"
     else
       warn "Could not remove managed/legacy cron entries"
@@ -275,7 +274,8 @@ purge_basic() {
   # --basic collapses duplicate 127.0.1.1 lines into one, and restoring only
   # the first left the others lost.  Otherwise all of the original's
   # 127.0.1.1 lines go back where the current one stands.
-  if [[ -f "${BACKUP_DIR}/hosts.recorded" && -f "${BACKUP_DIR}/hosts" ]]; then
+  if [[ -f "${BACKUP_DIR}/hosts.recorded" && -f "${BACKUP_DIR}/hosts" \
+        && $(<"${BACKUP_DIR}/hosts.recorded") == present ]]; then
     local hosts_re='^[[:space:]]*127\.0\.1\.1[[:space:]]' orig_lines
     # Blank lines do not count either: cloud-init's update_etc_hosts
     # (manage_etc_hosts: localhost) rewrites the file at the first boot after
@@ -521,6 +521,12 @@ purge_others() {
 build_purge_order() {
   local -A wanted=()
   local t
+
+  # A name after --others was accepted and ignored: `--purge --others smartmon`
+  # stopped the sysstat collection as well.  Dry run and purge both come here
+  # before anything changes.
+  [[ -z ${OTHERS[*]} || ${OTHERS[*]} == all ]] \
+    || die "--purge --others takes no names (found '${OTHERS[*]}'): it stops smartmontools and sysstat together; nvme, gif and nodejs have nothing to stop"
 
   for t in "${PURGE_TARGETS[@]}"; do
     if [[ $t == all ]]; then

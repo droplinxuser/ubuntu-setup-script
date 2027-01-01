@@ -788,6 +788,11 @@ check "optimize: the warning names the value and where it came from" \
   "$(cf_reset; CENTRIFUGO_DOMAINS='*.site-a.example'; centrifugo_converge optimize 2>&1)"
 check "optimize: valid recorded values pass the same checks" \
   eq "$(cf_reset; CENTRIFUGO_DOMAINS=site-a.example,www.site-a.example CENTRIFUGO_PREFIXES=xf,xf2 CENTRIFUGO_CONNS=auto; centrifugo_opts_resolve; centrifugo_values_check && echo ok)" ok
+check "options: a final dot is dropped from each name, given or recorded (1.22.102)" \
+  eq "$(cf_reset; CENTRIFUGO_DOMAINS=Site-a.example.,www.site-a.example,xf.test.local.; centrifugo_opts_resolve; centrifugo_values_check && centrifugo_origins_detect; echo "$CENTRIFUGO_DOMAINS ${CENTRIFUGO_ORIGINS[*]}")" \
+  "site-a.example,www.site-a.example,xf.test.local https://site-a.example https://www.site-a.example https://xf.test.local"
+check "options: two final dots are refused" \
+  eq "$(cf_reset; CENTRIFUGO_DOMAINS=site-a.example..; centrifugo_opts_resolve; centrifugo_values_check || echo "$REPLY")" "--centrifugo domain=site-a.example. is not a valid domain name"
 
 # ------------------------------------------- XenForo boards and vhosts
 XF_ORIG="<?php
@@ -987,6 +992,42 @@ cp "$TMP/conf_a.orig" "$CONF_A"
 centrifugo_xf_block >/dev/null 2>&1
 check "xf: a closing ?> is removed before the block is appended" \
   bash -c '! grep -qx "?>" "$1" && [[ $(tail -n1 "$1") == "// END setup.sh centrifugo" ]]' _ "$CONF_A"
+# 1.22.102: with blank lines after the "?>" the block was appended below it
+# and every page printed the secret.
+for tail in '?>\n\n' '?>\r\n\r\n' '$x = 1; ?>\n \n\n'; do
+  { cat "$TMP/conf_a.orig"; printf '%b' "$tail"; } > "$CONF_A"
+  centrifugo_xf_block >/dev/null 2>&1
+  check "xf: a closing ?> with blank lines after it is removed too ($tail)" \
+    bash -c '! grep -qF "?>" "$1" && [[ $(tail -n1 "$1") == "// END setup.sh centrifugo" ]]' _ "$CONF_A"
+done
+{ cat "$TMP/conf_a.orig"; printf '\n\n'; } > "$CONF_A"; cp "$CONF_A" "$TMP/conf_a.blank"
+centrifugo_xf_block >/dev/null 2>&1; centrifugo_xf_unblock >/dev/null 2>&1
+check "xf: trailing blank lines without a ?> survive the round trip" cmp -s "$CONF_A" "$TMP/conf_a.blank"
+real_php=$(type -aP php | grep -vF "$STUB/" | head -n1)
+if [[ -n $real_php ]] && "$real_php" -r 'exit(function_exists("token_get_all") ? 0 : 1);'; then
+  xf_real() ( php_cli_path() { printf '%s' "$real_php"; }; centrifugo_xf_block 2>&1 )
+  # Bytes printed when the file is included | the secret PHP sees.
+  xf_sees() { "$real_php" -n -r 'ob_start(); include $argv[1]; $n = strlen(ob_get_clean()); echo $n, "|", $config["ussAccelerator"]["realtime"]["secret"] ?? "";' "$1"; }
+  { cat "$TMP/conf_a.orig"; printf '?>\n\n\n'; centrifugo_xf_block_text; } > "$CONF_A"
+  out=$(xf_real)
+  check "xf: a block that already leaks below ?> is repaired" eq "$(xf_sees "$CONF_A")" "0|$CF_HMAC_SECRET"
+  { cat "$TMP/conf_a.orig"; printf '$config["x"] = 1 ?>\n\n'; centrifugo_xf_block_text; } > "$CONF_A"
+  xf_real >/dev/null
+  check "xf: ... also when the last statement had no semicolon" eq "$(xf_sees "$CONF_A")" "0|$CF_HMAC_SECRET"
+  check "xf: ... and the rotation is asked for, without a value" \
+    bash -c '[[ $1 == *rotate=secret*rotate=apikey* && $1 != *"$2"* && $1 != *"$3"* ]]' _ "$out" "$CF_HMAC_SECRET" "$CF_API_KEY"
+  m=$(md5 "$CONF_A"); out=$(xf_real)
+  check "xf: ... once: the next run changes nothing" bash -c '[[ $1 == "$2" && $3 == *"already current"* && $3 != *rotate=* ]]' _ "$m" "$(md5 "$CONF_A")" "$out"
+  { cat "$TMP/conf_a.orig"; printf '?>\n\n\n'; xf_gzip_block; } > "$CONF_A"
+  xf_real >/dev/null
+  check "xf: a leaked enableGzip block does not make this one leak" eq "$(xf_sees "$CONF_A")" "0|$CF_HMAC_SECRET"
+  { cat "$TMP/conf_a.orig"; printf '?>\nfooter\n'; } > "$CONF_A"; cp "$CONF_A" "$TMP/conf_a.footer"
+  out=$(xf_real)
+  check "xf: text after ?>: no block is written, with a warning" \
+    bash -c 'cmp -s "$1" "$2" && [[ $3 == *"printed as text"* ]]' _ "$CONF_A" "$TMP/conf_a.footer" "$out"
+else
+  printf 'SKIP  xf: blocks below ?> (no php tokenizer)\n'
+fi
 { cat "$TMP/conf_a.orig"; printf '// BEGIN setup.sh centrifugo\n'; } > "$CONF_A"; cp "$CONF_A" "$TMP/conf_a.unbal"
 out=$(centrifugo_xf_block 2>&1)
 check "xf: unbalanced markers are refused" bash -c 'cmp -s "$1" "$2" && [[ $3 == *unbalanced* ]]' _ "$CONF_A" "$TMP/conf_a.unbal" "$out"

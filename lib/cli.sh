@@ -206,7 +206,9 @@ Domain setup (standalone; nginx + MariaDB must already be installed/running):
       first when the set grows.
       db=NAME            create the MariaDB database (only when declared)
       user=U pass=P      create that user with ALL privileges on db= only
-                         (localhost, 127.0.0.1 and ::1); both are required
+                         (localhost, 127.0.0.1 and ::1); both are required.
+                         An existing account keeps its password: pass= must
+                         be its current one
       sql=FILE           import a dump (.sql, .sql.gz, .xz, .zst, .bz2, .lz4)
                          into db= when the database is still empty, then
                          re-size the MariaDB profile for the imported data

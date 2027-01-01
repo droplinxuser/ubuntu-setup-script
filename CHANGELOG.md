@@ -8,6 +8,55 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.102 (2027-01-01)
+
+nginx tree 1.7.43 (from 1.7.42) and fixes from a second audit.
+
+Security:
+
+- **A compromised site can no longer make root write or copy files during
+  `--optimize`.**  The web user could swap a symlink in while `config.php` was
+  replaced (root then overwrote and handed over another file) or while
+  `wp-config.php` was read.
+- **The WordPress database split does not trust a planted `wp-config.php`.**  It
+  refuses system databases, and creates an account only when the login already in
+  the file opens a WordPress database.
+- **`--centrifugo` no longer writes its block below a closing `?>` with blank
+  lines after it**, where every page showed the token secret and API key.
+  Affected files are repaired by `--centrifugo` or `--optimize`, with a warning to
+  rotate both values and clear the guest page cache.
+
+Websites that stayed down:
+
+- **A Ctrl-C or dropped SSH session while nginx or PHP-FPM is being stopped** for
+  a MariaDB restart no longer leaves it stopped.  Nor does one during the rollback
+  of a failed `--upgrade-php`.
+- **`--domain user= pass=` never changes the password of an existing MariaDB
+  account.**  With its current password the account gets the new grant; with another
+  one the run stops before it creates anything.
+- After a failed rebuild for a changed CPU, a successful `--optimize` lets the
+  service watchdog work again; before, it paused until the next reboot.
+
+nginx tree: no empty page, ban or flood notice in the guest caches; a limit on the
+WordPress addresses that need no Anubis challenge; WooCommerce's login pages in the
+login limit; WordPress preview cards on other sites.
+
+Smaller:
+
+- A full `/tmp` cannot empty root's crontab.  The previous one is kept in
+  `/var/lib/setup.sh/crontab.previous`.
+- A full disk cannot leave a cut copy of an original file for a later `--purge`.
+- Elasticsearch: `--optimize` keeps a `network.host` list and a comment after the
+  address, and a heap above its target reaches its size in one run, not two.
+- `vm.min_free_kbytes` no longer alternates on servers below the 4 GB class.
+- `--valkey ram=` is limited to 80% of RAM and `--elastic ram=` to 50%.
+- The memory plan no longer calls a server too small when only the PHP worker
+  floor goes over the budget.
+- `--domain`: names over 64 characters work; a name another vhost already serves is
+  refused; a basic site has one port-80 block instead of two.
+- `time=Asia`, `--purge --others NAME` and a final dot in `--centrifugo domain=`
+  are refused or corrected instead of failing later.
+
 ## 1.22.101 (2027-01-01)
 
 nginx tree 1.7.42 (from 1.7.41); `setup.sh` itself is unchanged.

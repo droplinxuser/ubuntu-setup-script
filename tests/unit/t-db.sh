@@ -1055,5 +1055,89 @@ check "pool: a size set by a later option file is kept" bash -c '[[ $1 == "0|"*"
 check "pool: ... also when the drop-in itself changed" bash -c 'sed -n "/^optimize_mariadb()/,/^}/p" "$1" | grep -A1 -F "if (( pool_set )) && mariadb_pool_overridden \"\$cnf\"; then pool_set=0; fi" | grep -qF "SET GLOBAL innodb_buffer_pool_size"' _ "$ROOT/lib/service-optimizers.sh"
 check "pool: a refused SET is reported, no restart" bash -c '[[ $1 == "1|"*"is 1024MB"*"none forced"* ]]' _ "$(pool_probe 1024 no)"
 
+# ---------------------------------------------------------------------------
+# 1.22.102: --optimize keeps every address of network.host in the managed block
+# ---------------------------------------------------------------------------
+es_bind() { # network.host body -> the addresses, one line, after two runs; "changed" when run 2 differs
+  ( f=$TMP/es-bind.yml
+    printf 'node.name: a\n%s\ncluster.name: essearch\n%bhttp.port: 9200\n%s\n' "$ES_BEGIN" "$1" "$ES_END" > "$f"
+    elasticsearch_write_managed_yaml "$f"; sum=$(md5sum < "$f")
+    elasticsearch_write_managed_yaml "$f"; [[ $(md5sum < "$f") == "$sum" ]] || printf 'changed '
+    printf '%s => %s' "$(grep '^network' "$f")" "$ES_MANAGED_HOST" )
+}
+check "ES bind: a quoted scalar stays one" eq "$(es_bind 'network.host: "localhost"\n')" 'network.host: "localhost" => localhost'
+check "ES bind: a trailing comment is no part of the address" \
+  eq "$(es_bind 'network.host: "192.0.2.5" # forum\n')" 'network.host: "192.0.2.5" => 192.0.2.5'
+for es_form in '["127.0.0.1", "192.0.2.5"]' '\n  - 127.0.0.1\n  - "192.0.2.5"' '[127.0.0.1, 192.0.2.5] # forum'; do
+  check "ES bind: a list keeps both addresses (${es_form})" \
+    eq "$(es_bind "network.host: ${es_form}\n")" 'network.host: ["127.0.0.1", "192.0.2.5"] => 127.0.0.1, 192.0.2.5'
+done
+for es_form in '[\n  "127.0.0.1", # loopback\n  # forum\n  "192.0.2.5"\n]' '["127.0.0.1",\n  "192.0.2.5"]' '"[127.0.0.1, 192.0.2.5]"'; do
+  check "ES bind: a list over several lines, or one an old version wrote as a string (${es_form})" \
+    eq "$(es_bind "network.host: ${es_form}\n")" 'network.host: ["127.0.0.1", "192.0.2.5"] => 127.0.0.1, 192.0.2.5'
+done
+check "ES bind: an IPv6 address" eq "$(es_bind 'network.host: "::"\n')" 'network.host: "::" => ::'
+check "ES bind: no value falls back to localhost" eq "$(es_bind '')" 'network.host: "localhost" => localhost'
+
+# ---------------------------------------------------------------------------
+# 1.22.102: --domain user=/pass= never changes an existing account's password.
+# The stub server knows the accounts of $ACC ("host password" lines; a host of
+# % matches every spelling) and, like bind=127.0.0.1, refuses ::1.
+# ---------------------------------------------------------------------------
+declare -A DOMAIN_DB=([site-a.example]=forum_a) DOMAIN_DB_USER=([site-a.example]=shared) DOMAIN_DB_PASS=()
+acc_run() { # accounts pass -> check output, "|", statements of the provisioning; argv in $TMP/acc.argv
+  ( ACC=$1; DOMAIN_DB_PASS[site-a.example]=$2; : > "$TMP/acc.argv"; : > "$TMP/acc.sql"
+    mariadb() {
+      local sql host=localhost h p want
+      printf '%s\n' "$*" >> "$TMP/acc.argv"
+      if [[ ${1:-} == --defaults-file=* ]]; then
+        [[ $(stat -c %a "${1#*=}") == 600 ]] || { echo "ERROR 9999 (mode): defaults file" >&2; return 1; }
+        [[ $2 == -h ]] && host=$3
+        [[ $host != ::1 ]] || { echo "ERROR 2002 (HY000): Can't connect to server on '::1' (111)" >&2; return 1; }
+        [[ -z ${ACC_DOWN:-} ]] || { echo "ERROR 1040 (08004): Too many connections" >&2; return 1; }
+        want=$(sed -n 's/^password=//p' "${1#*=}")
+        while read -r h p; do
+          [[ $h == "$host" || $h == % ]] && [[ $want == "$p" ]] && { echo 1; return 0; }
+        done <<<"$ACC"
+        echo "ERROR 1045 (28000): Access denied for user 'shared'@'$host' (using password: YES)" >&2; return 1
+      fi
+      [[ $* == *-e* ]] && { [[ $* == *"SHOW DATABASES"* ]] && echo forum_a; return 0; }
+      sql=$(cat)
+      printf '%s\n' "$sql" >> "$TMP/acc.sql"
+      case $sql in
+        "SELECT Host FROM mysql.user"*)
+          host=${sql#*AND \'}; host=${host%%\'*}
+          { grep -E "^$host " <<<"$ACC" || grep '^% ' <<<"$ACC"; } | head -n1 | cut -d' ' -f1; return 0 ;;
+        *"FROM mysql.user"*) for h in localhost 127.0.0.1 ::1; do grep -qE "^($h|%) " <<<"$ACC" && echo "$h"; done; return 0 ;;
+        *@@socket*) printf '/run/mysqld/mysqld.sock\t3306\n' ;;
+      esac
+      return 0
+    }
+    ( domain_db_account_check site-a.example ) 2>&1 || exit 0
+    domain_provision_database site-a.example 2>&1
+    printf '|'; grep -E 'USER|GRANT' "$TMP/acc.sql" )
+}
+three() { printf '%s %s\n' localhost "$1" 127.0.0.1 "$1" ::1 "$1"; }
+out=$(acc_run '' 'new-pw')
+check "account: a new user is created for the three spellings with the grant" \
+  bash -c '[[ $(grep -c "CREATE USER IF NOT EXISTS .*IDENTIFIED BY .new-pw.;" <<<"$1") == 3 && $(grep -c "GRANT ALL PRIVILEGES ON .forum\\\\_a..\* TO .shared.@" <<<"$1") == 3 ]]' _ "$out"
+out=$(acc_run "$(three '"old-pw"')" 'old-pw')
+check "account: the same command again works, with ::1 refused by the bind address" has "$out" "GRANT ALL PRIVILEGES"
+check "account: ... and sends no ALTER USER" lacks "$out" "ALTER USER"
+out=$(acc_run "$(three '"old-pw"')" 'wrong-pw')
+check "account: another password is refused" has "$out" "already exists"
+check "account: ... before any statement that changes the server, and without showing a password" \
+  bash -c '[[ $2 != *-pw* ]] && ! grep -qE "CREATE|ALTER|GRANT" "$1"' _ "$TMP/acc.sql" "$out"
+check "account: no password in an argument" lacks "$(cat "$TMP/acc.argv")" "-pw"
+out=$(acc_run '% "old-pw"' 'wrong-pw')
+check "account: a user@% account is not shadowed by a new user@localhost" has "$out" "already exists"
+out=$(acc_run '% "old-pw"' 'old-pw')
+check "account: ... which gets the grant itself, with no new account beside it" \
+  bash -c '[[ $1 == *"TO '"'shared'@'%'"'"* && $1 != *"CREATE USER"* && $1 != *"@'"'localhost'"'"* ]]' _ "$out"
+out=$(acc_run "$(three '"a\\b\"c#d"')" 'a\b"c#d')
+check "account: backslash, quote and # in the password survive the option file" has "$out" "GRANT ALL PRIVILEGES"
+out=$(ACC_DOWN=1 acc_run "$(three '"old-pw"')" 'old-pw')
+check "account: an account that cannot be tested is refused" has "$out" "could not be checked"
+
 printf '\nTOTAL: %d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

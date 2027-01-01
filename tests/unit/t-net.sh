@@ -979,5 +979,86 @@ if [[ -d $SCN/h5bp ]]; then
 fi
 check "realip: the tuner and every awk in it run under mawk too" \
   bash -c 'command -v mawk >/dev/null || exit 0; d=$(mktemp -d); cp -a "$1" "$d/t"; rm -f "$d/t/http.d/cloudflare_ranges_conf"; cp -a "$2/." "$d/t/conf.d/"; mkdir -p "$d/bin"; ln -s "$(command -v mawk)" "$d/bin/awk"; PATH="$d/bin:$PATH" bash -c "source \"\$1\" >/dev/null 2>&1; TUNE_CHANGES=(); tune_vhost_cloudflare_ranges \"\$2\"" _ "$3" "$d/t"; diff -r "$d/t/conf.d" "$4" >/dev/null; rc=$?; rm -rf "$d"; exit $rc' _ "$cfr" "$TMP/cfr-before" "$ROOT/setup.sh" "$TMP/cfr-after"
+
+# ---------------------------------------------------------------------------
+# 1.22.102: --domain.  create_domains and its helpers run with their paths
+# moved below $CD; mariadb, nginx and systemctl are stubs.
+# ---------------------------------------------------------------------------
+CD=$TMP/create-domains
+cd_run() ( # DOMAIN... -> output, then rc=N
+  eval "$(declare -f domain_render_vhost domain_name_taken create_domains \
+    | sed -e "s#/etc/nginx#$CD/nginx#g" -e "s#/var/www#$CD/www#g" -e "s#\${LOG_ROOT}#$CD/log#g")"
+  DOMAINS=("$@")
+  NGINX_BIN=true
+  ensure_log_dirs() { :; }
+  chown() { :; }
+  systemctl() { :; }
+  domain_php_extensions() { :; }
+  php_active_version() { :; }
+  rc=0
+  ( set -e; create_domains ) 2>&1 || rc=$?
+  printf 'rc=%s\n' "$rc"
+)
+declare -A DOMAIN_APP=() DOMAIN_DB=() DOMAIN_DB_USER=() DOMAIN_DB_PASS=() DOMAIN_SQL=()
+if [[ -f $SCN/conf.d/templates/example.com.conf ]] && command -v openssl >/dev/null 2>&1; then
+  mkdir -p "$CD/nginx/conf.d" "$CD/log"
+  cp -R "$SCN/conf.d/templates" "$CD/nginx/conf.d/"
+  for cd_app in basic xf wordpress flarum pingvin chevereto polr lychee shlink sfs php node; do
+    ( eval "$(declare -f domain_render_vhost | sed -e "s#/etc/nginx#$CD/nginx#g" -e "s#/var/www#$CD/www#g")"
+      domain_render_vhost "$cd_app" site-a.example /x/ssl "$TMP/cd-$cd_app.conf" ) >/dev/null 2>&1 || true
+    check "domain: the ${cd_app} vhost has one port-80 server block" \
+      test "$(grep -cE '^[[:space:]]*listen[[:space:]]+80;' "$TMP/cd-$cd_app.conf" 2>/dev/null || true)" = 1
+  done
+  # A tree synced before the basic template had the redirect still gets it.
+  cp "$CD/nginx/conf.d/templates/example.com.conf" "$TMP/cd-tpl"
+  sed -i -E '/^[[:space:]]*listen[[:space:]]+(\[::\]:)?80;/d' "$CD/nginx/conf.d/templates/example.com.conf"
+  ( eval "$(declare -f domain_render_vhost | sed "s#/etc/nginx#$CD/nginx#g")"
+    domain_render_vhost basic site-a.example /x/ssl "$TMP/cd-old.conf" ) >/dev/null 2>&1 || true
+  check "domain: a basic template without a port-80 listener still gets the redirect" \
+    test "$(grep -cE '^[[:space:]]*listen[[:space:]]+80;' "$TMP/cd-old.conf")" = 1
+  cp "$TMP/cd-tpl" "$CD/nginx/conf.d/templates/example.com.conf"
+
+  out=$(cd_run site-a.example)
+  check "domain: a new site is created" \
+    bash -c '[[ $1 == *"rc=0" && -s $2/nginx/conf.d/site-a.example.conf ]]' _ "$out" "$CD"
+  out=$(cd_run site-a.example)
+  check "domain: the same command again keeps the vhost and is no conflict with itself" \
+    bash -c '[[ $1 == *"keeping "*"rc=0" ]]' _ "$out"
+  out=$(cd_run site-b.example www.site-a.example)
+  check "domain: a www name an existing vhost serves is refused, with the name and the file" \
+    bash -c '[[ $1 == *"/conf.d/site-a.example.conf already serves www.site-a.example"*"rc=1" ]]' _ "$out"
+  check "domain: ... before any site of the command is created" \
+    test ! -e "$CD/nginx/conf.d/site-b.example.conf" -a ! -e "$CD/www/site-b.example" -a ! -e "$CD/nginx/ssl/www.site-a.example"
+  printf 'server {\n  listen 443 ssl;\n  # server_name commented.example;\n  server_name\n    "Other.Example"\n    .wild.example *.sub.example;\n}\n' \
+    > "$CD/nginx/conf.d/operator.conf"
+  for cd_n in other.example wild.example; do
+    check "domain: ${cd_n} in an operator's vhost is refused" has "$(cd_run "$cd_n")" "operator.conf already serves ${cd_n}"
+  done
+  : > "$CD/nginx/conf.d/commented.example.conf"
+  out=$(cd_run commented.example blog.site-a.example sub.example)
+  check "domain: a commented name, a subdomain and a wildcard's parent are no conflict, an empty placeholder is filled" \
+    bash -c '[[ $1 == *"rc=0" && -s $2/nginx/conf.d/commented.example.conf ]]' _ "$out" "$CD"
+
+  # The account check runs before anything is created, for every domain.
+  out=$( domain_db_account_check() { [[ $1 != site-d.example ]] || die "ACCOUNT REFUSED"; }
+         cd_run site-c.example site-d.example )
+  check "domain: an account refused for the second site stops before the first is created" \
+    bash -c '[[ $1 == *"ACCOUNT REFUSED"*"rc=1" && ! -e $2/www/site-c.example && ! -e $2/nginx/conf.d/site-c.example.conf ]]' _ "$out" "$CD"
+
+  # X.509 limits a CN to 64 characters; the SAN holds the whole name.
+  cd_l64=$(printf 'a%.0s' {1..49}).site-a.example
+  cd_l65=a$cd_l64
+  for cd_n in "$cd_l64" "$cd_l65"; do
+    self_signed_pair_write "$CD/c${#cd_n}" "$cd_n" "DNS:${cd_n},DNS:www.${cd_n}" >/dev/null 2>&1 || true
+  done
+  check "domain cert: a 64-character name stays the CN" \
+    bash -c '[[ ${#2} == 64 && $(openssl x509 -noout -subject -in "$1" 2>/dev/null) == *"$2" ]]' _ "$CD/c64/fullchain.pem" "$cd_l64"
+  check "domain cert: a 65-character name gets CN=origin and is valid for the full name" \
+    bash -c '[[ ${#2} == 65 && $(openssl x509 -noout -subject -in "$1" 2>/dev/null) == *origin ]] && openssl verify -CAfile "$1" -verify_hostname "$2" "$1" >/dev/null 2>&1' \
+    _ "$CD/c65/fullchain.pem" "$cd_l65"
+else
+  printf 'SKIP  domain: no nginx tree with templates, or no openssl\n'
+fi
+
 printf '\nTOTAL pass=%d fail=%d\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]

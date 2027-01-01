@@ -99,7 +99,11 @@ centrifugo_opt() { # key current default
 }
 centrifugo_opts_resolve() {
   CENTRIFUGO_DOMAINS=$(centrifugo_opt domain "${CENTRIFUGO_DOMAINS:-}" auto)
-  CENTRIFUGO_DOMAINS=${CENTRIFUGO_DOMAINS,,}
+  # A pasted FQDN's final dot goes (also from a recorded list): no browser
+  # sends it in an Origin and no server_name carries it.
+  CENTRIFUGO_DOMAINS=${CENTRIFUGO_DOMAINS,,},
+  CENTRIFUGO_DOMAINS=${CENTRIFUGO_DOMAINS//.,/,}
+  CENTRIFUGO_DOMAINS=${CENTRIFUGO_DOMAINS%,}
   CENTRIFUGO_PREFIXES=$(centrifugo_opt prefix "${CENTRIFUGO_PREFIXES:-}" xf)
   CENTRIFUGO_CONNS=$(centrifugo_opt conns "${CENTRIFUGO_CONNS:-}" auto)
   CENTRIFUGO_CONNS=${CENTRIFUGO_CONNS,,}
@@ -181,7 +185,8 @@ centrifugo_values_check() {
     [[ $CENTRIFUGO_DOMAINS != *'*'* ]] || { REPLY="--centrifugo domain=${CENTRIFUGO_DOMAINS}: wildcard origins are refused (list each name)"; return 1; }
     [[ $CENTRIFUGO_DOMAINS =~ ^[a-z0-9.,-]+$ ]] || { REPLY="--centrifugo domain=${CENTRIFUGO_DOMAINS} is invalid (comma-separated domain names)"; return 1; }
     for d in $(centrifugo_list "$CENTRIFUGO_DOMAINS"); do
-      validate_domain "$d" || { REPLY="--centrifugo domain=${d} is not a valid domain name"; return 1; }
+      # validate_domain accepts one final dot; here it was a second one.
+      if [[ $d == *. ]] || ! validate_domain "$d"; then REPLY="--centrifugo domain=${d} is not a valid domain name"; return 1; fi
     done
     [[ -n ${CENTRIFUGO_DOMAINS//,/} ]] || { REPLY="--centrifugo domain= is empty (use auto or a list)"; return 1; }
   fi
@@ -788,9 +793,11 @@ centrifugo_xf_operator_block() { # file-without-our-block
 
 # Write (or remove) the managed block in every XenForo config.php: the
 # block is replaced where it is, else appended after one blank line (a
-# final "?>" goes first); removal takes the block and that blank line, so
-# a round trip gives the file back byte for byte.  php -l before every
-# write; owner and mode are kept (the inode is rewritten, never replaced).
+# final "?>" goes first, with the blank lines after it); removal takes the
+# block and that blank line, so a round trip gives a file without "?>" back
+# byte for byte.  A block that stands below a "?>", where every page prints
+# it with its secrets, is brought back into the PHP (app_conf_block_php).
+# php -l before every write; owner and mode are kept (a new inode).
 centrifugo_xf_apply() { # write|remove
   local mode=$1 conf orig="" root tmp blk php_bin m roots=0 kept=0 changed=0 nowners
   local -a confs=() owners=()
@@ -843,8 +850,10 @@ centrifugo_xf_apply() { # write|remove
       fi
       rm -f "$tmp"; continue
     fi
+    local printed=0 had=0
     if (( wanted )); then
       if grep -qF "$CENTRIFUGO_XF_BEGIN" "$orig"; then
+        had=1
         # In place: the block keeps its position (the enableGzip block of
         # tune_xenforo_gzip moves to the end on its own pass; both settle).
         awk -v b="$CENTRIFUGO_XF_BEGIN" -v e="$CENTRIFUGO_XF_END" -v bf="$blk" '
@@ -852,10 +861,24 @@ centrifugo_xf_apply() { # write|remove
           skip { if (index($0, e) == 1) skip = 0; next }
           { print }' "$orig" > "$tmp"
       else
+        # Blank lines after a final "?>" go too: the tests below read the
+        # last line, and a block appended after the tag is printed.
+        if [[ $(grep -v '^[[:space:]]*$' "$tmp" | tail -n1) =~ \?\>[[:space:]]*$ ]]; then
+          sed -i -e ':a' -e '/^[[:space:]]*$/{$d;N;ba' -e '}' "$tmp"
+        fi
         if [[ $(tail -n1 "$tmp") =~ ^[[:space:]]*\?\>[[:space:]]*$ ]]; then sed -i '$d' "$tmp"
         elif [[ $(tail -n1 "$tmp") =~ \?\>[[:space:]]*$ ]]; then sed -i '$ s/?>[[:space:]]*$//' "$tmp"
         fi
         { printf '\n'; cat -- "$blk"; } >> "$tmp"
+      fi
+      app_conf_block_php "$php_bin" "$tmp" "$CENTRIFUGO_XF_BEGIN" || printed=$?
+      if (( printed == 9 )); then
+        if (( had )); then
+          cf_warn "${conf} prints the managed block, with its secrets, on every page (it stands below a closing ?> and cannot be moved safely); delete that ?> and what follows it, re-run, then use rotate=secret and rotate=apikey and clear the guest page cache"
+        else
+          cf_warn "${conf}: the block would be printed as text (something follows the closing ?>); left as it is"
+        fi
+        rm -f "$tmp"; continue
       fi
     fi
     if cmp -s "$tmp" "$orig"; then
@@ -867,6 +890,7 @@ centrifugo_xf_apply() { # write|remove
         || { cf_warn "could not replace ${conf} (symlinked path or write error); left as it is"; rm -f "$tmp" "$orig"; continue; }
       rm -f "$tmp"
       changed=$(( changed + 1 ))
+      (( printed == 8 && had )) && cf_warn "${conf} printed the managed block, with its secrets, on every page (it stood below a closing ?>); repaired.  Run --centrifugo rotate=secret, then rotate=apikey, and clear the guest page cache"
     fi
     if (( wanted )); then
       m=$(stat -c '%a' "$conf" 2>/dev/null || echo 0)

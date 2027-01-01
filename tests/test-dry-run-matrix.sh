@@ -336,6 +336,7 @@ run fail --dry-run --purge bogus
 run fail --dry-run --purge --php ver=8
 run ok   --dry-run --purge --basic
 run ok   --dry-run --purge --others
+run fail --dry-run --purge --others smartmon
 run ok   --dry-run --purge basic
 
 # --upgrade-php: standalone PHP version replacement.  The dry run works on a

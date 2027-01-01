@@ -52,7 +52,7 @@
 #     setup-build-*/setup-*-build* unit is active, and while a CPU-change
 #     rebuild is pending or has failed this boot
 #     (/run/setup-build-cpu.attempts: the operator rule keeps the services
-#     down until the native rebuild).
+#     down until the native rebuild; a successful --optimize removes it).
 #     activating (an Elasticsearch start takes minutes) is never down.
 #  3. Hang detection, in the same timer pass: a unit that is active (not
 #     activating/reloading) gets one cheap liveness probe, all units in
@@ -1045,6 +1045,34 @@ watchdog_ensure() { # [out] [prefix]
   local hang_txt="hang restart after ${WD_HANG_FAST} failed liveness probes in a row (${WD_HANG_SLOW} for MariaDB/Elasticsearch, never while the unit is busy or within ${WD_GRACE_SLOW} s of their start; \`SETUP_SERVICE_WATCHDOG_HANG=0\` turns it off)"
   (( WATCHDOG_HANG_ON )) || hang_txt="hang restart off (SERVICE_WATCHDOG_HANG=0)"
   "$out" "${pre}Service watchdog: on for ${units[*]} (restart after ${WD_DOWN_SECS} s down, at most ${WD_MAX_PER_HOUR} per unit per hour; ${hang_txt}; crash restart drop-in: ${dropins[*]:-none}; \`SETUP_SERVICE_WATCHDOG=0\` turns it off)"
+  return 0
+}
+
+# A CPU-change rebuild that failed leaves its attempt counter in /run until
+# reboot, and the watchdog skips every pass while it is there.  Called at the
+# end of a successful --optimize: once nginx, Valkey and every active PHP
+# build match this CPU, the repair is done and the counter goes.  One build
+# that does not match keeps it: it also limits the rebuild loop.
+watchdog_cpu_attempts_clear() { # [out] [prefix]
+  local out=${1:-info} pre=${2:-} v
+  local -a infos=("$NGINX_ROOT/build/build.info" "$VALKEY_BUILD_INFO")
+  [[ -f $WD_CPU_ATTEMPTS ]] || return 0
+  while IFS= read -r v; do
+    [[ -n $v ]] || continue
+    infos+=("$PHP_BUILD_ROOT/$v/build.info")
+  done < <(php_active_version; echo; list_active_php_units | sed -n 's/^php\([0-9.]*\)-fpm\.service$/\1/p')
+  # In a subshell: lib/ does not source the build tools' helpers.
+  (
+    # shellcheck disable=SC1091
+    source "${SCRIPT_DIR}/tools/build-common.sh" || exit 1
+    field() { awk -F= -v k="$1" '$1 == k { print substr($0, length(k) + 2); exit }' "$2"; }
+    for v in "${infos[@]}"; do
+      [[ -f $v ]] || continue
+      cpu_fingerprint_matches "$(field cpu "$v")" "$(field cpu_info "$v")" || exit 1
+    done
+  ) || return 0
+  rm -f -- "$WD_CPU_ATTEMPTS" || return 0
+  "$out" "${pre}CPU rebuild: every build matches this CPU; removed the counter of the failed rebuild (\`${WD_CPU_ATTEMPTS}\`), so the service watchdog no longer pauses for it"
   return 0
 }
 

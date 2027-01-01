@@ -100,7 +100,7 @@ configure_logrotate() {
     warn "logrotate is not installed; /var/www/logs will not be rotated"
     return 0
   fi
-  record_original /etc/logrotate.d/setup-logs logrotate-setup-logs
+  record_original /etc/logrotate.d/setup-logs logrotate-setup-logs || return 1
   cat > /etc/logrotate.d/setup-logs <<'EOF'
 # Managed by setup.sh: central service logs and vhost error/access logs.
 # copytruncate is used so services do not need a reopen signal. Rotation runs
@@ -209,21 +209,48 @@ logrotate_fpm_slow_write() { # DIR CONF POOL...
 }
 
 record_original() {
-  local path=$1 name=$2
-  ensure_state
-  [[ -f "${BACKUP_DIR}/${name}.recorded" ]] && return 0
+  local path=$1 name=$2 state=absent
+  local dst="${BACKUP_DIR}/${name}"
+  ensure_state || return 1
+  original_recorded "$name" && return 0
+  # Copy, check, rename, then the marker the same way: callers run with
+  # errexit off too, and on a full disk a cut copy was marked "present", which
+  # a later --purge installed over the good file.
   if [[ -e "$path" || -L "$path" ]]; then
-    cp -a "$path" "${BACKUP_DIR}/${name}"
-    printf 'present\n' > "${BACKUP_DIR}/${name}.recorded"
-  else
-    printf 'absent\n' > "${BACKUP_DIR}/${name}.recorded"
+    state=present
+    rm -rf -- "${dst}.new"
+    if ! cp -a -- "$path" "${dst}.new" \
+       || { [[ -f $path && ! -L $path ]] && ! cmp -s -- "$path" "${dst}.new"; } \
+       || ! rm -rf -- "$dst" || ! mv -T -- "${dst}.new" "$dst"; then
+      rm -rf -- "${dst}.new"
+      warn "Could not record the original ${path}; the next run tries again"
+      return 1
+    fi
   fi
+  if ! printf '%s\n' "$state" > "${dst}.recorded.new" \
+     || ! mv -f -- "${dst}.recorded.new" "${dst}.recorded"; then
+    rm -f -- "${dst}.recorded.new"
+    warn "Could not record the original state of ${path}; the next run tries again"
+    return 1
+  fi
+}
+
+# True when NAME has a complete marker.  An empty one was cut by a full disk
+# and says nothing about the original.
+original_recorded() {
+  local state=""
+  [[ -f "${BACKUP_DIR}/${1}.recorded" ]] && state=$(<"${BACKUP_DIR}/${1}.recorded")
+  [[ $state == present || $state == absent ]]
 }
 
 restore_original() {
   local path=$1 name=$2
   local src="${BACKUP_DIR}/${name}"
   [[ -f "${BACKUP_DIR}/${name}.recorded" ]] || return 0
+  if ! original_recorded "$name"; then
+    warn "The recorded state of ${path} is unreadable; leaving the file as it is"
+    return 0
+  fi
   if [[ $(<"${BACKUP_DIR}/${name}.recorded") == present && -e $src ]]; then
     # Copy over the existing path instead of unlinking it first.  Files the
     # setup generated inside a restored directory are moved to /tmp.
@@ -895,8 +922,44 @@ mariadb_check_cron_line() {
   printf '4 4 4 * * /usr/bin/mariadb-check -Aas >> %s/mariadb/check.log 2>&1' "$LOG_ROOT"
 }
 
+# Replace root's crontab CUR with NEW.  Both are held in memory and every
+# write is checked: with /tmp full the staged file was empty and crontab
+# installed it, so the nightly dumps and the operator's jobs were gone.  The
+# crontab as this run found it is kept as CRON_SAVED; without that copy
+# nothing is replaced.  An empty NEW is installed as an empty file, so the
+# crontab itself stays in place.  Unchanged content is not installed again:
+# that only rewrites the header timestamp, which made every --optimize
+# report a changed file (Debian's crontab -l omits that header, so the two
+# compare directly).
+cron_install() { # NEW CUR
+  local new=$1 cur=$2 tmp save="${STATE_DIR}/crontab.previous"
+  CRON_UPDATED=0
+  [[ $new != "$cur" ]] || return 0
+  if [[ -n $cur && ! -s $CRON_SAVED ]]; then
+    if ! ensure_state || ! rm -f -- "${save}.new" \
+       || ! ( umask 077; printf '%s\n' "$cur" > "${save}.new" ) \
+       || [[ $(<"${save}.new") != "$cur" ]] || ! mv -f -- "${save}.new" "$save"; then
+      rm -f -- "${save}.new"
+      warn "Could not save the current crontab to ${save}; the crontab was left as it is"
+      return 1
+    fi
+    CRON_SAVED=$save
+  fi
+  tmp=$(tmp_file) || return 1
+  if [[ -n $new ]] && { ! printf '%s\n' "$new" > "$tmp" || [[ $(<"$tmp") != "$new" ]]; }; then
+    warn "Could not stage the new crontab in ${tmp}; the crontab was left as it is"
+    return 1
+  fi
+  crontab "$tmp" || return 1
+  CRON_UPDATED=1
+}
+# 1 when the last cron_install installed a new crontab, 0 when it was unchanged.
+CRON_UPDATED=0
+# The copy of the crontab as this run found it; empty until it is replaced.
+CRON_SAVED=""
+
 write_cron() {
-  local cur tmp line group seen=" "
+  local cur new line group seen=" "
   local nginx_cron=0 mariadb_cron=0 wp_cron=0 xf_cron=0
   local -a lines=() existing=() preserved=()
 
@@ -999,37 +1062,23 @@ write_cron() {
   done
 
   lines=("${preserved[@]}" "${lines[@]}")
-  tmp=$(tmp_file)
-  {
+  if ! new=$(
     if [[ -n $cur ]]; then
-      printf '%s\n' "$cur" | cron_strip_managed | cron_strip_legacy_jobs || true
+      printf '%s\n' "$cur" | cron_strip_managed | cron_strip_legacy_jobs || exit 1
     fi
     if (( ${#lines[@]} > 0 )); then
-      printf '%s\n' "$CRON_BEGIN"
-      printf '%s\n' "${lines[@]}"
-      printf '%s\n' "$CRON_END"
+      printf '%s\n' "$CRON_BEGIN" "${lines[@]}" "$CRON_END"
     fi
-  } > "$tmp"
-
-  # Debian's crontab -l omits the vixie header, so the body compares directly.
-  # Reinstalling an unchanged crontab only rewrites the header timestamp,
-  # which made every --optimize report a changed file.
-  CRON_UPDATED=0
-  if [[ $(< "$tmp") == "$cur" ]]; then
-    info "Managed crontab entries unchanged"
-    return 0
-  fi
-  # Install the file even when it is empty instead of deleting the user's
-  # crontab; writing an empty crontab keeps the file in place.
-  if ! crontab "$tmp"; then
+  ) || ! cron_install "$new" "$cur"; then
     warn "Could not install the managed crontab"
     return 1
   fi
-  CRON_UPDATED=1
-  info "Managed crontab entries updated"
+  if (( CRON_UPDATED )); then
+    info "Managed crontab entries updated"
+  else
+    info "Managed crontab entries unchanged"
+  fi
 }
-# 1 when the last write_cron installed a new crontab, 0 when it was unchanged.
-CRON_UPDATED=0
 
 # Remove the managed job that contains NEEDLE (--purge).  Inside the managed
 # block every matching line goes; outside it only a bare job does (the
@@ -1038,11 +1087,10 @@ CRON_UPDATED=0
 # needle was removed, so `--purge mariadb` deleted an operator's
 # "mysqlbkup.sh && rsync ..." off-site copy that write_cron keeps on purpose.
 cron_remove_line() {
-  local needle=$1 cur tmp
+  local needle=$1 cur new
   cur=$(crontab -l 2>/dev/null || true)
   [[ -n $cur ]] || return 0
-  tmp=$(tmp_file)
-  printf '%s\n' "$cur" | awk -v b="$CRON_BEGIN" -v e="$CRON_END" -v n="$needle" '
+  if ! new=$(printf '%s\n' "$cur" | awk -v b="$CRON_BEGIN" -v e="$CRON_END" -v n="$needle" '
     function chained(s,  t) { t = s; gsub(/\\;/, "", t); return t ~ /&&|\|\||;|\|/ }
     $0 == b { inblock = 1; print; next }
     $0 == e { inblock = 0; print; next }
@@ -1052,8 +1100,7 @@ cron_remove_line() {
     { cmd = $0; for (i = 1; i <= 5; i++) sub(/^[[:space:]]*[^[:space:]]+/, "", cmd) }
     chained(cmd) { print; next }
     { next }
-  ' | cron_compact_managed > "$tmp" || true
-  if ! crontab "$tmp"; then
+  ' | cron_compact_managed) || ! cron_install "$new" "$cur"; then
     warn "Could not update crontab after removing ${needle}"
     return 1
   fi

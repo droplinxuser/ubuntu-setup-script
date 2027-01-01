@@ -16,9 +16,11 @@ optimize_os_supported() {
 }
 
 validate_timezone() {
-  local tz=$1
+  local tz=$1 f="/usr/share/zoneinfo/$1"
   [[ $tz =~ ^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)*$ ]] || return 1
-  [[ -e "/usr/share/zoneinfo/${tz}" ]]
+  # A compiled zone only: Asia is a directory and leapseconds a text file
+  # there, and timedatectl would refuse both in the middle of --basic.
+  [[ -f $f && $(head -c4 "$f" 2>/dev/null) == TZif ]]
 }
 
 validate_hostname() {
@@ -936,6 +938,24 @@ validate_all() {
       dedup+=("$d")
     done
     DOMAINS=("${dedup[@]}")
+    # Every vhost covers DOMAIN and www.DOMAIN, so nginx would ignore a
+    # www.DOMAIN vhost beside it.  One account has one password: two
+    # different pass= for a user= would lock the first site, or the nightly
+    # backup, out.
+    local u
+    local -A db_pass=()
+    if [[ ${ENABLED[mariadb]:-0} -eq 1 && -n ${OPT[mariadb.user]:-} && -n ${OPT[mariadb.pass]:-} ]]; then
+      db_pass[${OPT[mariadb.user]}]=${OPT[mariadb.pass]}
+    fi
+    for d in "${DOMAINS[@]}"; do
+      [[ $seen != *" www.${d} "* ]] \
+        || die "--domain '${d}' already covers www.${d}; leave 'www.${d}' out of the command"
+      u=${DOMAIN_DB_USER[$d]:-}
+      [[ -n $u ]] || continue
+      [[ ${db_pass[$u]-${DOMAIN_DB_PASS[$d]}} == "${DOMAIN_DB_PASS[$d]}" ]] \
+        || die "--domain '${d}': user='${u}' is given twice in this command with different passwords; use one pass= or another user="
+      db_pass[$u]=${DOMAIN_DB_PASS[$d]}
+    done
   fi
 
   # Small hosts run nginx only (section 7): every service that needs PHP or
@@ -1040,6 +1060,15 @@ validate_all() {
         warn "--valkey ram=${OPT[valkey.ram]} is below the 128 MB planner floor; using 128m"
         OPT[valkey.ram]=128m
       fi
+      # Nor above the 80% memory budget, like --mariadb size=: a maxmemory
+      # above the RAM never evicts, and the kernel kills the server instead.
+      local valkey_cap_mb
+      valkey_cap_mb=$(( $(mem_total_mb) * 80 / 100 ))
+      if [[ ${OPT[valkey.ram]} != auto ]] && (( valkey_cap_mb >= 128 )) \
+         && (( $(size_to_mb "${OPT[valkey.ram]}") > valkey_cap_mb )); then
+        warn "--valkey ram=${OPT[valkey.ram]} is above 80% of this host's RAM; using ${valkey_cap_mb}m"
+        OPT[valkey.ram]="${valkey_cap_mb}m"
+      fi
     fi
     # Only a value that was given is validated and stored.  An absent
     # policy= stays unset so install_valkey can keep what a previous run
@@ -1060,6 +1089,15 @@ validate_all() {
     [[ ${eram,,} == auto || ${eram} =~ ^[1-9][0-9]*[gGmM]$ ]] \
       || die "--elastic ram='${eram}' is invalid (use auto, 4g, 512m, ...)"
     OPT[elastic.ram]=${eram,,}
+    # Half of the RAM at most: Elasticsearch needs as much again outside the
+    # heap (direct memory, page cache).
+    local elastic_cap_mb
+    elastic_cap_mb=$(( $(mem_total_mb) * 50 / 100 ))
+    if [[ ${OPT[elastic.ram]} != auto ]] && (( elastic_cap_mb >= 512 )) \
+       && (( $(size_to_mb "${OPT[elastic.ram]}") > elastic_cap_mb )); then
+      warn "--elastic ram=${OPT[elastic.ram]} is above 50% of this host's RAM; using ${elastic_cap_mb}m"
+      OPT[elastic.ram]="${elastic_cap_mb}m"
+    fi
     local ehost=${OPT[elastic.host]:-localhost}
     # network.host is an address, never address:port (the HTTP port is a
     # separate key).  A colon here used to install a node that could not bind

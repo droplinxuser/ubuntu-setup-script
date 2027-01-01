@@ -889,5 +889,38 @@ fi
 check "the run lock waits a few seconds for the watchdog's probe" grep -qF 'flock -w 5 9' "$ROOT/lib/common.sh"
 check "watchdog_ensure reports a failed unit write" has "$(declare -f watchdog_ensure)" "WD_PUT_FAILED"
 
+# The attempt counter of a failed CPU-change rebuild: a successful --optimize
+# removes it once every active build matches this CPU, and only then.
+CA=$TMP/cpu-clear; mkdir -p "$CA"
+printf 'processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 143\nmodel name\t: Test A\nstepping\t: 8\nflags\t\t: fpu sse4_2 avx2\n' > "$CA/cpu-a"
+sed 's/143/85/; s/Test A/Test B/' "$CA/cpu-a" > "$CA/cpu-b"
+ca_info() { # build.info cpuinfo
+  mkdir -p "${1%/*}"
+  ( export SETUP_CPUINFO=$2; source "$ROOT/tools/build-common.sh"
+    printf 'cpu=%s\ncpu_info=%s\n' "$(cpu_fingerprint)" "$(cpu_fingerprint_text)" ) > "$1"
+}
+ca_run() { # nginx php8.5 valkey php8.4(kept, not active): a or b each -> left|gone and the report
+  ( set -e
+    NGINX_ROOT=$CA/nginx PHP_BUILD_ROOT=$CA/php VALKEY_BUILD_INFO=$CA/valkey/build.info WD_CPU_ATTEMPTS=$CA/attempts
+    ca_info "$CA/nginx/build/build.info" "$CA/cpu-$1"; ca_info "$CA/php/8.5/build.info" "$CA/cpu-$2"
+    ca_info "$CA/valkey/build.info" "$CA/cpu-$3"; ca_info "$CA/php/8.4/build.info" "$CA/cpu-$4"
+    php_active_version() { printf '8.5'; }; list_active_php_units() { printf 'php8.5-fpm.service\n'; }
+    opt_report() { printf '%s\n' "$*"; }
+    export SETUP_CPUINFO=$CA/cpu-a
+    printf 2 > "$WD_CPU_ATTEMPTS"
+    watchdog_cpu_attempts_clear opt_report "- "
+    if [[ -e $WD_CPU_ATTEMPTS ]]; then echo left; else echo gone; fi
+    watchdog_cpu_attempts_clear opt_report "second " )
+}
+out=$(ca_run a a a b 2>&1)
+check "CPU attempts: removed when every active build matches (a kept old PHP does not count)" has "$out" gone
+check "... with one report line, and nothing on the next run" \
+  bash -c '[[ $(grep -c "every build matches this CPU" <<<"$1") == 1 && $1 != *second* ]]' _ "$out"
+check "CPU attempts: kept while nginx does not match" has "$(ca_run b a a a 2>&1)" left
+check "CPU attempts: kept while the active PHP does not match" has "$(ca_run a b a a 2>&1)" left
+check "CPU attempts: kept while Valkey does not match" has "$(ca_run a a b a 2>&1)" left
+check "--optimize clears them only after a successful run, before the report is written" \
+  bash -c '[[ $1 == *"opt_report_verify"*"rc == 0"*"watchdog_cpu_attempts_clear opt_report"*"write_optimize_report"* ]]' _ "$(declare -f run_optimize)"
+
 printf '\nTOTAL pass=%d fail=%d\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]

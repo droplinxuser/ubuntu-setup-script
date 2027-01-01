@@ -48,7 +48,7 @@ apt_auto_upgrades_off() {
   local f=$APT_AUTO_UPGRADES_FILE text pkg=0
   pkg_ok unattended-upgrades && pkg=1
   # Recorded once so --purge basic can restore the file and the unit state.
-  record_original "$f" apt-20auto-upgrades
+  record_original "$f" apt-20auto-upgrades || return 1
   if (( pkg )) && [[ ! -f "${STATE_DIR}/unattended-upgrades-enabled" && ! -f "${STATE_DIR}/unattended-upgrades-was-enabled" ]] \
      && systemctl is-enabled --quiet unattended-upgrades 2>/dev/null; then
     touch "${STATE_DIR}/unattended-upgrades-was-enabled"
@@ -103,7 +103,20 @@ write_wp_config_helper() {
 <?php
 $mode = $argv[1] ?? '';
 $conf = $argv[2] ?? '';
-function wp_cfg_read($path) { return is_file($path) ? file_get_contents($path) : false; }
+// Read through one handle that is then compared with the name: a symlink the
+// PHP user swapped in for the moment of the read made root copy the target's
+// text (any file on the host) into wp-config.php (1.22.102).
+function wp_cfg_read($path) {
+  clearstatcache(true, $path);
+  if (is_link($path) || !is_file($path) || !($fh = @fopen($path, 'rn'))) return false;
+  $f = fstat($fh);
+  clearstatcache(true, $path);
+  $l = @lstat($path);
+  $ok = $f && $l && ($l['mode'] & 0170000) === 0100000 && $l['dev'] === $f['dev'] && $l['ino'] === $f['ino'];
+  $c = $ok ? stream_get_contents($fh) : false;
+  fclose($fh);
+  return $c;
+}
 // The file with every comment blanked at the same length, so an offset found
 // here is the offset in the file.  A commented-out define() used to be taken
 // for the active one: the new database password went into the comment, the
@@ -132,8 +145,9 @@ function wp_cfg_find($c, $k) {
 }
 function wp_cfg_get($c, $k) {
   if ($c === false || !($d = wp_cfg_find($c, $k))) return '';
-  if (preg_match("/^define\s*\(\s*(['\"])".preg_quote($k, '/')."\\1\s*,\s*(['\"])(.*)\\2\s*(?:,[^'\"]*)?\)\s*;$/s", $d[0], $m)) return $m[3];
-  return '';
+  if (!preg_match("/^define\s*\(\s*(['\"])".preg_quote($k, '/')."\\1\s*,\s*(['\"])(.*)\\2\s*(?:,[^'\"]*)?\)\s*;$/s", $d[0], $m)) return '';
+  // The value as PHP sees it: \' and \\ (\" \$ and \\ between double quotes).
+  return preg_replace($m[2] === "'" ? '/\\\\([\\\\\'])/' : '/\\\\([\\\\"$])/', '$1', $m[3]);
 }
 // This runs as root inside a directory the PHP user owns.  A predictable
 // "<path>.new" could be planted there as a symlink and make root write and
@@ -234,12 +248,14 @@ harden_php() {
 # every database on the host.  The original (admin/backup) account is left in
 # place; only the credentials in wp-config.php move.
 harden_wordpress_db() {
-  local conf=$1 helper=$2 db user host grants global newuser newpass bak
-  local esc_db esc_user esc_pass
+  local conf=$1 helper=$2 db user host pass prefix grants global newuser newpass bak
+  local esc_db esc_user esc_pass www_user=${HARDEN_WWW_USER:-www-data}
   [[ ${SETUP_WP_DB_SPLIT:-1} == 1 ]] || return 0
   db=$(harden_php "$helper" get "$conf" DB_NAME 2>/dev/null) || return 0
   user=$(harden_php "$helper" get "$conf" DB_USER 2>/dev/null) || return 0
   host=$(harden_php "$helper" get "$conf" DB_HOST 2>/dev/null) || return 0
+  pass=$(harden_php "$helper" get "$conf" DB_PASSWORD 2>/dev/null) || return 0
+  prefix=$(harden_php "$helper" prefix "$conf" 2>/dev/null) || return 0
   host=${host%%:*}
   [[ -n $db && -n $user ]] || return 0
   [[ $host == localhost || $host == 127.0.0.1 ]] || return 0
@@ -253,6 +269,27 @@ harden_wordpress_db() {
   grants=$(mariadb -N -e "SHOW GRANTS FOR '$(sql_escape "$user")'@'$(sql_escape "$host")'" 2>/dev/null) || return 0
   global=$(printf '%s\n' "$grants" | grep -E '^GRANT .* ON \*\.\*' | grep -vE '^GRANT USAGE ON \*\.\*' || true)
   [[ -n $global ]] || return 0
+  # The web user can plant a wp-config.php that names root and any database,
+  # and would be handed a working account for it.  So: never a system schema,
+  # and the values read above must already open <prefix>options there.  That
+  # login runs as the web user, because root's socket login needs no password,
+  # and with the system my.cnf only (the web user can write its own ~/.my.cnf).
+  case ${db,,} in
+    mysql|sys|information_schema|performance_schema)
+      harden_warn "  - ${conf}: DB_NAME is the system schema ${db}; database user split refused (check who wrote this file)"
+      return 0 ;;
+  esac
+  if [[ ! $prefix =~ ^[A-Za-z0-9_]+$ ]]; then
+    harden_warn "  - ${conf}: no plain \$table_prefix; database user split skipped"
+    return 0
+  fi
+  local -a login=(mariadb --defaults-file=/etc/mysql/my.cnf "--user=${user}" -N -e "SELECT 1 FROM \`${db}\`.\`${prefix}options\` LIMIT 1")
+  [[ $host == localhost ]] || login+=(-h "$host")
+  [[ $www_user == "$(id -un)" ]] || login=(runuser -u "$www_user" -- "${login[@]}")
+  if ! MYSQL_PWD="$pass" "${login[@]}" >/dev/null 2>&1; then
+    harden_warn "  - ${conf}: its own login does not open ${prefix}options in ${db}; database user split skipped"
+    return 0
+  fi
   newuser="wp_$(printf '%s' "$db" | tr -cd 'A-Za-z0-9_' | cut -c1-24)"
   [[ $newuser == wp_* && ${#newuser} -gt 3 ]] || newuser="wp_db"
   # Never re-key an account that already exists: two databases can share the
@@ -287,17 +324,18 @@ SQL
     harden_warn "  - scoped user ${newuser} cannot connect; ${user} left in place"
     return 0
   fi
-  bak=$(tmp_file); cp -p "$conf" "$bak" 2>/dev/null || bak=""
+  # Read and put back without following a link (the directory is the web user's).
+  bak=$(tmp_file)
+  app_conf_read "$conf" > "$bak" || { rm -f "$bak"; bak=""; }
   harden_php "$helper" set "$conf" DB_USER "$newuser" string >/dev/null 2>&1 || true
   WP_CFG_VALUE="$newpass" harden_php "$helper" set "$conf" DB_PASSWORD '' string >/dev/null 2>&1 || true
   if [[ $(harden_php "$helper" testdb "$conf" 2>/dev/null) != OK ]]; then
-    if [[ -n $bak && -f $bak && ! -L $conf ]]; then
-      cp -p "$bak" "$conf"
-      chown -h root:www-data "$conf" 2>/dev/null || true
-      chmod 640 "$conf" 2>/dev/null || true
+    if [[ -n $bak ]] && app_conf_replace "$conf" "$bak"; then
+      harden_warn "  - ${conf}: scoped-user test failed; original credentials restored"
+    else
+      harden_warn "  - ${conf}: scoped-user test failed and the original could not be put back; set DB_USER and DB_PASSWORD by hand"
     fi
     [[ -n $bak ]] && rm -f "$bak"
-    harden_warn "  - ${conf}: scoped-user test failed; original credentials restored"
     return 0
   fi
   [[ -n $bak ]] && rm -f "$bak"
@@ -598,38 +636,108 @@ EOF
 # src/config.php), 1.22.53.  app_conf_read prints the file as its owner, so
 # a config.php swapped for a symlink to a root-only file reads nothing.
 # app_conf_replace renames the new content over it from a fresh O_EXCL file
-# in the same directory: a symlink is replaced, never followed, the owner
-# and mode of the old file are kept, and a failed write leaves it as it was.
-# Both refuse a symlinked file or src/ directory.  0 on success.
+# in the same directory: the owner and mode of the old file are kept, and a
+# failed write leaves it as it was.  The web user can swap that file's name
+# for a symlink at any moment, and a shell redirection, chown or chmod by
+# path then hands it the link's target, so perl writes, chowns and chmods
+# through the one handle it created.  It works inside the pinned directory,
+# which must be the real path below the web root (a parent swapped for a
+# link is refused).  Both refuse a symlinked file or src/ directory.  0 on
+# success.
 app_conf_read() { # conf
   local conf=$1 owner
   [[ -f $conf && ! -L $conf && ! -L ${conf%/*} ]] || return 1
   owner=$(stat -c %U -- "$conf" 2>/dev/null) || return 1
   if [[ $owner == root || $owner == "$(id -un)" ]]; then
-    cat -- "$conf"
+    perl -e '
+      use Fcntl qw(O_RDONLY O_NOFOLLOW O_NONBLOCK);
+      sysopen(my $fh, $ARGV[0], O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or exit 1;
+      -f $fh or exit 1;
+      local $/;
+      print STDOUT scalar(<$fh>) // "" or exit 1;
+      close(STDOUT) or exit 1;
+    ' -- "$conf" 2>/dev/null
   else
     getent passwd "$owner" >/dev/null 2>&1 || return 1
     runuser -u "$owner" -- cat -- "$conf"
   fi
 }
 app_conf_replace() { # conf staged
-  local conf=$1 staged=$2 dir own mode new
+  local conf=$1 staged=$2 dir want root=${SETUP_WWW_ROOT:-/var/www}
   dir=${conf%/*}
+  root=${root%/}
   [[ -f $conf && ! -L $conf && -d $dir && ! -L $dir && ! -L ${dir%/*} ]] || return 1
-  own=$(stat -c '%u:%g' -- "$conf" 2>/dev/null) || return 1
-  mode=$(stat -c '%a' -- "$conf" 2>/dev/null) || return 1
-  new=$(mktemp "${dir}/.${conf##*/}.setup-XXXXXX" 2>/dev/null) || return 1
-  if cat -- "$staged" > "$new" 2>/dev/null && cmp -s -- "$staged" "$new" \
-     && chown -- "$own" "$new" 2>/dev/null && chmod -- "$mode" "$new" 2>/dev/null \
-     && mv -f -- "$new" "$conf" 2>/dev/null; then
-    return 0
+  if [[ $dir == "$root"/* ]]; then
+    want=$(realpath -e -- "$root" 2>/dev/null) || return 1
+    want+=${dir#"$root"}
+  else
+    want=$(realpath -e -- "$dir" 2>/dev/null) || return 1
   fi
-  rm -f -- "$new" 2>/dev/null || true
-  return 1
+  perl -e '
+    use Cwd qw(getcwd);
+    use Fcntl qw(O_WRONLY O_CREAT O_EXCL O_NOFOLLOW);
+    use IO::Handle;
+    my ($dir, $name) = @ARGV;
+    chdir($dir) or exit 2;
+    getcwd() eq $dir or exit 2;
+    my @st = lstat($name) or exit 2;
+    -f _ or exit 2;
+    my $data = do { local $/; <STDIN> } // "";
+    length($data) == (-s STDIN || 0) or exit 2;
+    my ($fh, $new, $open);
+    for (1 .. 20) {
+      $new = sprintf(".%s.setup-%08x", $name, int(rand(2**32)));
+      $open = sysopen($fh, $new, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600) and last;
+    }
+    $open or exit 2;
+    my $ok = print({$fh} $data) && $fh->flush
+      && chown($st[4], $st[5], $fh) && chmod($st[2] & 0777, $fh);
+    $ok = close($fh) && $ok;
+    $ok &&= rename($new, $name);
+    exit 0 if $ok;
+    unlink($new);
+    exit 1;
+  ' -- "$want" "${conf##*/}" 2>/dev/null < "$staged" || return 1
+  return 0
+}
+
+# A managed block below a closing "?>" is plain HTML: every page prints it,
+# the Centrifugo secrets included.  This checks a staged copy with PHP's own
+# lexer and never runs it (the web user can write that file): a "?>" with
+# only blank space between it and one of our blocks is dropped, then every
+# BEGIN line must be a PHP comment.  0: it is (or no PHP to tell); 8: it is,
+# after a "?>" was dropped; 9: the block would be printed.
+app_conf_block_php() { # php staged BEGIN-marker
+  local rc=0
+  [[ -n $1 ]] || return 0
+  "$1" -r '
+    if (!function_exists("token_get_all")) exit(0);
+    [, $f, $m] = $argv;
+    $c = (string)file_get_contents($f);
+    $r = "";
+    $t = token_get_all($c);
+    foreach ($t as $i => $x) {
+      $s = is_array($x) ? $x[1] : $x;
+      if (is_array($x) && $x[0] === T_CLOSE_TAG && is_array($t[$i + 1] ?? null)
+          && preg_match("~^\s*// BEGIN setup\.sh (centrifugo|enableGzip)\b~", $t[$i + 1][1])) $s = ";" . substr($s, 2); /* a closing tag ends a statement too */
+      $r .= $s;
+    }
+    if ($r !== $c && file_put_contents($f, $r) !== strlen($r)) exit(9);
+    $o = $n = 0;
+    foreach (token_get_all($r) as $x) {
+      $s = is_array($x) ? $x[1] : $x;
+      if (is_array($x) && $x[0] === T_COMMENT && strpos($s, $m) === 0 && ($o === 0 || $r[$o - 1] === "\n")) $n++;
+      $o += strlen($s);
+    }
+    if ($n !== preg_match_all("~^" . preg_quote($m, "~") . "~m", $r)) exit(9);
+    exit($r === $c ? 0 : 8);
+  ' -- "$2" "$3" >/dev/null 2>&1 || rc=$?
+  (( rc == 8 || rc == 9 )) || return 0
+  return "$rc"
 }
 
 tune_xenforo_gzip() {
-  local conf orig tmp tmp2 changed=0 kept=0 php_bin delta superseded=0 restored=0
+  local conf orig tmp tmp2 changed=0 kept=0 php_bin delta superseded=0 restored=0 printed=0
   php_bin=$(php_cli_path || true)
   persist_xf_member_gzip
   while IFS= read -r conf; do
@@ -683,6 +791,13 @@ tune_xenforo_gzip() {
         sed -i '$ s/?>[[:space:]]*$//' "$tmp"
       fi
       { printf '\n'; xf_gzip_block; } >> "$tmp"
+      # 8 here: a Centrifugo block was below a "?>" (this one was moved).
+      printed=0
+      app_conf_block_php "$php_bin" "$tmp" "$XF_GZIP_BEGIN" || printed=$?
+      if (( printed == 9 )); then
+        harden_warn "- XenForo gzip: in ${conf} the block would be printed as text (something follows the closing ?>); left as it is"
+        continue
+      fi
     fi
     if cmp -s "$tmp" "$orig"; then
       kept=$(( kept + 1 ))
@@ -694,6 +809,9 @@ tune_xenforo_gzip() {
     fi
     app_conf_replace "$conf" "$tmp" || { harden_warn "- XenForo gzip: could not replace ${conf} (symlinked path or write error); left as it is"; continue; }
     changed=$(( changed + 1 ))
+    if (( printed == 8 )); then
+      harden_warn "- XenForo: ${conf} printed setup.sh's Centrifugo block, with its secrets, on every page (it stood below a closing ?>); repaired.  Run --centrifugo rotate=secret, then rotate=apikey, and clear the guest page cache"
+    fi
     if (( delta > 0 )); then superseded=$(( superseded + delta )); fi
     if (( delta < 0 )); then restored=$(( restored - delta )); fi
   done < <(app_find_xenforo_configs)

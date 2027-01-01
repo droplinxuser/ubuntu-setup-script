@@ -131,7 +131,7 @@ line in an operator vhost is commented out with the
 | Option | Default | Effect |
 |---|---|---|
 | `host=FQDN` | `<threads>c-<RAM_GB>g-<storage>` (e.g. `8c-32g-1T`) | hostname via `hostnamectl`; repeat runs without `host=` keep it. With cloud-init, `/etc/cloud/cloud.cfg.d/99-setup-hostname.cfg` keeps it across a provider's `manage_etc_hosts` rewrite (`--purge basic` removes it) |
-| `time=REGION/CITY` | `Asia/Manila` | timezone; repeat runs without `time=` keep it |
+| `time=REGION/CITY` | `Asia/Manila` | timezone, a full zone name (a region alone is refused); repeat runs without `time=` keep it |
 | (automatic) CPU mitigations | always off | see below |
 | (automatic) server type | detected each run (`systemd-detect-virt`, DMI, cgroups) | dedicated host: `performance` governor, deeper backlogs, one PHP worker per logical CPU; install and `--optimize` agree |
 | (automatic) swap | half of RAM, 1-8 GiB (4 GiB on a VPS) | `/swapfile` added only when swap is below target |
@@ -172,7 +172,7 @@ What `--basic` does:
 | DNS | drop-in with `8.8.8.8`, `1.1.1.1`, `Domains=~.` (default route, not just fallback) |
 | Packages | mirror failover (configured mirror, then `archive.ubuntu.com`, `mirrors.edge.kernel.org`; see `--optimize` step 0), then the `--optimize` package step: `apt-get update`, `upgrade`, `dist-upgrade`, `autoremove --purge`, `autoclean`, `clean`, `systemctl daemon-reload`, needrestart restarts. A failed `apt-get update` stops the install. Installs basic tools, `cron`, `logrotate` (never `unattended-upgrades`) |
 | OS profile | sysctl, PAM limits, governor, THP `madvise`, udev I/O rules (see [Hardware profile](#hardware-profile)) |
-| Root crontab | `/var/www` ownership repair (skips logs and `wp-config.php`); Cloudflare IP refresh; MariaDB backup at 03:03 (low CPU and disk priority: `nice -n 10`, `ionice -c2 -n7`); monthly online `mariadb-check -a` (log: `/var/www/logs/mariadb/check.log`); `wp-cron.php` every 5 min |
+| Root crontab | `/var/www` ownership repair (skips logs and `wp-config.php`); Cloudflare IP refresh; MariaDB backup at 03:03 (low CPU and disk priority: `nice -n 10`, `ionice -c2 -n7`); monthly online `mariadb-check -a` (log: `/var/www/logs/mariadb/check.log`); `wp-cron.php` every 5 min. The crontab as it was before the last change is kept in `/var/lib/setup.sh/crontab.previous` |
 | Firewall (UFW) | deny in, allow out, `ufw limit` on every effective SSH port, 80/443 open |
 | State | originals saved under `/var/lib/setup.sh` for `--purge basic` |
 
@@ -180,7 +180,7 @@ What `--basic` does:
 
 | Area | Action |
 |---|---|
-| WordPress | `wp-config.php` `root:www-data 640`; `DISALLOW_FILE_EDIT`, `DISALLOW_FILE_MODS` (`SETUP_WP_ALLOW_FILE_MODS=1` keeps plugin installs), `DISABLE_WP_CRON` (+ managed cron), `WP_DEBUG_DISPLAY=false`, `FORCE_SSL_ADMIN`; placeholder salts replaced; a `DB_USER` with global privileges moved to `wp_<db>` scoped to its database (`SETUP_WP_DB_SPLIT=0` disables) |
+| WordPress | `wp-config.php` `root:www-data 640`; `DISALLOW_FILE_EDIT`, `DISALLOW_FILE_MODS` (`SETUP_WP_ALLOW_FILE_MODS=1` keeps plugin installs), `DISABLE_WP_CRON` (+ managed cron), `WP_DEBUG_DISPLAY=false`, `FORCE_SSL_ADMIN`; placeholder salts replaced; a `DB_USER` with global privileges moved to `wp_<db>` scoped to its database, only when the login in the file already opens `<prefix>options` there and never for a system schema (`SETUP_WP_DB_SPLIT=0` disables) |
 | Malware | known webshells quarantined in `/var/lib/setup-quarantine/` (`SETUP_PURGE_MALWARE=1` deletes); suspicious admins, risky plugins, world-writable files, oversized archives reported |
 | APT | each third-party repo pinned to its own `signed-by` keyring |
 | Updates | unattended-upgrades switched off (see [`--basic`](#--basic)); report line "OS updates: manual (...)" |
@@ -481,8 +481,8 @@ in front of uncached PHP pages.  Off by default; recorded as `ANUBIS` in
 |---|---|
 | static files, guest-cache hits, WebSockets, `/job.php`, `/.within.website/` | never |
 | loopback, search-engine crawler ranges (Google, Bing, Apple, DuckDuckGo published lists, refreshed by each `--optimize`; User-Agent alone never trusted) | never |
-| login, register, password reset, search and contact POSTs | never (credential limit: 20 a minute after a burst of 10, then 429, pass holders included) |
-| the app's own resources: XenForo attachments, XFMG full media, RSS (forums, featured, search forums, XFMG), `oembed.php`, `embed.php`, service worker, payment callbacks; WordPress feeds, sitemaps (core and SEO plugins), post embeds, WooCommerce `wc-api`; Chevereto oEmbed (never with a route override such as `_xfRoute`) | never |
+| login, register, password reset, search and contact POSTs, WooCommerce `/my-account/` and `/checkout/` POSTs | never (credential limit: 20 a minute after a burst of 10, then 429, pass holders included) |
+| the app's own resources: XenForo attachments, XFMG full media, RSS (forums, featured, search forums, XFMG), `oembed.php`, `embed.php`, service worker, payment callbacks; WordPress feeds, sitemaps (core and SEO plugins), post embeds, WooCommerce `wc-api` with a value; Chevereto oEmbed (never with a route override such as `_xfRoute`) | not below 10 a second per address after a burst of 600 (XenForo, WordPress); over it, the challenge |
 | AJAX (`X-Requested-With: XMLHttpRequest`), API routes (`/api/`, `/rest/vN/`, `/wp-json/`, `?rest_route=`, `admin-ajax.php`, `wc-ajax`, CORS preflights) and form POSTs (any POST, PUT, PATCH, DELETE) | after the limit: reads 30 a minute after a burst of 60, POSTs 60 a minute after 200, per address (IPv6 per /64) |
 | any other uncached PHP page (cache miss, member page, admin page) | the first one (1.22.63; before, 4 a minute passed) |
 
@@ -769,7 +769,7 @@ The apt package (`mariadb-server`, `mariadb-client`); needs the 4 GB class.
 |---|---|---|
 | `user=U` | required | admin user for `localhost`, `127.0.0.1` and `::1` (needed with `skip_name_resolve`) |
 | `pass=P` | required | its password; also written to `/etc/mysqlbkup.cnf` (mode 600) |
-| `size=auto\|4gb` | `auto` | buffer pool: data+index plus 5%, minimum 128 MB, within the 80%-of-RAM budget left after PHP, Valkey, Elasticsearch and HugePages. An oversized pool shrinks online (no restart on 10.9+). An explicit size is used verbatim |
+| `size=auto\|4gb` | `auto` | buffer pool: data+index plus 5%, minimum 128 MB, within the 80%-of-RAM budget left after PHP, Valkey, Elasticsearch and HugePages. An oversized pool shrinks online (no restart on 10.9+). An explicit size is used as given, within 128 MB and 80% of RAM |
 | `bind=ADDR[,ADDR...]` | `127.0.0.1` | IPv4 addresses and/or `::1`; `IPV4` = the public address (local outbound IPv4 behind NAT). TCP 3306 is never opened in the firewall |
 
 After a large `--domain ... sql=` import or bulk seed, run `--optimize` again
@@ -842,7 +842,7 @@ Hardware profile (`99-setup-optimize.cnf`):
 
 | Option | Default | Effect |
 |---|---|---|
-| `ram=SIZE` | twice the peak use, minimum 128 MB | `maxmemory`; explicit values are used verbatim |
+| `ram=SIZE` | twice the peak use, minimum 128 MB | `maxmemory`; an explicit value is used as given, within 128 MB and 80% of RAM |
 | `policy=NAME` | `allkeys-lru` | `maxmemory-policy`. `noeviction` is not accepted (an adopted server keeping AOF, `appendonly yes`, keeps its own). Never `volatile-*` for sessions (their TTL makes them evicted first); size `ram=` to hold sessions plus cache |
 
 Auto `ram=`: twice the peak use (the larger of `used_memory` and its peak
@@ -908,7 +908,7 @@ Apt package from the Elastic 9.x repository; needs the 4 GB class.
 | Option | Default | Effect |
 |---|---|---|
 | `host=NAME` | `localhost` | `network.host`; keep `localhost` unless X-Pack security, TLS and a firewall are in place |
-| `ram=4g\|auto` | `auto` | JVM heap: index store/4 in 512 MB steps, 512 MB to 25% of RAM (max 31 GB) |
+| `ram=4g\|auto` | `auto` | JVM heap: index store/4 in 512 MB steps, 512 MB to 25% of RAM (max 31 GB); an explicit value is limited to 50% of RAM |
 
 - `elasticsearch.yml` managed block: `network.host`, single-node discovery,
   X-Pack security off, `bootstrap.memory_lock`, bool clause/bucket limits,
@@ -947,7 +947,7 @@ options follow their domain.
 | `DOMAIN` | required | the site's host name |
 | `app=TYPE` | `basic` | template: `basic`, `xf`, `wordpress`, `flarum`, `pingvin`, `chevereto`, `polr`, `lychee`, `shlink`, `sfs`, `php`, `node`. PHP apps add their extensions (PHP is rebuilt first if needed) and need the 4 GB class (`basic`, `node`, `pingvin` do not) |
 | `db=NAME` | none | create the database (utf8mb4) |
-| `user=U pass=P` | none | user with `ALL` on `db=` only, for the three loopback hosts; both required |
+| `user=U pass=P` | none | user with `ALL` on `db=` only, for the three loopback hosts; both required. An existing account keeps its password: `pass=` must be its current one, otherwise the run stops before it creates anything |
 | `sql=FILE` | none | import (`.sql`, `.gz`, `.xz`, `.zst`, `.bz2`, `.lz4`; a missing decompressor is installed) into an empty `db=`, then re-size MariaDB |
 | `SETUP_DB_IMPORT_JOBS=N` | half the CPUs, 2 to 8, at most one per GB of RAM | (environment) connections for a `sql=` import |
 | `SETUP_DOMAIN_OPTIMIZE=0` | on | (environment) skip the closing tuning pass, for deploy scripts that copy the app later and tune separately |
@@ -959,6 +959,9 @@ with `nginx -t`).
 
 - Existing vhosts, databases and trees are preserved; application code is not
   installed.
+- Each vhost covers DOMAIN and www.DOMAIN: do not list the www name as well.
+  A name that another file in `conf.d` already serves is refused before
+  anything is created.
 - A dump that names another database (`CREATE DATABASE`/`USE`, from
   `--databases`) is refused: before loading when that stands in the first
   256 KB, otherwise the run stops there.
@@ -990,7 +993,7 @@ with `--basic --nginx ...` on a fresh 26.04 install (runs after `--domain`).
 
 | Option | Default | Effect |
 |---|---|---|
-| `domain=auto\|NAME[,NAME]` | `auto` | `client.allowed_origins`: `auto` = every `server_name` of the 443 blocks of XenForo vhosts with the add-on (`www` redirect included; never port-80, `_`, regex or wildcard names). Wildcards are refused |
+| `domain=auto\|NAME[,NAME]` | `auto` | `client.allowed_origins`: `auto` = every `server_name` of the 443 blocks of XenForo vhosts with the add-on (`www` redirect included; never port-80, `_`, regex or wildcard names). Wildcards are refused; a final dot is dropped |
 | `prefix=xf[,xf2]` | `xf` | per-board namespace = `ussAccRealtimeChannelPrefix` (2-32 of `a-z A-Z 0-9 _ -`) plus `<prefix>_typing`; colliding prefixes are refused |
 | `conns=auto\|N` | 1 per MB of RAM, 2000..10000 | expected peak member sockets; sizes `LimitNOFILE`, memory and nginx; never caps members |
 | `version=pin\|6.X.Y\|latest` | `pin` ([`centrifugo-build.conf`](centrifugo-build.conf): `latest`) | `latest` = newest stable 6.x; v5/v7 refused |
@@ -1035,7 +1038,9 @@ Choices (never secrets) are stored in `/etc/default/setup-tuning`
 - **XenForo**: between `// BEGIN/END setup.sh centrifugo` in `src/config.php`,
   `$config['ussAccelerator']['realtime'] = ['apiUrl' => 'http://127.0.0.1:8001/api', 'apiKey' => ..., 'secret' => ..., 'wsUrl' => '', 'audience' => ''];`
   (checked with `php -l`, owner/mode kept; operator settings outside the
-  markers are left alone and named; a world-readable config.php is warned
+  markers are left alone and named; a closing `?>` at the end of the file is
+  removed, and a block found below one is repaired with a warning to rotate
+  both values; a world-readable config.php is warned
   about, not changed).  OPcache picks it up within 60 s.
 - **`/root/centrifugo-credentials.txt`** (0600): version, origins,
   namespaces, config.php line, ACP field map.  Only its path is printed.
@@ -1250,7 +1255,9 @@ only: `--optimize` moves that file to `/tmp` and recomputes from the hardware.
 Exception: the closing pass of a run that installs services and adds a
 `--domain` keeps that run's values (a domain-only run resets). `SETUP_*`
 tuning variables are ignored by install and `--optimize`. An under-floor
-`--mariadb size=`/`--valkey ram=` is raised to 128m with a warning.
+`--mariadb size=`/`--valkey ram=` is raised to 128m, and a value above the
+host's limit (80% of RAM, 50% for the Elasticsearch heap) is lowered to it,
+each with a warning.
 
 Install and `--optimize` write the same files. `--domain app=xf|wordpress`
 creates an empty root, so the app-aware PHP worker cap and per-root OPcache
@@ -1416,7 +1423,7 @@ directory (NVMe / SSD / HDD), host class (`dedi`/`vps`).
 | Valkey | maxmemory = 2 x peak use (min 128 MB, at least peak +20% when the plan is tight; set online); fresh install with nothing to measure: `clamp(RAM/64, 128 MB, 1 GB)`; maxclients from the PHP pool; io-threads 1 (fixed) |
 | nginx | `worker_processes` = **2/3 of CPUs** (`worker_cpu_affinity auto` commented out, with the reason, under a CPU quota, a reduced cpuset or multiple NUMA nodes); `worker_connections = clamp(cpus x 2048, 8192, 65535)`, `worker_rlimit_nofile = clamp(cpus x 8192, 65536, 524288)` (VPS: 1024/4096 per core); **no PHP upstream keepalive** (an idle FastCGI connection pins a worker); `open_file_cache max = clamp(RAM_MB x 8, 10000, 200000)` within `rlimit - connections`; FastCGI buffers and cache zones by RAM; cache disk budget 50% RAM nginx-only, 30% with PHP, 25% full stack, max half the cache filesystem's free space, never below a populated cache's live size; a zone no vhost or include uses (and that holds no objects) gets only 64M on disk and an 8m key zone, so the budget goes to the zones in use (1.22.60; a zone named by a variable keeps the even split); `directio 16m` (4m on HDD); Brotli 2 and gzip 4 (3 on 1-2 CPUs), fixed |
 | Kernel / PHP | with 4 GB+ and PHP: `vm.nr_hugepages = (OPcache MB + JIT MB + 1)/2 + 8` (8..512) and `opcache.huge_code_pages=1`; booked in the memory plan |
-| Kernel | `somaxconn`/SYN backlog `cpus x 4096` (VPS 2048, max 65536); conntrack `RAM_MB x 16` (VPS 8); `tcp_rmem`/`tcp_wmem` default 85 KB <4 GB, 128 KB <16 GB, else 256 KB; `netdev_budget 600/8000 us` (dedicated, 8+ CPUs); `vm.dirty_background_bytes = clamp(RAM/100, 64 MB, 512 MB)`, `vm.dirty_bytes` 4x (less on HDD); `vm.min_free_kbytes` 1% RAM (16 MB floor <4 GB, 256 MB cap); `vm.swappiness` 1 (HDD 10); `kernel.shmmax = min(1 GiB, RAM/4)`; `ip_local_reserved_ports` = 3306, 6379, 8000, 8001, 9000, 9200, 9300 and the sshd ports (ephemeral 1024-65535); BBR + fq (a NIC not on fq yet is reported and switches at reboot); `tcp_notsent_lowat` 16384; 1M-nofile PAM limits. `ip_forward`/`forwarding = 0` is skipped on forwarding hosts (bridge, Docker/LXD, WireGuard/Tailscale); IPv6 `autoconf`/`accept_ra = 0` on hosts using router advertisements |
+| Kernel | `somaxconn`/SYN backlog `cpus x 4096` (VPS 2048, max 65536); conntrack `RAM_MB x 16` (VPS 8); `tcp_rmem`/`tcp_wmem` default 85 KB <4 GB, 128 KB <16 GB, else 256 KB; `netdev_budget 600/8000 us` (dedicated, 8+ CPUs); `vm.dirty_background_bytes = clamp(RAM/100, 64 MB, 512 MB)`, `vm.dirty_bytes` 4x (less on HDD); `vm.min_free_kbytes` 1% RAM (floor 66 MB; <4 GB: 16 MB or the kernel's own figure for huge pages, 22 MB per memory zone up to 5% of RAM; 256 MB cap); `vm.swappiness` 1 (HDD 10); `kernel.shmmax = min(1 GiB, RAM/4)`; `ip_local_reserved_ports` = 3306, 6379, 8000, 8001, 9000, 9200, 9300 and the sshd ports (ephemeral 1024-65535); BBR + fq (a NIC not on fq yet is reported and switches at reboot); `tcp_notsent_lowat` 16384; 1M-nofile PAM limits. `ip_forward`/`forwarding = 0` is skipped on forwarding hosts (bridge, Docker/LXD, WireGuard/Tailscale); IPv6 `autoconf`/`accept_ra = 0` on hosts using router advertisements |
 | File descriptors | each unit's `LimitNOFILE` is sized with the service's own limit: nginx `worker_connections x 2 + open_file_cache + 64` (≥ `worker_rlimit_nofile`), PHP `rlimit_files 524288`, Valkey `maxclients + 32`, MariaDB `open_files_limit` as `mariadbd` computes it (min 524288), Elasticsearch 65535; rounded up to a power of two, floor 524288 (nginx, PHP, Valkey) / 1048576 (MariaDB, Elasticsearch), capped at `fs.nr_open` when above the floor. `fs.file-max` = RAM_MB x 1024 (1M..10M) or the units' sum if larger; `fs.nr_open` the same, ≥ 2x the largest unit. Not written when the system value is already higher (stock Ubuntu). Verify block lists each unit |
 | Host | swap RAM/2, 1..8 GiB (VPS 4); CPU governor on dedicated hardware only (previous one kept for `--purge`; a leftover `cpufrequtils` package whose whole configuration is `GOVERNOR="performance"` is removed, any other configuration keeps it); THP `madvise`; `fstrim.timer` on flash; per-disk scheduler/readahead: NVMe `none`, flash `mq-deadline`/128k, HDD `mq-deadline`/1024k; flash md/dm arrays readahead 128k; HDD arrays, loop and zram untouched; rules re-triggered only for non-empty whole disks |
 
@@ -1473,7 +1480,8 @@ it with the last service):
   nginx/PHP-FPM/Valkey, 5 (~150 s) for MariaDB/Elasticsearch, never within
   600 s of start.
 - Max 3 restarts per unit per hour (`journalctl -t setup-watchdog`; a probe failure and its recovery logged once each). Units
-  stopped with `systemctl stop` stay down; idle while setup.sh or a build runs.
+  stopped with `systemctl stop` stay down; idle while setup.sh or a build runs, and after a failed
+  CPU-change rebuild until a successful `--optimize` or a reboot.
 
 Builds (one-run):
 

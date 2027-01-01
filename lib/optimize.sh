@@ -610,7 +610,7 @@ mariadb_current_chunk_mb() {
 # 127.0.0.1:9200.  http.host wins over network.host, matching Elasticsearch.
 # Every address of a host KEY (http.host, network.host) in an
 # elasticsearch.yml, one per line: a scalar, a comma string, a flow list
-# ([a, "b"]) or block items (- a) on the lines below, quotes and comments
+# ([a, "b"], on one or more lines) or block items (- a) below, quotes and comments
 # stripped.  Only the first occurrence of the key counts.
 elasticsearch_yaml_hosts() { # yml key-regex
   awk -v k="$2" -v q="'" '
@@ -624,6 +624,13 @@ elasticsearch_yaml_hosts() { # yml key-regex
       n = split(v, a, ",")
       for (i = 1; i <= n; i++) emit(a[i])
     }
+    flow {
+      v = $0; sub(/^[[:space:]]*#.*$/, "", v); sub(/[[:space:]]+#.*$/, "", v)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+      acc = acc v
+      if (v ~ /\]$/) { items(acc); exit }
+      next
+    }
     block {
       if ($0 ~ /^[[:space:]]*(#|$)/) next
       if ($0 !~ /^[[:space:]]*-[[:space:]]/) exit
@@ -635,6 +642,9 @@ elasticsearch_yaml_hosts() { # yml key-regex
       sub(/[[:space:]]+#.*$/, "", v); sub(/^[[:space:]]*#.*$/, "", v)
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
       if (v == "") { block = 1; next }
+      if (v ~ /^\[/ && v !~ /\]$/) { flow = 1; acc = v; next }
+      # A list that setup.sh before 1.22.102 wrote back as one string.
+      if (v ~ ("^[\"" q "][[].*,.*[]][\"" q "]$")) v = substr(v, 2, length(v) - 2)
       items(v); exit
     }
   ' "$1" 2>/dev/null || true
@@ -837,7 +847,7 @@ plan_memory_budget() {
   local remaining data_pool targets_sum alloc_total excess dec
   local explicit=""
   local hp_mb=0 svc_usable=0 es_credit=0 es_op_direct=0 es_book=0
-  local es_book_target=0 es_fp_target=0 maria_plan_target=0 over=0 booked=0
+  local es_book_target=0 es_fp_target=0 maria_plan_target=0 es_plan_target=0 over=0 booked=0
 
   total=$(mem_total_mb)
   (( total > 0 )) || total=1024
@@ -1195,6 +1205,8 @@ plan_memory_budget() {
       es_target=$(( es_cap / 512 * 512 ))
       (( es_target < 512 )) && es_target=512
     fi
+    # The target before the keep band (a kept heap that does not fit, below).
+    es_plan_target=$es_target
     current_heap=$(elasticsearch_current_heap_mb)
     # 1.22.53: a live heap on the 512 MB grid at the target or
     # one step above the target is kept too.  An index store that hovers
@@ -1250,11 +1262,27 @@ plan_memory_budget() {
   # below the 256 MB operational floor the split itself lifts to: a small
   # all-in-one keeps the install's 256 MB pool when an empty database makes
   # the data target 128 MB.
+  local trim_floor=$maria_target cache_floor=$valkey_target
+  if (( kept_pool > 0 && ! maria_fixed && maria_plan_target > 0 )); then
+    trim_floor=$maria_plan_target
+    (( trim_floor < 256 )) && trim_floor=$(( maria_target < 256 ? maria_target : 256 ))
+  fi
+  # A kept heap one step above its target goes back to the target when the
+  # plan does not fit even after the two trims below.  Split from the kept
+  # value, the heap lost 512 MB on this run and 512 MB more on the next: two
+  # Elasticsearch restarts for one input.  Decided before the trims, so they
+  # take only what the plan is over with the real target.
+  (( has_cache && ! valkey_fixed && cache_min_mb > 0 && cache_min_mb < cache_floor )) && cache_floor=$cache_min_mb
+  if (( es_kept > 0 && ! es_fixed && es_kept != es_plan_target \
+        && trim_floor + cache_floor + es_fp_target > data_pool )); then
+    es_target=$es_plan_target
+    es_kept=0
+    es_book_target=$(es_direct_booked_mb "$es_target" "$es_op_direct" "$es_credit")
+    es_fp_target=$(( es_target + es_book_target ))
+  fi
   if (( kept_pool > 0 && ! maria_fixed && maria_plan_target > 0 )); then
     over=$(( maria_target + valkey_target + es_fp_target - data_pool ))
     if (( over > 0 )); then
-      local trim_floor=$maria_plan_target
-      (( trim_floor < 256 )) && trim_floor=$(( maria_target < 256 ? maria_target : 256 ))
       dec=$(( maria_target - trim_floor )); (( dec > over )) && dec=$over
       (( dec > 0 )) && maria_target=$(( maria_target - dec ))
     fi
@@ -1535,7 +1563,17 @@ plan_memory_budget() {
   fi
   if (( booked > usable )); then
     OPT_MEM_OVERCOMMIT_MB=$(( booked - usable ))
-    warn "Memory plan: service floors and reserved memory (Elasticsearch direct ${es_book} MB, huge pages ${hp_mb} MB, Centrifugo ${OPT_CENTRIFUGO_MB} MB, Node.js ${OPT_NODE_MB} MB, Anubis ${OPT_ANUBIS_MB} MB) exceed the ${usable} MB budget by ${OPT_MEM_OVERCOMMIT_MB} MB; this host is too small for the selected services"
+    # With many CPUs and little RAM the PHP workers alone can be over the half
+    # of the budget held for them while a data service is still above its
+    # floor.  That host is not too small, so the cause is named.
+    if (( php_budget > svc_usable / 2 )) \
+       && (( (has_maria && ! maria_fixed && maria_alloc > 256) \
+             || (has_cache && ! valkey_fixed && valkey_alloc > 256 && valkey_alloc > cache_min_mb) \
+             || (has_es && ! es_fixed && es_alloc > 512) )); then
+      warn "Memory plan: the PHP worker floor (${children} workers x ${allowance} MB, shared pages counted in each) goes ${OPT_MEM_OVERCOMMIT_MB} MB above the ${usable} MB budget, into the 20% of RAM kept for the OS; no service was cut for it"
+    else
+      warn "Memory plan: service floors and reserved memory (Elasticsearch direct ${es_book} MB, huge pages ${hp_mb} MB, Centrifugo ${OPT_CENTRIFUGO_MB} MB, Node.js ${OPT_NODE_MB} MB, Anubis ${OPT_ANUBIS_MB} MB) exceed the ${usable} MB budget by ${OPT_MEM_OVERCOMMIT_MB} MB; this host is too small for the selected services"
+    fi
   fi
 
   OPT_MARIADB_BUDGET_MB=$maria_alloc

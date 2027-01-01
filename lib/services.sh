@@ -2395,7 +2395,7 @@ ensure_es_max_map_count() {
   local f=/etc/sysctl.d/99-elasticsearch.conf rc=0
   ensure_state
   # --purge must be able to remove the file and put the boot value back.
-  record_original "$f" sysctl.d-99-elasticsearch.conf
+  record_original "$f" sysctl.d-99-elasticsearch.conf || return 1
   record_sysctl_values vm.max_map_count
   if [[ $(cat "$f" 2>/dev/null) != 'vm.max_map_count = 1048576' ]]; then
     printf 'vm.max_map_count = 1048576\n' > "$f"
@@ -2418,8 +2418,9 @@ elasticsearch_write_managed_yaml() {
   if [[ -n $host ]]; then
     elasticsearch_write_base_config "$yml" "$host"
   elif grep -qxF "$ES_BEGIN" "$yml"; then
-    host=$(sed -nE 's/^[[:space:]]*network\.host[[:space:]]*:[[:space:]]*//p' "$yml" 2>/dev/null \
-      | head -n1 | tr -d '"')
+    # One address per line: a list or a trailing comment added inside the
+    # managed block must come back as the same addresses.
+    host=$(elasticsearch_yaml_hosts "$yml" 'network[.]host')
     [[ -n $host ]] || host=localhost
     elasticsearch_write_base_config "$yml" "$host"
   fi
@@ -2427,7 +2428,7 @@ elasticsearch_write_managed_yaml() {
   # append the performance block.
   elasticsearch_strip_managed "$yml"
   elasticsearch_write_performance_block "$yml"
-  ES_MANAGED_HOST=$host
+  ES_MANAGED_HOST=${host//$'\n'/, }
 }
 ES_MANAGED_HOST=""
 
@@ -2447,8 +2448,10 @@ elasticsearch_write_systemd_limits() {
 # and security flags.  install and --optimize share this helper; previously the
 # block existed only after a fresh install, so tuning a host that already had
 # Elasticsearch left xpack.security disabled only by luck.
+# HOST is one address, or several on separate lines (written as a flow list).
 elasticsearch_write_base_config() {
-  local yml=$1 host=$2
+  local yml=$1 host='"'${2//$'\n'/'", "'}'"'
+  [[ $2 != *$'\n'* ]] || host="[${host}]"
   # Drop previous managed blocks, including the one written by
   # `setup.sh --optimize`; otherwise duplicates make Elasticsearch refuse to
   # start.
@@ -2461,7 +2464,7 @@ elasticsearch_write_base_config() {
   cat >> "$yml" <<EOF
 ${ES_BEGIN}
 cluster.name: essearch
-network.host: "${host}"
+network.host: ${host}
 http.port: 9200
 path.data: /var/lib/elasticsearch
 path.logs: ${LOG_ROOT}/elasticsearch
@@ -2672,15 +2675,18 @@ domain_render_vhost() {
     "$vhost"
   case "$app" in
     basic)
-      # The basic template has no port-80 listener; add the same redirect
-      # every application template carries.
-      local tmp
-      tmp=$(tmp_file)
-      {
-        printf 'server {\n    listen      80;\n    listen [::]:80;\n    server_name %s www.%s;\n    return 301 https://%s$request_uri;\n}\n' "$d" "$d" "$d"
-        cat "$vhost"
-      } > "$tmp"
-      cat "$tmp" > "$vhost"
+      # The basic template carries its own port-80 redirect; a tree synced
+      # before it did gets the one every application template has.  A second
+      # block for the same names makes nginx warn on every test and reload.
+      if ! grep -qE '^[[:space:]]*listen[[:space:]]+(\[::\]:)?80[[:space:];]' "$vhost"; then
+        local tmp
+        tmp=$(tmp_file)
+        {
+          printf 'server {\n    listen      80;\n    listen [::]:80;\n    server_name %s www.%s;\n    return 301 https://%s$request_uri;\n}\n' "$d" "$d" "$d"
+          cat "$vhost"
+        } > "$tmp"
+        cat "$tmp" > "$vhost"
+      fi
       ;;
     xf)
       sed_in_place -e "s#/var/www/html/${d}/websocket.log#${LOG_ROOT}/nginx/${d}-websocket.log#g" "$vhost"
@@ -2732,9 +2738,82 @@ domain_sql_reader() {
   esac
 }
 
+# Stop when user= names an account that already accepts loopback logins and
+# pass= is not its password: another site or the nightly backup may use it,
+# and --domain never changes a password.  create_domains calls this for every
+# domain before it creates anything.
+domain_db_account_check() { # domain
+  local d=$1 user=${DOMAIN_DB_USER[$1]:-} pass=${DOMAIN_DB_PASS[$1]:-}
+  local eu host sql="" found sock port cnf err verified=0 denied=""
+  local -a tcp=()
+  [[ -n ${DOMAIN_DB[$d]:-} && -n $user ]] || return 0
+  eu=$(sql_escape "$user")
+  # The spellings an existing account answers on.  A wildcard host counts: a
+  # new 'user'@'localhost' would take its local logins over.
+  for host in localhost 127.0.0.1 ::1; do
+    sql+="${sql:+ UNION }SELECT '${host}' FROM mysql.user WHERE User='${eu}' AND '${host}' LIKE Host"
+  done
+  found=$(mariadb -N -B <<<"$sql") \
+    || die "${d}: could not check whether MariaDB user '${user}' exists; no site was created"
+  [[ -n $found ]] || return 0
+  # Only this file is read, so a ~/.my.cnf cannot replace the credentials;
+  # the socket and port therefore come from the server.
+  read -r sock port < <(mariadb -N -B <<<'SELECT @@socket, @@port') || true
+  cnf=$(tmp_file) || die "${d}: could not create a temporary file; no site was created"
+  chmod 600 "$cnf"
+  pass=${pass//\\/\\\\}
+  printf '[client]\nuser="%s"\npassword="%s"\nconnect_timeout=5\n%s%s' "$user" "${pass//\"/\\\"}" \
+    "${sock:+socket=${sock}$'\n'}" "${port:+port=${port}$'\n'}" > "$cnf"
+  while IFS= read -r host; do
+    tcp=()
+    [[ $host == localhost ]] || tcp=(-h "$host")
+    if err=$(mariadb --defaults-file="$cnf" "${tcp[@]}" -N -B -e 'SELECT 1' 2>&1 >/dev/null </dev/null); then
+      verified=1
+    elif [[ $err =~ ERROR\ (1045|1698|4151)\  ]]; then
+      denied=$host
+    fi
+    # Any other error is no answer about the password: bind=127.0.0.1, for
+    # example, refuses every connection to ::1.
+  done <<<"$found"
+  rm -f -- "$cnf"
+  [[ -z $denied ]] \
+    || die "${d}: MariaDB user '${user}' already exists (@${denied}) and pass= is not its password. --domain does not change the password of an existing account: choose another user=, or give the current password. No site was created"
+  (( verified )) \
+    || die "${d}: MariaDB user '${user}' already exists and its password could not be checked (${err:-no answer}); choose another user=. No site was created"
+}
+
+# Grant user= ALL on db= for every loopback spelling, creating the missing
+# ones.  Unlike mariadb_ensure_local_user (the --mariadb admin) there is no
+# ALTER USER: an existing account keeps its password.
+domain_db_grant() { # db user pass
+  local user=$2 eu ep host at
+  if mariadb_reserved_user "$user"; then
+    warn "MariaDB account '${user}' is reserved for the server; not creating or granting it"
+    return 1
+  fi
+  eu=$(sql_escape "$user")
+  ep=$(sql_escape "$3")
+  # Over stdin: a password in `mariadb -e` is visible in the process list.
+  # Where an account already answers (the most specific host, as the server
+  # picks it), that one gets the grant: a new 'user'@'localhost' beside
+  # 'user'@'%' would take its local logins over, without its other rights.
+  for host in localhost 127.0.0.1 ::1; do
+    at=$(mariadb -N -B <<<"SELECT Host FROM mysql.user WHERE User='${eu}' AND '${host}' LIKE Host ORDER BY Host='${host}' DESC, LENGTH(SUBSTRING_INDEX(REPLACE(Host,'_','%'),'%',1)) DESC LIMIT 1") \
+      || return 1
+    if [[ -n $at ]]; then
+      at=$(sql_escape "$at")
+    else
+      at=$host
+      mariadb <<<"CREATE USER IF NOT EXISTS '${eu}'@'${host}' IDENTIFIED BY '${ep}';" || return 1
+    fi
+    mariadb <<<"GRANT ALL PRIVILEGES ON \`${1//_/\\_}\`.* TO '${eu}'@'${at}';" || return 1
+  done
+}
+
 # Create the declared database, a user limited to it and import a dump.
-# Nothing is created unless db= was given; user=/pass= create (or re-key) the
-# account for every loopback spelling, like the --mariadb admin user; sql= is
+# Nothing is created unless db= was given; user=/pass= create the account for
+# every loopback spelling, like the --mariadb admin user, or add the grant to
+# an existing one (domain_db_account_check has tested pass=); sql= is
 # imported only into an empty database.  Returns 0 when a dump was imported.
 domain_provision_database() {
   local d=$1 db user pass sql edb tables size start end jobs pkg index_dir=""
@@ -2762,9 +2841,9 @@ domain_provision_database() {
     || die "Failed to create MariaDB database '${db}' for ${d}"
   info "${d}: database ${db}"
   if [[ -n $user ]]; then
-    mariadb_ensure_local_user "$user" "$pass" "ALL PRIVILEGES ON \`${db//_/\\_}\`.*" \
+    domain_db_grant "$db" "$user" "$pass" \
       || die "${d}: could not create or grant MariaDB user '${user}' on ${db}"
-    info "${d}: user ${user} (localhost, 127.0.0.1, ::1) has ALL PRIVILEGES on ${db}; password set from pass="
+    info "${d}: user ${user} (localhost, 127.0.0.1, ::1) has ALL PRIVILEGES on ${db} with the password from pass="
   fi
   [[ -n $sql ]] || return 1
   tables=$(mariadb -N -B -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${edb}'" 2>/dev/null || true)
@@ -2913,6 +2992,24 @@ domain_php_extensions() {
   return 0
 }
 
+# The vhost file that already claims DOMAIN or www.DOMAIN ("name<TAB>file"),
+# or nothing.  nginx only warns about a name two vhosts share and serves the
+# first, so the new site would never answer.  DOMAIN's own file is skipped;
+# ".name" claims name as well.
+domain_name_taken() { # domain [conf.d]
+  local d=$1 dir=${2:-/etc/nginx/conf.d} f name
+  for f in "$dir"/*.conf; do
+    [[ -f $f && $f != "${dir}/${d}.conf" ]] || continue
+    while IFS= read -r name; do
+      name=${name,,}; name=${name//[\"\']/}; name=${name#.}
+      if [[ $name == "$d" || $name == "www.${d}" ]]; then
+        printf '%s\t%s' "$name" "$f"
+        return 0
+      fi
+    done < <(cert_vhost_names "$f")
+  done
+}
+
 create_domains() {
   step "Domains"
   (( ${#DOMAINS[@]} > 0 )) || return 0
@@ -2929,6 +3026,18 @@ create_domains() {
     systemctl is-active --quiet mariadb \
       || die "MariaDB is not running; db= needs MariaDB (install/start it with --mariadb first)."
   fi
+  # Every refusal comes before the first web root, certificate, vhost or
+  # database of the run.  An existing non-empty vhost is kept, so its names
+  # are not checked.
+  local taken
+  for d in "${DOMAINS[@]}"; do
+    if [[ ! -s /etc/nginx/conf.d/${d}.conf ]]; then
+      taken=$(domain_name_taken "$d")
+      [[ -z $taken ]] \
+        || die "${d}: ${taken#*$'\t'} already serves ${taken%%$'\t'*}, so nginx would ignore a new vhost for it (each vhost covers the name and its www. name). Remove the name there first. No site was created"
+    fi
+    domain_db_account_check "$d"
+  done
   command -v openssl >/dev/null 2>&1 || apt_install openssl
   ensure_log_dirs
 

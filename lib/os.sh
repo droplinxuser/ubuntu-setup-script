@@ -7,7 +7,7 @@ configure_dns() {
   step "DNS"
   # Track the drop-in itself, not the whole directory: other resolver drop-ins
   # may belong to the operator and must survive a purge.
-  record_original /etc/systemd/resolved.conf.d/dns_servers.conf dns_servers.conf
+  record_original /etc/systemd/resolved.conf.d/dns_servers.conf dns_servers.conf || return 1
   mkdir -p /etc/systemd/resolved.conf.d
   # Only manage our own drop-in; do not delete unrelated resolver configs.
   # Domains=~. is what makes these servers the default route for every query;
@@ -204,8 +204,8 @@ apt_mirror_failover() {
     else
       # First conversion, or the operator replaced the file since: this file
       # is the original.
-      cp -a "$f" "${BACKUP_DIR}/${name}"
-      printf 'present\n' > "${BACKUP_DIR}/${name}.recorded"
+      rm -f "${BACKUP_DIR}/${name}.recorded"
+      record_original "$f" "$name" || return 1
       src=$f
     fi
     while read -r kind uri; do
@@ -218,8 +218,8 @@ apt_mirror_failover() {
   (( ${#arch[@]} + ${#sec[@]} )) || return 0
   (( ${#sec[@]} )) || sec=(http://security.ubuntu.com/ubuntu/)
   (( ${#arch[@]} )) || arch=(http://archive.ubuntu.com/ubuntu/)
-  record_original "$APT_MIRROR_ARCHIVE_LIST" apt-setup-mirrors-archive.list
-  record_original "$APT_MIRROR_SECURITY_LIST" apt-setup-mirrors-security.list
+  record_original "$APT_MIRROR_ARCHIVE_LIST" apt-setup-mirrors-archive.list || return 1
+  record_original "$APT_MIRROR_SECURITY_LIST" apt-setup-mirrors-security.list || return 1
   tmp=$(tmp_file) || return 1
   apt_mirror_list_text archive "${arch[@]}" > "$tmp"
   commit_if_changed "$APT_MIRROR_ARCHIVE_LIST" "$tmp" && changed=1
@@ -674,7 +674,7 @@ EOF
   # Record the pre-run state so --purge retires the unit it created instead
   # of leaving a dead file in /etc/systemd/system (the other generated
   # oneshots, setup-network-tuning and setup-io-tuning, already do this).
-  record_original "$unit" setup-cpu-governor.service
+  record_original "$unit" setup-cpu-governor.service || return 1
   if commit_if_changed "$unit" "$tmp"; then
     chmod 644 "$unit"
     systemctl daemon-reload || true
@@ -864,7 +864,7 @@ configure_hostname() {
   if [[ ! -f "${STATE_DIR}/original-hostname" ]]; then
     hostnamectl hostname > "${STATE_DIR}/original-hostname" 2>/dev/null || cat /etc/hostname > "${STATE_DIR}/original-hostname"
   fi
-  record_original /etc/hosts hosts
+  record_original /etc/hosts hosts || return 1
   hostnamectl set-hostname "$host"
   # Keep the local 127.0.1.1 entry in sync; otherwise sudo and hostname -f
   # keep resolving the old name from /etc/hosts after the rename.
@@ -1330,7 +1330,7 @@ ufw_align_sysctl() {
   tmp=$(tmp_file) || return 1
   sed -E "s#^(net/ipv4/conf/(all|default)/log_martians)=.*#\1=${want}#" "$ufw_file" > "$tmp" || return 1
   if ! cmp -s -- "$ufw_file" "$tmp"; then
-    [[ $ufw_file == /etc/ufw/sysctl.conf ]] && record_original "$ufw_file" ufw-sysctl.conf
+    if [[ $ufw_file == /etc/ufw/sysctl.conf ]]; then record_original "$ufw_file" ufw-sysctl.conf || return 1; fi
     cat -- "$tmp" > "$ufw_file"
     info "UFW: log_martians=${want} in ${ufw_file} (ufw reloads this file on every start; it now matches the managed sysctl profile)"
   fi
@@ -1593,11 +1593,25 @@ sysctl_fd_ceiling_apply() {
   return 0
 }
 
+# The vm.min_free_kbytes the kernel sets itself once transparent huge pages
+# are enabled (set_recommended_min_free_kbytes): 11 page blocks of 2 MB per
+# populated zone, Movable and Device excluded, at most 5% of RAM.  0 when
+# the zones cannot be read.
+thp_min_free_kb() { # RAM_MB [ZONEINFO]
+  local zones kb
+  zones=$(awk '/^Node / { z = $4 } $1 == "managed" && $2 > 0 && z != "Movable" && z != "Device" { n++ }
+    END { print n + 0 }' "${2:-/proc/zoneinfo}" 2>/dev/null || true)
+  [[ $zones =~ ^[0-9]+$ ]] || zones=0
+  kb=$(( zones * 22528 ))
+  (( kb > $1 * 1024 / 20 )) && kb=$(( $1 * 1024 / 20 ))
+  printf '%s' "$kb"
+}
+
 configure_sysctl() {
   step "sysctl tweaks"
   record_sysctl_values
-  record_original /etc/sysctl.conf sysctl.conf
-  record_original /etc/sysctl.d/99-sysctl.conf sysctl.d-99-sysctl.conf
+  record_original /etc/sysctl.conf sysctl.conf || return 1
+  record_original /etc/sysctl.d/99-sysctl.conf sysctl.d-99-sysctl.conf || return 1
   # Our previous fd ceilings, read before the file is replaced: a live value
   # equal to them is ours, not the system's (sysctl_fd_system_value).
   local ours_file_max ours_nr_open
@@ -1633,6 +1647,12 @@ configure_sysctl() {
     (( min_free < 67584 ))  && min_free=67584
   else
     (( min_free < 16384 ))  && min_free=16384
+    # The THP setting (configure_io_tuning) makes the kernel raise a lower
+    # value to its own figure a moment later, so 1% here alternated with
+    # that figure on every --optimize.
+    local thp_min_free
+    thp_min_free=$(thp_min_free_kb "$ram_mb")
+    (( min_free < thp_min_free )) && min_free=$thp_min_free
   fi
   (( min_free > 262144 )) && min_free=262144
   # The kernel or the provider may already keep a higher value (KVM memory
@@ -1812,7 +1832,7 @@ EOF
   # boot; otherwise every boot logs "No such file or directory" for bbr/fq/
   # conntrack even though the values are applied later.
   mkdir -p /etc/modules-load.d
-  record_original /etc/modules-load.d/setup-network.conf modules-load-setup-network.conf
+  record_original /etc/modules-load.d/setup-network.conf modules-load-setup-network.conf || return 1
   local -a net_mods=(nf_conntrack)
   [[ $QDISC == fq ]] && net_mods+=(sch_fq)
   [[ $TCP_CC == bbr ]] && net_mods+=(tcp_bbr)
@@ -1829,7 +1849,7 @@ EOF
   # congestion-control module, so it is safe to apply before modules-load.
   # The congestion control stays in the oneshot unit below, which runs after
   # the modules are available.
-  record_original /etc/sysctl.d/90-setup-network.conf sysctl.d-90-setup-network.conf
+  record_original /etc/sysctl.d/90-setup-network.conf sysctl.d-90-setup-network.conf || return 1
   cat > /etc/sysctl.d/90-setup-network.conf <<EOF
 # Managed by setup.sh: keep the ${QDISC} qdisc after systemd-sysctl re-runs.
 # tcp_congestion_control=${TCP_CC} is applied by setup-network-tuning.service
@@ -1879,7 +1899,7 @@ EOF
   # file or directory" on every boot. Apply them from a small oneshot unit
   # after the modules are available instead.
   local net_unit=/etc/systemd/system/setup-network-tuning.service net_unit_tmp
-  record_original "$net_unit" setup-network-tuning.service
+  record_original "$net_unit" setup-network-tuning.service || return 1
   # Rewrite the unit (and reload systemd) only when its content changes, so a
   # repeated --optimize on a converged host touches nothing here.
   net_unit_tmp=$(tmp_file) || die "Could not stage setup-network-tuning.service"
@@ -1902,8 +1922,8 @@ EOF
   # host ends in the same state without deleting the foreign files.
   local final_unit=/etc/systemd/system/setup-sysctl-final.service
   local final_timer=/etc/systemd/system/setup-sysctl-final.timer
-  record_original "$final_unit" setup-sysctl-final.service
-  record_original "$final_timer" setup-sysctl-final.timer
+  record_original "$final_unit" setup-sysctl-final.service || return 1
+  record_original "$final_timer" setup-sysctl-final.timer || return 1
   local final_unit_tmp final_timer_tmp
   final_unit_tmp=$(tmp_file) || die "Could not stage setup-sysctl-final.service"
   final_timer_tmp=$(tmp_file) || die "Could not stage setup-sysctl-final.timer"
@@ -1945,8 +1965,8 @@ configure_io_tuning() {
   local rule=/etc/udev/rules.d/60-setup-io.rules
   class=$(storage_class)
   rot_ra_kb=$(io_rotational_read_ahead_kb "$class")
-  record_original "$unit" setup-io-tuning.service
-  record_original "$rule" udev-60-setup-io.rules
+  record_original "$unit" setup-io-tuning.service || return 1
+  record_original "$rule" udev-60-setup-io.rules || return 1
   cat > "$unit" <<'EOF'
 [Unit]
 Description=Apply transparent-hugepage tuning (setup.sh)
@@ -2029,7 +2049,7 @@ configure_limits() {
   mkdir -p /etc/security/limits.d
   # Record the original drop-in so --purge can put the machine back.  The
   # distribution /etc/security/limits.conf is never touched (1.22.43).
-  record_original "$dropin" limits.d-99-setup.conf
+  record_original "$dropin" limits.d-99-setup.conf || return 1
   [[ -f $limits_src ]] || die "The PAM limits file ${limits_src} is missing from this checkout"
   install -m 644 "$limits_src" "$dropin"
   chmod 644 "$dropin"
