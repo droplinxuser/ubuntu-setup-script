@@ -1015,8 +1015,8 @@ Choices (never secrets) are stored in `/etc/default/setup-tuning`
   and `prev` links and `/usr/local/bin/centrifugo`.  Activated only after
   `checkconfig` and `/health` pass; otherwise the previous binary returns.
 - **Loopback only**: WebSocket `127.0.0.1:8000`, API and `/health`
-  `127.0.0.1:8001`; no firewall rule.  The unit is stopped if it binds
-  anywhere else.
+  `127.0.0.1:8001` (8002 and 8003 for the second process, see "Updates" below);
+  no firewall rule.  The unit is stopped if it binds anywhere else.
 - **Hardened unit** `centrifugo.service`: own system user, no capabilities,
   no writable path, no egress (`IPAddressDeny=any`), `NoExecPaths=/`,
   syscall filter, `MemoryDenyWriteExecute`, `PrivateUsers`.  Reload is
@@ -1036,7 +1036,9 @@ Choices (never secrets) are stored in `/etc/default/setup-tuning`
   with its own such location is left alone.  Changes are tested with
   `nginx -t`, rolled back on failure, then one reload.
 - **XenForo**: between `// BEGIN/END setup.sh centrifugo` in `src/config.php`,
-  `$config['ussAccelerator']['realtime'] = ['apiUrl' => 'http://127.0.0.1:8001/api', 'apiKey' => ..., 'secret' => ..., 'wsUrl' => '', 'audience' => ''];`
+  `$config['ussAccelerator']['realtime'] = ['apiUrl' => 'http://127.0.0.1:8001/api', 'apiKey' => ..., 'secret' => ..., 'wsUrl' => '', 'audience' => '', 'apis' => [...]];`
+  (`apis`: URL and key of both processes, the add-on publishes to each;
+  `apiUrl`: the active one, for an older add-on)
   (checked with `php -l`, owner/mode kept; operator settings outside the
   markers are left alone and named; a closing `?>` at the end of the file is
   removed, and a block found below one is repaired with a warning to rotate
@@ -1083,6 +1085,37 @@ edit proxy hosts).  Test through every hop.
 an admin of any board can sign tokens for the others.  If the boards do not
 trust each other, run one Centrifugo per board (not provided by setup.sh).
 
+**Updates keep websockets open** (1.22.104).  A websocket belongs to one
+process, so an update does not replace the process: the new version starts next
+to it, as `centrifugo-b.service` (or back as `centrifugo.service`), and is
+checked; then nginx sends new connections there, without a reload.  The old
+process keeps its websockets.  The add-on asks each browser, within 10 minutes,
+to open a connection to the new process and only then close the old one.  The
+old process stops when it is empty, at the latest after 4 hours; whoever is
+still connected then reconnects once.
+
+- It needs server-configs-nginx 1.7.44+ and an add-on that publishes to both
+  processes on **every** board of the host (USS Accelerator 1.83.0+; setup.sh
+  reads `REALTIME_SLOTS` in its `Realtime/Config.php`).  Until then `--optimize` **holds a new version
+  back** while websockets are open and says why; with none open it restarts.  An
+  explicit `--centrifugo` restarts in that case.
+- If the new process fails a check, it is stopped and the old one stays as it is.
+- During the 4 hours a further update, or a setting that needs a new process,
+  waits for the next run; `rotate=` is refused.
+- `centrifugo-ports.service` keeps the two ports of the idle process bound
+  without listening, so that no other local account can take them and receive
+  what PHP publishes (with the API key).  It stays off where another program
+  already uses one of them (8002, 8003); remove
+  `/usr/local/lib/setup-centrifugo/ports-foreign` once that has changed.
+- `/usr/local/lib/setup-centrifugo/active-b` exists while the second process is
+  the active one: do not create or remove it by hand.
+- **nginx** reloads and upgrades: the old workers keep their websockets for 4
+  hours (`worker_shutdown_timeout`; 1 hour below 7 GB of RAM) instead of 30
+  seconds.  Each reload leaves the old workers' memory in use for that time.
+- **Still closes every websocket**: a reboot, `--restart-all`, a restart (not a
+  reload) of nginx, `rotate=apikey`.  The first reload after the update to
+  1.22.104 does too, because the old workers still have the 30 seconds.
+
 **Rotation.**  `rotate=secret`: new token secret, the old one stays valid
 24 h 5 min (SIGHUP, config.php rewritten).  `rotate=apikey`: new API key, one
 restart; publishes fail until PHP reads the new config.php (up to 60 s).
@@ -1104,11 +1137,11 @@ Neither is repeated by the `--optimize` of the same run.
 
 **Maintenance.**  `--optimize` (only where setup.sh installed it) re-plans,
 re-wires nginx and config.php and checks `/health`.  The watchdog probes
-`http://127.0.0.1:8001/health`.  `--restart-all` restarts it after Valkey
+`/health` of the active process (port 8001 or 8003).  `--restart-all` restarts it after Valkey
 while nginx is stopped.  `--diagnostics` reports build, binds, limits,
 origins, namespaces (never keys), sockets and the handshake.  With
-`version=latest`, each `--optimize` installs a newer release (nothing
-updates it between runs).
+`version=latest`, each `--optimize` installs a newer release, as described
+under "Updates" (nothing updates it between runs).
 
 **`--purge centrifugo`** removes the unit, binaries, `/usr/local/bin/centrifugo`,
 the vhost includes and config.php blocks (the add-on then turns realtime off).
@@ -1640,8 +1673,8 @@ missing or denied URLs.
 | `/etc/default/setup-tuning` | host facts and feature choices (`NODE_MAJOR`, `PHP_EXT_EXTRA`, ...); tuning pins cleared each run |
 | `/usr/local/lib/setup-nginx/` | `sbin/nginx` (+ `nginx.lto`, `nginx.prev`), `build/build.info`, `staging/`, `html/`, `logs/`, `nginx-build.sh`, `nginx-build.conf` |
 | `/usr/local/lib/setup-php/` | `X.Y/sbin/php-fpm`, `X.Y/bin/php`, `X.Y/build.info` (`pgo=` 0 due, 1 applied, off, `skipped:<noapp\|nonginx\|memory\|disk\|noanswer\|interrupted\|thin>`, `failed:<stage>`; plus `pgo_why`, `pgo_tries`, `pgo_funcs`, `pgo_apps`, `pgo_requests`, `pgo_profile`, `pgo_built`, `pgo_cli=plain`), `X.Y/pgo.profdata` (active PGO profile, 0600, removed with a plain build), `X.Y/exts.want`, `logs/` (last 5 `pgo-X.Y-*.log`), `php-build.sh`, `php-pgo.sh`, `php-build.conf` |
-| `/usr/local/lib/setup-centrifugo/` | `bin/centrifugo-<V>`, `centrifugo` link, `prev`, `build.info`, `prev.info`, `restart-pending`, `logs/`, `centrifugo-build.sh`, `centrifugo-build.conf`; downloads in `/var/cache/setup-centrifugo` |
-| `/etc/centrifugo/secrets.env`, `config.json`, `/etc/default/centrifugo`, `/root/centrifugo-credentials.txt`, `/etc/systemd/system/centrifugo.service` | secrets (0600), config (0640 root:centrifugo), overrides, ACP values (0600), unit |
+| `/usr/local/lib/setup-centrifugo/` | `bin/centrifugo-<V>`, `centrifugo` link, `prev`, `build.info`, `prev.info`, `restart-pending`, `logs/`, `centrifugo-build.sh`, `centrifugo-build.conf`, `hold-ports.pl`, `active-b` (the second process is the active one); downloads in `/var/cache/setup-centrifugo` |
+| `/etc/centrifugo/secrets.env`, `config.json`, `/etc/default/centrifugo`, `/root/centrifugo-credentials.txt`, `/etc/systemd/system/centrifugo.service`, `centrifugo-b.service`, `centrifugo-ports.service` | secrets (0600), config (0640 root:centrifugo), overrides, ACP values (0600), unit |
 | `/usr/local/lib/setup-valkey/` | `bin/`, `lto/`, `build.info`, `prev/`, `logs/`, `valkey-build.sh`, `valkey-build.conf` |
 | `/var/cache/setup-nginx-build`, `setup-php-build`, `setup-valkey-build` | sources for offline CPU-change rebuilds; keep |
 | `/etc/systemd/system/nginx.service`, `phpX.Y-fpm.service`, `valkey-server.service` | service units |

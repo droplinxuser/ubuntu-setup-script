@@ -16,6 +16,8 @@
 #   loopback only                 client WebSocket 127.0.0.1:8000, API and
 #                                 /health on the internal port
 #                                 127.0.0.1:8001; checked after every start
+#                                 (8002 and 8003 for the second slot,
+#                                 lib/centrifugo-slots.sh)
 #   nginx                         "include h5bp/location/xf_centrifugo.conf"
 #                                 between "# BEGIN/END setup.sh centrifugo"
 #                                 in the 443 server block of each XenForo
@@ -26,9 +28,12 @@
 #                                 "// BEGIN/END setup.sh centrifugo"
 #   /root/centrifugo-credentials.txt  0600: the values and the ACP field map
 # A re-run with the same options changes nothing: the same secrets, the
-# same bytes in every file, no restart.  A change reloads the cheapest way:
-# token secrets and namespaces by SIGHUP (sockets survive), anything else by
-# one restart (the sockets it drops are counted first).
+# same bytes in every file, no restart.  A change is applied the cheapest way:
+# token secrets, namespaces and connection_limit by SIGHUP (sockets survive);
+# a new binary or another setting by starting a second process next to the
+# running one (sockets survive, lib/centrifugo-slots.sh); only where that is
+# not possible by one restart (the sockets it drops are counted first), and
+# --optimize holds a new binary back instead while sockets are open.
 #
 # Channels and presence live in the process (Centrifugo's memory engine,
 # the only engine: the Redis engine on Valkey was measured and removed in
@@ -42,8 +47,7 @@ CENTRIFUGO_CREDENTIALS=${CENTRIFUGO_CREDENTIALS:-/root/centrifugo-credentials.tx
 CENTRIFUGO_NGINX_ETC=${CENTRIFUGO_NGINX_ETC:-/etc/nginx}
 CENTRIFUGO_WS_PORT=8000
 CENTRIFUGO_API_PORT=8001
-CENTRIFUGO_API_URL="http://127.0.0.1:${CENTRIFUGO_API_PORT}/api"
-CENTRIFUGO_HEALTH_URL="http://127.0.0.1:${CENTRIFUGO_API_PORT}/health"
+# The API and health addresses of both slots: lib/centrifugo-slots.sh.
 # The add-on's maximum token lifetime (86400 s) plus 5 minutes: a token
 # signed with the old key just before a rotation stays valid to its end.
 CENTRIFUGO_PREV_WINDOW=86700
@@ -77,7 +81,7 @@ CF_HMAC_SECRET="" CF_API_KEY="" CF_HMAC_PREVIOUS="" CF_HMAC_PREVIOUS_UNTIL=""
 CF_SECRETS_STATE=""          # kept | generated | imported
 CENTRIFUGO_ORIGINS=()        # https://name, sorted
 CENTRIFUGO_PROBE_HOST=""     # a name of the block that serves the forum (handshake probe)
-CENTRIFUGO_APPLIED=none      # none | hup | restart | start
+CENTRIFUGO_APPLIED=none      # none | hup | switch | restart | start
 CENTRIFUGO_WIRED=0           # server blocks carrying the managed include
 CENTRIFUGO_XF_BLOCKS=0       # config.php files carrying the managed block
 
@@ -260,21 +264,23 @@ centrifugo_foreign_reason() {
   return 1
 }
 
-# 0 when 127.0.0.1:8000 and :8001 are free or held by our running unit;
-# else 1 with the message in REPLY.
-centrifugo_ports_free() {
-  local pid="" line port owner
+# 0 when a slot's two ports (the active one's by default: 127.0.0.1:8000 and
+# :8001) are free or held by its running unit; else 1 with the message in
+# REPLY.
+centrifugo_ports_free() { # [slot]
+  local pid="" line port owner slot=${1:-$(centrifugo_slot)} ws api u
+  ws=$(centrifugo_slot_ws "$slot") api=$(centrifugo_slot_api "$slot") u=$(centrifugo_slot_unit "$slot")
   REPLY=""
-  centrifugo_unit_is_ours && systemctl is-active --quiet centrifugo 2>/dev/null \
-    && pid=$(systemctl show -p MainPID --value centrifugo 2>/dev/null || true)
+  centrifugo_slot_ours "$slot" && systemctl is-active --quiet "$u" 2>/dev/null \
+    && pid=$(systemctl show -p MainPID --value "$u" 2>/dev/null || true)
   while IFS= read -r line; do
     port=$(awk '{ n = split($4, a, ":"); print a[n] }' <<<"$line")
-    [[ $port == "$CENTRIFUGO_WS_PORT" || $port == "$CENTRIFUGO_API_PORT" ]] || continue
+    [[ $port == "$ws" || $port == "$api" ]] || continue
     owner=$(sed -nE 's/.*pid=([0-9]+).*/\1/p' <<<"$line")
     [[ -n $pid && ( -z $owner || $owner == "$pid" ) ]] && continue
     # takeover=1: the Centrifugo being adopted holds them until our restart.
     [[ ${CENTRIFUGO_TAKEOVER:-0} == 1 && ( -z $owner || $line == *'"centrifugo"'* ) ]] && continue
-    REPLY="port ${port} is already in use (${owner:+pid ${owner}, }$(sed -nE 's/.*users:\(\("([^"]+)".*/\1/p' <<<"$line")); Centrifugo needs 127.0.0.1:${CENTRIFUGO_WS_PORT} and :${CENTRIFUGO_API_PORT}"
+    REPLY="port ${port} is already in use (${owner:+pid ${owner}, }$(sed -nE 's/.*users:\(\("([^"]+)".*/\1/p' <<<"$line")); Centrifugo needs 127.0.0.1:${ws} and :${api}"
     return 1
   done < <(ss -Hltnp 2>/dev/null || true)
   return 0
@@ -533,30 +539,36 @@ centrifugo_render_config() {
   printf '  "debug": { "enabled": false },\n  "usage_stats": { "disabled": true }\n}\n'
 }
 
-# The lines a SIGHUP cannot reload (everything but the token secrets and
-# the namespace objects).  Equal skeletons: HUP is enough.
+# The lines a SIGHUP cannot reload (everything but the token secrets, the
+# namespace objects and, 1.22.104, connection_limit).  Equal skeletons: HUP is
+# enough.
 centrifugo_config_skeleton() { # file
-  grep -vE '^[[:space:]]*("hmac_(previous_)?secret_key|"hmac_previous_secret_key_valid_until|\{ "name": )' "$1" 2>/dev/null || true
+  grep -vE '^[[:space:]]*("hmac_(previous_)?secret_key|"hmac_previous_secret_key_valid_until|"connection_limit|\{ "name": )' "$1" 2>/dev/null || true
 }
 
 # Sockets this node serves, from the API's info method on the internal port
 # (the key goes to curl on stdin, never on its argv).  Empty when unknown.
 centrifugo_connections() {
   [[ -n $CF_API_KEY ]] || return 0
-  curl -sS -m 3 -H @- -H 'Content-Type: application/json' -d '{}' "${CENTRIFUGO_API_URL}/info" \
+  curl -sS -m 3 -H @- -H 'Content-Type: application/json' -d '{}' "http://127.0.0.1:${CENTRIFUGO_ACTIVE_API}/api/info" \
     <<<"X-API-Key: ${CF_API_KEY}" 2>/dev/null \
     | grep -oE '"num_clients":[0-9]+' | awk -F: '{ s += $2 } END { if (NR) print s }' || true
 }
 
-centrifugo_healthy() { curl -fsS -m 2 -o /dev/null "$CENTRIFUGO_HEALTH_URL" 2>/dev/null; }
+centrifugo_healthy() { # [slot], the active one by default
+  local url=$CENTRIFUGO_HEALTH_URL
+  [[ -z ${1:-} ]] || url="http://127.0.0.1:$(centrifugo_slot_api "$1")/health"
+  curl -fsS -m 2 -o /dev/null "$url" 2>/dev/null
+}
 
 # Render, check (the active binary, --strict: an unknown key is an error)
-# and swap config.json; then the cheapest action: nothing, SIGHUP, or one
-# restart (also for a new binary or unit the build step left pending), or
-# the first start.  A configuration that does not come up goes back to the
-# previous file; a new binary that does not goes back to the previous one.
+# and swap config.json; then the cheapest action: nothing, SIGHUP, a switch to
+# the other slot or else one restart (also for a new binary the build step
+# left pending), or the first start.  A configuration that does not come up
+# goes back to the previous file; a new binary that does not goes back to the
+# previous one.
 centrifugo_apply_config() {
-  local new="${CENTRIFUGO_CONFIG%.json}.new.json" bak="${CENTRIFUGO_CONFIG}.prev" class=none n active=0 out
+  local new="${CENTRIFUGO_CONFIG%.json}.new.json" bak="${CENTRIFUGO_CONFIG}.prev" class=none n active=0 out old
   CENTRIFUGO_APPLIED=none
   ( umask 077; centrifugo_render_config > "$new" ) || { rm -f "$new"; return 1; }
   chown root:centrifugo "$new"; chmod 640 "$new"
@@ -578,36 +590,74 @@ centrifugo_apply_config() {
     fi
     mv -f "$new" "$CENTRIFUGO_CONFIG"
   fi
-  systemctl is-active --quiet centrifugo 2>/dev/null && active=1
+  systemctl is-active --quiet "$CENTRIFUGO_UNIT" 2>/dev/null && active=1
   (( ${CENTRIFUGO_BUILD_PENDING:-0} )) && class=restart
+  # A held run leaves an installed binary waiting; a start or restart for
+  # another reason runs it, so its rollback has to work then too.
+  [[ -f $CENTRIFUGO_BUILD_MARKER && ( $class == restart || $active == 0 ) ]] && CENTRIFUGO_BUILD_PENDING=1
+  old=$(centrifugo_drain_slot)
   if (( ! active )); then
-    systemctl reset-failed centrifugo >/dev/null 2>&1 || true
-    systemctl start centrifugo 2>/dev/null || true
+    systemctl reset-failed "$CENTRIFUGO_UNIT" >/dev/null 2>&1 || true
+    systemctl start "$CENTRIFUGO_UNIT" 2>/dev/null || true
     # Enabled here, with a checked config in place (never by the build step
-    # before one exists); a masked unit stays masked.
-    [[ $(systemctl is-enabled centrifugo 2>/dev/null || true) == masked ]] \
-      || systemctl enable centrifugo.service >/dev/null 2>&1 || true
+    # before one exists); a masked unit stays masked.  Both slots: their start
+    # conditions pick the one that runs.
+    for n in centrifugo centrifugo-b; do
+      [[ $n == centrifugo-b ]] && ! centrifugo_slot_ours b && continue
+      [[ $(systemctl is-enabled "$n" 2>/dev/null || true) == masked ]] \
+        || systemctl enable "${n}.service" >/dev/null 2>&1 || true
+    done
     CENTRIFUGO_APPLIED=start
+  elif [[ $class == restart && -n ${old:-${CENTRIFUGO_DRAIN_SEEN:-}} ]]; then
+    # The idle slot is still in use, or was when this run decided not to
+    # switch: the change waits for the next run.
+    old=${old:-$CENTRIFUGO_DRAIN_SEEN}
+    if [[ -f $bak ]]; then
+      mv -f "$bak" "$CENTRIFUGO_CONFIG"
+      cf_warn "the changed configuration is not applied yet: the previous update still empties $(centrifugo_slot_unit "$old").service ($(centrifugo_slot_sockets "$old") websockets); run this again once it has stopped"
+      # config.php must not get a token secret that no process knows.
+      if [[ $(cat "$CENTRIFUGO_CONFIG") != *"\"${CF_HMAC_SECRET}\""* ]]; then
+        cf_warn "the token secret in ${CENTRIFUGO_SECRETS} is not in use yet either; config.php keeps the old one"
+        return 1
+      fi
+    fi
+    return 0
+  elif [[ $class == restart && ${CENTRIFUGO_SWITCH:-0} == 1 ]]; then
+    if centrifugo_switch; then
+      CENTRIFUGO_APPLIED=switch
+      centrifugo_build_settled
+      rm -f "$bak"
+      return 0
+    fi
+    # The running process never saw the new files; put the old ones back for
+    # its next start.
+    [[ ! -f $bak ]] || mv -f "$bak" "$CENTRIFUGO_CONFIG"
+    (( ! ${CENTRIFUGO_BUILD_PENDING:-0} )) || centrifugo_build_rollback info keep || true
+    return 1
   else
     # --kill-who: systemd 249 (22.04) has no --kill-whom (252+ takes both).
     # A signal not delivered is never reported as a reload: restart.
     if [[ $class == hup ]]; then
-      if systemctl kill --kill-who=main --signal=HUP centrifugo.service 2>/dev/null; then
+      centrifugo_raise_nofile || true
+      if systemctl kill --kill-who=main --signal=HUP "${CENTRIFUGO_UNIT}.service" 2>/dev/null; then
         CENTRIFUGO_APPLIED=hup
+        # The slot being emptied reads the same file and serves the same tokens.
+        [[ -z $old ]] || systemctl kill --kill-who=main --signal=HUP "$(centrifugo_slot_unit "$old").service" 2>/dev/null || true
       else
-        cf_warn "SIGHUP was not delivered to centrifugo.service; restarting instead"
+        cf_warn "SIGHUP was not delivered to ${CENTRIFUGO_UNIT}.service; restarting instead"
         class=restart
       fi
     fi
     if [[ $class == restart ]]; then
       n=$(centrifugo_connections)
       cf_note "restarting (drops ${n:-the open} sockets; browsers reconnect)"
-      systemctl restart centrifugo 2>/dev/null || true
+      systemctl restart "$CENTRIFUGO_UNIT" 2>/dev/null || true
       CENTRIFUGO_APPLIED=restart
     fi
   fi
   if [[ $CENTRIFUGO_APPLIED == none ]] || wait_for_cmd 10 centrifugo_healthy; then
-    [[ $CENTRIFUGO_APPLIED == none ]] || centrifugo_build_settled
+    # Not after a SIGHUP: the process is still the previous binary.
+    [[ $CENTRIFUGO_APPLIED != restart && $CENTRIFUGO_APPLIED != start ]] || centrifugo_build_settled
     rm -f "$bak"
     return 0
   fi
@@ -620,8 +670,8 @@ centrifugo_apply_config() {
     mv -f "$bak" "$CENTRIFUGO_CONFIG"
     # The failed restarts above can have hit StartLimitBurst: systemd would
     # refuse this one and leave the good config on disk, never started.
-    systemctl reset-failed centrifugo >/dev/null 2>&1 || true
-    systemctl restart centrifugo 2>/dev/null || true
+    systemctl reset-failed "$CENTRIFUGO_UNIT" >/dev/null 2>&1 || true
+    systemctl restart "$CENTRIFUGO_UNIT" 2>/dev/null || true
     wait_for_cmd 10 centrifugo_healthy \
       && { cf_warn "Centrifugo did not answer with the new configuration; the previous one is back (journalctl -u centrifugo)"; return 1; }
   fi
@@ -629,25 +679,27 @@ centrifugo_apply_config() {
   return 1
 }
 
-# The unit's process listens on 127.0.0.1:8000 and :8001 and nowhere else
-# (an /etc/default/centrifugo override of CENTRIFUGO_HTTP_SERVER_ADDRESS
+# A slot's process (the active one's by default) listens on its two loopback
+# ports (127.0.0.1:8000 and :8001) and nowhere else (an
+# /etc/default/centrifugo override of CENTRIFUGO_HTTP_SERVER_ADDRESS
 # to a wildcard or public address included).  Anything else stops
 # the unit and fails the step.
-centrifugo_assert_loopback() {
-  local pid addr bad="" seen="" _
-  pid=$(systemctl show -p MainPID --value centrifugo 2>/dev/null || true)
-  [[ $pid =~ ^[1-9][0-9]*$ ]] || { cf_warn "centrifugo.service has no main process"; return 1; }
+centrifugo_assert_loopback() { # [slot]
+  local pid addr bad="" seen="" _ slot=${1:-$(centrifugo_slot)} ws api u
+  ws=$(centrifugo_slot_ws "$slot") api=$(centrifugo_slot_api "$slot") u=$(centrifugo_slot_unit "$slot")
+  pid=$(systemctl show -p MainPID --value "$u" 2>/dev/null || true)
+  [[ $pid =~ ^[1-9][0-9]*$ ]] || { cf_warn "${u}.service has no main process"; return 1; }
   for _ in $(seq 1 20); do
     seen=$(ss -Hltnp 2>/dev/null | awk -v p="pid=${pid}," 'index($0, p) { print $4 }' | sort -u || true)
-    [[ $seen == *"127.0.0.1:${CENTRIFUGO_WS_PORT}"* && $seen == *"127.0.0.1:${CENTRIFUGO_API_PORT}"* ]] && break
+    [[ $seen == *"127.0.0.1:${ws}"* && $seen == *"127.0.0.1:${api}"* ]] && break
     sleep 0.5
   done
   for addr in $seen; do
-    case $addr in "127.0.0.1:${CENTRIFUGO_WS_PORT}"|"127.0.0.1:${CENTRIFUGO_API_PORT}") ;; *) bad+="${addr} " ;; esac
+    case $addr in "127.0.0.1:${ws}"|"127.0.0.1:${api}") ;; *) bad+="${addr} " ;; esac
   done
-  if [[ -n $bad || $seen != *"127.0.0.1:${CENTRIFUGO_API_PORT}"* || $seen != *"127.0.0.1:${CENTRIFUGO_WS_PORT}"* ]]; then
-    systemctl stop centrifugo 2>/dev/null || true
-    cf_warn "listening on ${bad:-${seen:-nothing}} instead of 127.0.0.1:${CENTRIFUGO_WS_PORT} and :${CENTRIFUGO_API_PORT} only: stopped (check ${CENTRIFUGO_DEFAULTS})"
+  if [[ -n $bad || $seen != *"127.0.0.1:${api}"* || $seen != *"127.0.0.1:${ws}"* ]]; then
+    systemctl stop "$u" 2>/dev/null || true
+    cf_warn "listening on ${bad:-${seen:-nothing}} instead of 127.0.0.1:${ws} and :${api} only: stopped (check ${CENTRIFUGO_DEFAULTS})"
     return 1
   fi
   return 0
@@ -777,8 +829,10 @@ centrifugo_nginx_unwire() { centrifugo_nginx_apply unwire; }
 
 # ---------------------------------------------------------------- XenForo
 centrifugo_xf_line() {
-  printf "\$config['ussAccelerator']['realtime'] = ['apiUrl' => '%s', 'apiKey' => '%s', 'secret' => '%s', 'wsUrl' => '', 'audience' => ''];" \
-    "$CENTRIFUGO_API_URL" "$CF_API_KEY" "$CF_HMAC_SECRET"
+  # 'apis' (1.22.104): both slots, always.  The add-on publishes to each
+  # (1.83.0+).  An older one ignores the key and uses 'apiUrl', the active slot.
+  printf "\$config['ussAccelerator']['realtime'] = ['apiUrl' => '%s', 'apiKey' => '%s', 'secret' => '%s', 'wsUrl' => '', 'audience' => '', %s];" \
+    "$CENTRIFUGO_ACTIVE_API_URL" "$CF_API_KEY" "$CF_HMAC_SECRET" "$(centrifugo_xf_apis)"
 }
 centrifugo_xf_block_text() {
   printf '%s\n' "${CENTRIFUGO_XF_BEGIN} (setup.sh --centrifugo; values from ${CENTRIFUGO_SECRETS})"
@@ -844,7 +898,7 @@ centrifugo_xf_apply() { # write|remove
       body=$(<"$orig")
       [[ $body == *"$CF_API_KEY"* ]] || miss+="apiKey "
       [[ $body == *"$CF_HMAC_SECRET"* ]] || miss+="secret "
-      [[ $body == *"$CENTRIFUGO_API_URL"* ]] || miss+="apiUrl "
+      [[ $body == *"$(centrifugo_xf_apis)"* || $body == *apiUrl*"$CENTRIFUGO_ACTIVE_API_URL"* ]] || miss+="apiUrl "
       if [[ -n $miss ]]; then
         cf_warn "${conf} sets \$config['ussAccelerator']['realtime'] itself; not changed.  Values that differ from this Centrifugo: ${miss% } (see ${CENTRIFUGO_CREDENTIALS})"
       fi
@@ -934,14 +988,14 @@ centrifugo_credentials_text() {
   printf '# Centrifugo for the USS Accelerator add-on (setup.sh --centrifugo).\n'
   printf '# Secret: keep this file 0600.  Source of truth: %s.\n\n' "$CENTRIFUGO_SECRETS"
   printf 'Centrifugo     v%s\n' "${v:-?}"
-  printf 'WebSocket      127.0.0.1:%s, browsers: wss://<forum host>/connection/websocket\n' "$CENTRIFUGO_WS_PORT"
-  printf 'API, health    127.0.0.1:%s (never proxied)\n' "$CENTRIFUGO_API_PORT"
+  printf 'WebSocket      127.0.0.1:%s or :8002, browsers: wss://<forum host>/connection/websocket\n' "$CENTRIFUGO_WS_PORT"
+  printf 'API, health    127.0.0.1:%s or :8003 (never proxied; PHP publishes to both)\n' "$CENTRIFUGO_API_PORT"
   printf 'Origins        %s\n' "${CENTRIFUGO_ORIGINS[*]:-(none yet: re-run setup.sh --centrifugo once the add-on and its vhost exist)}"
   printf 'Namespaces     %s, each with its <prefix>_typing twin (ussAccRealtimeChannelPrefix must equal one of the prefixes)\n\n' "${CENTRIFUGO_PREFIXES//,/ }"
   printf 'src/config.php (setup.sh writes it between "%s" and "%s" with xf=auto):\n' "$CENTRIFUGO_XF_BEGIN" "$CENTRIFUGO_XF_END"
   printf '%s\n\n' "$(centrifugo_xf_line)"
   printf 'Or ACP > Options > USS Accelerator:\n'
-  printf '  ussAccRealtimeApiUrl          %s\n' "$CENTRIFUGO_API_URL"
+  printf '  ussAccRealtimeApiUrl          %s\n' "$CENTRIFUGO_ACTIVE_API_URL"
   printf '  ussAccRealtimeApiKey          %s\n' "$CF_API_KEY"
   printf '  ussAccRealtimeSecret          %s\n' "$CF_HMAC_SECRET"
   printf '  ussAccRealtimeWsUrl           (empty: same origin)\n'
@@ -1024,7 +1078,9 @@ centrifugo_takeover_prepare() {
 # not serving as configured.
 centrifugo_converge() { # install|optimize
   CF_CTX=$1
-  local out=info rc=0
+  local out=info rc=0 n
+  # An earlier step may have switched slots in a subshell of its own.
+  centrifugo_slot_use
   [[ $CF_CTX == optimize ]] && out=opt_report
   centrifugo_opts_resolve
   # --optimize re-applies the recorded or SETUP_CENTRIFUGO_* values: the
@@ -1037,18 +1093,27 @@ centrifugo_converge() { # install|optimize
     cf_warn "existing Centrifugo not managed by setup.sh (${REPLY}); takeover=1 adopts it (keeps its secrets)"; return 1
   fi
   centrifugo_ports_free || { cf_warn "$REPLY"; return 1; }
+  centrifugo_slots_repair
+  # Two processes, one set of secrets: the one being emptied would keep the old.
+  if [[ -n ${CENTRIFUGO_ROTATE:-} && -n $(centrifugo_drain_slot) ]]; then
+    n=$(centrifugo_slot_unit "$(centrifugo_drain_slot)")
+    cf_warn "rotate=${CENTRIFUGO_ROTATE}: the previous update still empties ${n}.service; run this again once it has stopped (now: systemctl stop ${n}, which closes its websockets; browsers reconnect)"; return 1
+  fi
   centrifugo_takeover_prepare
   # A takeover imports from the foreign config.json before ours replaces it.
   [[ -d $CENTRIFUGO_ETC ]] || install -d -o root -g root -m 750 "$CENTRIFUGO_ETC"
   centrifugo_secrets_ensure || return 1
-  centrifugo_build_ensure full "$CF_CTX" "$out" || return 1
+  centrifugo_slots_plan
+  centrifugo_build_ensure "$( (( CENTRIFUGO_HOLD )) && echo hold || echo full)" "$CF_CTX" "$out" || return 1
   centrifugo_origins_detect
   (( ${#CENTRIFUGO_ORIGINS[@]} )) \
     || cf_warn "no origin found (no XenForo vhost runs the add-on, and no domain= was given): browsers are refused until one exists"
   centrifugo_apply_config || return 1
   centrifugo_assert_loopback || return 1
+  centrifugo_ports_hold
   case $CENTRIFUGO_APPLIED in
     none) cf_note "configuration unchanged (no reload)" ;;
+    switch) cf_note "updated without closing a websocket; answering ${CENTRIFUGO_HEALTH_URL}" ;;
     hup) cf_note "token secrets / namespaces reloaded by SIGHUP (open sockets kept)" ;;
     restart|start) cf_note "${CENTRIFUGO_APPLIED}ed; answering ${CENTRIFUGO_HEALTH_URL}" ;;
   esac
@@ -1111,10 +1176,10 @@ centrifugo_purge() {
 centrifugo_status() {
   local v state=OK ns
   v=$(centrifugo_build_info_get centrifugo)
-  systemctl is-active --quiet centrifugo 2>/dev/null || state=DOWN
+  systemctl is-active --quiet "$CENTRIFUGO_UNIT" 2>/dev/null || state=DOWN
   ns=${CENTRIFUGO_PREFIXES:-xf}
   printf 'centrifugo  %s  %s  ws 127.0.0.1:%s / api 127.0.0.1:%s  ns=%s  origins=%s  vhosts=%s  xf=%s  creds=%s' \
-    "$state" "${v:-?}" "$CENTRIFUGO_WS_PORT" "$CENTRIFUGO_API_PORT" "$ns" \
+    "$state" "${v:-?}" "$CENTRIFUGO_ACTIVE_WS" "$CENTRIFUGO_ACTIVE_API" "$ns" \
     "${#CENTRIFUGO_ORIGINS[@]}" "$CENTRIFUGO_WIRED" "$CENTRIFUGO_XF_BLOCKS" "$CENTRIFUGO_CREDENTIALS"
 }
 
@@ -1131,7 +1196,7 @@ centrifugo_plan() {
   [[ $CENTRIFUGO_ROTATE == apikey ]] && secrets+=', API key rotated (one restart)'
   while IFS= read -r r; do roots=$(( roots + 1 )); done < <(centrifugo_xf_roots 2>/dev/null)
   printf '  %-10s %s\n' "" "$(centrifugo_build_plan 2>/dev/null || true)"
-  printf '  %-10s unit %s (hardened, no egress, no writable path), user centrifugo\n' "" "$CENTRIFUGO_UNIT_FILE"
+  printf '  %-10s unit %s (hardened, no egress, no writable path), user centrifugo; an update starts a second process (centrifugo-b.service, 8002/8003) and keeps open websockets on the old one\n' "" "$CENTRIFUGO_UNIT_FILE"
   printf '  %-10s ws 127.0.0.1:%s, api/health 127.0.0.1:%s; memory engine\n' "" "$CENTRIFUGO_WS_PORT" "$CENTRIFUGO_API_PORT"
   printf '  %-10s secrets %s: HMAC_SECRET, API_KEY in %s\n' "" "$secrets" "$CENTRIFUGO_SECRETS"
   printf '  %-10s origins %s; namespaces %s (each with its _typing twin)\n' "" "$( [[ $CENTRIFUGO_DOMAINS == auto ]] && echo "auto (server_name of the add-on's XenForo vhosts)" || echo "$CENTRIFUGO_DOMAINS")" "${CENTRIFUGO_PREFIXES//,/ }"

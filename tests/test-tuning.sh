@@ -805,7 +805,7 @@ check "sshd port discovery always returns at least one numeric port" ssh_ports_o
 # outbound connection before the service rebinds it.  The Anubis metrics port
 # (8240) is no longer reserved: Anubis support was removed in 1.21.62.
 check "ip_local_reserved_ports covers the service ports" \
-  bash -c 'sed -n "/^configure_sysctl()/,/^}/p" "$1" | grep -E "^[[:space:]]*reserved_ports=" | grep -qF "3306 6379 8000 8001 9000 9200 9300"' _ "$ROOT/lib/os.sh"
+  bash -c 'sed -n "/^configure_sysctl()/,/^}/p" "$1" | grep -E "^[[:space:]]*reserved_ports=" | grep -qF "3306 6379 8000 8001 8002 8003 9000 9200 9300"' _ "$ROOT/lib/os.sh"
 check "ip_local_reserved_ports no longer reserves the Anubis metrics port" \
   bash -c 'sed -n "/^configure_sysctl()/,/^}/p" "$1" | grep -E "^[[:space:]]*reserved_ports=" | grep -q "8240" && exit 1; exit 0' _ "$ROOT/lib/os.sh"
 
@@ -8046,17 +8046,21 @@ unset -f cf_nginx_delta cf_booking
 # server-configs-nginx 1.7.8: the upstream, one exact location and the lean
 # WebSocket include.
 check_tree "centrifugo nginx: upstream xf_centrifugo is 127.0.0.1:8000, no keepalive" \
-  bash -c 'b=$(awk "/^upstream xf_centrifugo/,/^}/" "$1/http.d/xf_centrifugo.conf"); grep -qE "^ +server 127\.0\.0\.1:8000;" <<<"$b" && ! grep -q keepalive <<<"$b"' _ "$NGINX_TREE"
+  bash -c 'b=$(awk "/^upstream xf_centrifugo /,/^}/" "$1/http.d/xf_centrifugo.conf"); grep -qE "^ +server 127\.0\.0\.1:8000 max_fails=0;" <<<"$b" && ! grep -q keepalive <<<"$b"' _ "$NGINX_TREE"
+check_tree "centrifugo nginx: slot B's upstream is 127.0.0.1:8002; each slot is the other's backup (1.7.44)" \
+  bash -c 'f=$1/http.d/xf_centrifugo.conf; b=$(awk "/^upstream xf_centrifugo_b /,/^}/" "$f"); grep -qE "^ +server 127\.0\.0\.1:8002 max_fails=0;" <<<"$b" && grep -qE "^ +server 127\.0\.0\.1:8000 max_fails=0 backup;" <<<"$b" && [[ $(grep -cE "^ +server 127\.0\.0\.1:8002 max_fails=0 backup;" "$f") == 1 ]]' _ "$NGINX_TREE"
+check_tree "centrifugo nginx: both locations look for the marker the slots module writes (1.7.44)" \
+  bash -c '[[ $(grep -cxF "    if (-e /usr/local/lib/setup-centrifugo/active-b) { set \$xf_centrifugo_slot xf_centrifugo_b; }" "$1/h5bp/location/xf_centrifugo.conf") == 2 ]]' _ "$NGINX_TREE"
 check_tree "centrifugo nginx: one exact GET-only location with the lean include and no header of its own" \
-  bash -c 'f=$1/h5bp/location/xf_centrifugo.conf; grep -qx "location = /connection/websocket {" "$f" && grep -qx "    if (\$request_method != GET) { return 405; }" "$f" && grep -qx "    include h5bp/proxy_ws_lean.conf;" "$f" && grep -qx "    proxy_pass http://xf_centrifugo;" "$f" && ! grep -qE "^[^#]*proxy_set_header" "$f"' _ "$NGINX_TREE"
+  bash -c 'f=$1/h5bp/location/xf_centrifugo.conf; grep -qx "location = /connection/websocket {" "$f" && grep -qx "    if (\$request_method != GET) { return 405; }" "$f" && grep -qx "    include h5bp/proxy_ws_lean.conf;" "$f" && grep -qx "    proxy_pass http://\$xf_centrifugo_slot;" "$f" && ! grep -qE "^[^#]*proxy_set_header" "$f"' _ "$NGINX_TREE"
 check_tree "centrifugo nginx: HTTP streaming is one exact POST-only location with a 16k body (1.7.36)" \
-  bash -c 'b=$(awk "/^location = \/connection\/http_stream \{/,/^}/" "$1/h5bp/location/xf_centrifugo.conf"); grep -qx "    if (\$request_method != POST) { return 405; }" <<<"$b" && grep -qx "    client_max_body_size 16k;" <<<"$b" && grep -qx "    proxy_pass http://xf_centrifugo;" <<<"$b"' _ "$NGINX_TREE"
+  bash -c 'b=$(awk "/^location = \/connection\/http_stream \{/,/^}/" "$1/h5bp/location/xf_centrifugo.conf"); grep -qx "    if (\$request_method != POST) { return 405; }" <<<"$b" && grep -qx "    client_max_body_size 16k;" <<<"$b" && grep -qx "    proxy_pass http://\$xf_centrifugo_slot;" <<<"$b"' _ "$NGINX_TREE"
 check_tree "centrifugo nginx: proxy_ws_lean.conf sends exactly proxy_ws.conf's headers" \
   bash -c 'diff <(grep -E "^proxy_set_header" "$1/h5bp/proxy_ws.conf") <(grep -E "^proxy_set_header" "$1/h5bp/proxy_ws_lean.conf") >/dev/null' _ "$NGINX_TREE"
 check_tree "centrifugo nginx: the lean tunnel buffer is 8k, no proxy_buffers / busy size" \
   bash -c 'grep -qx "proxy_buffer_size 8k;" "$1/h5bp/proxy_ws_lean.conf" && ! grep -qE "^proxy_(buffers|busy_buffers_size)" "$1/h5bp/proxy_ws_lean.conf"' _ "$NGINX_TREE"
-check_tree "centrifugo nginx: no /connection/ prefix location and nothing proxies the API port 8001" \
-  bash -c '! grep -rhE "^[^#]*location[[:space:]]+(\^~[[:space:]]+)?/connection/?[[:space:]]*\{" "$1/h5bp" "$1/conf.d" "$1/http.d" && ! grep -rhE "^[^#]*127\.0\.0\.1:8001" "$1/h5bp" "$1/conf.d" "$1/http.d"' _ "$NGINX_TREE"
+check_tree "centrifugo nginx: no /connection/ prefix location and nothing proxies the API ports 8001 and 8003" \
+  bash -c '! grep -rhE "^[^#]*location[[:space:]]+(\^~[[:space:]]+)?/connection/?[[:space:]]*\{" "$1/h5bp" "$1/conf.d" "$1/http.d" && ! grep -rhE "^[^#]*127\.0\.0\.1:800[13]" "$1/h5bp" "$1/conf.d" "$1/http.d"' _ "$NGINX_TREE"
 check_tree "centrifugo nginx: the XenForo template carries the include commented out" \
   grep -qx '    #include h5bp/location/xf_centrifugo.conf;' "$NGINX_TREE/conf.d/templates/sample_xf.conf"
 

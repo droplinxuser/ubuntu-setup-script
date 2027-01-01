@@ -1321,6 +1321,12 @@ swap_back() {
 #     only the new workers accept; probe 127.0.0.1;
 #  4. QUIT the old master.  systemd (Type=forking, PIDFile) re-reads the pid
 #     file when its main process exits and follows the new master.
+#  5. Its workers keep open websockets for hours with Centrifugo (1.22.104,
+#     worker_shutdown_timeout), and the old master would wait for them: until
+#     then `systemctl reload nginx` signals it and changes nothing, and no
+#     other upgrade (BOLT, five minutes later) can start.  So after 3 s it is
+#     killed, alone; its workers finish by themselves and stay in the unit's
+#     control group (systemctl stop ends them).
 # Rollback before 4: HUP the old master (new workers on the old binary),
 # QUIT the new one; nginx renames nginx.pid.oldbin back when the new master
 # exits.  Status 1 after a rollback.
@@ -1359,9 +1365,13 @@ upgrade_master() { # old-pid
     return 1
   fi
   kill -QUIT "$old" 2>/dev/null || true
-  # The old master exits once its draining workers are done
-  # (worker_shutdown_timeout 30 s in server-configs-nginx).
-  for (( i = 0; i < 400; i++ )); do kill -0 "$old" 2>/dev/null || break; sleep 0.1; done
+  for (( i = 0; i < 30; i++ )); do kill -0 "$old" 2>/dev/null || break; sleep 0.1; done
+  if kill -0 "$old" 2>/dev/null; then
+    kill -KILL "$old" 2>/dev/null || true
+    for (( i = 0; i < 50; i++ )); do kill -0 "$old" 2>/dev/null || break; sleep 0.1; done
+    # Killed, it could not remove its own pid file.
+    [[ $(cat "$PIDFILE.oldbin" 2>/dev/null || true) != "$old" ]] || rm -f "$PIDFILE.oldbin"
+  fi
   for (( i = 0; i < 50; i++ )); do
     main=$(systemctl show -p MainPID --value nginx.service 2>/dev/null || true)
     [[ $main == "$new" ]] && break

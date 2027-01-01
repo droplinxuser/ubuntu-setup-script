@@ -8,6 +8,29 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.104 (2027-01-02)
+
+nginx tree 1.7.44 (from 1.7.43).
+
+- **A Centrifugo update no longer closes the open websockets.**  The new version
+  starts as a second process, nginx sends new connections there without a reload,
+  and the old process keeps its websockets until the browsers have moved over, at
+  most 4 hours.  If the new process fails a check, the old one stays untouched.
+  Needs USS Accelerator 1.83.0+, which publishes to both processes.
+- **Until every board on the host has that version, `--optimize` holds a new
+  Centrifugo version back** while websockets are open, and says why.  Before, it
+  restarted Centrifugo and dropped all of them.
+- **nginx reloads and upgrades keep websockets open** on hosts with Centrifugo: old
+  workers get 4 hours (1 hour below 7 GB of RAM) instead of 30 seconds.  Their
+  memory stays in use meanwhile.  The reload that brings this in still closes them.
+- The nginx upgrade no longer waits for the old master while its workers still hold
+  connections; otherwise reloads would have had no effect until it was gone.
+- A changed `conns=` is applied by SIGHUP; a changed unit text no longer restarts
+  Centrifugo.
+- `--diagnostics` masks the API keys in the new `apis` list of config.php.
+- New `centrifugo-ports.service`: keeps the ports of the idle process from other
+  local accounts, which could otherwise receive the API key from PHP.
+
 ## 1.22.103 (2027-01-01)
 
 - `--php ext=imagick`: ImageMagick 7.1.2-39 builds again. That release added an

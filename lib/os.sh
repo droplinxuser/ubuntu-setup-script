@@ -1725,11 +1725,11 @@ configure_sysctl() {
   (( ram_mb / 4 < 1024 )) && shmmax=$(( ram_mb / 4 * 1048576 ))
   shmall=$(( shmmax / 4096 ))
   # The widened ephemeral range covers the service ports; reserve them so an
-  # outbound connection can never take 3306/6379/8000/8001 (Centrifugo)/9000/9200 before a restart
+  # outbound connection can never take 3306/6379/8000-8003 (Centrifugo)/9000/9200 before a restart
   # binds.  9000 is the supported PHP-FPM TCP listener (the installer uses a
   # Unix socket, but an adopted host may keep 127.0.0.1:9000).
   local reserved_ports
-  reserved_ports=$(printf '%s\n' 3306 6379 8000 8001 9000 9200 9300 "$(sshd_listen_ports)" \
+  reserved_ports=$(printf '%s\n' 3306 6379 8000 8001 8002 8003 9000 9200 9300 "$(sshd_listen_ports)" \
     | grep -E '^[0-9]+$' | awk '$1 >= 1024' | sort -nu | paste -sd, -)
   # Busy dedicated hosts with several queues drain more packets per softirq
   # pass; a VPS shares its hypervisor queue and keeps the kernel default.
@@ -2282,7 +2282,7 @@ host_serves_traffic() {
   local n
   n=$(systemctl list-units --type=service --state=active --no-legend --plain \
         nginx.service mariadb.service valkey-server.service elasticsearch.service \
-        'php*-fpm.service' centrifugo.service anubis.service 2>/dev/null | grep -c . || true)
+        'php*-fpm.service' centrifugo.service centrifugo-b.service anubis.service 2>/dev/null | grep -c . || true)
   (( ${n:-0} > 0 ))
 }
 

@@ -3527,14 +3527,15 @@ verify_optimized_services() {
     fi
     opt_log_errors elasticsearch Elasticsearch
   fi
-  if [[ " ${OPT_DETECTED[*]} " == *" centrifugo "* ]] && systemctl is-active --quiet centrifugo; then
+  centrifugo_slot_use   # the step ran in a subshell and may have switched
+  if [[ " ${OPT_DETECTED[*]} " == *" centrifugo "* ]] && systemctl is-active --quiet "$CENTRIFUGO_UNIT"; then
     if centrifugo_healthy; then
       opt_report "- Centrifugo: active and answering \`${CENTRIFUGO_HEALTH_URL}\`"
     else
       opt_report "- Centrifugo: **FAILED** active but \`${CENTRIFUGO_HEALTH_URL}\` did not answer"
       rc=1
     fi
-    opt_log_errors centrifugo Centrifugo
+    opt_log_errors "$CENTRIFUGO_UNIT" Centrifugo
   fi
   (( rc == 0 )) || opt_report "- Result: **one or more health checks failed**"
   return "$rc"
@@ -3546,7 +3547,7 @@ verify_optimized_services() {
 # (nginx, PHP-FPM) keeps it.
 opt_watched_units() {
   local u
-  for u in nginx mariadb valkey-server elasticsearch anubis centrifugo; do
+  for u in nginx mariadb valkey-server elasticsearch anubis centrifugo centrifugo-b; do
     printf '%s.service\n' "$u"
   done
   systemctl list-units --type=service --all --no-legend --plain 'php*-fpm.service' 2>/dev/null \
@@ -3876,7 +3877,7 @@ optimize_plan() {
   fi
   if [[ " ${OPT_DETECTED[*]} " == *" centrifugo "* ]]; then
     # The same lines as --centrifugo --dry-run, from the recorded choices.
-    printf '  Centrifugo: re-plan, re-render and apply the cheapest way (nothing, SIGHUP or one restart)\n'
+    printf '  Centrifugo: re-plan, re-render and apply the cheapest way (nothing, SIGHUP, or a second process that takes the new connections)\n'
     centrifugo_plan
   fi
   if [[ " ${OPT_DETECTED[*]} " == *" elastic "* ]]; then

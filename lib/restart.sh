@@ -36,7 +36,7 @@ restart_all_plan() {
   cache_unit=$(active_cache_unit)
   [[ -n $cache_unit ]] && active+=("$cache_unit")
   systemctl is-active --quiet elasticsearch 2>/dev/null && active+=(elasticsearch)
-  centrifugo_unit_is_ours && systemctl is-active --quiet centrifugo 2>/dev/null && active+=(centrifugo)
+  centrifugo_unit_is_ours && systemctl is-active --quiet "$CENTRIFUGO_UNIT" 2>/dev/null && active+=("$CENTRIFUGO_UNIT")
   active+=("${php_units[@]}")
   printf '\n%sDRY RUN%s - restart-all scan only, no changes will be made.\n' "$C_BOLD" "$C_RESET"
   printf 'Detected installed: %s\n' "${OPT_DETECTED[*]:-none}"
@@ -86,10 +86,10 @@ run_restart_all() {
   [[ -n $unit ]] && cache_units+=("$unit")
   systemctl is-active --quiet elasticsearch 2>/dev/null && elastic_active=1
   systemctl is-active --quiet mariadb 2>/dev/null && mariadb_active=1
-  centrifugo_unit_is_ours && systemctl is-active --quiet centrifugo 2>/dev/null && cf_active=1
+  centrifugo_unit_is_ours && systemctl is-active --quiet "$CENTRIFUGO_UNIT" 2>/dev/null && cf_active=1
 
   # Report installed-but-inactive units without starting them.
-  for unit in nginx mariadb valkey-server centrifugo elasticsearch; do
+  for unit in nginx mariadb valkey-server "$CENTRIFUGO_UNIT" elasticsearch; do
     if ! systemctl is-active --quiet "$unit" 2>/dev/null \
        && systemctl cat "$unit" >/dev/null 2>&1; then
       info "Skipping ${unit}: installed but inactive"
@@ -120,9 +120,12 @@ run_restart_all() {
   done
   # Centrifugo after the other services, while nginx is stopped
   # (no member reconnects into the restart); its /health within 10 s.
+  # Every socket is closed by now: a previous process still being emptied
+  # (lib/centrifugo-slots.sh) ends here too.
   if (( cf_active )); then
-    if systemctl restart centrifugo 2>/dev/null && wait_for_cmd 10 centrifugo_healthy; then
-      info "Restarted centrifugo"
+    centrifugo_drain_abort
+    if systemctl restart "$CENTRIFUGO_UNIT" 2>/dev/null && wait_for_cmd 10 centrifugo_healthy; then
+      info "Restarted ${CENTRIFUGO_UNIT}"
     else
       warn "centrifugo did not answer ${CENTRIFUGO_HEALTH_URL} after the restart (journalctl -u centrifugo)"
       failures+=("restart centrifugo")

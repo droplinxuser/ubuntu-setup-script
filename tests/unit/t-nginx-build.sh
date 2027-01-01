@@ -842,7 +842,8 @@ tnb_upgrade_case() ( # ok|nonew|noserve|badconf -> "rc=N [SIGNAL:pid ...]"
         if [[ $TNB_MODE != nonew ]]; then
           mv -f "$PIDFILE" "$PIDFILE.oldbin"; printf '5000\n' > "$PIDFILE"; : > "$NB/alive.5000"
         fi ;;
-      -QUIT|-TERM) : > "$NB/dead.${2:-x}" ;;
+      -QUIT) [[ $TNB_MODE == drains && $2 == 4242 ]] || : > "$NB/dead.${2:-x}" ;;
+      -TERM|-KILL) : > "$NB/dead.${2:-x}" ;;
     esac
     return 0
   }
@@ -859,9 +860,12 @@ tnb_upgrade_case() ( # ok|nonew|noserve|badconf -> "rc=N [SIGNAL:pid ...]"
   upgrade_master 4242 >/dev/null 2>&1 || rc=$?
   k=$(tr '\n' ' ' < "$NB/kill.log")
   printf 'rc=%s [%s]' "$rc" "${k% }"
+  [[ $TNB_MODE != drains || ! -e $PIDFILE.oldbin ]] || printf ' oldbin left'
 )
 check "upgrade: USR2, the new master writes its pid file, WINCH, it serves, QUIT the old master" \
   test "$(tnb_upgrade_case ok)" = "rc=0 [USR2:4242 WINCH:4242 QUIT:4242]"
+check "upgrade: an old master that waits for its websockets is killed alone, its pid file removed (1.22.104)" \
+  test "$(tnb_upgrade_case drains)" = "rc=0 [USR2:4242 WINCH:4242 QUIT:4242 KILL:4242]"
 check "upgrade: no new master within 10 s leaves the old one serving (no WINCH, no QUIT)" \
   test "$(tnb_upgrade_case nonew)" = "rc=1 [USR2:4242]"
 check "upgrade: a new master that does not serve is rolled back (HUP old, QUIT new, old kept)" \

@@ -135,6 +135,11 @@ WD_ES_YML=${SETUP_WATCHDOG_ES_YML:-/etc/elasticsearch/elasticsearch.yml}
 # a packaged or hand-made Centrifugo is not ours to restart.
 WD_CENTRIFUGO_MARK='# setup-centrifugo-unit 1.22'
 WD_CENTRIFUGO_HEALTH=${SETUP_WATCHDOG_CENTRIFUGO_HEALTH:-http://127.0.0.1:8001/health}
+# Two slots since 1.22.104 (lib/centrifugo-slots.sh): this file present means
+# centrifugo-b.service is the active one.  Only the active one is watched: the
+# other is idle, or an old process that ends by itself.
+WD_CENTRIFUGO_HEALTH_B=${SETUP_WATCHDOG_CENTRIFUGO_HEALTH_B:-http://127.0.0.1:8003/health}
+WD_CENTRIFUGO_SLOT=${SETUP_WATCHDOG_CENTRIFUGO_SLOT:-/usr/local/lib/setup-centrifugo/active-b}
 # setup.sh's anubis.service (tools/anubis-build.sh UNIT_MARKER, 1.22.53) and the
 # socket it listens on.
 WD_ANUBIS_MARK='# setup-anubis-unit 1.22'
@@ -171,6 +176,7 @@ wd_units() {
       if [[ -f $f ]]; then printf '%s\n' "${f##*/}"; fi
     done
     f="$d/centrifugo.service"
+    [[ -e $WD_CENTRIFUGO_SLOT ]] && f="$d/centrifugo-b.service"
     if [[ -f $f ]] && grep -qxF -- "$WD_CENTRIFUGO_MARK" "$f" 2>/dev/null; then printf '%s\n' "${f##*/}"; fi
     f="$d/anubis.service"
     if [[ -f $f ]] && grep -qxF -- "$WD_ANUBIS_MARK" "$f" 2>/dev/null; then printf '%s\n' "${f##*/}"; fi
@@ -369,6 +375,7 @@ wd_probe_nginx() {
 # Centrifugo's /health on the loopback internal port (never proxied, no
 # key).  Any HTTP status is alive, like the other curl probes.
 wd_probe_centrifugo() { wd_curl_probe "$WD_CENTRIFUGO_HEALTH"; }
+wd_probe_centrifugo_b() { wd_curl_probe "$WD_CENTRIFUGO_HEALTH_B"; }
 
 # Anubis's check endpoint over its socket (1.22.53: the gate was not
 # watched, and a hung Anubis returns 502 for every gated page).  Any HTTP
@@ -613,6 +620,7 @@ wd_probe() { # unit
     mariadb.service) wd_probe_mariadb ;;
     elasticsearch.service) wd_probe_es ;;
     centrifugo.service) wd_probe_centrifugo ;;
+    centrifugo-b.service) wd_probe_centrifugo_b ;;
     anubis.service) wd_probe_anubis ;;
     *) printf 'skip no probe for %s\n' "$1" ;;
   esac
@@ -1115,7 +1123,7 @@ watchdog_purge_targets() { # PURGE_ORDER...
       elastic) _watchdog_rm_dropin elasticsearch.service || true ;;
       # centrifugo.service has no drop-in (its own Restart=); its probe
       # state goes with the unit file (wd_units no longer lists it).
-      centrifugo) rm -f -- "$WD_STATE_DIR"/centrifugo.service.* 2>/dev/null || true ;;
+      centrifugo) rm -f -- "$WD_STATE_DIR"/centrifugo.service.* "$WD_STATE_DIR"/centrifugo-b.service.* 2>/dev/null || true ;;
       php)
         # --purge --php ver=X.Y: that version only (1.22.100).
         for f in "$WATCHDOG_SYSTEMD_DIR"/php${OPT[php.ver]:-*}-fpm.service.d/"$WATCHDOG_DROPIN"; do

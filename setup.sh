@@ -42,7 +42,7 @@ umask 022
 export LC_ALL=C.UTF-8
 
 readonly SCRIPT_NAME="${0##*/}"
-readonly SCRIPT_VERSION="1.22.103"
+readonly SCRIPT_VERSION="1.22.104"
 # Congestion control and qdisc for the OS profile.  The profile is
 # hardware-derived on a fresh install and on --optimize alike (1.22.57,
 # tuning_env_reset): a TCP_CC/QDISC line in /etc/default/setup-tuning or
@@ -74,10 +74,11 @@ if (( ! SETUP_KEEP_TEST_PATHS )); then
         PHP_BUILD_ALT_LINK PHP_BUILD_SCAN_CACHE PHP_BUILD_LIB \
         VALKEY_BUILD_ROOT VALKEY_BUILD_CACHE VALKEY_BUILD_LINK_DIR VALKEY_BUILD_SYSTEMD_DIR VALKEY_SOCKET_BACKUP_ROOT \
         CENTRIFUGO_BUILD_ROOT CENTRIFUGO_BUILD_CACHE CENTRIFUGO_BUILD_LINK_DIR CENTRIFUGO_BUILD_SYSTEMD_DIR \
-        CENTRIFUGO_ETC CENTRIFUGO_DEFAULTS CENTRIFUGO_CREDENTIALS CENTRIFUGO_NGINX_ETC \
+        CENTRIFUGO_RUN_DIR CENTRIFUGO_ETC CENTRIFUGO_DEFAULTS CENTRIFUGO_CREDENTIALS CENTRIFUGO_NGINX_ETC \
         SETUP_WATCHDOG_STATE_DIR SETUP_WATCHDOG_BIN SETUP_WATCHDOG_SRC SETUP_WATCHDOG_SYSTEMD_DIR \
         SETUP_WATCHDOG_UNIT_DIRS SETUP_WATCHDOG_PHP_ETC SETUP_WATCHDOG_PHP_ROOT SETUP_WATCHDOG_VALKEY_CONF \
         SETUP_WATCHDOG_VALKEY_ROOT SETUP_WATCHDOG_ES_YML SETUP_WATCHDOG_CGROUP_ROOT SETUP_WATCHDOG_CENTRIFUGO_HEALTH \
+        SETUP_WATCHDOG_CENTRIFUGO_HEALTH_B SETUP_WATCHDOG_CENTRIFUGO_SLOT \
         SETUP_WATCHDOG_ANUBIS_SOCK SETUP_WATCHDOG_PROC_ROOT \
         SETUP_PURGE_REDIS_TMPFILES SETUP_PURGE_REDIS_CLI_LINK SETUP_PHP_SESSIONCLEAN_DIR SETUP_PHP_SESSIONCLEAN_LIST \
         SETUP_CLOUD_HOSTNAME_CFG SETUP_BUILD_LOCK SETUP_RUN_LOCK SETUP_TUNING_FILE SETUP_BUILD_CPU_ATTEMPTS \
@@ -258,8 +259,8 @@ readonly LOG_ROOT="/var/www/logs"
 # of its files (tools/pin-trees.sh writes these four lines; lib/util.sh
 # pinned_tree_ok refuses a download that does not match).  Another ref or
 # URL from the environment is used unverified, with a warning.
-readonly CONFIG_REPO_PIN="61457b479682564f52d0c2ca78e99e9f73428f03"
-readonly CONFIG_TREE_SHA256="70ae625878ecc2a6ffc60246b79b8717054d8aa9e900779ffe20db4d81880d91"
+readonly CONFIG_REPO_PIN="9a8c87ed5b84febe944c86ea65883dac2145e54e"
+readonly CONFIG_TREE_SHA256="05c1a6d32af2c362abf5ab456cba615a4798b1f750a0366da102d48c2a1e37c5"
 readonly MYSQLBACKUP_REPO_PIN="8fa8d0166ea453a6a027ca9083a02446294d7a21"
 readonly MYSQLBACKUP_TREE_SHA256="5b3c6efd960c124aa380eb78f9f775b4dcb84bc64ac83a4afdf345531d105e7c"
 readonly CONFIG_REPO_DEFAULT_URL="https://github.com/droplinxuser/server-configs-nginx"
@@ -403,6 +404,8 @@ source "${SCRIPT_DIR}/lib/nginx-build.sh"
 source "${SCRIPT_DIR}/lib/valkey-build.sh"
 # shellcheck source=lib/centrifugo-build.sh
 source "${SCRIPT_DIR}/lib/centrifugo-build.sh"
+# shellcheck source=lib/centrifugo-slots.sh
+source "${SCRIPT_DIR}/lib/centrifugo-slots.sh"
 # shellcheck source=lib/centrifugo.sh
 source "${SCRIPT_DIR}/lib/centrifugo.sh"
 # shellcheck source=lib/anubis.sh

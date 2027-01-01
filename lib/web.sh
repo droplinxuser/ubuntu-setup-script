@@ -2163,6 +2163,10 @@ tune_nginx_configs() {
   tune_replace "$target/h5bp/web_performance/compression.conf" '^([[:space:]]*gzip_comp_level[[:space:]]+)[0-9]+;' "\\1${gzip_level};" "h5bp/web_performance/compression.conf: gzip_comp_level=${gzip_level}"
   tune_replace "$nginx_conf" '^([[:space:]]*worker_rlimit_nofile[[:space:]]+)[0-9]+;' "\\1${worker_rlimit};" "nginx.conf: worker_rlimit_nofile=${worker_rlimit}"
   tune_replace "$nginx_conf" '^([[:space:]]*worker_connections[[:space:]]+)[0-9]+;' "\\1${worker_connections};" "nginx.conf: worker_connections=${worker_connections}"
+  # Websockets outlive a reload (1.22.104; lib/centrifugo-slots.sh).
+  local shutdown_timeout
+  shutdown_timeout=$(centrifugo_nginx_shutdown_timeout)
+  tune_replace "$nginx_conf" '^([[:space:]]*worker_shutdown_timeout[[:space:]]+)[0-9]+[smhd]?;' "\\1${shutdown_timeout};" "nginx.conf: worker_shutdown_timeout=${shutdown_timeout}"
   tune_replace "$nginx_conf" '^([[:space:]]*client_body_buffer_size[[:space:]]+).*;' "\\1${body_buffer};" "nginx.conf: client_body_buffer_size=${body_buffer}"
 
   if ! grep -qE '^[[:space:]]*worker_rlimit_nofile[[:space:]]' "$nginx_conf"; then

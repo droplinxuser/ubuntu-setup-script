@@ -10,12 +10,14 @@
 #   ROOT/prev    -> bin/centrifugo-<V>   the rollback target
 #   ROOT/build.info             version, asset, SHA-256 and how it was checked
 #   ROOT/staged.info            a verified binary waiting for "activate"
-#   ROOT/restart-pending        a binary or unit change whose restart the
-#                               caller (setup.sh) owns (NO_START)
+#   ROOT/restart-pending        a new binary whose start the caller
+#                               (setup.sh) owns (NO_START)
+#   ROOT/active-b               present: slot B is the active one (below)
 #   ROOT/logs/                  ensure-<cmd>.log of setup.sh's calls
 #   /usr/local/bin/centrifugo -> ROOT/centrifugo   (the path the add-on's README
 #                               names; never a dpkg-owned path)
-#   /etc/systemd/system/centrifugo.service      our unit (marker line)
+#   /etc/systemd/system/centrifugo.service      our unit, slot A (marker line)
+#   /etc/systemd/system/centrifugo-b.service    the same for slot B
 #   /etc/centrifugo             root:centrifugo 0750 (setup.sh writes
 #                               config.json and secrets.env, never this tool)
 #   /etc/default/centrifugo     operator overrides (upstream CENTRIFUGO_*
@@ -31,6 +33,15 @@
 # for that exact file earlier is accepted.  Only the member "centrifugo" is
 # extracted, and it must be a regular file that reports v<V>.
 #
+# Two slots (1.22.104), so that an update closes no websocket: slot A is
+# centrifugo.service on 127.0.0.1:8000/8001, slot B centrifugo-b.service on
+# :8002/8003, both on the same config.json and binary link.  One of them is
+# active; ROOT/active-b is the only record of which (nginx looks it up for
+# each new connection, the units' start conditions at boot).  setup.sh
+# (lib/centrifugo-slots.sh) starts a new version in the idle slot and flips
+# the file; the old process keeps its sockets, and "drain", once a minute
+# from a transient timer, stops it when they are gone or the deadline passed.
+#
 # Usage (root):
 #   centrifugo-build.sh stage [V]   fetch + verify into ROOT/bin (not active)
 #   centrifugo-build.sh activate    staged -> current (checkconfig of the live
@@ -39,10 +50,14 @@
 #                                   (CENTRIFUGO_BUILD_NO_START=1: no restart,
 #                                   ROOT/restart-pending for the caller)
 #   centrifugo-build.sh update      stage + activate
-#   centrifugo-build.sh rollback    prev -> current, restart, /health
+#   centrifugo-build.sh rollback [keep]  prev -> current, restart, /health
+#                                   (keep: no restart)
+#   centrifugo-build.sh drain       one look at the slot being emptied
 #   centrifugo-build.sh check       0 current, 2 lookup failed, 10 stale
 #   centrifugo-build.sh layout      user, dirs, defaults stub, unit, link
-#   centrifugo-build.sh ensure-user | versions | status | unit-text
+#   centrifugo-build.sh ensure-user | versions | status | unit-text [a|b]
+# stage, activate and rollback without setup.sh restart the active slot: use
+# setup.sh --optimize to update without closing websockets.
 set -Eeuo pipefail
 export LC_ALL=C
 
@@ -57,15 +72,29 @@ STAGED=$ROOT/staged.info
 RESTART_MARKER=$ROOT/restart-pending
 SRC_CACHE=${CENTRIFUGO_BUILD_CACHE:-/var/cache/setup-centrifugo}
 UNIT_DIR=${CENTRIFUGO_BUILD_UNIT_DIR:-/etc/systemd/system}
-UNIT=centrifugo
-UNIT_FILE=$UNIT_DIR/$UNIT.service
+UNIT_FILE=$UNIT_DIR/centrifugo.service
+UNIT_FILE_B=$UNIT_DIR/centrifugo-b.service
+SLOT_MARK=$ROOT/active-b
+RUN_DIR=${CENTRIFUGO_RUN_DIR:-/run/setup-centrifugo}
+DRAIN_STATE=$RUN_DIR/drain
+PORTS_UNIT=centrifugo-ports.service
+DRAIN_TIMER=setup-centrifugo-drain.timer
+# Seconds between two "move" signals, and the spread the browsers apply.
+MOVE_EVERY=1800
+MOVE_WITHIN=600
 LINK_DIR=${CENTRIFUGO_BUILD_LINK_DIR:-/usr/local/bin}
 CONF=${CENTRIFUGO_BUILD_CONF:-$ROOT/centrifugo-build.conf}
 ETC_DIR=${CENTRIFUGO_BUILD_ETC:-/etc/centrifugo}
 CF_CONFIG=$ETC_DIR/config.json
 DEFAULTS_FILE=${CENTRIFUGO_BUILD_DEFAULTS:-/etc/default/centrifugo}
 TUNING_FILE=${CENTRIFUGO_BUILD_TUNING_FILE:-/etc/default/setup-tuning}
-HEALTH_URL=${CENTRIFUGO_BUILD_HEALTH_URL:-http://127.0.0.1:8001/health}
+# The active slot's unit and health address.
+active_slot() { if [[ -e $SLOT_MARK ]]; then printf b; else printf a; fi; }
+slot_unit() { if [[ $1 == b ]]; then printf centrifugo-b; else printf centrifugo; fi; }
+slot_ws_port() { if [[ $1 == b ]]; then printf 8002; else printf 8000; fi; }
+slot_api_port() { if [[ $1 == b ]]; then printf 8003; else printf 8001; fi; }
+UNIT=$(slot_unit "$(active_slot)")
+HEALTH_URL=${CENTRIFUGO_BUILD_HEALTH_URL:-http://127.0.0.1:$(slot_api_port "$(active_slot)")/health}
 UNIT_MARKER='# setup-centrifugo-unit 1.22'
 LOG_TAG=setup-centrifugo-build
 REPO=centrifugal/centrifugo
@@ -278,22 +307,34 @@ unit_nofile() {
 # loop.  TimeoutStopSec 35 sits above Centrifugo's 30 s graceful shutdown.
 # No writable path: logs go to the journal.  IPAddressDeny=any with
 # localhost allowed: no egress (usage stats are off in the config too).
-unit_text() {
+# The start conditions (1.22.104; | = either one): a slot starts when it is the
+# active one, or for setup.sh's check of it before the switch.  Both units are
+# enabled, so the right one starts at boot whichever it is.  The environment
+# wins over config.json's ports, and EnvironmentFile over both.
+unit_text() { # [a|b]
+  local slot=${1:-a} mark env="" name=""
+  mark="!$SLOT_MARK"
+  if [[ $slot == b ]]; then
+    mark=$SLOT_MARK name=", slot B"
+    env=$'\n'"Environment=CENTRIFUGO_HTTP_SERVER_PORT=$(slot_ws_port b) CENTRIFUGO_HTTP_SERVER_INTERNAL_PORT=$(slot_api_port b)"
+  fi
   cat <<EOF
 # Managed by setup.sh (tools/centrifugo-build.sh): Centrifugo v$(major), verified release binary.
 # Rewritten on every activate; local changes belong in a drop-in.
 $UNIT_MARKER
 [Unit]
-Description=Centrifugo v$(major) realtime server (setup.sh)
+Description=Centrifugo v$(major) realtime server (setup.sh$name)
 Documentation=https://centrifugal.dev/docs
 After=network.target
+ConditionPathExists=|$mark
+ConditionPathExists=|$RUN_DIR/start-$slot
 StartLimitIntervalSec=60
 StartLimitBurst=5
 
 [Service]
 Type=exec
 User=centrifugo
-Group=centrifugo
+Group=centrifugo$env
 EnvironmentFile=-$DEFAULTS_FILE
 ExecStartPre=$CURRENT checkconfig -c $CF_CONFIG
 ExecStart=$CURRENT -c $CF_CONFIG
@@ -362,10 +403,65 @@ cmd_ensure_user() {
   fi
 }
 
-# Idempotent; never starts the service.  Prints "unit-changed" when the
-# unit file was (re)written.
+# Idempotent; never starts the service.  Prints "unit-changed" when a unit
+# file was (re)written.  A running process keeps its old unit settings until
+# it starts again (1.22.104: a changed line in the unit no longer restarts it
+# and closes every websocket).
+# The idle slot's two ports, bound but not listening: a connection is refused
+# as on a free port, and no other local account can take them and receive
+# PHP's batches with the API key.  No SO_REUSEADDR, which would let another
+# socket share the address.  Follows the marker once a second.
+ports_script() {
+  cat <<'PL'
+# Written by setup.sh (tools/centrifugo-build.sh); do not edit.
+use strict; use warnings; use Socket;
+my ($mark) = @ARGV;
+my %held;
+while (1) {
+    my %want = map { $_ => 1 } -e $mark ? (8000, 8001) : (8002, 8003);
+    for (keys %held) { delete $held{$_} unless $want{$_} }
+    for my $p (sort keys %want) {
+        next if $held{$p};
+        socket(my $s, PF_INET, SOCK_STREAM, 0) or next;
+        $held{$p} = $s if bind($s, pack_sockaddr_in($p, inet_aton('127.0.0.1')));
+    }
+    sleep 1;
+}
+PL
+}
+ports_unit_text() {
+  cat <<E
+$UNIT_MARKER
+[Unit]
+Description=Keep the idle Centrifugo ports from other programs (setup.sh)
+ConditionPathExists=!$ROOT/ports-foreign
+
+[Service]
+ExecStart=/usr/bin/perl $ROOT/hold-ports.pl $SLOT_MARK
+Restart=always
+RestartSec=2
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET
+IPAddressDeny=any
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+MemoryMax=64M
+TasksMax=8
+
+[Install]
+WantedBy=multi-user.target
+E
+}
+
 cmd_layout() {
-  local t l=$LINK_DIR/centrifugo
+  local t s f l=$LINK_DIR/centrifugo changed=0
   need_root
   cmd_ensure_user
   [[ -d $ETC_DIR ]] || install -d -o root -g centrifugo -m 750 "$ETC_DIR"
@@ -373,18 +469,41 @@ cmd_layout() {
   if [[ ! -e $DEFAULTS_FILE ]]; then
     defaults_stub > "$DEFAULTS_FILE.new"; chmod 644 "$DEFAULTS_FILE.new"; mv -f "$DEFAULTS_FILE.new" "$DEFAULTS_FILE"
   fi
-  t=$(unit_text)
-  if [[ ! -f $UNIT_FILE || $(cat "$UNIT_FILE") != "$t" ]]; then
-    printf '%s\n' "$t" > "$UNIT_FILE.new"; chmod 644 "$UNIT_FILE.new"; mv -f "$UNIT_FILE.new" "$UNIT_FILE"
+  for s in a b; do
+    f=$UNIT_FILE
+    [[ $s == b ]] && f=$UNIT_FILE_B
+    # An operator's own centrifugo-b.service is not ours to replace.
+    if [[ $s == b && -e $f ]] && ! grep -qxF "$UNIT_MARKER" "$f"; then say "$f is not setup.sh's; left alone"; continue; fi
+    t=$(unit_text "$s")
+    if [[ ! -f $f || $(cat "$f") != "$t" ]]; then
+      printf '%s\n' "$t" > "$f.new"; chmod 644 "$f.new"; mv -f "$f.new" "$f"
+      changed=1
+    fi
+  done
+  ports_script > "$ROOT/hold-ports.pl.new"; chmod 644 "$ROOT/hold-ports.pl.new"; mv -f "$ROOT/hold-ports.pl.new" "$ROOT/hold-ports.pl"
+  f=$UNIT_DIR/$PORTS_UNIT
+  if [[ ! -e $f ]] || grep -qxF "$UNIT_MARKER" "$f"; then
+    t=$(ports_unit_text)
+    if [[ ! -f $f || $(cat "$f") != "$t" ]]; then
+      printf '%s\n' "$t" > "$f.new"; chmod 644 "$f.new"; mv -f "$f.new" "$f"
+      changed=1
+    fi
+  fi
+  if (( changed )); then
     systemctl daemon-reload 2>/dev/null || true
-    LAYOUT_UNIT_CHANGED=1
     echo unit-changed
   fi
   # Enabled only once a configuration exists (setup.sh writes it after this
   # step): an enabled unit without one would fail at every boot (1.22.48
   # live test: a failed first run left it enabled).  The first start
   # (lib/centrifugo.sh) enables it.
-  if [[ -f $CF_CONFIG && $(unit_state) != masked ]]; then systemctl enable "$UNIT.service" >/dev/null 2>&1 || true; fi
+  if [[ -f $CF_CONFIG ]]; then
+    for s in centrifugo centrifugo-b "${PORTS_UNIT%.service}"; do
+      [[ $(systemctl is-enabled "$s.service" 2>/dev/null || true) == masked ]] \
+        || ! grep -qxF "$UNIT_MARKER" "$UNIT_DIR/$s.service" 2>/dev/null \
+        || systemctl enable "$s.service" >/dev/null 2>&1 || true
+    done
+  fi
   # A file that is not a link (a hand-installed binary) is never replaced.
   install -d -m 755 "$LINK_DIR"
   if [[ -e $l && ! -L $l ]]; then say "$l is not a link; left alone (the unit runs $CURRENT)"
@@ -425,7 +544,7 @@ prune_bins() {
   done
 }
 
-cmd_rollback() {
+cmd_rollback() { # [keep]
   local p
   need_root
   p=$(readlink "$PREV" 2>/dev/null || true)
@@ -433,6 +552,8 @@ cmd_rollback() {
   swap_link "$CURRENT" "$p"
   [[ -f $ROOT/prev.info ]] && cp -f "$ROOT/prev.info" "$INFO"
   rm -f "$RESTART_MARKER"
+  # keep: the running process never left the old binary.
+  if [[ ${1:-} == keep ]]; then say "Centrifugo: back on ${p#bin/centrifugo-}"; return 0; fi
   if systemctl is-active --quiet "$UNIT.service" || [[ $(unit_state) == enabled && -f $CF_CONFIG ]]; then
     restart_checked || die "Centrifugo did not answer $HEALTH_URL on the previous binary either (journalctl -u $UNIT)"
   fi
@@ -442,7 +563,8 @@ cmd_rollback() {
 cmd_activate() {
   local staged=0 v new old
   need_root
-  if [[ -f $STAGED ]]; then
+  # CENTRIFUGO_BUILD_HOLD=1: setup.sh holds an update back; only the layout.
+  if [[ -f $STAGED && ${CENTRIFUGO_BUILD_HOLD:-0} != 1 ]]; then
     v=$(info_get "$STAGED" centrifugo)
     [[ -x $BIN/centrifugo-$v ]] || die "staged Centrifugo $v has no binary"
     staged=1
@@ -466,11 +588,7 @@ cmd_activate() {
     fi
     mv -f "$STAGED" "$INFO"
   fi
-  LAYOUT_UNIT_CHANGED=0
   cmd_layout >/dev/null
-  if [[ $LAYOUT_UNIT_CHANGED == 1 ]] && systemctl is-active --quiet "$UNIT.service"; then
-    [[ -f $RESTART_MARKER ]] || printf 'unit pid=%s\n' "$(main_pid)" > "$RESTART_MARKER"
-  fi
   prune_bins
   v=$(info_get "$INFO" centrifugo)
   # setup.sh writes the configuration and owns the one restart.
@@ -503,6 +621,81 @@ cmd_activate() {
 
 cmd_update() { cmd_stage "$@"; cmd_activate; }
 
+# ------------------------------------------------------------------ drain
+# Open websockets of a slot.  From the kernel: the API's num_clients lags by
+# seconds.  Status 1 when ss fails (never taken for "none").
+slot_sockets() { # slot
+  local out
+  out=$(ss -Htn state established "( sport = :$(slot_ws_port "$1") )" 2>/dev/null) || return 1
+  if [[ -z $out ]]; then printf 0; else grep -c . <<<"$out"; fi
+}
+
+# Ask the browsers on SLOT to open a connection to the active slot and then
+# close this one (USS Accelerator's "move" push), spread over MOVE_WITHIN
+# seconds.  Only this slot's sockets get it: the slots share nothing.  The
+# key goes to curl on stdin, never on its argv.
+slot_move() { # slot
+  local url key list body
+  url="http://127.0.0.1:$(slot_api_port "$1")/api"
+  key=$(awk -F= '$1 == "API_KEY" { print substr($0, 9); exit }' "$ETC_DIR/secrets.env" 2>/dev/null || true)
+  [[ -n $key ]] || return 1
+  # Every page of a board subscribes to <prefix>:online_0 and takes the signal
+  # there only: one channel per board.
+  list=$(curl -sS -m 10 -H @- -H 'Content-Type: application/json' -d '{}' "$url/channels" <<<"X-API-Key: $key" 2>/dev/null \
+    | grep -oE '"[A-Za-z0-9_-]+:online_0":\{"num_clients"' | sed -E 's/^("[^"]+").*/\1/' | paste -sd, - || true)
+  [[ -n $list ]] || return 0
+  body="{\"channels\":[$list],\"data\":{\"t\":\"move\",\"within\":$MOVE_WITHIN},\"skip_history\":true}"
+  curl -sS -m 10 -o /dev/null -H @- -H 'Content-Type: application/json' --data-binary "$body" "$url/broadcast" \
+    <<<"X-API-Key: $key" 2>/dev/null || true
+}
+
+drain_write() { # slot deadline zero moved
+  printf 'slot=%s\ndeadline=%s\nzero=%s\nmoved=%s\n' "$1" "$2" "$3" "$4" > "$DRAIN_STATE.new" \
+    && mv -f "$DRAIN_STATE.new" "$DRAIN_STATE"
+}
+drain_end() { # message
+  rm -f "$DRAIN_STATE"
+  [[ -z ${1:-} ]] || say "$1"
+  systemctl stop "$DRAIN_TIMER" >/dev/null 2>&1 || true
+}
+
+# One look a minute at the slot setup.sh switched away from: stop it after two
+# looks without a socket, or at the deadline (the rest get close code 3001 and
+# reconnect to the active slot).  It keeps running while the active slot does
+# not answer: nginx then sends new connections back to it.
+cmd_drain() {
+  local slot deadline zero moved n now u
+  need_root
+  [[ -f $DRAIN_STATE ]] || { drain_end; return 0; }
+  slot=$(info_get "$DRAIN_STATE" slot) deadline=$(info_get "$DRAIN_STATE" deadline)
+  zero=$(info_get "$DRAIN_STATE" zero) moved=$(info_get "$DRAIN_STATE" moved)
+  if [[ ! $slot =~ ^[ab]$ || ! $deadline =~ ^[0-9]+$ || ! $zero =~ ^[0-9]+$ || ! $moved =~ ^[0-9]+$ || $slot == "$(active_slot)" ]]; then
+    drain_end; return 0
+  fi
+  u=$(slot_unit "$slot")
+  if ! systemctl is-active --quiet "$u.service"; then
+    drain_end "Centrifugo: $u.service has ended; the update is complete"; return 0
+  fi
+  now=$(date +%s)
+  if ! curl -fsS -m 2 -o /dev/null "$HEALTH_URL" 2>/dev/null; then
+    say "Centrifugo: $UNIT.service does not answer $HEALTH_URL; $u.service keeps running"
+    drain_write "$slot" "$deadline" 0 "$moved"
+    return 0
+  fi
+  n=$(slot_sockets "$slot") || { say "ss failed; $u.service keeps running"; return 0; }
+  if (( n == 0 )); then zero=$(( zero + 1 )); else zero=0; fi
+  if (( zero >= 2 || now >= deadline )); then
+    systemctl stop "$u.service" >/dev/null 2>&1 || true
+    drain_end "Centrifugo: $u.service stopped with $n open sockets$( (( n )) && printf ' (deadline; they reconnect)'); the update is complete"
+    return 0
+  fi
+  if (( n > 0 && now - moved >= MOVE_EVERY )); then
+    slot_move "$slot" || say "Centrifugo: the move signal was not sent"
+    moved=$now
+  fi
+  drain_write "$slot" "$deadline" "$zero" "$moved"
+}
+
 # ------------------------------------------------------------------ check
 cmd_check() {
   local want have
@@ -528,6 +721,12 @@ cmd_status() {
       "$(info_get "$INFO" src_check)" "$(unit_is_ours && echo yes || echo no)" "${act:-unknown}" "$(unit_state)" \
       "$( p=$(readlink "$PREV" 2>/dev/null) && printf ', previous %s' "${p#bin/centrifugo-}")" \
       "$( [[ -f $RESTART_MARKER ]] && printf ', restart pending')"
+    if [[ -f $DRAIN_STATE ]]; then
+      act=$(info_get "$DRAIN_STATE" slot)
+      printf 'Centrifugo: %s.service is active; the previous process (%s.service) keeps %s websockets until %s\n' "$UNIT" \
+        "$(slot_unit "$act")" "$(slot_sockets "$act" || printf '?')" \
+        "$(date -u -d "@$(info_get "$DRAIN_STATE" deadline)" +%Y-%m-%dT%H:%MZ 2>/dev/null || printf '?')"
+    fi
   elif [[ -f $STAGED ]]; then
     printf 'Centrifugo: %s staged, not active\n' "$(info_get "$STAGED" centrifugo)"
   else
@@ -543,7 +742,7 @@ dispatch() {
     stage)    cmd_stage "$@" ;;
     activate) cmd_activate ;;
     update)   cmd_update "$@" ;;
-    rollback) cmd_rollback ;;
+    rollback) cmd_rollback "$@" ;;
     *) die "internal: $cmd is not a locked command" ;;
   esac
 }
@@ -557,8 +756,9 @@ main() {
     layout)      cmd_layout ;;
     ensure-user) cmd_ensure_user ;;
     status)      cmd_status ;;
-    unit-text)   unit_text ;;
-    *) die "usage: $0 stage [X.Y.Z]|activate|update [X.Y.Z]|rollback|check|layout|ensure-user|versions|status|unit-text" ;;
+    unit-text)   unit_text "${2:-a}" ;;
+    drain)       cmd_drain ;;
+    *) die "usage: $0 stage [X.Y.Z]|activate|update [X.Y.Z]|rollback [keep]|check|layout|ensure-user|versions|status|unit-text [a|b]|drain" ;;
   esac
 }
 

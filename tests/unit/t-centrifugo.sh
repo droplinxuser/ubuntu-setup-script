@@ -55,6 +55,7 @@ export SETUP_WWW_ROOT=$TMP/www SETUP_TUNING_FILE=$TMP/setup-tuning
 export SETUP_WATCHDOG_SYSTEMD_DIR=$TMP/wd-units SETUP_WATCHDOG_UNIT_DIRS=$TMP/wd-units
 export SETUP_WATCHDOG_STATE_DIR=$TMP/wd-state SETUP_WATCHDOG_BIN=$TMP/wd-bin
 export SETUP_WATCHDOG_CENTRIFUGO_HEALTH=http://127.0.0.1:8001/health
+export CENTRIFUGO_RUN_DIR=$TMP/run SETUP_WATCHDOG_CENTRIFUGO_SLOT=$TMP/cf-root/active-b
 export NOFILE_NR_OPEN=1048576
 unset CENTRIFUGO CENTRIFUGO_VERSION CENTRIFUGO_DOMAINS CENTRIFUGO_PREFIXES CENTRIFUGO_CONNS \
   CENTRIFUGO_XF CENTRIFUGO_NGINX SETUP_CENTRIFUGO SETUP_CENTRIFUGO_VERSION \
@@ -958,8 +959,8 @@ centrifugo_xf_block >/dev/null 2>&1
 exp=$TMP/conf_a.exp
 { printf '%s\n' "$XF_ORIG"; centrifugo_xf_block_text; } > "$exp"
 check "xf: the block is appended after one blank line" cmp -s "$CONF_A" "$exp"
-check "xf: the block carries apiUrl :8001/api, the key, the secret, empty wsUrl and audience" \
-  bash -c 'grep -qxF "\$config['"'"'ussAccelerator'"'"']['"'"'realtime'"'"'] = ['"'"'apiUrl'"'"' => '"'"'http://127.0.0.1:8001/api'"'"', '"'"'apiKey'"'"' => '"'"'$2'"'"', '"'"'secret'"'"' => '"'"'$3'"'"', '"'"'wsUrl'"'"' => '"'"''"'"', '"'"'audience'"'"' => '"'"''"'"'];" "$1"' _ "$CONF_A" "$k1" "$s1"
+check "xf: the block carries apiUrl :8001/api, the key, the secret, empty wsUrl and audience, and both slots' APIs (1.22.104)" \
+  bash -c 'grep -qxF "\$config['"'"'ussAccelerator'"'"']['"'"'realtime'"'"'] = ['"'"'apiUrl'"'"' => '"'"'http://127.0.0.1:8001/api'"'"', '"'"'apiKey'"'"' => '"'"'$2'"'"', '"'"'secret'"'"' => '"'"'$3'"'"', '"'"'wsUrl'"'"' => '"'"''"'"', '"'"'audience'"'"' => '"'"''"'"', '"'"'apis'"'"' => [['"'"'url'"'"' => '"'"'http://127.0.0.1:8001/api'"'"', '"'"'key'"'"' => '"'"'$2'"'"'], ['"'"'url'"'"' => '"'"'http://127.0.0.1:8003/api'"'"', '"'"'key'"'"' => '"'"'$2'"'"']]];" "$1"' _ "$CONF_A" "$k1" "$s1"
 check "xf: the board without the add-on is untouched" bash -c '[[ $(cat "$1") == "$2" ]]' _ "$CONF_C" "${XF_ORIG%$'\n'}"
 m=$(md5 "$CONF_A"); ino=$(stat -c '%i %a' "$CONF_A")
 out=$(centrifugo_xf_block 2>&1)
@@ -1229,7 +1230,7 @@ redact_diagnostics "$TMP/diag.log"
 check "diagnostics: secrets.env, config.json, config.php and header forms are all redacted" \
   bash -c '! grep -qF -- "$2" "$1" && ! grep -qF -- "$3" "$1" && ! grep -qF -- "$4" "$1" && [[ $(grep -c "\*\*\*" "$1") -ge 7 ]]' _ "$TMP/diag.log" "$s1" "$k1" "$s2"
 check "diagnostics: centrifugo.service is inspected only when it is setup.sh's" \
-  bash -c 'sed -n "/^run_diagnostics()/,/^}/p" "$1" | grep -q "centrifugo_unit_is_ours && units+=(centrifugo.service)"' _ "$ALL_SRC_FILE"
+  bash -c 'sed -n "/^run_diagnostics()/,/^}/p" "$1" | grep -qF "centrifugo_unit_is_ours && units+=(\"\${CENTRIFUGO_UNIT}.service\")"' _ "$ALL_SRC_FILE"
 check "diagnostics: the API key is cleared from memory after the info call" \
   bash -c 'sed -n "/^diag_centrifugo()/,/^}/p" "$1" | grep -q "CF_HMAC_SECRET=\"\" CF_API_KEY=\"\""' _ "$ALL_SRC_FILE"
 

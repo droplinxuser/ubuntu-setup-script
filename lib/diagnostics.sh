@@ -716,14 +716,14 @@ diag_centrifugo() {
     return 0
   fi
   centrifugo_build_status
-  state=$(systemctl is-active centrifugo 2>/dev/null || true)
-  printf 'unit: %s, %s; recorded choices: domain=%s prefix=%s conns=%s xf=%s nginx=%s version=%s\n' \
-    "$(systemctl is-enabled centrifugo 2>/dev/null || true)" "${state:-unknown}" \
+  state=$(systemctl is-active "$CENTRIFUGO_UNIT" 2>/dev/null || true)
+  printf 'unit: %s.service, %s, %s; recorded choices: domain=%s prefix=%s conns=%s xf=%s nginx=%s version=%s\n' \
+    "$CENTRIFUGO_UNIT" "$(systemctl is-enabled "$CENTRIFUGO_UNIT" 2>/dev/null || true)" "${state:-unknown}" \
     "${CENTRIFUGO_DOMAINS:-auto}" "${CENTRIFUGO_PREFIXES:-xf}" "${CENTRIFUGO_CONNS:-auto}" \
     "${CENTRIFUGO_XF:-auto}" "${CENTRIFUGO_NGINX:-auto}" "${CENTRIFUGO_VERSION:-pin}"
-  pid=$(systemctl show -p MainPID --value centrifugo 2>/dev/null || true)
+  pid=$(systemctl show -p MainPID --value "$CENTRIFUGO_UNIT" 2>/dev/null || true)
   if [[ $pid =~ ^[1-9][0-9]*$ ]]; then
-    printf 'binds (expected 127.0.0.1:%s and 127.0.0.1:%s only): %s\n' "$CENTRIFUGO_WS_PORT" "$CENTRIFUGO_API_PORT" \
+    printf 'binds (expected 127.0.0.1:%s and 127.0.0.1:%s only): %s\n' "$CENTRIFUGO_ACTIVE_WS" "$CENTRIFUGO_ACTIVE_API" \
       "$(ss -Hltnp 2>/dev/null | awk -v p="pid=${pid}," 'index($0, p) { print $4 }' | sort -u | paste -sd' ' - || true)"
     printf 'process nofile: %s\n' "$(awk '/^Max open files/ { print $4 " soft / " $5 " hard" }' "/proc/${pid}/limits" 2>/dev/null || printf '?')"
     printf 'process RSS: %s kB\n' "$(awk '/^VmRSS:/ { print $2 }' "/proc/${pid}/status" 2>/dev/null || printf '?')"
@@ -749,7 +749,7 @@ diag_centrifugo() {
     CF_HMAC_SECRET="" CF_API_KEY="" CF_HMAC_PREVIOUS="" CF_HMAC_PREVIOUS_UNTIL=""
     printf 'connected sockets (api info): %s\n' "${n:-unknown}"
   fi
-  printf 'systemd sandbox: %s\n' "$(systemd-analyze security --no-pager centrifugo.service 2>/dev/null | tail -n 1 || printf 'unavailable')"
+  printf 'systemd sandbox: %s\n' "$(systemd-analyze security --no-pager "${CENTRIFUGO_UNIT}.service" 2>/dev/null | tail -n 1 || printf 'unavailable')"
   CENTRIFUGO_WIRED=0
   for f in "${CENTRIFUGO_NGINX_ETC}"/conf.d/*.conf; do
     [[ -f $f ]] || continue
@@ -975,7 +975,7 @@ redact_diagnostics() {
     -e 's/(REDISCLI_AUTH=)[^[:space:];]+/\1***/g' \
     -e 's/((HMAC_SECRET|HMAC_PREVIOUS|API_KEY)=)[^[:space:];]+/\1***/g' \
     -e 's/("(hmac_secret_key|hmac_previous_secret_key|key|api_key|token_hmac_secret_key)"[[:space:]]*:[[:space:]]*")[^"]*(")/\1***\3/g' \
-    -e "s/('(apiKey|secret)'[[:space:]]*=>[[:space:]]*')[^']*(')/\1***\3/g" \
+    -e "s/('(apiKey|secret|key)'[[:space:]]*=>[[:space:]]*')[^']*(')/\1***\3/g" \
     -e 's/([Xx]-[Aa][Pp][Ii]-[Kk]ey:[[:space:]]*)[^[:space:]]+/\1***/g' \
     -e "s/(IDENTIFIED BY ')[^']*(')/\1***\2/g" \
     -e 's/(IDENTIFIED BY ")[^"]*(")/\1***\2/g' \
@@ -998,7 +998,7 @@ run_diagnostics() {
   local u ver fpm_bin f es_url redis_unit redis_bin redis_cli web_bin web_etc php_cli
   local -a units=(nginx mariadb valkey-server elasticsearch setup-build-cpu.service)
   # setup.sh's Centrifugo only (status, show, cat, the 24 h journal).
-  centrifugo_unit_is_ours && units+=(centrifugo.service)
+  centrifugo_unit_is_ours && units+=("${CENTRIFUGO_UNIT}.service")
   anubis_unit_is_ours && units+=(anubis.service)
   web_bin=$(diag_web_bin || true)
   web_etc=$(diag_web_etc)

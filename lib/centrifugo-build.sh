@@ -13,7 +13,7 @@
 #
 # Interfaces (callers: install_centrifugo, optimize_centrifugo, purge,
 # diagnostics, the dry-run plan):
-#   centrifugo_build_ensure MODE CONTEXT OUT   MODE full; never restarts
+#   centrifugo_build_ensure MODE CONTEXT OUT   MODE full | hold; never restarts
 #                                              (CENTRIFUGO_BUILD_PENDING=1
 #                                              when the caller must)
 #   centrifugo_build_plan                      one dry-run line
@@ -84,6 +84,7 @@ centrifugo_build_run() { # out command [args]
   env CENTRIFUGO_LIMIT_NOFILE="$(centrifugo_nofile 2>/dev/null || printf 65536)" \
     CENTRIFUGO_BUILD_WANT="${CENTRIFUGO_WANT_VERSION:-}" \
     CENTRIFUGO_BUILD_NO_START="${CENTRIFUGO_BUILD_NO_START_FLAG:-1}" \
+    CENTRIFUGO_BUILD_HOLD="${CENTRIFUGO_BUILD_HOLD_FLAG:-0}" \
     "$CENTRIFUGO_BUILD_TOOL" "$cmd" "$@" > "$f" 2>&1 || rc=$?
   heartbeat_stop
   if (( rc != 0 )); then
@@ -98,14 +99,25 @@ centrifugo_build_run() { # out command [args]
 #         layout).  Never restarts: setup.sh applies config.json first and
 #         restarts once (centrifugo_apply_config), so a new binary, a new
 #         unit and a new configuration cost one restart, not three.
+#         hold (1.22.104): the running binary stays and a newer release is only
+#         named (CENTRIFUGO_HOLD_WHY, lib/centrifugo-slots.sh); units and
+#         layout are still brought up to date.
 # CONTEXT install|optimize (reported only).
 # Returns 1 when staging or activation failed (the running binary stays).
 centrifugo_build_ensure() {
   local mode=${1:-full} context=${2:-install} out=${3:-info} chk="" rc=0
   CENTRIFUGO_BUILD_PENDING=0
-  case $mode in full) ;; *) centrifugo_build_report "$out" "- Centrifugo: unknown build mode ${mode}"; return 1 ;; esac
+  case $mode in full|hold) ;; *) centrifugo_build_report "$out" "- Centrifugo: unknown build mode ${mode}"; return 1 ;; esac
   centrifugo_build_install_support || return 1
   chk=$(env CENTRIFUGO_BUILD_WANT="${CENTRIFUGO_WANT_VERSION:-}" "$CENTRIFUGO_BUILD_TOOL" check 2>/dev/null) || rc=$?
+  if [[ $mode == hold && -x $CENTRIFUGO_BIN ]]; then
+    (( rc != 10 )) || cf_warn "update held back (${chk}), so that no websocket is closed: ${CENTRIFUGO_HOLD_WHY:-not possible now}.  The running version stays"
+    [[ ! -f $CENTRIFUGO_BUILD_MARKER ]] \
+      || cf_warn "an installed version waits for a restart, held back so that no websocket is closed: ${CENTRIFUGO_HOLD_WHY:-not possible now}.  The running process is still the previous version"
+    (( rc != 0 )) || centrifugo_build_report "$out" "- Centrifugo: binary is current ($("$CENTRIFUGO_BUILD_TOOL" status | head -n 1))"
+    CENTRIFUGO_BUILD_HOLD_FLAG=1 centrifugo_build_run "$out" activate
+    return
+  fi
   case $rc in
     0)  centrifugo_build_report "$out" "- Centrifugo: binary is current ($("$CENTRIFUGO_BUILD_TOOL" status))" ;;
     2)  if [[ -x $CENTRIFUGO_BIN ]]; then
@@ -126,10 +138,10 @@ centrifugo_build_ensure() {
 # A restart that applied the pending binary/unit clears the marker; one
 # that failed on a new binary puts the previous one back (and restarts it).
 centrifugo_build_settled() { rm -f "$CENTRIFUGO_BUILD_MARKER"; CENTRIFUGO_BUILD_PENDING=0; }
-centrifugo_build_rollback() { # out
+centrifugo_build_rollback() { # out [keep]
   local out=${1:-info}
   grep -qw binary "$CENTRIFUGO_BUILD_MARKER" 2>/dev/null || return 1
-  if centrifugo_build_run "$out" rollback; then
+  if centrifugo_build_run "$out" rollback ${2:+"$2"}; then
     centrifugo_build_report "$out" "- Centrifugo: the new binary did not answer; $(tail -n 1 "${CENTRIFUGO_BUILD_LOG_DIR}/ensure-rollback.log" 2>/dev/null || echo 'the previous binary is back')"
     # shellcheck disable=SC2034 # read by centrifugo_apply_config (lib/centrifugo.sh)
     CENTRIFUGO_BUILD_PENDING=0
@@ -172,6 +184,16 @@ centrifugo_build_plan() {
 # serves with the same secrets.
 centrifugo_build_purge() {
   local l=${CENTRIFUGO_BUILD_LINK_DIR}/centrifugo
+  centrifugo_drain_abort
+  if centrifugo_slot_ours b; then
+    systemctl disable --now centrifugo-b.service >/dev/null 2>&1 || true
+    rm -f "$CENTRIFUGO_UNIT_FILE_B"
+  fi
+  if grep -qxF "$CENTRIFUGO_BUILD_UNIT_MARKER" "${CENTRIFUGO_BUILD_SYSTEMD_DIR}/${CENTRIFUGO_PORTS_UNIT}" 2>/dev/null; then
+    systemctl disable --now "$CENTRIFUGO_PORTS_UNIT" >/dev/null 2>&1 || true
+    rm -f "${CENTRIFUGO_BUILD_SYSTEMD_DIR:?}/${CENTRIFUGO_PORTS_UNIT:?}"
+  fi
+  rm -rf "${CENTRIFUGO_RUN_DIR:?}"
   if centrifugo_unit_is_ours; then
     systemctl disable --now centrifugo.service >/dev/null 2>&1 || true
     rm -f "$CENTRIFUGO_UNIT_FILE"
@@ -184,6 +206,7 @@ centrifugo_build_purge() {
   fi
   setup_build_remove_shared_units_if_last centrifugo || true
   systemctl daemon-reload 2>/dev/null || true
-  systemctl reset-failed centrifugo.service >/dev/null 2>&1 || true
+  systemctl reset-failed centrifugo.service centrifugo-b.service >/dev/null 2>&1 || true
+  centrifugo_slot_use
   return 0
 }
