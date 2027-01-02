@@ -3042,6 +3042,11 @@ create_domains() {
   ensure_log_dirs
 
   local dir conf app certdir tmp changed=0 imported=0
+  # There from before a vhost is written until nginx has loaded it: a run that
+  # dies in between leaves it, and the re-run, which keeps that vhost, or the
+  # next --optimize reloads (1.22.106).
+  local pending_file="${STATE_DIR}/nginx-reload-pending" pending=0
+  [[ ! -e $pending_file ]] || pending=1
   for d in "${DOMAINS[@]}"; do
     app=${DOMAIN_APP[$d]:-basic}
     dir="/var/www/${d}/public"
@@ -3083,6 +3088,8 @@ create_domains() {
     else
       tmp=$(tmp_file)
       domain_render_vhost "$app" "$d" "$certdir" "$tmp"
+      { ensure_state && : > "$pending_file"; } 2>/dev/null \
+        || warn "Could not write ${pending_file}; if this run stops early, reload nginx by hand"
       install -m 644 "$tmp" "$conf"
       local domain_test_log
       domain_test_log=$(tmp_file)
@@ -3091,7 +3098,10 @@ create_domains() {
         # Keep the rejected file out of the live config without deleting it.
         local rejected
         rejected=$(preserve_to_tmp "$conf" || true)
-        [[ -n $rejected ]] && warn "Moved rejected vhost to ${rejected}"
+        if [[ -n $rejected ]]; then
+          warn "Moved rejected vhost to ${rejected}"
+          (( pending || changed )) || rm -f -- "$pending_file" || true
+        fi
         die "nginx rejected the generated vhost for ${d} (app=${app})"
       fi
       # "nginx -t" runs from this shell (umask 022) and creates the per-vhost
@@ -3106,9 +3116,25 @@ create_domains() {
     fi
   done
 
+  if (( pending && ! changed )); then
+    # No vhost was tested in this run, and the restart below would stop a
+    # serving nginx on a broken tree.
+    local pending_log
+    pending_log=$(tmp_file)
+    if "$NGINX_BIN" -t >"$pending_log" 2>&1; then
+      info "An earlier run wrote a vhost that nginx has not loaded; reloading nginx"
+      changed=1
+    else
+      cat "$pending_log" >&2 || true
+      warn "An earlier run wrote a vhost that nginx has not loaded, and nginx -t fails; nginx was not reloaded.  Fix the error above and run this command again"
+    fi
+  fi
   if (( changed )); then
-    systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null \
-      || warn "Could not reload nginx after creating vhosts"
+    if systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null; then
+      rm -f -- "$pending_file" || true
+    else
+      warn "Could not reload nginx after creating vhosts"
+    fi
   fi
   domain_php_extensions
   if (( imported )); then

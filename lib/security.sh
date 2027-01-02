@@ -898,9 +898,9 @@ harden_wordpress() {
 }
 
 harden_system() {
-  local cfgf sshd_t
+  local cfgf sshd_t rc=0
   # Updates are manual (1.22.73): unattended-upgrades off on every run.
-  apt_auto_upgrades_off
+  apt_auto_upgrades_off || rc=1
   if [[ -f /etc/mysqlbkup.cnf ]]; then
     # This file holds the MariaDB admin/backup password.  Never make it
     # readable by the PHP user.
@@ -915,7 +915,7 @@ harden_system() {
     # defaults 3 and 5 are moved to 7; any other count is an operator choice
     # and is kept.
     if [[ $keep == 3 || $keep == 5 ]]; then
-      sed_in_place "s/^MAX_BACKUPS=.*/MAX_BACKUPS=${MYSQLBKUP_KEEP}/" "$cfgf"
+      sed_in_place "s/^MAX_BACKUPS=.*/MAX_BACKUPS=${MYSQLBKUP_KEEP}/" "$cfgf" || rc=1
     fi
   done
   sshd_t=$(sshd -T 2>/dev/null || true)
@@ -952,7 +952,7 @@ harden_system() {
       esac
     fi
   fi
-  return 0
+  return "$rc"
 }
 
 # Sources a `ufw status` listing (stdin) admits to TCP port PORT, one per

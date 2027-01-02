@@ -412,6 +412,9 @@ OPT_ES_SIZE_MB=0
 OPT_MEM_BUDGET_MB=0
 OPT_PHP_BUDGET_MB=0
 OPT_PHP_CHILDREN=0
+# The worker allowance measured just before this run paused PHP-FPM for a
+# MariaDB package upgrade (0: it did not; 1.22.106).
+OPT_PHP_WARM_MB=0
 OPT_MARIADB_BUDGET_MB=0
 OPT_MARIADB_KEPT_MB=0
 # The pool live before this run (0 = unknown); the report names a shrink.
@@ -939,6 +942,8 @@ plan_memory_budget() {
       if [[ -n $ver ]]; then
         php_allowance=$(php_worker_allowance_mb 2>/dev/null || true)
         [[ $php_allowance =~ ^[0-9]+$ ]] && allowance=$php_allowance
+        # Workers this run restarted read cold: plan with the warm value (1.22.106).
+        if (( ${OPT_PHP_WARM_MB:-0} > allowance )); then allowance=$OPT_PHP_WARM_MB; fi
       fi
     fi
     local php_floor_children

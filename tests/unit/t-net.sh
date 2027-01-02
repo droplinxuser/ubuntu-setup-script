@@ -989,10 +989,10 @@ cd_run() ( # DOMAIN... -> output, then rc=N
   eval "$(declare -f domain_render_vhost domain_name_taken create_domains \
     | sed -e "s#/etc/nginx#$CD/nginx#g" -e "s#/var/www#$CD/www#g" -e "s#\${LOG_ROOT}#$CD/log#g")"
   DOMAINS=("$@")
-  NGINX_BIN=true
+  NGINX_BIN=${CD_NGINX:-true}
   ensure_log_dirs() { :; }
   chown() { :; }
-  systemctl() { :; }
+  systemctl() { printf 'SYSTEMCTL %s\n' "$*"; return "${CD_SYSTEMCTL_RC:-0}"; }
   domain_php_extensions() { :; }
   php_active_version() { :; }
   rc=0
@@ -1044,6 +1044,51 @@ if [[ -f $SCN/conf.d/templates/example.com.conf ]] && command -v openssl >/dev/n
          cd_run site-c.example site-d.example )
   check "domain: an account refused for the second site stops before the first is created" \
     bash -c '[[ $1 == *"ACCOUNT REFUSED"*"rc=1" && ! -e $2/www/site-c.example && ! -e $2/nginx/conf.d/site-c.example.conf ]]' _ "$out" "$CD"
+
+  # 1.22.106: a run that dies between writing a vhost and the reload leaves a
+  # record, so the re-run (which keeps the vhost) or --optimize reloads once.
+  cd_pend=$STATE_DIR/nginx-reload-pending
+  check "domain: a finished run leaves no reload record" test ! -e "$cd_pend"
+  lacks "$(cd_run site-a.example)" SYSTEMCTL && rc=0 || rc=1
+  check "domain: a no-change re-run does not reload nginx" test "$rc" = 0
+  out=$( domain_provision_database() { die "IMPORT FAILED"; }; cd_run site-e.example )
+  check "domain: a run that dies after the vhost does not reload" \
+    bash -c '[[ $1 == *"IMPORT FAILED"*"rc=1" && $1 != *SYSTEMCTL* && -s $2/nginx/conf.d/site-e.example.conf ]]' _ "$out" "$CD"
+  out=$(CD_NGINX=false cd_run site-e.example)
+  check "domain: a failing nginx -t keeps the re-run from reloading or restarting" \
+    bash -c '[[ $1 == *"was not reloaded"*"rc=0" && $1 != *SYSTEMCTL* ]]' _ "$out"
+  out=$(CD_SYSTEMCTL_RC=1 cd_run site-e.example)
+  check "domain: a failed reload keeps the record" \
+    bash -c '[[ $1 == *"Could not reload nginx"*"rc=0" && -e $2 ]]' _ "$out" "$cd_pend"
+  out=$(cd_run site-e.example)
+  check "domain: the corrected re-run keeps the vhost and reloads nginx" \
+    bash -c '[[ $1 == *"keeping "*"SYSTEMCTL reload nginx"*"rc=0" ]]' _ "$out"
+  out=$(cd_run site-e.example)
+  check "domain: ... once: the run after it does not" bash -c '[[ $1 == *"rc=0" && $1 != *SYSTEMCTL* ]]' _ "$out"
+  out=$(CD_NGINX=false cd_run site-f.example)
+  check "domain: a rejected vhost, moved away, leaves no reload record" \
+    bash -c '[[ $1 == *"nginx rejected"*"rc=1" && ! -e $2 ]]' _ "$out" "$cd_pend"
+  out=$( ensure_state() { return 1; }; cd_run site-g.example )
+  check "domain: a record that cannot be written only warns" \
+    bash -c '[[ $1 == *"Could not write "*"SYSTEMCTL reload nginx"*"rc=0" ]]' _ "$out"
+
+  on_run() ( # -> report lines and systemctl calls of optimize_nginx, tree unchanged
+    opt_nginx_bin() { printf 'true'; }
+    config_tree_digest() { printf 'same'; }
+    for f in opt_backup sync_nginx_repo_configs nginx_apply_profile cloudflare_tls_migrate cloudflare_tls_finish \
+             nginx_inert_cache_files nginx_build_ensure nginx_error_page_takeover anubis_apply; do
+      eval "$f() { :; }"
+    done
+    opt_report() { printf '%s\n' "$*"; }
+    systemctl() { [[ $1 == is-active ]] || printf 'SYSTEMCTL %s\n' "$*"; }
+    optimize_nginx 2>&1
+  )
+  mkdir -p "$STATE_DIR"; : > "$cd_pend"
+  out=$(on_run)
+  check "optimize: a vhost an interrupted --domain run left is loaded" has "$out" "SYSTEMCTL reload nginx"
+  out=$(on_run)
+  check "optimize: ... once; an unchanged tree is not reloaded" \
+    bash -c '[[ $1 == *"already optimized"* && $1 != *SYSTEMCTL* ]]' _ "$out"
 
   # X.509 limits a CN to 64 characters; the SAN holds the whole name.
   cd_l64=$(printf 'a%.0s' {1..49}).site-a.example

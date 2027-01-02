@@ -1515,7 +1515,8 @@ it with the last service):
   nginx/PHP-FPM/Valkey, 5 (~150 s) for MariaDB/Elasticsearch, never within
   600 s of start.
 - Max 3 restarts per unit per hour (`journalctl -t setup-watchdog`; a probe failure and its recovery logged once each). Units
-  stopped with `systemctl stop` stay down; idle while setup.sh or a build runs, and after a failed
+  stopped with `systemctl stop` stay down (except nginx/PHP-FPM a killed
+  setup.sh left paused, `/run/setup-watchdog/<unit>.paused`); idle while setup.sh or a build runs, and after a failed
   CPU-change rebuild until a successful `--optimize` or a reboot.
 
 Builds (one-run):

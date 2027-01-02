@@ -107,6 +107,49 @@ rm -f "$WRITE_FAIL_LOG"
 writes_well() { return 0; }
 run_service probe writes_well >/dev/null 2>&1 || true
 check "run_service: a clean step stays OK" test "${SVC_STATUS[probe]:-}" = OK
+
+# 1.22.106: the steps main() runs after the installers.  The real lines, from
+# the security pass to the exit, run with every step stubbed.
+eval "closing_steps() {
+$(sed -n '/^  # Run the security pass last/,/^}/p' "$ROOT/lib/restart.sh")"
+closing() ( # BASIC|DOMAIN [code that replaces stubs] -> output, then rc=N
+  WRITE_FAIL_LOG=$TMP/closing-failures; rm -f "$WRITE_FAIL_LOG"
+  printf '/etc/earlier.conf\n' > "$WRITE_FAIL_LOG"   # an installer's own failure
+  ENABLED=([$1]=1); SVC_STATUS=([$1]=OK); SVC_SECONDS=([$1]=1); SERVICE_ORDER=("$1")
+  harden_system() { :; }; harden_wordpress() { :; }; tune_xenforo_gzip() { :; }
+  write_cron() { :; }; crontab() { :; }
+  watchdog_ensure() { printf 'WATCHDOG RAN\n'; }
+  run_post_domain_optimize() { :; }
+  eval "${2:-}"
+  ( set -e; closing_steps ) 2>&1 && rc=0 || rc=$?
+  printf 'rc=%s\n' "$rc"
+)
+for s in basic domain; do
+  out=$(closing "$s")
+  check "closing steps (--$s): all good exits 0 with no FAILED row" \
+    bash -c '[[ $1 == *"completed successfully"*"rc=0" && $1 != *FAILED* ]]' _ "$out"
+  for f in harden_system:hardening harden_wordpress:wordpress tune_xenforo_gzip:xf-gzip write_cron:crontab watchdog_ensure:watchdog; do
+    out=$(closing "$s" "${f%%:*}() { return 1; }")
+    check "closing steps (--$s): a failed ${f%%:*} is in the summary and the exit status" \
+      bash -c 'grep -qE "^$2 +FAILED" <<<"$1" && [[ $1 == *"rc=1" && $1 != *"completed successfully"* ]]' _ "$out" "${f#*:}"
+  done
+done
+out=$(closing basic 'harden_system() { return 1; }')
+check "closing steps: the ones after a failed step still run" has "$out" "WATCHDOG RAN"
+out=$(closing basic 'harden_system() { write_failed /etc/example.conf; return 0; }')
+check "closing steps: a write failure behind a 0 status fails the run and names only its file" \
+  bash -c 'grep -qE "^writes +FAILED" <<<"$1" && [[ $1 == *"after the installs: /etc/example.conf"*"rc=1" && $1 != *earlier.conf* ]]' _ "$out"
+out=$(closing basic 'unset -f crontab; write_cron() { return 1; }; PATH=$TMP/no-cron; hash -r')
+check "closing steps: a host without crontab only gets a warning" \
+  bash -c '[[ $1 == *"crontab is not installed"*"rc=0" ]]' _ "$out"
+hs_rc() ( # does harden_system report a step that could not write?
+  want=$1
+  apt_auto_upgrades_off() { return "$want"; }
+  rc=0; harden_system 0 >/dev/null 2>&1 || rc=$?; printf '%s' "$rc"
+)
+check "harden_system: an APT periodic file that cannot be handled is a failure" test "$(hs_rc 1)" = 1
+check "harden_system: 0 otherwise" test "$(hs_rc 0)" = 0
+
 check "run_optimize: write failures make the run FAILED" has "$(declare -f run_optimize)" 'wfail=$(write_fail_count)'
 
 # ---------------------------------------------------------------------------
@@ -348,7 +391,8 @@ cat > "$PW/bin/systemctl" <<'EOS'
 u=${*: -1}; u=${u%.service}; s=$PW_S/$u
 case $1 in
   is-active) [[ $(cat "$s" 2>/dev/null) == active ]] ;;
-  list-units) for f in "$PW_S"/php*; do [[ $(cat "$f") == active ]] && echo "${f##*/}.service loaded active running x"; done; exit 0 ;;
+  show) echo 4242 ;;
+  list-units) for f in "$PW_S"/php*-fpm; do [[ $(cat "$f") == active ]] && echo "${f##*/}.service loaded active running x"; done; exit 0 ;;
   stop)
     echo "stop $u" >> "$PW_S/calls"
     [[ $u == "${PW_REFUSE:-}" ]] && exit 1
@@ -369,7 +413,7 @@ pause_sig() { # unit-stopped-at-the-signal group|pid exit-handler nginx-before -
   local s rc=0
   s=$(mktemp -d "$PW/s.XXXXXX")
   printf '%s\n' "$4" > "$s/nginx"; echo active > "$s/php8.5-fpm"; echo inactive > "$s/php8.4-fpm"
-  PATH="$PW/bin:$PATH" PW_S=$s PW_AT=$1 PW_TO=$2 setsid -w bash -c '
+  PATH="$PW/bin:$PATH" PW_S=$s PW_AT=$1 PW_TO=$2 SETUP_WATCHDOG_STATE_DIR=$s/wd setsid -w bash -c '
     export PW_PID=$$ SETUP_TEST_SOURCE_ONLY=1
     source "$1/setup.sh"; trap - ERR
     trap "$2" EXIT; trap "exit 143" TERM
@@ -392,12 +436,40 @@ pause_refused() { # unit whose stop fails while it keeps running -> what is reco
   local s
   s=$(mktemp -d "$PW/s.XXXXXX")
   echo active > "$s/nginx"; echo active > "$s/php8.5-fpm"
-  ( export PATH="$PW/bin:$PATH" PW_S=$s PW_REFUSE=$1
+  ( export PATH="$PW/bin:$PATH" PW_S=$s PW_REFUSE=$1 WD_STATE_DIR=$s/wd
     opt_pause_web_frontends >/dev/null 2>&1
     printf 'nginx=%s php=%s' "$OPT_WEB_PAUSED_NGINX" "${OPT_WEB_PAUSED_PHP[*]}" )
 }
 check "pause: an nginx that did not stop is not recorded" test "$(pause_refused nginx)" = "nginx=0 php=php8.5-fpm.service"
 check "pause: a PHP-FPM that did not stop is not recorded" test "$(pause_refused php8.5-fpm)" = "nginx=1 php="
+
+# The pause on disk (1.22.106): a run killed hard leaves the units it stopped
+# in the watchdog's state directory; a resume takes off what really started.
+pause_disk() { # snippet run after the pause [unit whose stop is refused] -> the records left
+  local s
+  s=$(mktemp -d "$PW/s.XXXXXX")
+  echo active > "$s/nginx"; echo active > "$s/php8.5-fpm"; echo inactive > "$s/php8.4-fpm"
+  PATH="$PW/bin:$PATH" PW_S=$s PW_REFUSE=${2:-} SETUP_WATCHDOG_STATE_DIR=$s/wd SETUP_TEST_SOURCE_ONLY=1 bash -c '
+    source "$1/setup.sh"; trap - ERR; trap on_exit EXIT
+    opt_pause_web_frontends; eval "$2"' _ "$ROOT" "$1" >/dev/null 2>&1 || true
+  ( cd "$s/wd" 2>/dev/null && for f in *.paused; do [[ -f $f ]] && printf '%s=%s:%s ' "${f%.paused}" "$(cat "$f")" "$(stat -c %a "$f")"; done; true )
+}
+check "pause on disk: kill -9 leaves both stopped units, root-only, with their last start" \
+  test "$(pause_disk 'kill -9 $$')" = "nginx.service=4242:600 php8.5-fpm.service=4242:600 "
+check "pause on disk: a resume leaves nothing" test -z "$(pause_disk 'opt_resume_web_frontends')"
+check "pause on disk: a unit whose start failed stays recorded" \
+  test "$(pause_disk 'systemctl() { [[ $* != "start nginx" ]] && command systemctl "$@"; }; opt_resume_web_frontends || true; trap - EXIT')" = "nginx.service=4242:600 "
+check "pause on disk: a unit that refused its stop is not recorded" \
+  test "$(pause_disk 'kill -9 $$' nginx)" = "php8.5-fpm.service=4242:600 "
+pause_nodir() { # the state directory cannot be created: the pause itself still works
+  local s
+  s=$(mktemp -d "$PW/s.XXXXXX"); : > "$s/file"
+  echo active > "$s/nginx"; echo active > "$s/php8.5-fpm"
+  ( set -Ee; export PATH="$PW/bin:$PATH" PW_S=$s; WD_STATE_DIR=$s/file/wd
+    opt_pause_web_frontends; opt_resume_web_frontends ) >/dev/null 2>&1 || { echo failed; return 0; }
+  printf '%s %s' "$(cat "$s/nginx")" "$(grep -c . "$s/calls")"
+}
+check "pause on disk: a record that cannot be written does not stop the run" test "$(pause_nodir)" = "active 4"
 
 # The remote-bind line of --optimize names every address of network.host.
 es_bind_line() { # elasticsearch.yml lines -> the report line

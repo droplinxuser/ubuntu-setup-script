@@ -79,8 +79,9 @@ PHP_UPGRADE_PRIOR_TREE=""
 PHP_UPGRADE_TREE_GENERATED=0
 # What PHP_UPGRADE_IN_FLIGHT=1 protects, so php_upgrade_rollback (called by
 # on_exit in lib/restart.sh after a die, set -e or signal) undoes exactly
-# that: "prepare" (a kept /etc/php/<target> may sit in the manifest and a
-# half-generated tree in its place; the current version still serves) or
+# that: "prepare" (from the build on; a kept /etc/php/<target> may sit in the
+# manifest and a half-generated tree in its place, or nothing changed yet; the
+# current version still serves) or
 # "handover" (the current version was stopped; it must be started again).
 PHP_UPGRADE_PHASE=""
 # fd holding /run/setup-build.lock from the build to the commit (R65(c)(e)):
@@ -1109,17 +1110,22 @@ php_upgrade_verify() {
 # point the marker and links at it again.  Nothing is rebuilt or deleted, so
 # this is fast and also runs from on_exit after a signal.
 #
-# During the prepare phase (PHP_UPGRADE_PHASE=prepare: a die or set -e in
-# the carry-over, the ini sync or php_build_layout) the current version never
-# stopped, so only the trees are put back and nothing is restarted.
+# During the prepare phase (PHP_UPGRADE_PHASE=prepare: a die, set -e or a
+# signal from the build to php_build_layout) the current version never
+# stopped, so only the trees are put back and nothing is restarted; before the
+# layout there is nothing to put back.  The exception is a target that the
+# activation started: it took the shared socket (1.22.106).
 php_upgrade_rollback() {
   local old=$PHP_UPGRADE_OLD_VERSION target=${UPGRADE_PHP:-}
   local listen bin=${NGINX_BIN:-/usr/local/sbin/nginx}
   [[ -n $old ]] || { warn "No previous PHP version to roll back to"; return 1; }
-  if [[ $PHP_UPGRADE_PHASE == prepare ]]; then
+  if [[ $PHP_UPGRADE_PHASE == prepare ]] \
+     && ! { [[ -n $target && $target != "$old" ]] && systemctl is-active --quiet "php${target}-fpm" 2>/dev/null; }; then
+    local aside=""
+    (( PHP_UPGRADE_TREE_GENERATED )) && aside="; the PHP ${target:-?} configuration was moved aside"
     PHP_UPGRADE_PHASE=""
     [[ -n $target && $target != "$old" ]] && php_upgrade_restore_trees "$target"
-    warn "PHP ${old} kept serving; the PHP ${target:-?} configuration was moved aside"
+    warn "PHP ${old} kept serving${aside}"
     return 0
   fi
   PHP_UPGRADE_PHASE=""
@@ -1382,12 +1388,13 @@ php_upgrade_restore_trees() {
 
 # Abort before the handover: the current version kept serving the whole
 # time, so only the generated tree is moved away (and a kept tree restored).
-# The in-flight flag is cleared first so on_exit does not undo it twice.
+# The in-flight flag goes only after that: a signal in between then lets
+# on_exit finish it (restore_trees can run twice, 1.22.106).
 php_upgrade_abort_prepare() {
   local target=$1 msg=$2 report
+  php_upgrade_restore_trees "$target"
   PHP_UPGRADE_IN_FLIGHT=0
   PHP_UPGRADE_PHASE=""
-  php_upgrade_restore_trees "$target"
   warn "${msg}. Nothing changed for the sites: PHP ${PHP_UPGRADE_OLD_VERSION} kept serving."
   report=$(php_upgrade_write_report "$target" 1)
   warn "Report: ${report}"
@@ -1631,6 +1638,13 @@ run_php_upgrade() {
   # BOLT, the CPU chain and setup-php-build@ cannot rebuild, activate
   # or restart a version while the switch lays out, hands over and verifies.
   php_upgrade_lock_acquire
+  # Marked before the first change (1.22.106): from here on a die, set -e or
+  # a signal ends in on_exit, and phase "prepare" makes its
+  # php_upgrade_rollback undo what was done so far, possibly nothing.
+  PHP_UPGRADE_PRIOR_TREE=""
+  PHP_UPGRADE_TREE_GENERATED=0
+  PHP_UPGRADE_PHASE=prepare
+  PHP_UPGRADE_IN_FLIGHT=1
   local ensure_rc=0
   php_upgrade_checked php_build_ensure "$target" build-only upgrade info || ensure_rc=$?
   if (( ensure_rc == 0 )); then
@@ -1645,7 +1659,9 @@ run_php_upgrade() {
     # Activation must not start a unit that is neither enabled nor active.
     # If it did, the new master unlinked and re-bound the shared socket
     # with an empty tree: stop it and restart the current version so the
-    # socket is its own again, then refuse.
+    # socket is its own again, then refuse.  A signal in between needs the
+    # full rollback, which does the same.
+    PHP_UPGRADE_PHASE=handover
     systemctl stop "php${target}-fpm" 2>/dev/null || true
     php_upgrade_prepare_runtime
     systemctl restart "php${cur}-fpm" 2>/dev/null || true
@@ -1657,19 +1673,16 @@ run_php_upgrade() {
   step "Laying out /etc/php/${target} from PHP ${cur}"
   # A kept tree from an earlier switch is replaced by the current version's
   # (the newest operator state); it moves into the manifest, never deleted.
-  # From the move on, a die or set -e (carry-over, ini sync, layout) ends in
-  # on_exit: PHP_UPGRADE_IN_FLIGHT with phase "prepare" makes its
-  # php_upgrade_rollback move the half-generated tree aside and put the kept
-  # one back, without restarting the version that still serves.  The prior
-  # tree and the generated flag are recorded only once each step succeeded,
-  # so a failed move can never send the kept tree to failed/.
-  PHP_UPGRADE_PRIOR_TREE=""
-  PHP_UPGRADE_TREE_GENERATED=0
-  PHP_UPGRADE_PHASE=prepare
-  PHP_UPGRADE_IN_FLIGHT=1
+  # From the move on, an interrupted run (on_exit, phase "prepare") moves the
+  # half-generated tree aside and puts the kept one back, without restarting
+  # the version that still serves.  The prior tree is named before the move,
+  # so a signal right after it cannot leave the tree in the manifest
+  # (1.22.106); it only goes back where no /etc/php/<target> exists.  The
+  # generated flag is set once the move succeeded, so a failed move can never
+  # send the kept tree to failed/.
   if [[ -d /etc/php/$target ]]; then
-    mv -- "/etc/php/$target" "${PHP_UPGRADE_MANIFEST_DIR}/prior-php-${target}"
     PHP_UPGRADE_PRIOR_TREE="${PHP_UPGRADE_MANIFEST_DIR}/prior-php-${target}"
+    mv -- "/etc/php/$target" "$PHP_UPGRADE_PRIOR_TREE"
   fi
   PHP_UPGRADE_TREE_GENERATED=1
   local carry_rc=0
@@ -1735,10 +1748,11 @@ run_php_upgrade() {
   # first, so on_exit would not bring the old version back after a Ctrl-C.
   step "Switching PHP ${cur} -> ${target}"
   PHP_UPGRADE_SAVED_TRAPS=$(trap -p HUP PIPE)
-  PHP_UPGRADE_PHASE=handover
-  PHP_UPGRADE_IN_FLIGHT=1
   trap "" HUP PIPE
   php_upgrade_window_begin
+  # Right before the stop: until then a rollback has nothing to restart.
+  PHP_UPGRADE_PHASE=handover
+  PHP_UPGRADE_IN_FLIGHT=1
   systemctl stop "php${cur}-fpm" 2>/dev/null || true
   php_upgrade_prepare_runtime
   local start_rc=0

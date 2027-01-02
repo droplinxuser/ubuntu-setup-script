@@ -1055,6 +1055,64 @@ check "pool: a size set by a later option file is kept" bash -c '[[ $1 == "0|"*"
 check "pool: ... also when the drop-in itself changed" bash -c 'sed -n "/^optimize_mariadb()/,/^}/p" "$1" | grep -A1 -F "if (( pool_set )) && mariadb_pool_overridden \"\$cnf\"; then pool_set=0; fi" | grep -qF "SET GLOBAL innodb_buffer_pool_size"' _ "$ROOT/lib/service-optimizers.sh"
 check "pool: a refused SET is reported, no restart" bash -c '[[ $1 == "1|"*"is 1024MB"*"none forced"* ]]' _ "$(pool_probe 1024 no)"
 
+# 1.22.106: the other online keys of an unchanged drop-in against the server.
+printf '[mysqld]\nmax_connections = 500\ntmp_table_size = 64M\ntable_open_cache = 8000\nthread_pool_size = 8\ninnodb_flush_neighbors = 0\ninnodb_buffer_pool_size = 4096M\nquery_cache_size = 0\n' > "$TMP/onl.cnf"
+ONL_OK='max_connections 500 CONFIG\ntmp_table_size 67108864 CONFIG\ntable_open_cache 8000 CONFIG\nthread_pool_size 8 CONFIG\ninnodb_flush_neighbors OFF CONFIG\n'
+# onl ROWS [STUCK-KEY]: "SETs|report"; a stuck key keeps its value.
+onl() {
+  ( printf '%b' "$1" | tr ' ' '\t' > "$TMP/onl.live"; STUCK=${2:-}; OPT_REPORT=(); : > "$TMP/onl.sets"; : > "$TMP/onl.queries"
+    mariadb_server_version() { printf '11.8.6'; }
+    my_print_defaults() { sed -nE 's/^([a-z_]+) = (.*)/--\1=\2/p' "$TMP/onl.cnf"; if [[ -n ${LATER:-} ]]; then printf -- '--%s\n' "$LATER"; fi; }
+    mariadb() {
+      local q=${*: -1} k v
+      printf 'q\n' >> "$TMP/onl.queries"
+      case $q in
+        *system_variables*) cat "$TMP/onl.live" ;;
+        "SET GLOBAL "*) q=${q#SET GLOBAL }; k=${q%% = *} v=${q##* = }; printf '%s=%s ' "$k" "$v" >> "$TMP/onl.sets"
+          [[ $k != "$STUCK" ]] || return 0
+          awk -v k="$k" -v v="$v" '$1 == k { $2 = v; $3 = "SQL" } { print }' "$TMP/onl.live" > "$TMP/onl.n"; mv "$TMP/onl.n" "$TMP/onl.live" ;;
+        "SELECT @@"*) k=${q#SELECT @@}; awk -v k="${k#global.}" '$1 == k { print $2 }' "$TMP/onl.live" ;;
+      esac; }
+    mariadb_online_live_check "$TMP/onl.cnf"
+    printf '%s|%s' "$(cat "$TMP/onl.sets")" "${OPT_REPORT[*]:-}" )
+}
+rm -f "$SETUP_STATE_DIR/mariadb-online-refused"
+check "online keys: a server that matches gets no SET and no report line" eq "$(onl "$ONL_OK")" "|"
+check "online keys: ... at the cost of one query" eq "$(wc -l < "$TMP/onl.queries")" 1
+out=$(onl "${ONL_OK/500 CONFIG/151 SQL}")
+check "online keys: a SET GLOBAL by hand is brought back online and named" \
+  bash -c '[[ $1 == "max_connections=500 |"*"no restart: max_connections 151 -> 500"*"Applied max_connections=500 online"* ]]' _ "$out"
+check "online keys: a value from before a cut-off run is applied too" has "$(onl "${ONL_OK/67108864/33554432}")" "tmp_table_size=67108864 |"
+check "online keys: an operator's later option file wins (dashes, loose-)" \
+  eq "$(LATER=loose-max-connections=900 onl "${ONL_OK/500 CONFIG/900 CONFIG}")" "|"
+check "online keys: a command-line value is left alone" eq "$(onl "${ONL_OK/500 CONFIG/900 COMMAND-LINE}")" "|"
+check "online keys: a value the server cut to its file limit is left alone" eq "$(onl "${ONL_OK/8000 CONFIG/1995 AUTO}")" "|"
+check "online keys: the buffer pool and the query cache are not touched here" \
+  eq "$(onl "${ONL_OK}innodb_buffer_pool_size 1 SQL\nquery_cache_size 9 SQL\n")" "|"
+out=$(onl "${ONL_OK/8000 CONFIG/4000 SQL}" table_open_cache)
+check "online keys: one that does not take is reported, no restart" \
+  bash -c '[[ $1 == "table_open_cache=8000 |"*"did not take online (the server runs 4000)"*"none forced"* ]]' _ "$out"
+check "online keys: ... and not tried or reported again on the next run" eq "$(onl "${ONL_OK/8000 CONFIG/4000 SQL}" table_open_cache)" "|"
+check "online keys: ... but again once the live value moves" has "$(onl "${ONL_OK/8000 CONFIG/3000 SQL}")" "table_open_cache=8000 |"
+check "online keys: the record goes away with the difference" test ! -e "$SETUP_STATE_DIR/mariadb-online-refused"
+check "online keys: a server that does not answer is left alone" eq "$(onl '')" "|"
+check "online keys: every no-restart exit of optimize_mariadb checks them" \
+  test "$(grep -c 'mariadb_online_live_check' <<<"$(declare -f optimize_mariadb)")" -eq 4
+# 1.22.106: PHP-FPM restarted by this run reads cold; the plan keeps the warm value.
+warm_plan() { # warm-MB -> pool MB
+  ( plan_stubs
+    mem_total_mb() { printf '7900'; }; effective_cpus() { printf '4'; }
+    mariadb_data_size_mb() { printf '8000'; }; elasticsearch_data_size_mb() { printf '0'; }
+    OPT_DETECTED=(nginx php:8.5 mariadb)
+    php_worker_allowance_mb() { printf '%s' "${COLD:-64}"; }
+    OPT_PHP_WARM_MB=$1
+    plan_memory_budget >/dev/null 2>&1; printf '%s' "$OPT_MARIADB_BUDGET_MB" )
+}
+check "warm PHP: the pool is planned with the larger allowance (150 then cold 64 = a measured 150)" \
+  eq "$(warm_plan 150)" "$(COLD=150 warm_plan 0)"
+check "warm PHP: ... which does change this plan" test "$(warm_plan 150)" -lt "$(warm_plan 0)"
+check "warm PHP: a later, larger reading wins" eq "$(COLD=150 warm_plan 100)" "$(COLD=150 warm_plan 0)"
+
 # ---------------------------------------------------------------------------
 # 1.22.102: --optimize keeps every address of network.host in the managed block
 # ---------------------------------------------------------------------------

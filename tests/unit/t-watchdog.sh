@@ -257,6 +257,65 @@ else
   t_pass "lock checks skipped (no flock on this host)"
 fi
 
+# (f2) web tiers a killed setup.sh left paused (1.22.106): <unit>.paused holds
+# the unit's last start as it was before the stop.
+paused() { printf '%s\n' "${2:-987654}" > "$ST/$1.paused"; }
+reset_fake
+props php8.5-fpm.service inactive dead success enabled 987654
+props nginx.service inactive dead success enabled 987654
+paused php8.5-fpm.service
+run_wd 1000
+check "paused: the record starts the down clock, no restart at once" bash -c '[[ -s $1/php8.5-fpm.service.down ]] && ! grep -q "^restart" "$2"' _ "$ST" "$FAKE/calls"
+run_wd 1060
+check "paused: a unit a killed run left stopped is started after 60 s" restarted php8.5-fpm.service
+check "... the log names the reason" has "$(cat "$FAKE/log")" "left paused by an interrupted setup.sh run"
+check "... an operator stop without a record stays" not restarted nginx.service
+check "... the record stays until the unit runs" test -f "$ST/php8.5-fpm.service.paused"
+live php8.5-fpm.service
+run_wd 1090
+check "... and goes once it is active" not test -e "$ST/php8.5-fpm.service.paused"
+props php8.5-fpm.service inactive dead success enabled 987654
+: > "$FAKE/calls"
+run_wd 1200; run_wd 1300
+check "paused: an operator stop after that is not undone" not restarted php8.5-fpm.service
+paused php8.5-fpm.service 555
+run_wd 1400; run_wd 1500
+check "paused: a unit started since the record (another start time) is the operator's" \
+  bash -c '! grep -q "^restart" "$1" && [[ ! -e $2 ]]' _ "$FAKE/calls" "$ST/php8.5-fpm.service.paused"
+paused nginx.service; paused php8.5-fpm.service
+props nginx.service inactive dead success disabled 987654
+props php8.5-fpm.service inactive dead success masked 987654
+run_wd 1600; run_wd 1700
+check "paused: disabled and masked units are left alone, their records go" \
+  bash -c '! grep -q "^restart" "$1" && ! compgen -G "$2/*.paused" >/dev/null' _ "$FAKE/calls" "$ST"
+reset_fake
+props nginx.service inactive dead success enabled 987654
+paused nginx.service
+for t in 1000 1060 1090 1150 1180 1240 1270 1330; do run_wd "$t"; done
+check "paused: at most 3 starts an hour" test "$(grep -c "^restart --no-block -- nginx.service" "$FAKE/calls")" = 3
+if command -v flock >/dev/null 2>&1; then
+  reset_fake
+  props nginx.service inactive dead success enabled 987654
+  paused nginx.service
+  exec 7>>"$TMP/run.lock"; flock -x 7
+  run_wd 1000; run_wd 1100
+  check "paused: nothing while the run that paused it is alive" \
+    bash -c '! grep -q "^restart" "$1" && [[ -f $2 && ! -e $3 ]]' _ "$FAKE/calls" "$ST/nginx.service.paused" "$ST/nginx.service.down"
+  flock -u 7; exec 7>&-
+  run_wd 1200; run_wd 1260
+  check "paused: ... started once its lock is gone" restarted nginx.service
+fi
+reset_fake
+props nginx.service inactive dead success enabled 987654
+run_wd 1000
+check "paused: a run that took the lock during this pass is not reported as interrupted" bash -c '
+  eval "$(sed -n "/^wd_paused() {/,/^}/p" "$1/lib/watchdog.sh")"; WD_STATE_DIR=$2 WD_RUN_LOCK=x; echo 5 > "$2/u.paused"
+  t() { WD_EXIT_MONO=5 WD_ACTIVE=inactive WD_CLS="skip stopped cleanly (x)"; wd_paused u; }
+  wd_lock_held() { return 0; }; t; [[ $WD_CLS == skip* && -e $2/u.paused ]] || exit 1
+  wd_lock_held() { return 1; }; t; [[ $WD_CLS == down* ]]' _ "$ROOT" "$TMP"
+check "paused: a pass without a record costs no extra systemctl call" \
+  bash -c '[[ $(grep -c "^show" "$1") == 3 && $(grep -c . "$1") == 5 ]]' _ "$FAKE/calls"
+
 # (g) rate limit: at most 3 per rolling hour, one log line when giving up
 reset_fake
 props nginx.service failed failed exit-code
@@ -784,7 +843,9 @@ watchdog_purge_targets nginx >/dev/null
 check "purge nginx: its drop-in goes" not test -e "$d_ng"
 check "purge nginx: PHP's stays" test -f "$d_php"
 check "purge nginx: the timer stays while PHP/Valkey are enabled" test -f "$SD/setup-service-watchdog.timer"
+mkdir -p "$ST"; paused nginx.service; paused php8.4-fpm.service; paused php8.5-fpm.service
 OPT["php.ver"]=8.4; watchdog_purge_targets php >/dev/null; unset "OPT[php.ver]"
+check "--purge php ver=8.4: only its pause record goes" bash -c '[[ ! -e $1/php8.4-fpm.service.paused && -e $1/php8.5-fpm.service.paused && -e $1/nginx.service.paused ]]' _ "$ST"
 check "purge php ver=8.4: 8.5's drop-in stays" test -f "$d_php"
 # Purge the remaining services -> nothing enabled -> everything goes.
 echo disabled > "$TMP/en/php8.5-fpm.service"; echo disabled > "$TMP/en/valkey-server.service"

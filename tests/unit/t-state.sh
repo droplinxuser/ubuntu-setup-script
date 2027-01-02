@@ -88,6 +88,38 @@ record_original "$L/d" d; record_original "$L/l" l; record_original "$L/none" no
 check "record: a directory, a link and a missing path" \
   eq "$(cat "$BACKUP_DIR/d/x" "$BACKUP_DIR"/{d,l,none}.recorded; readlink "$BACKUP_DIR/l")" $'x\npresent\npresent\nabsent\nf'
 
+# The distribution's 99-sysctl.conf is a relative link: its copy dangles in
+# BACKUP_DIR, and --purge basic moved the live link to /tmp as generated
+# (1.22.106).  One made by setup.sh itself (recorded absent) still goes.
+tmp_dir() { mktemp -d "$TMP/tmp.XXXXXX"; }
+sysctl_link_case() ( # NAME LIVE(link|other|file|none) -> what restore leaves
+  p=$L/sysctl.d/$1; mkdir -p "$L/sysctl.d"; rm -f "$p"
+  ln -s ../sysctl.conf "$p"; record_original "$p" "$1"
+  case $2 in
+    other) ln -sfn elsewhere "$p" ;;
+    file) rm "$p"; echo operator > "$p" ;;
+    none) rm "$p" ;;
+  esac
+  restore_original "$p" "$1" >/dev/null 2>&1
+  readlink "$p"
+)
+echo ours > "$L/sysctl.conf"
+for live in link other file none; do
+  check "restore: a relative link is back (live: $live)" eq "$(sysctl_link_case "99-$live" "$live")" ../sysctl.conf
+done
+check "restore: ... and nothing was written through it" eq "$(cat "$L/sysctl.conf")" ours
+check "restore: ... and the file in its place is kept in /tmp" \
+  bash -c 'grep -rqx operator --include=99-file "$1"/tmp.*' _ "$TMP"
+p=$L/sysctl.d/99-own
+record_original "$p" 99-own; ln -s ../sysctl.conf "$p"
+restore_original "$p" 99-own >/dev/null 2>&1
+check "restore: a link setup.sh made goes" test ! -L "$p"
+# "present" without its copy says nothing about the content: hands off.
+echo live > "$L/nocopy"; printf 'present\n' > "$BACKUP_DIR/nocopy.recorded"
+out=$(restore_original "$L/nocopy" nocopy 2>&1)
+check "restore: a lost copy leaves the live file alone" \
+  bash -c '[[ $(cat "$1" 2>/dev/null) == live && $2 == *"copy of "*" is missing"* ]]' _ "$L/nocopy" "$out"
+
 # ---------------------------------------------------------------------------
 # crontab
 # ---------------------------------------------------------------------------

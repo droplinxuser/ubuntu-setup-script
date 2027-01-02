@@ -299,7 +299,7 @@ nbe() { # check-exit -> report lines
     eval "$(sed -n "/^build_reason_line() {/,/^}/p" "$1/lib/common.sh")"
     NGINX_ROOT=$2 NGINX_BIN=$2/sbin/nginx NGINX_BUILD_TOOL=$2/tool
     for f in nginx_build_install_tools _nginx_build_lock _nginx_build_report_disabled nginx_build_install_units \
-      _nginx_build_enable_if_running _nginx_build_disabled_seen _nginx_build_unlock _nginx_build_bolt; do eval "$f() { :; }"; done
+      _nginx_build_enable_if_running _nginx_build_disabled_seen _nginx_build_unlock _nginx_build_bolt _nginx_build_unit_limits; do eval "$f() { :; }"; done
     _nginx_build_ensure_running() { :; }
     _nginx_build_stage() { echo "report STAGE"; }
     rep() { echo "report $*"; }
@@ -315,6 +315,52 @@ check "lib nginx_build_ensure: check 2 (current, a lookup failed) is current, no
 out=$(nbe 10)
 check "lib nginx_build_ensure: a stale build names the serving version and the reason (1.22.41)" \
   bash -c '[[ $1 == *"report - nginx: rebuilding (now: build 1.29.0) because nginx 1.29.0 -> 1.29.1"* && $1 == *STAGE* ]]' _ "$out"
+
+# 1.22.106: a changed unit limit together with a new build.  nul CASE...:
+#   limit  LimitNOFILE changed      umask  UMask changed too    same   nothing changed
+#   nobuild  the build is current   failbuild  the build fails  refuse prlimit fails   down  nginx is stopped
+# -> the calls that matter, in order, and the status.
+nul() {
+  local d=$TMP/nul-$RANDOM
+  mkdir -p "$d/build" "$d/sbin"; : > "$d/build/build.info"; : > "$d/log"
+  printf '#!/bin/sh\nexit 0\n' > "$d/sbin/nginx"
+  printf '#!/bin/sh\n[ "$1" = check ] && exit %s\nexit 0\n' "$([[ " $* " == *" nobuild "* ]] && echo 0 || echo 10)" > "$d/tool"
+  chmod +x "$d/sbin/nginx" "$d/tool"
+  printf 'Type=forking\nLimitNOFILE=524288\nUMask=0027\n' > "$d/unit"
+  # shellcheck disable=SC2016
+  bash -c 'set -uo pipefail; M=" $3 "; D=$2
+    for f in nginx_build_install_units _nginx_build_unit_limits _nginx_build_activate nginx_build_ensure _nginx_build_ensure_running; do
+      eval "$(sed -n "/^$f() {/,/^}/p" "$1/lib/nginx-build.sh")"; done
+    for f in nginx_build_install_tools _nginx_build_lock _nginx_build_report_disabled _nginx_build_enable_if_running build_reason_line \
+      _nginx_build_disabled_seen _nginx_build_unlock _nginx_build_bolt _nginx_build_report_notes setup_build_install_shared_units \
+      nginx_build_unit_text; do eval "$f() { :; }"; done
+    rep() { [[ $* != *"apply at the next nginx restart"* ]] || echo waits >> "$D/log"; }
+    NGINX_ROOT=$D NGINX_BIN=$D/sbin/nginx NGINX_BUILD_TOOL=$D/tool NGINX_UNIT_FILE=$D/unit NGINX_BUILD_UNIT=$D/bunit NGINX_BUILD_LAST_OUT=""
+    : > "$D/bunit"
+    nginx_unit_text() { case $M in *" limit "*) printf "Type=forking\nLimitNOFILE=1048576\nUMask=0027\n" ;;
+      *" umask "*) printf "Type=forking\nLimitNOFILE=1048576\nUMask=0022\n" ;; *) cat "$D/unit" ;; esac; }
+    setup_build_write() { cmp -s "$1" <(printf "%s\n" "$2") && return 1; printf "%s\n" "$2" > "$1"; }
+    systemctl() { case $* in
+      "is-active -q nginx.service") [[ $M != *" down "* ]] ;;
+      *MainPID*) echo 4242 ;; *LimitNOFILESoft*|*LimitNOFILE*) echo 1048576 ;;
+      restart*|start*) echo "$1" >> "$D/log" ;; esac; }
+    prlimit() { [[ $M != *" refuse "* ]] || return 1; echo "prlimit $*" >> "$D/log"; }
+    _nginx_build_stage() { echo build >> "$D/log"; [[ $M != *" failbuild "* ]]; }
+    nginx_build_run_tool() { echo activate >> "$D/log"; }
+    rc=0; nginx_build_ensure full optimize rep || rc=1
+    printf "%s rc=%s" "$(paste -sd, "$D/log")" "$rc"' _ "$ROOT" "$d" "$*" 2>/dev/null
+}
+check "unit limit + new build: set on the running master before the upgrade, no restart" \
+  test "$(nul limit)" = "prlimit --pid 4242 --nofile=1048576:1048576,build,activate rc=0"
+check "unit limit + new build: a refused prlimit restarts once, as without a build" test "$(nul limit refuse)" = "build,activate,restart rc=0"
+check "unit limit + failed build: the limit is not lost, nothing restarts" \
+  test "$(nul limit failbuild)" = "prlimit --pid 4242 --nofile=1048576:1048576,build rc=1"
+check "unit UMask + new build: one restart after the activation" test "$(nul umask)" = "build,activate,restart rc=0"
+check "unit UMask + failed build: no restart, the report says the change waits" test "$(nul umask failbuild)" = "build,waits rc=1"
+check "unit unchanged + failed build: no such line" test "$(nul same failbuild)" = "build rc=1"
+check "unit unchanged + new build: no prlimit, no restart" test "$(nul same)" = "build,activate rc=0"
+check "unit limit + stopped nginx: neither" test "$(nul limit down)" = "build,activate rc=0"
+check "unit limit, current build: the one restart, as before" test "$(nul limit nobuild)" = "restart rc=0"
 
 brl() { bash -c 'eval "$(sed -n "/^build_reason_line() {/,/^}/p" "$1/lib/common.sh")"; build_reason_line "$2" "$3" "$4"' _ "$ROOT" "$@"; }
 check "build_reason_line: a fresh host says none installed" test "$(brl "PHP 8.5" "" "stale: no build")" = "PHP 8.5: building (none installed)"

@@ -244,17 +244,25 @@ original_recorded() {
 }
 
 restore_original() {
-  local path=$1 name=$2
+  local path=$1 name=$2 state
   local src="${BACKUP_DIR}/${name}"
   [[ -f "${BACKUP_DIR}/${name}.recorded" ]] || return 0
   if ! original_recorded "$name"; then
     warn "The recorded state of ${path} is unreadable; leaving the file as it is"
     return 0
   fi
-  if [[ $(<"${BACKUP_DIR}/${name}.recorded") == present && -e $src ]]; then
+  state=$(<"${BACKUP_DIR}/${name}.recorded")
+  # -L as well (1.22.106): the copy of a relative link (99-sysctl.conf ->
+  # ../sysctl.conf) dangles in BACKUP_DIR, and -e alone took the
+  # distribution's link for a generated file and moved it to /tmp.
+  if [[ $state == present && ( -e $src || -L $src ) ]]; then
     # Copy over the existing path instead of unlinking it first.  Files the
     # setup generated inside a restored directory are moved to /tmp.
-    if [[ -d $src ]]; then
+    if [[ -L $src ]]; then
+      # A file that took the link's place is kept in /tmp.
+      [[ -L $path || ! -e $path ]] || preserve_to_tmp "$path" >/dev/null 2>&1 || true
+      [[ -L $path || ! -e $path ]] && cp -aT -- "$src" "$path" || { warn "Could not restore ${path}"; return 0; }
+    elif [[ -d $src ]]; then
       local line
       while IFS= read -r line; do
         [[ $line == moved\ * ]] && info "Moved generated ${line#moved } (nothing deleted)"
@@ -263,6 +271,8 @@ restore_original() {
       cp -a "$src" "$path" || { warn "Could not restore ${path}"; return 0; }
     fi
     info "Restored ${path} (existing files overwritten; nothing deleted)"
+  elif [[ $state == present ]]; then
+    warn "The recorded copy of ${path} is missing; leaving the file as it is"
   elif [[ -e $path || -L $path ]]; then
     # The path did not exist before setup.  Move the generated file out of the
     # live location instead of leaving a stale DNS/PAM/sysctl/unit override

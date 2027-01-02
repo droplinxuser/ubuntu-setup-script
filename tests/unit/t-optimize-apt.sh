@@ -288,6 +288,15 @@ out=$(mdb_step db fail-resume)
 check "a web tier that does not resume fails the run" bash -c '[[ $1 == *rc=1* && $1 == *"FAILED** to resume"* ]]' _ "$out"
 out=$(MODE_ARG=install mdb_step db)
 check "--basic on a live host pauses the sites the same way" has "$(mdb_calls)" "PAUSE,mariadb-upgrade,wait 300,RESUME,"
+# 1.22.106: the PHP allowance is read while the workers are warm, for the plan.
+warm_step() { # MODE... -> OPT_PHP_WARM_MB after the step
+  ( php_worker_allowance_mb() { if grep -q PAUSE "$LOG"; then printf 64; else printf 150; fi; }
+    opt_warm_out() { printf '%s' "${OPT_PHP_WARM_MB:-unset}" > "$TMP/warm"; }
+    eval "$(declare -f mdb_step | sed 's/printf .rc=%s.n. "$rc"/opt_warm_out/')"
+    OPT_PHP_WARM_MB=0; mdb_step "$@" >/dev/null; cat "$TMP/warm" )
+}
+check "warm PHP: measured before the pause of a MariaDB upgrade" test "$(warm_step db)" = 150
+check "warm PHP: no value when PHP-FPM was not restarted" test "$(warm_step db noweb),$(warm_step),$(warm_step db fail-dl)" = 0,0,0
 plan=$(systemctl() { :; }; apt-get() { printf '%s\n' "$SIM_MDB"; }; system_packages_update_plan_text)
 check "the dry run announces the pause" has "$plan" "PHP-FPM and nginx pause while they upgrade"
 plan=$(systemctl() { return 1; }; apt-get() { printf '%s\n' "$SIM_MDB"; }; system_packages_update_plan_text)

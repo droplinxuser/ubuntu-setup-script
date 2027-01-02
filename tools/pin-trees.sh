@@ -31,7 +31,7 @@ tree_hash() { # dir
 }
 
 pin_of() { # repo-dir -> "sha hash"
-  local dir=$1 sha t
+  local dir=$1 sha t h
   sha=$(git -C "$dir" rev-parse HEAD)
   git -C "$dir" fetch -q origin 2>/dev/null || true
   if ! git -C "$dir" branch -r --contains "$sha" 2>/dev/null | grep -q 'origin/'; then
@@ -39,9 +39,13 @@ pin_of() { # repo-dir -> "sha hash"
     return 1
   fi
   t=$(mktemp -d)
+  # shellcheck disable=SC2064 # the path is fixed now; pin_of runs in a subshell
+  trap "rm -rf '$t'" EXIT
   git -C "$dir" archive "$sha" | tar --no-same-owner -xf - -C "$t"
-  printf '%s %s\n' "$sha" "$(tree_hash "$t")"
-  rm -rf "$t"
+  # Assigned first (1.22.106): as an argument of printf a failed hash went
+  # unnoticed and the sum of a part of the tree was pinned.
+  h=$(tree_hash "$t")
+  printf '%s %s\n' "$sha" "$h"
 }
 
 read -r ngx_sha ngx_hash < <(pin_of "$NGX")

@@ -1061,6 +1061,14 @@ cmd_rebuild() { cmd_build; cmd_activate; bolt_tolerant; }
 cmd_rebuild_cpu() {
   # A host whose valkey-server is not our unit keeps this build idle.
   unit_is_ours || { say "rebuild-cpu skipped: valkey-server is not on the compiled unit"; return 0; }
+  # 1.22.106: the chain's second attempt (another stage failed) rebuilt a
+  # Valkey the first one had finished.  INFO is swapped in last, so a match
+  # means the whole build is for this CPU, unless the marker tells of a
+  # cut-off rollback (prev).  `rebuild` always builds.
+  if [[ -x $BIN/valkey-server ]] && ! marker_has prev \
+     && cpu_fingerprint_matches "$(info_get "$INFO" cpu)" "$(info_get "$INFO" cpu_info)"; then
+    say "Valkey: the build already matches this CPU"; return 0
+  fi
   cmd_build --cpu-only
   cmd_activate
 }

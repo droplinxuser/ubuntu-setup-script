@@ -30,6 +30,11 @@ if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
   bash "${BASH_SOURCE[0]}"
   return
 fi
+# A job started with & (or nohup) inherits an ignored INT, and no shell can take
+# that back: the Ctrl-C tests below need the default.
+if [[ -z ${T_SIGNALS_DEFAULT:-} ]]; then
+  T_SIGNALS_DEFAULT=1 exec perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV or die' bash "${BASH_SOURCE[0]}"
+fi
 set -Eeuo pipefail
 
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -77,6 +82,7 @@ line_in() { grep -qxF -- "$2" <<<"$1"; }
 line_not_in() { ! grep -qxF -- "$2" <<<"$1"; }
 file_has() { [[ -f $1 ]] && grep -qF -- "$2" "$1"; }
 file_lacks() { [[ ! -f $1 ]] || ! grep -qF -- "$2" "$1"; }
+eq_file() { [[ -f $1 && $(<"$1") == "$2" ]]; }
 link_to() { [[ -L $1 && $(readlink "$1") == "$2" ]]; }
 # Line number of the first line of FILE containing TEXT (0 when none).
 line_no() { local n; n=$(grep -nF -- "$2" "$1" 2>/dev/null | head -n 1 | cut -d: -f1) || true; printf '%s' "${n:-0}"; }
@@ -431,7 +437,8 @@ out=$(RB_MARKER=9.7 rb "$RB2" prepare) || true
 check "prepare-phase rollback: succeeds" has "$out" "rc=0"
 check "prepare-phase rollback: the serving version stays active" has "$out" "marker=9.7"
 check "prepare-phase rollback: the generated tree is put aside" file_has "$RB2/stub.log" "restore_trees 9.8"
-check "prepare-phase rollback: no unit is stopped or restarted" file_lacks "$RB2/stub.log" "systemctl"
+check "prepare-phase rollback: no unit is stopped or restarted" \
+  not grep -qE 'systemctl (stop|start|restart|enable|disable)' "$RB2/stub.log"
 out=$(RB_OLD="" rb "$TMP/rollback-none" handover) || true
 check "rollback without a previous version fails" has "$out" "rc=1"
 
@@ -469,6 +476,67 @@ for b in listener verify; do
     check "rollback after a failed $b check: $sg does not stop it" \
       file_has "$TMP/rollback-signal-$b-$sg/stub.log" "systemctl restart php9.7-fpm"
     check "... the run ends with 1, with its signal traps back" test "$out" = "rc=1 trap -- 'exit 143' SIGTERM"
+  done
+done
+
+# A signal before the handover (1.22.106): the real run_php_upgrade and
+# on_exit, with a build stub, units kept in STUB_ACTIVE and a kept tree of the
+# target.  Whatever was changed is undone, and PHP 9.7 is restarted only when
+# the target had taken its socket.
+esig() ( # SANDBOX POINT SIGNAL
+  local d=$1 point=$2 sig=$3 f
+  sandbox "$d"; stub_host; mk_build 9.7; mk_build 9.8
+  mkdir -p "$d/etc/9.7/fpm" "$d/etc/9.8/fpm"
+  echo kept > "$d/etc/9.8/fpm/marker"; echo cur > "$d/etc/9.7/fpm/marker"
+  php_active_set 9.7; : > "$STUB_LOG"
+  STUB_ACTIVE=php9.7-fpm UPGRADE_PHP=9.8 STATE_D=$d/state
+  for f in run_php_upgrade php_upgrade_restore_trees php_upgrade_snapshot; do
+    eval "$(declare -f "$f" | sed -e "s#/etc/php/#$d/etc/#g" -e 's#${STATE_DIR}/php-upgrade-#${STATE_D}/php-upgrade-#')"
+  done
+  hit() { if [[ $point == "$1" ]]; then point=""; echo "HIT $1" >> "$STUB_LOG"; kill -s "$sig" "$BASHPID"; fi; }
+  eval "$(declare -f systemctl | sed '1s/systemctl/stub_systemctl/')"
+  systemctl() {
+    stub_systemctl "$@" || return
+    case $1 in
+      stop) STUB_ACTIVE=${STUB_ACTIVE//"$2"/} ;;
+      restart) STUB_ACTIVE+=" $2" ;;
+    esac
+    if [[ $* == "stop php9.8-fpm" ]]; then hit own-start; fi
+  }
+  mv() {
+    command mv "$@" || return
+    case ${*: -1} in */prior-php-9.8) hit prior ;; */failed/php-9.8) hit abort ;; esac
+  }
+  for f in php_upgrade_refusals php_ext_request_apply php_upgrade_preflight_apps php_upgrade_app_cautions \
+    php_upgrade_listen_conflicts php_upgrade_dropped_modules php_upgrade_lock_acquire php_upgrade_prepare_runtime \
+    php_upgrade_nginx_restore release_run_lock finish_run_log heartbeat_stop; do eval "$f() { :; }"; done
+  php_upgrade_effective_exts() { printf 'ctype\n'; }
+  php_upgrade_write_report() { printf 'report'; }
+  php_upgrade_carry_config() { mkdir -p "$d/etc/9.8/fpm"; echo generated > "$d/etc/9.8/fpm/marker"; }
+  php_upgrade_checked() {
+    case "$*" in
+      *build-only*) hit build ;;
+      *activate*)
+        if [[ $point == activated || $point == own-start ]]; then STUB_ACTIVE+=" php9.8-fpm"; fi
+        hit activated ;;
+      php_build_layout*) hit layout; return 1 ;;
+    esac
+  }
+  set -e
+  trap 'exit 130' INT; trap 'exit 143' TERM; trap on_exit EXIT
+  run_php_upgrade > "$d/out" 2>&1
+)
+for p in build:0 activated:1 own-start:1 prior:0 layout:0 abort:0; do
+  for sg in INT TERM; do
+    d=$TMP/early-${p%:*}-$sg
+    st=0; esig "$d" "${p%:*}" "$sg" >/dev/null 2>&1 || st=$?
+    check "signal before the handover (${p%:*}, $sg): reached, and the run ends" \
+      bash -c 'grep -qx "HIT $1" "$2" && [[ $3 == 130 || $3 == 143 ]]' _ "${p%:*}" "$d/stub.log" "$st"
+    check "... the kept tree of the target is in place" eq_file "$d/etc/9.8/fpm/marker" kept
+    check "... PHP 9.7 is restarted only where the target took its socket" \
+      bash -c 'n=$(grep -c "systemctl restart php9.7-fpm" "$1"); [[ $(( n > 0 )) == "$2" ]]' _ "$d/stub.log" "${p#*:}"
+    check "... and the target does not run" \
+      bash -c '[[ $2 == 0 ]] || grep -q "systemctl stop php9.8-fpm" "$1"' _ "$d/stub.log" "${p#*:}"
   done
 done
 

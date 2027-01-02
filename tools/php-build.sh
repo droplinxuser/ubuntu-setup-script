@@ -72,7 +72,9 @@
 #   php-build.sh rebuild-cpu X.Y   CPU changed: rebuild the exact recorded
 #                                  versions offline, activate (no BOLT; the
 #                                  chain starts the unit)
-#   php-build.sh check    X.Y      0 current, 10 stale (printed), 2 unknown
+#   php-build.sh check    X.Y [INFO]  0 current, 10 stale (printed), 2
+#                                  unknown; INFO: the build.info of another
+#                                  build (a staged one), default the active
 #   php-build.sh pre      X.Y      ExecStartPre: restore missing managed
 #                                  files, CPU gate, php-fpm -t without load
 #                                  warnings
@@ -2013,7 +2015,9 @@ cmd_rebuild() {
     return 0
   fi
   local brc=0
-  build_lock_run rebuild_locked "$ver" || brc=$?
+  # Its own process (1.22.106): on the left of || errexit is off for all it
+  # calls, and a build step that failed unchecked went on to the activation.
+  build_lock_run bash "$SELF" rebuild-locked "$ver" || brc=$?
   (( brc == 75 )) && return 0
   (( brc == 0 )) || exit "$brc"
   local rc=0 left
@@ -2040,6 +2044,14 @@ cmd_rebuild() {
 cmd_rebuild_cpu() {
   local ver=$1
   [[ -f $(vdir "$ver")/build.info ]] || die "no PHP $ver build to rebuild"
+  # 1.22.106: the chain's second attempt (another stage failed) rebuilt a PHP
+  # the first one had finished.  build.info is swapped in last, so a match
+  # means the whole build is for this CPU, unless build.info.prev tells of a
+  # cut-off rollback.  `rebuild` always builds.
+  if [[ -x $(vdir "$ver")/sbin/php-fpm && ! -e $(vdir "$ver")/build.info.prev ]] \
+     && cpu_fingerprint_matches "$(info_get "$ver" cpu)" "$(info_get "$ver" cpu_info)"; then
+    say "PHP $ver: the build already matches this CPU"; return 0
+  fi
   # The recorded set too: a set change still pending (exts.want) may need
   # components build.info has no version of; the next --optimize applies it.
   PHP_BUILD_EXTS=$(info_get "$ver" exts)
@@ -2099,9 +2111,9 @@ cmd_pre() {
 
 # 0 when the installed php-fpm exports every pcre2_* symbol its opcache.so
 # imports (or there is nothing to check: no opcache.so, no nm); 1 otherwise.
-opcache_symbols_ok() { # X.Y
+opcache_symbols_ok() { # X.Y [DIR]
   local d need have
-  d=$(vdir "$1")
+  d=${2:-$(vdir "$1")}
   [[ -f $d/lib/opcache.so && -f $d/sbin/php-fpm ]] && command -v nm >/dev/null 2>&1 || return 0
   need=$(nm -D --undefined-only "$d/lib/opcache.so" 2>/dev/null | awk '$NF ~ /^pcre2_/ {print $NF}' | sort -u)
   [[ -n $need ]] || return 0
@@ -2111,34 +2123,36 @@ opcache_symbols_ok() { # X.Y
 
 # 0: current (recipe, CPU, extension set and every resolved version); 10:
 # stale (the differences are printed); 2: a version could not be looked up.
-cmd_check() {
-  local ver=$1 name want have stale="" rc=0 recipe bcpu set hset
-  [[ -f $(vdir "$ver")/build.info ]] || { echo "no build"; return 10; }
-  recipe=$(info_get "$ver" recipe)
+# INFO (1.22.106): lib/php-build.sh asks the same about a leftover
+# staging/build.info before it activates that build.
+cmd_check() { # X.Y [info]
+  local ver=$1 info=${2:-$(vdir "$1")/build.info} name want have stale="" rc=0 recipe bcpu set hset
+  [[ -f $info ]] || { echo "no build"; return 10; }
+  recipe=$(info_get "$ver" recipe "$info")
   [[ ${recipe:-1} == "$BUILD_RECIPE" ]] || stale+="recipe ${recipe:-1} -> $BUILD_RECIPE, "
   # The libraries' own recipe (1.22.76).  Until then only a full rebuild for
   # another reason picked up a LIB_RECIPE bump.  A build that predates the
   # record is left alone: what it lacks is checked below (opcache_symbols_ok).
-  have=$(info_get "$ver" lib_recipe)
+  have=$(info_get "$ver" lib_recipe "$info")
   [[ -z $have || $have == "$LIB_RECIPE" ]] || stale+="library recipe $have -> $LIB_RECIPE, "
-  bcpu=$(info_get "$ver" cpu)
-  cpu_fingerprint_matches "$bcpu" "$(info_get "$ver" cpu_info)" || stale+="cpu ${bcpu:-none} -> $(cpu_fingerprint), "
+  bcpu=$(info_get "$ver" cpu "$info")
+  cpu_fingerprint_matches "$bcpu" "$(info_get "$ver" cpu_info "$info")" || stale+="cpu ${bcpu:-none} -> $(cpu_fingerprint), "
   set=$(want_exts "$ver" 2>/dev/null) || { echo "stale: no extension set recorded"; return 10; }
-  hset=$(set_norm "$(info_get "$ver" exts)")
+  hset=$(set_norm "$(info_get "$ver" exts "$info")")
   [[ $set == "$hset" ]] || stale+="extensions ${hset// /,} -> ${set// /,}, "
   # The allocator (1.22.5: mimalloc only).  A build that records another one,
   # or none, never matches: it is rebuilt on mimalloc.
-  have=$(info_get "$ver" malloc)
+  have=$(info_get "$ver" malloc "$info")
   [[ $have == "$MALLOC_IMPL" ]] || stale+="malloc ${have:-none} -> $MALLOC_IMPL, "
   # PGO switched off (PHP_PGO=0) under a PGO build: the plain php-fpm is
   # rebuilt.  Switching it on is no rebuild: the PGO pass is simply due.
-  pgo_enabled || [[ $(info_get "$ver" pgo) != 1 ]] || stale+="pgo 1 -> off, "
+  pgo_enabled || [[ $(info_get "$ver" pgo "$info") != 1 ]] || stale+="pgo 1 -> off, "
   # 1.22.72: before 8.5 opcache.so takes PCRE2 from php-fpm.  A php-fpm that
   # does not export what opcache.so needs (PCRE2 10.50 hid a static build's
   # symbols) loads OPcache lazily at best, so it is rebuilt.
-  opcache_shared "$ver" && ! opcache_symbols_ok "$ver" && stale+="opcache.so needs PCRE2 symbols php-fpm does not export, "
+  opcache_shared "$ver" && ! opcache_symbols_ok "$ver" "${info%/*}" && stale+="opcache.so needs PCRE2 symbols php-fpm does not export, "
   while IFS='=' read -r name want; do
-    have=$(info_get "$ver" "$name")
+    have=$(info_get "$ver" "$name" "$info")
     if [[ $want == "?" ]]; then rc=2; continue; fi
     [[ $have == "$want" ]] || stale+="$name ${have:-none} -> $want, "
   done < <(resolve_set "$ver" "$set" 0 || true)
@@ -2219,7 +2233,7 @@ SELF=$(readlink -f "${BASH_SOURCE[0]}")
 main() {
   local cmd=${1:-} ver=${2:-} rc v
   case $cmd in
-    build|bolt|rebuild|rebuild-cpu|check|versions|activate|remove|pre|release|pgo|pgo-run|pgo-build|activate-pgo|pgo-targets)
+    build|bolt|rebuild|rebuild-locked|rebuild-cpu|check|versions|activate|remove|pre|release|pgo|pgo-run|pgo-build|activate-pgo|pgo-targets)
       valid_ver "$ver" || die "usage: $0 $cmd X.Y" ;;
   esac
   case $cmd in
@@ -2233,6 +2247,8 @@ main() {
                  if (( rc == 75 )); then say "PHP $ver: BOLT skipped: build lock held"; return 3; fi
                  return "$rc" ;;
     rebuild)     cmd_rebuild "$ver" ;;
+    rebuild-locked) [[ ${SETUP_BUILD_LOCK_HELD:-0} == 1 ]] || die "internal: run rebuild"
+                 rebuild_locked "$ver" ;;
     pgo)         cmd_pgo "$ver" ;;
     pgo-targets) pgo_targets "$ver" ;;
     # Internal steps of `pgo` (each its own process, so errexit holds).
@@ -2247,7 +2263,7 @@ main() {
     activate-pgo) [[ ${SETUP_BUILD_LOCK_HELD:-0} == 1 ]] || die "internal: run pgo"
                  cmd_activate_pgo "$ver" ;;
     rebuild-cpu) build_lock_run cmd_rebuild_cpu "$ver" ;;
-    check)       cmd_check "$ver" ;;
+    check)       cmd_check "$ver" "${3:-}" ;;
     versions)    resolve_set "$ver" "$(want_exts "$ver")" 0 ;;
     series)      v=$(php_newest_release) || true; [[ -n ${v:-} ]] && printf '%s\n' "${v%.*}" ;;
     release)     v=$(latest_of php "$ver") || true; [[ ${v:-} =~ ^${ver//./\\.}\.[0-9]+$ ]] && printf '%s\n' "$v"; return 0 ;;

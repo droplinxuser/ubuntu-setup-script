@@ -270,7 +270,7 @@ mariadb_packages_due() {
 mariadb_packages_upgrade() { # PKG...
   local -a cmd=(apt-get install --only-upgrade "${APT_OPTS[@]}")
   local -a auto=()
-  local rc=0 t0 secs paused=0 answers=0
+  local rc=0 t0 secs paused=0 answers=0 warm
   if ! NEEDRESTART_SUSPEND=1 "${cmd[@]}" --download-only "$@"; then
     warn "MariaDB packages: download failed; the sites were not paused"
     opt_report "- **FAILED** MariaDB packages: download failed (see the run log); nothing was paused or upgraded"
@@ -281,8 +281,12 @@ mariadb_packages_upgrade() { # PKG...
   mapfile -t auto < <(apt-mark showauto "$@" 2>/dev/null || true)
   # A server root cannot query now is not waited for with the sites down.
   if mariadb_wait_ready 1; then answers=1; fi
+  # Measured while the workers are warm, for the memory plan (1.22.106).
+  warm=$(php_worker_allowance_mb 2>/dev/null || true)
   t0=$(date +%s)
   opt_pause_web_frontends "the MariaDB package upgrade"
+  # shellcheck disable=SC2034 # read by plan_memory_budget (lib/optimize.sh)
+  if (( ${#OPT_WEB_PAUSED_PHP[@]} > 0 )) && [[ $warm =~ ^[0-9]+$ ]]; then OPT_PHP_WARM_MB=$warm; fi
   if (( OPT_WEB_PAUSED_NGINX || ${#OPT_WEB_PAUSED_PHP[@]} > 0 )); then paused=1; fi
   if ! NEEDRESTART_SUSPEND=1 "${cmd[@]}" "$@"; then
     warn "MariaDB packages: upgrade failed; repairing dpkg state and retrying once"

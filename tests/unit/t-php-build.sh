@@ -1593,7 +1593,55 @@ out=$( (PHP_EXT_EXTRA=""; rc=0; php_build_ext_option redis-zstd || rc=$?; echo "
 check "--php ext=redis-zstd is refused before anything changes" bash -c '[[ $1 == *"--php ext=redis-zstd is not buildable from source"* && $1 == *rc=1* ]]' _ "$out"
 check "ext option: names with a dash are refused" not php_build_ext_buildable gd-webp
 check "rebuild: the active version is checked again under the build lock (1.22.50)" \
-  bash -c 'r=$(sed -n "/^cmd_rebuild()/,/^}/p" "$1"); l=$(sed -n "/^rebuild_locked()/,/^}/p" "$1"); [[ $r == *"build_lock_run rebuild_locked \"\$ver\""* && $r == *"(( brc == 75 )) && return 0"* && $l == *"active=\$(active_version)"*"return 75"*"cmd_build_activate \"\$1\""* ]]' _ "$ROOT/tools/php-build.sh"
+  bash -c 'r=$(sed -n "/^cmd_rebuild()/,/^}/p" "$1"); l=$(sed -n "/^rebuild_locked()/,/^}/p" "$1"); [[ $r == *"build_lock_run bash \"\$SELF\" rebuild-locked \"\$ver\""* && $r == *"(( brc == 75 )) && return 0"* && $l == *"active=\$(active_version)"*"return 75"*"cmd_build_activate \"\$1\""* ]]' _ "$ROOT/tools/php-build.sh"
+# 1.22.106: the locked part of `rebuild` is a process of its own, so errexit
+# holds: a build step that fails without its own `|| die` stops it before
+# the activation.  The wrapper is the tool with fake steps; SELF is the
+# wrapper, so a re-executed command gets the same fakes.
+RL=$TMP/rebuild-locked; mkdir -p "$RL"
+cat > "$RL/tool.sh" <<EOF
+export PHP_BUILD_SOURCE_ONLY=1
+source "$ROOT/tools/php-build.sh"
+SELF=$RL/tool.sh
+logger() { :; }; need_root() { :; }; sleep() { :; }
+active_version() { if [[ \${SETUP_BUILD_LOCK_HELD:-0} == 1 ]]; then echo "\${RL_ACTIVE:-8.4}"; else echo 8.4; fi; }
+cmd_build() { echo build; [[ \${RL_FAIL:-} != step ]] || false; [[ \${RL_FAIL:-} != die ]] || die "no space"; echo built; }
+cmd_activate() { echo activate; }; start_if_due() { echo start; }
+cmd_pgo() { echo pgo; }; cmd_bolt() { echo bolt; }
+main "\$@"
+EOF
+rl() { # [VAR=value...]: rebuild 8.4 -> the steps on one line, rc=N
+  local o rc=0
+  o=$(env -u SETUP_BUILD_LOCK_HELD SETUP_BUILD_LOCK="$RL/lock" PHP_BUILD_ROOT="$RL/root" "$@" bash "$RL/tool.sh" rebuild 8.4 2>&1) || rc=$?
+  printf '%s rc=%s' "$(tr '\n' ' ' <<<"$o")" "$rc"
+}
+check "rebuild: build, activate, start, PGO, BOLT" test "$(rl)" = "build built activate start pgo bolt  rc=0"
+check "rebuild: an unchecked failing build step stops it before the activation" test "$(rl RL_FAIL=step)" = "build  rc=1"
+check "rebuild: a step that dies keeps its message and status" test "$(rl RL_FAIL=die)" = "build ERROR: no space  rc=1"
+check "rebuild: a version switched away during the lock wait is skipped (status 0, no PGO or BOLT)" \
+  bash -c '[[ $1 == *"no longer the active version (PHP 8.5)"*"rc=0" && $1 != *built* && $1 != *pgo* ]]' _ "$(rl RL_ACTIVE=8.5)"
+check "rebuild-locked refuses to run without the build lock" \
+  bash -c '[[ $1 == *"internal: run rebuild"* ]]' _ "$(env -u SETUP_BUILD_LOCK_HELD bash "$RL/tool.sh" rebuild-locked 8.4 2>&1)"
+
+# 1.22.106: the CPU chain's second attempt leaves a PHP build alone that
+# already matches this CPU, and only that.
+rcpu() ( # RECORDED-CPU [CODE before the call] -> the steps, rc=N
+  export RC_ROOT=$TMP/rcpu-$RANDOM RC_CPU=$1
+  mkdir -p "$RC_ROOT/8.4/sbin"
+  printf '#!/bin/sh\n' > "$RC_ROOT/8.4/sbin/php-fpm"; chmod 755 "$RC_ROOT/8.4/sbin/php-fpm"
+  tool_run 'ROOT=$RC_ROOT; cpu_fingerprint() { echo here; }; cpu_fingerprint_superset() { return 1; }
+    printf "exts=ctype\ncpu=%s\n" "$RC_CPU" > "$ROOT/8.4/build.info"
+    cmd_build() { echo "build $*"; }; cmd_activate() { echo "activate $*"; }
+    '"${2:-}"'
+    cmd_rebuild_cpu 8.4; echo "rc=$?"' | tr '\n' ' '
+)
+check "rebuild-cpu: a build for this CPU is not built again" test "$(rcpu here)" = "PHP 8.4: the build already matches this CPU rc=0 "
+check "rebuild-cpu: a build for another CPU is rebuilt" test "$(rcpu other)" = "build 8.4 1 activate 8.4 rc=0 "
+check "rebuild-cpu: a build that records no CPU is rebuilt" test "$(rcpu "")" = "build 8.4 1 activate 8.4 rc=0 "
+check "rebuild-cpu: a matching record without php-fpm is rebuilt" \
+  test "$(rcpu here 'rm "$ROOT/8.4/sbin/php-fpm"')" = "build 8.4 1 activate 8.4 rc=0 "
+check "rebuild-cpu: a cut-off rollback (build.info.prev) is rebuilt" \
+  test "$(rcpu here ': > "$ROOT/8.4/build.info.prev"')" = "build 8.4 1 activate 8.4 rc=0 "
 # The retune's BOLT retry (1.22.4) skips hosts without branch records
 # (1.22.5: bolt=nolbr / noperf until the next build).
 check "retune: a current build that is due a BOLT pass gets one (bolt_retry_due)" \
@@ -2026,6 +2074,78 @@ check "the profile-use flags silence -Wbackend-plugin (configure probes)" \
   bash -c 'b=$(sed -n "/^    use) \[\[ -s/,/;;/p" "$1"); grep -qF -- "-Wno-backend-plugin" <<<"$b"' _ "$ROOT/tools/php-build.sh"
 check "the build checks the probes right after configure" \
   bash -c 'c=$(grep -n "^  env \"\${cfg_env\[@\]}\" ./configure" "$1" | cut -d: -f1); p=$(grep -n "^  configure_probes_ok main/php_config.h" "$1" | cut -d: -f1); [[ -n $c && -n $p ]] && (( c < p ))' _ "$ROOT/tools/php-build.sh"
+
+# 1.22.106: a staged build left behind by a failed or interrupted activate.
+# The tool's check judges the build.info it is given, not the active one.
+chki() ( # SED-EXPRESSION for the staged build.info -> cmd_check's output, rc=N
+  export CHK_ROOT=$TMP/chki-$RANDOM CHK_SED=$1
+  mkdir -p "$CHK_ROOT/8.4/staging"
+  printf 'ctype\n' > "$CHK_ROOT/8.4/exts.want"
+  tool_run 'ROOT=$CHK_ROOT; i=$ROOT/8.4/build.info; s=$ROOT/8.4/staging/build.info
+    resolve_all() { echo php=8.4.3; }
+    printf "recipe=%s\ncpu=%s\nexts=ctype\nmalloc=mimalloc\nphp=8.4.3\n" "$BUILD_RECIPE" "$(cpu_fingerprint)" > "$i"
+    sed "$CHK_SED" "$i" > "$s"
+    rc=0; main check 8.4 || rc=$?; echo "active rc=$rc"
+    rc=0; main check 8.4 "$s" || rc=$?; echo "staged rc=$rc"' | tr '\n' ' '
+)
+check "check INFO: a matching staged build is current" test "$(chki '')" = "current active rc=0 current staged rc=0 "
+for x in 's/^php=.*/php=8.4.9/|php 8.4.9 -> 8.4.3' 's/^exts=.*/exts=ctype,gmp/|extensions ctype,gmp -> ctype' \
+         's/^recipe=.*/recipe=1/|recipe 1 -> ' 's/^cpu=.*/cpu=other/|cpu other -> '; do
+  check "check INFO: a staged build with ${x#*|}... is stale, the active one is not" \
+    bash -c '[[ $1 == "current active rc=0 stale: $2"*"staged rc=10 " ]]' _ "$(chki "${x%%|*}")" "${x#*|}"
+done
+
+# php_build_ensure with a fake tool: `check X.Y FILE` is current when FILE
+# says wanted=1, `activate` moves the stage in.
+lo() ( # MODE STAGE(wanted|other|broken|none) ACTIVE(current|stale) -> report, tool calls
+  local d=$TMP/lo-$RANDOM rc=0
+  sandbox "$d"; stub_host; mk_build 8.4; mkdir -p "$PHP_BUILD_LOG_DIR"
+  export LO=$d LO_ACTIVE=$3
+  cat > "$PHP_BUILD_TOOL" <<'EOF'
+#!/bin/bash
+S=$LO/root/8.4/staging
+echo "$1" >> "$LO/calls"
+case $1 in
+  check) if [[ -z ${3:-} ]]; then [[ $LO_ACTIVE == current ]] || { echo stale: active; exit 10; }; exit 0; fi
+         [[ -f $3 ]] || { echo "no build"; exit 10; }
+         grep -qx wanted=1 "$3" || { echo "stale: php 8.4.9 -> 8.4.3"; exit 10; } ;;
+  build) rm -rf "$S"; mkdir -p "$S"; echo wanted=1 > "$S/build.info" ;;
+  activate) [[ -f $S/build.info ]] || { echo "ERROR: no staged build"; exit 1; }; rm -rf "$S" ;;
+  status) echo "PHP 8.4: fake" ;;
+esac
+EOF
+  chmod 755 "$PHP_BUILD_TOOL"
+  case $2 in none) ;; *) mkdir -p "$PHP_BUILD_ROOT/8.4/staging" ;; esac
+  case $2 in
+    wanted) echo wanted=1 > "$PHP_BUILD_ROOT/8.4/staging/build.info" ;;
+    other) echo wanted=0 > "$PHP_BUILD_ROOT/8.4/staging/build.info" ;;
+  esac
+  mem_gate_allows() { return 0; }; php_build_install_support() { return 0; }; php_build_pgo_persist() { :; }
+  php_ext_request_apply() { :; }; php_build_effective_exts() { echo ctype; }; php_build_requirements_missing() { return 0; }
+  php_build_unit_write() { :; }; heartbeat_start() { :; }; heartbeat_stop() { :; }
+  php_build_ensure 8.4 "$1" upgrade printf_line >"$d/out" 2>&1 || rc=$?
+  printf '%s|%s|rc=%s|%s' "$(grep -E '^(build|activate)$' "$d/calls" | tr '\n' ' ')" \
+    "$([[ -d $PHP_BUILD_ROOT/8.4/staging ]] && echo kept || echo gone)" "$rc" "$(cat "$d/out")"
+)
+printf_line() { printf '%s\n' "$*"; }
+out=$(lo full other current) || true
+check "leftover stage: one that is not wanted any more is discarded, never activated" has "$out" "|gone|rc=0|"
+check "leftover stage: ... and no build or activation ran" bash -c '[[ $1 == "|"* ]]' _ "$out"
+check "leftover stage: ... and the report says why" has "$out" "- PHP 8.4: discarded a leftover staged build (stale: php 8.4.9 -> 8.4.3)"
+out=$(lo full broken current) || true
+check "leftover stage: an incomplete one (no build.info) is discarded, not a FAILED activation" \
+  bash -c '[[ $1 == "|gone|rc=0|"* && $1 != *FAILED* ]]' _ "$out"
+out=$(lo full wanted current) || true
+check "leftover stage: one that matches is still activated" bash -c '[[ $1 == "activate |gone|rc=0|"* && $1 != *discarded* ]]' _ "$out"
+out=$(lo full other stale) || true
+check "leftover stage: a stale active build builds and activates as before" \
+  bash -c '[[ $1 == "build activate |gone|rc=0|"* && $1 != *discarded* ]]' _ "$out"
+out=$(lo build-only other current) || true
+check "leftover stage: build-only (--upgrade-php) discards it before the activate step" bash -c '[[ $1 == "|gone|rc=0|"* ]]' _ "$out"
+out=$(lo activate wanted current) || true
+check "leftover stage: a build-only stage is activated by the activate step" bash -c '[[ $1 == "activate |gone|rc=0|"* ]]' _ "$out"
+out=$(lo full none current) || true
+check "no stage: nothing is built, activated or discarded" bash -c '[[ $1 == "|gone|rc=0|"* && $1 != *discarded* ]]' _ "$out"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

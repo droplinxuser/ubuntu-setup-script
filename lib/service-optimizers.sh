@@ -220,6 +220,12 @@ optimize_nginx() {
   else
     TUNE_DIRTY=1
   fi
+  # A --domain run that died left a vhost nginx never loaded (create_domains).
+  local pending_file="${STATE_DIR}/nginx-reload-pending"
+  if (( active )) && [[ -e $pending_file ]]; then
+    TUNE_DIRTY=1
+    opt_report "- An earlier --domain run stopped before nginx loaded its vhost; reloading nginx"
+  fi
   local nginx_test_log
   nginx_test_log=$(tmp_file)
   if ! "$nginx_bin" -t >"$nginx_test_log" 2>&1; then
@@ -243,9 +249,11 @@ optimize_nginx() {
       opt_report "- Restart: skipped (configuration already optimized)"
     elif systemctl reload nginx 2>/dev/null && systemctl is-active --quiet nginx; then
       OPT_CUTOVER=1
+      rm -f -- "$pending_file" || true
       opt_report "- Reload: **OK** (graceful; in-flight requests keep running)"
     elif systemctl restart nginx 2>/dev/null && systemctl is-active --quiet nginx; then
       OPT_CUTOVER=1
+      rm -f -- "$pending_file" || true
       opt_report "- Reload failed; Restart: **OK**"
     else
       opt_report "- Reload/Restart: **FAILED**; rolling back"
@@ -807,6 +815,66 @@ mariadb_pool_live_check() { # cnf
   return 0
 }
 
+# The other online keys against the running server (1.22.106): after a SET
+# GLOBAL by hand, or a run cut off before its own SETs, the drop-in said one
+# thing, the server did another, and every run read "already optimized".  One
+# query; each key that differs is SET like a changed one, never by a restart.
+# Left alone: a key whose last value in the option files is not the drop-in's
+# (an operator's later file), and one given on the command line or adjusted by
+# the server itself to its file limit (origin AUTO).  What a SET does not
+# change is recorded ("key want live") and not tried or reported again while
+# all three stay the same.  The pool and the query cache have their own checks.
+mariadb_online_live_check() { # cnf
+  local cnf=$1 state="${STATE_DIR}/mariadb-online-refused"
+  local key want live origin raw eff defs rows names="" old="" new="" joined i
+  local -a diff=() wants=() shown=()
+  [[ -f $cnf ]] || return 0
+  for key in "${MARIADB_ONLINE_ORDER[@]}"; do
+    [[ $key == innodb_buffer_pool_size || $key == query_cache_* ]] || names+="${names:+,}'${key}'"
+  done
+  rows=$(mariadb -N -B -e "SELECT LOWER(variable_name), global_value, global_value_origin FROM information_schema.system_variables WHERE variable_name IN (${names})" 2>/dev/null || true)
+  [[ -n $rows ]] || return 0
+  defs=$(my_print_defaults --mysqld 2>/dev/null || true)
+  [[ -n $defs ]] || return 0
+  if [[ -f $state ]]; then old=$(cat "$state" 2>/dev/null || true); fi
+  for key in "${MARIADB_ONLINE_ORDER[@]}"; do
+    [[ $key == innodb_buffer_pool_size || $key == query_cache_* ]] && continue
+    live="" origin=""
+    read -r live origin < <(awk -v k="$key" '$1 == k { print $2, $3; exit }' <<<"$rows") || true
+    live=$(mariadb_live_numeric "$live")
+    want=$(cnf_key_bytes "$cnf" "$key")
+    [[ $live =~ ^[0-9]+$ && $want =~ ^[0-9]+$ ]] || continue
+    (( live == want )) && continue
+    [[ $origin == CONFIG || $origin == SQL || $origin == COMPILE-TIME ]] || continue
+    # Before 10.9 the redo log waits for a restart (mariadb_deferred_live_check).
+    if [[ $key == innodb_log_file_size ]] && ! mariadb_redo_resize_online; then continue; fi
+    raw=$(sed -nE "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*([^[:space:]#]+).*/\\1/p" "$cnf" | tail -n1)
+    eff=$(awk -v k="$key" '{ n = $0; sub(/=.*/, "", n); sub(/^--/, "", n); gsub(/-/, "_", n); sub(/^loose_/, "", n) }
+      n == k { v = $0; sub(/^[^=]*=/, "", v) } END { print v }' <<<"$defs")
+    [[ $eff == "$raw" ]] || continue
+    if grep -qxF -- "$key $want $live" <<<"$old"; then new+="$key $want $live"$'\n'; continue; fi
+    diff+=("$key"); wants+=("$want"); shown+=("${key} ${live} -> ${want}")
+  done
+  if (( ${#diff[@]} )); then
+    joined=$(printf '%s; ' "${shown[@]}")
+    opt_report "- MariaDB: the running server differed from the drop-in (a SET GLOBAL by hand, or an interrupted run); setting online, no restart: ${joined%; }"
+  fi
+  for i in "${!diff[@]}"; do
+    key=${diff[i]} want=${wants[i]}
+    mariadb_set_global_verified "$key" "$want" && continue
+    live=$(mariadb_live_numeric "$(mariadb -N -B -e "SELECT @@global.${key}" 2>/dev/null || true)")
+    opt_report "- ${key}=${want} did not take online (the server runs ${live:-an unreadable value}); it applies at the next MariaDB restart (none forced)"
+    if [[ $live =~ ^[0-9]+$ ]]; then new+="$key $want $live"$'\n'; fi
+  done
+  new=${new%$'\n'}
+  if [[ -z $new ]]; then
+    rm -f "$state" 2>/dev/null || true
+  elif [[ $new != "$old" ]]; then
+    { mkdir -p "$STATE_DIR" && printf '%s\n' "$new" > "$state"; } 2>/dev/null || true
+  fi
+  return 0
+}
+
 # Stop the request-serving tiers before a MariaDB restart, then bring them
 # back in dependency order (PHP first, nginx last).  Only services that were
 # active are touched; an OS-only or DB-only host is unaffected.
@@ -815,6 +883,8 @@ mariadb_pool_live_check() { # cnf
 # Each tier is recorded before its stop: a signal during the stop ends this
 # run while systemd still finishes the stop job, and the EXIT handlers start
 # only what is recorded.  A unit that kept running is taken off again.
+# The same names go to /run for the service watchdog (1.22.106): after a
+# kill -9 no EXIT handler runs.
 # shellcheck disable=SC2120
 opt_pause_web_frontends() {
   local why=${1:-the MariaDB restart} unit
@@ -822,10 +892,11 @@ opt_pause_web_frontends() {
   OPT_WEB_PAUSED_PHP=()
   if systemctl is-active --quiet nginx 2>/dev/null; then
     OPT_WEB_PAUSED_NGINX=1
+    wd_pause_record nginx.service
     if systemctl stop nginx 2>/dev/null; then
       info "Paused nginx before ${why}"
     else
-      if systemctl is-active --quiet nginx 2>/dev/null; then OPT_WEB_PAUSED_NGINX=0; fi
+      if systemctl is-active --quiet nginx 2>/dev/null; then OPT_WEB_PAUSED_NGINX=0; wd_pause_forget nginx.service; fi
       warn "Could not stop nginx before ${why}"
     fi
   fi
@@ -833,10 +904,11 @@ opt_pause_web_frontends() {
     [[ -n $unit ]] || continue
     systemctl is-active --quiet "$unit" 2>/dev/null || continue
     OPT_WEB_PAUSED_PHP+=("$unit")
+    wd_pause_record "$unit"
     if systemctl stop "$unit" 2>/dev/null; then
       info "Paused ${unit} before ${why}"
     else
-      if systemctl is-active --quiet "$unit" 2>/dev/null; then unset 'OPT_WEB_PAUSED_PHP[-1]'; fi
+      if systemctl is-active --quiet "$unit" 2>/dev/null; then unset 'OPT_WEB_PAUSED_PHP[-1]'; wd_pause_forget "$unit"; fi
       warn "Could not stop ${unit} before ${why}"
     fi
   done < <(list_active_php_units)
@@ -847,13 +919,17 @@ opt_pause_web_frontends() {
 opt_resume_web_frontends() {
   local why=${1:-the MariaDB restart} unit rc=0
   for unit in "${OPT_WEB_PAUSED_PHP[@]}"; do
-    if ! systemctl start "$unit" 2>/dev/null; then
+    if systemctl start "$unit" 2>/dev/null; then
+      wd_pause_forget "$unit"
+    else
       warn "Could not start ${unit} after ${why}"
       rc=1
     fi
   done
   if (( OPT_WEB_PAUSED_NGINX )); then
-    if ! systemctl start nginx 2>/dev/null; then
+    if systemctl start nginx 2>/dev/null; then
+      wd_pause_forget nginx.service
+    else
       warn "Could not start nginx after ${why}"
       rc=1
     fi
@@ -1283,12 +1359,12 @@ optimize_mariadb() {
           opt_report "- Applied buffer pool online: ${online_mb:-$size_mb}MB (no restart)"
         fi
         if (( unit_changed == 0 )); then
-          mariadb_query_cache_live_check "$cnf"; mariadb_deferred_live_check "$cnf"
+          mariadb_online_live_check "$cnf"; mariadb_query_cache_live_check "$cnf"; mariadb_deferred_live_check "$cnf"
           return 0
         fi
         if [[ $limit_before =~ ^[0-9]+$ ]] && (( limit_before >= 65536 )); then
           opt_report "- Restart: deferred (LimitNOFILE=${limit_before} is already sufficient; the drop-in applies on the next restart)"
-          mariadb_query_cache_live_check "$cnf"; mariadb_deferred_live_check "$cnf"
+          mariadb_online_live_check "$cnf"; mariadb_query_cache_live_check "$cnf"; mariadb_deferred_live_check "$cnf"
           return 0
         fi
         # The fd drop-in still needs a restart; fall through to apply it.
@@ -1300,7 +1376,7 @@ optimize_mariadb() {
   if [[ -n $cnf_before && $cnf_before == "$cnf_after" ]] && (( base_changed == 0 )); then
     if (( unit_changed == 0 )); then
       opt_report "- Restart: skipped (configuration already optimized)"
-      if (( active )); then mariadb_pool_live_check "$cnf"; mariadb_query_cache_live_check "$cnf"; mariadb_deferred_live_check "$cnf"; fi
+      if (( active )); then mariadb_pool_live_check "$cnf"; mariadb_online_live_check "$cnf"; mariadb_query_cache_live_check "$cnf"; mariadb_deferred_live_check "$cnf"; fi
       return 0
     fi
     # Only the systemd fd drop-in changed.  Restarting a live database cuts
@@ -1309,7 +1385,7 @@ optimize_mariadb() {
     # let the drop-in apply on the next planned restart.
     if [[ $limit_before =~ ^[0-9]+$ ]] && (( limit_before >= 65536 )); then
       opt_report "- Restart: deferred (LimitNOFILE=${limit_before} is already sufficient; the drop-in applies on the next restart)"
-      if (( active )); then mariadb_pool_live_check "$cnf"; mariadb_query_cache_live_check "$cnf"; mariadb_deferred_live_check "$cnf"; fi
+      if (( active )); then mariadb_pool_live_check "$cnf"; mariadb_online_live_check "$cnf"; mariadb_query_cache_live_check "$cnf"; mariadb_deferred_live_check "$cnf"; fi
       return 0
     fi
   fi

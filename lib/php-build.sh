@@ -1630,7 +1630,7 @@ _pb_pgo_step() { # X.Y OUT
 #   OUT      report function (opt_report, info)
 # Returns 1 on any failure, with the reason and log path reported.
 php_build_ensure() { # X.Y MODE CONTEXT OUT
-  local ver=$1 mode=${2:-full} context=${3:-optimize} out=${4:-info} exts log rc=0 missing
+  local ver=$1 mode=${2:-full} context=${3:-optimize} out=${4:-info} exts log rc=0 missing st
   _pb_valid_ver "$ver" || { _pb_report "$out" "- **FAILED** PHP: bad version '${ver}'"; return 1; }
   case $mode in build-only|activate|full) ;; *) _pb_report "$out" "- **FAILED** PHP ${ver}: unknown mode ${mode}"; return 1 ;; esac
   if ! mem_gate_allows php; then
@@ -1681,6 +1681,15 @@ php_build_ensure() { # X.Y MODE CONTEXT OUT
       fi
     else
       _pb_report "$out" "- PHP ${ver}: build is current ($("$PHP_BUILD_TOOL" status "$ver" 2>/dev/null | sed -n 1p))"
+      # 1.22.106: a staging left behind (a failed or interrupted activate) is
+      # swapped in below only when `check` finds it current, as nginx does:
+      # it can hold the versions or extensions the operator just backed out
+      # of, or a binary for another CPU.
+      if [[ -d $PHP_BUILD_ROOT/$ver/staging ]] \
+         && ! st=$(PHP_BUILD_PGO=${PHP_PGO:-1} "$PHP_BUILD_TOOL" check "$ver" "$PHP_BUILD_ROOT/$ver/staging/build.info" 2>/dev/null); then
+        _pb_report "$out" "- PHP ${ver}: discarded a leftover staged build (${st:-not verifiable})"
+        rm -rf "${PHP_BUILD_ROOT:?}/${ver:?}/staging"
+      fi
     fi
   fi
   [[ $mode == build-only ]] && return 0

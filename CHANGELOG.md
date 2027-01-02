@@ -8,6 +8,37 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.106 (2027-01-02)
+
+nginx tree 1.7.46 (from 1.7.45).  The low findings left open by the audits of
+2027-01-01.  Nothing changes on a server where every step succeeds.
+
+- **Sites come back after a hard kill.**  nginx and PHP-FPM stop while MariaDB
+  restarts or upgrades.  When setup.sh was killed in that moment (`kill -9`, out of
+  memory), they stayed down.  The service watchdog now starts them after about a
+  minute.  A service you stopped yourself stays stopped.
+- **An install that could not write its hardening, crontab or watchdog says so**: a
+  FAILED line in the summary and exit status 1, as `--optimize` does.  It used to
+  end with 0.
+- `--domain`: a vhost written by a run that died is loaded by the next `--domain`
+  or `--optimize` run.  nginx was never reloaded for it.
+- `--upgrade-php`: a Ctrl-C or error before the handover undoes what was changed so
+  far, also when the new version had already started.
+- `--optimize` compares the other online MariaDB settings with the running server,
+  not only the buffer pool and the query cache, and sets those that differ without
+  a restart.  Settings an operator's own file overrides are left alone.
+- After a MariaDB upgrade the memory plan uses the PHP worker size measured before
+  the workers restarted.
+- A changed `LimitNOFILE` of nginx is no longer lost when the same run installs a
+  new nginx build; no websocket closes for it.
+- `php-build.sh rebuild` stops at the first failed step instead of activating what
+  it has.  A leftover prepared PHP build is used only if it is what is wanted now.
+  After a CPU change, a second attempt skips the PHP and Valkey already rebuilt.
+- `--purge basic` puts links back that the distribution shipped
+  (`/etc/sysctl.d/99-sysctl.conf` was moved to `/tmp`).
+- `tools/pin-trees.sh` stops when the tree cannot be hashed (it pinned a wrong sum);
+  it and `tools/ffmpeg-update.sh` have tests now.
+
 ## 1.22.105 (2027-01-02)
 
 nginx tree 1.7.45 (from 1.7.44).

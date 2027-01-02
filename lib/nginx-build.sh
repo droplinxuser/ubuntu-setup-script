@@ -249,12 +249,15 @@ nginx_build_tmpfiles_apply() {
 # actually running (_nginx_build_enable_if_running), so a host where a distro
 # nginx still holds :80/:443 does not get two servers racing for the
 # ports at the next boot.  Sets NGINX_UNIT_RESTART=1 when a running nginx
-# needs a restart to pick up a changed limit or type.  CONTEXT is kept for
-# the callers' signature.
+# needs a restart to pick up a changed limit or type, and
+# NGINX_UNIT_NOFILE_ONLY=1 when LimitNOFILE is all that changed (1.22.106).
+# CONTEXT is kept for the callers' signature.
 NGINX_UNIT_RESTART=0
+NGINX_UNIT_NOFILE_ONLY=0
 nginx_build_install_units() { # context
   local old="" new changed=0
   NGINX_UNIT_RESTART=0
+  NGINX_UNIT_NOFILE_ONLY=0
   new=$(nginx_unit_text)
   [[ -f $NGINX_UNIT_FILE ]] && old=$(cat "$NGINX_UNIT_FILE")
   if setup_build_write "$NGINX_UNIT_FILE" "$new"; then
@@ -263,13 +266,39 @@ nginx_build_install_units() { # context
     # umask, type and pid file only to a newly started master.
     if [[ -n $old ]] && diff <(grep -E '^(Type|PIDFile|Limit[A-Z]+|UMask|ExecStart)=' <<<"$old") \
                               <(grep -E '^(Type|PIDFile|Limit[A-Z]+|UMask|ExecStart)=' <<<"$new") >/dev/null 2>&1; then :
-    elif [[ -n $old ]]; then NGINX_UNIT_RESTART=1
+    elif [[ -n $old ]]; then
+      NGINX_UNIT_RESTART=1
+      if diff <(grep -E '^(Type|PIDFile|Limit[A-Z]+|UMask|ExecStart)=' <<<"$old" | grep -v '^LimitNOFILE=') \
+              <(grep -E '^(Type|PIDFile|Limit[A-Z]+|UMask|ExecStart)=' <<<"$new" | grep -v '^LimitNOFILE=') >/dev/null 2>&1; then
+        NGINX_UNIT_NOFILE_ONLY=1
+      fi
     fi
   fi
   setup_build_write "$NGINX_BUILD_UNIT" "$(nginx_build_unit_text)" && changed=1
   (( changed )) && systemctl daemon-reload 2>/dev/null
   setup_build_install_shared_units
   return 0
+}
+
+# Before an in-place upgrade (1.22.106): the new master is a child of the old
+# one and inherits its limits, and the next run finds the unit unchanged, so a
+# new LimitNOFILE was lost until a restart.  Set on the running master it is
+# inherited, and no connection closes.  The values come from systemd, so an
+# operator's drop-in counts.  What prlimit cannot do (UMask, Type, a refusal)
+# leaves NGINX_UNIT_RESTART=1 for the restart after the activation.
+_nginx_build_unit_limits() { # out
+  local out=$1 pid hard soft
+  (( NGINX_UNIT_RESTART )) || return 0
+  # Not running: the unit applies when it starts.
+  if ! systemctl is-active -q nginx.service; then NGINX_UNIT_RESTART=0; return 0; fi
+  (( NGINX_UNIT_NOFILE_ONLY )) || return 0
+  pid=$(systemctl show -p MainPID --value nginx.service 2>/dev/null || true)
+  hard=$(systemctl show -p LimitNOFILE --value nginx.service 2>/dev/null || true)
+  soft=$(systemctl show -p LimitNOFILESoft --value nginx.service 2>/dev/null || true)
+  [[ $pid =~ ^[1-9][0-9]*$ && $hard =~ ^[1-9][0-9]*$ && $soft =~ ^[1-9][0-9]*$ ]] || return 0
+  prlimit --pid "$pid" --nofile="${soft}:${hard}" 2>/dev/null || return 0
+  NGINX_UNIT_RESTART=0
+  "$out" "- nginx: LimitNOFILE=${hard} set on the running master; the new build inherits it (no restart)"
 }
 
 # Enable nginx.service once our nginx serves.  A unit that is not running
@@ -389,6 +418,7 @@ _nginx_build_stage() { # context out
 # ports).
 _nginx_build_activate() { # context out
   local context=$1 out=$2
+  _nginx_build_unit_limits "$out"
   if nginx_build_run_tool "$context" activate; then
     _nginx_build_report_notes "$out"
     if grep -q 'not started' <<<"$NGINX_BUILD_LAST_OUT"; then
@@ -396,6 +426,8 @@ _nginx_build_activate() { # context out
     else
       "$out" "- nginx: $("$NGINX_BUILD_TOOL" status 2>/dev/null | sed -n 1p | sed 's/^nginx: //')"
     fi
+    # The same restart as without a new build (1.22.106).
+    if (( NGINX_UNIT_RESTART )); then _nginx_build_ensure_running "$out" || return 1; fi
     return 0
   fi
   _nginx_build_report_notes "$out"
@@ -466,7 +498,10 @@ nginx_build_ensure() {
         fi
       fi
       if (( need )); then
+        # Before the build: a failed one must not lose the limit (1.22.106).
+        _nginx_build_unit_limits "$out"
         if _nginx_build_stage "$context" "$out" && _nginx_build_activate "$context" "$out"; then :; else rc=1; fi
+        if (( rc && NGINX_UNIT_RESTART )); then "$out" "- nginx: the changed unit settings apply at the next nginx restart (none forced after a failed build)"; fi
       elif [[ -f ${NGINX_ROOT}/staging/build.info ]]; then
         _nginx_build_activate "$context" "$out" || rc=1
       else

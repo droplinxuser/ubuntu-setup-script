@@ -49,6 +49,15 @@ run_service() {
   fi
 }
 
+# Steps main() runs after the installers (hardening, crontab, watchdog) that
+# failed: the run goes on, the summary lists them and the exit status is 1, as
+# under --optimize (1.22.106).
+POST_FAILED=()
+post_failed() { # name warning
+  POST_FAILED+=("$1")
+  warn "$2"
+}
+
 print_summary() {
   local total=0 s
   printf '\n%s%sInstallation summary%s\n' "$C_BOLD" "$C_BLUE" "$C_RESET"
@@ -59,9 +68,12 @@ print_summary() {
     printf '%-10s %-8s %s\n' "$s" "${SVC_STATUS[$s]}" "$(format_duration "${SVC_SECONDS[$s]}")"
     total=$(( total + SVC_SECONDS[$s] ))
   done
+  for s in "${POST_FAILED[@]}"; do
+    printf '%-10s %-8s %s\n' "$s" 'FAILED' 'see the warnings above'
+  done
   printf '%-10s %-8s %s\n' 'TOTAL' '' "$(format_duration "$total")"
 
-  ! services_failed
+  ! services_failed && (( ${#POST_FAILED[@]} == 0 ))
 }
 # 0 when a step of this run FAILED.
 services_failed() {

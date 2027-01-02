@@ -212,6 +212,7 @@ bash() {
     activate-pgo) ( set -eu; cmd_activate_pgo "$3" ) ;;
     pgo) echo "pgo $3" >> "$CALLS"; return "${FAKE_PGO_RC:-0}" ;;
     bolt) echo "bolt $3" >> "$CALLS"; return 0 ;;
+    rebuild-locked) rebuild_locked "$3" ;;
     *) command bash "$@" ;;
   esac
 }

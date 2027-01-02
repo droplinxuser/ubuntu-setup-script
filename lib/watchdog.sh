@@ -39,7 +39,9 @@
 #       - inactive with Result=success: the operator stopped it on purpose
 #         (`systemctl stop`) and it stays down, unless it never left the
 #         inactive state since boot (InactiveExitTimestampMonotonic=0: an
-#         enabled unit that did not come up with the host), which is down;
+#         enabled unit that did not come up with the host), which is down,
+#         or a setup.sh run that was killed hard had paused it (1.22.106:
+#         /run/setup-watchdog/<unit>.paused), which is down too;
 #       - not enabled, masked or not loaded: never touched.
 #     A unit first seen down is recorded in /run/setup-watchdog/<unit>.down;
 #     once it has been down for 60 s it gets `systemctl reset-failed` and
@@ -216,8 +218,9 @@ wd_global_skip() {
 
 # Sets WD_CLS (up | down <state> | skip <why>) and, for the hang layer,
 # WD_ACTIVE (ActiveState), WD_CGROUP (ControlGroup) and WD_ENTER_MONO
-# (ActiveEnterTimestampMonotonic, microseconds).  One `systemctl show`.
-WD_CLS="" WD_ACTIVE="" WD_CGROUP="" WD_ENTER_MONO=""
+# (ActiveEnterTimestampMonotonic, microseconds); WD_EXIT_MONO
+# (InactiveExitTimestampMonotonic) is for wd_paused.  One `systemctl show`.
+WD_CLS="" WD_ACTIVE="" WD_CGROUP="" WD_ENTER_MONO="" WD_EXIT_MONO=""
 wd_classify() { # unit
   local k v load="" file="" active="" sub="" result="" exitmono=""
   WD_CLS="" WD_ACTIVE="" WD_CGROUP="" WD_ENTER_MONO=""
@@ -233,7 +236,7 @@ wd_classify() { # unit
       ControlGroup) WD_CGROUP=$v ;;
     esac
   done < <(systemctl show -p LoadState,UnitFileState,ActiveState,SubState,Result,InactiveExitTimestampMonotonic,ActiveEnterTimestampMonotonic,ControlGroup -- "$1" 2>/dev/null || true)
-  WD_ACTIVE=$active
+  WD_ACTIVE=$active WD_EXIT_MONO=$exitmono
   [[ $load == loaded ]] || { WD_CLS="skip not loaded (${load:-unknown})"; return 0; }
   [[ $file == enabled ]] || { WD_CLS="skip not enabled (${file:-unknown})"; return 0; }
   case $active in
@@ -250,6 +253,35 @@ wd_classify() { # unit
       return 0 ;;
   esac
   WD_CLS="skip state ${active:-unknown}/${sub:-unknown}"
+}
+
+# Web tiers setup.sh paused (1.22.106).  opt_pause_web_frontends records a
+# unit in <unit>.paused before its stop and forgets it once it runs again; a
+# run killed hard (kill -9, OOM) leaves the record, and the timer starts the
+# unit.  The file holds the unit's last start: another one now means it was
+# started since, so a later stop is the operator's.  After a power cut /run
+# is empty and the enabled units start with the host.
+wd_pause_record() { # unit
+  ( umask 077
+    mkdir -p -- "$WD_STATE_DIR" \
+      && systemctl show -p InactiveExitTimestampMonotonic --value -- "$1" > "$WD_STATE_DIR/$1.paused" ) 2>/dev/null || true
+}
+wd_pause_forget() { rm -f -- "$WD_STATE_DIR/$1.paused" 2>/dev/null || true; } # unit
+
+# A recorded UNIT after its wd_classify: down when it is still stopped by that
+# pause, else the record goes (it runs, was started since, or is disabled).
+# Neither while a run that began during this pass holds the lock: the record may
+# be its own.
+wd_paused() { # unit
+  local f="$WD_STATE_DIR/$1.paused" was=""
+  read -r was 2>/dev/null < "$f" || true
+  if [[ -n $was && -n $WD_EXIT_MONO && $was != "$WD_EXIT_MONO" ]] \
+     || [[ $WD_ACTIVE == active || $WD_ACTIVE == reloading || $WD_ACTIVE == refreshing || $WD_CLS == "skip not enabled"* ]]; then
+    wd_lock_held "$WD_RUN_LOCK" || rm -f -- "$f"
+  elif [[ $WD_CLS == "skip stopped cleanly"* ]] && ! wd_lock_held "$WD_RUN_LOCK"; then
+    WD_CLS="down inactive, left paused by an interrupted setup.sh run"
+  fi
+  return 0
 }
 
 # The rate limit shared by the down and hang layers: WD_KEEP holds the
@@ -278,9 +310,11 @@ wd_restart() { # unit now
 # WD_DOWN_SECS, at most WD_MAX_PER_HOUR times per rolling hour.  Leaves
 # wd_classify's WD_* for the hang layer.
 wd_check_unit() { # unit now
-  local unit=$1 now=$2 state down gave first n=0
+  local unit=$1 now=$2 state down gave first n=0 paused=0
   down="$WD_STATE_DIR/$unit.down" gave="$WD_STATE_DIR/$unit.gaveup"
+  [[ -f $WD_STATE_DIR/$unit.paused ]] && paused=1
   wd_classify "$unit"
+  (( paused )) && wd_paused "$unit"
   if [[ $WD_CLS != down\ * ]]; then
     rm -f -- "$down"
     [[ $WD_CLS == up ]] && rm -f -- "$gave"
@@ -1118,13 +1152,14 @@ watchdog_purge_targets() { # PURGE_ORDER...
   done
   for t in "$@"; do
     case $t in
-      nginx) _watchdog_rm_dropin nginx.service || true ;;
+      nginx) _watchdog_rm_dropin nginx.service || true; wd_pause_forget nginx.service ;;
       mariadb) _watchdog_rm_dropin mariadb.service || true ;;
       elastic) _watchdog_rm_dropin elasticsearch.service || true ;;
       # centrifugo.service has no drop-in (its own Restart=); its probe
       # state goes with the unit file (wd_units no longer lists it).
       centrifugo) rm -f -- "$WD_STATE_DIR"/centrifugo.service.* "$WD_STATE_DIR"/centrifugo-b.service.* 2>/dev/null || true ;;
       php)
+        rm -f -- "$WD_STATE_DIR"/php${OPT[php.ver]:-*}-fpm.service.paused 2>/dev/null || true
         # --purge --php ver=X.Y: that version only (1.22.100).
         for f in "$WATCHDOG_SYSTEMD_DIR"/php${OPT[php.ver]:-*}-fpm.service.d/"$WATCHDOG_DROPIN"; do
           [[ -f $f ]] || continue

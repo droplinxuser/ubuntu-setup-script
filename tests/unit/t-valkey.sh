@@ -589,7 +589,7 @@ check "F9 valkey: a flag a newer kernel names still matches (cpu_info)" test "$(
 check "F9 valkey: ... but not without the recorded text" test "$(vk_status "$VC/a" "$VC/b" notext)" = "cpu match=no"
 check "F9 valkey: a flag that disappears is a mismatch" test "$(vk_status "$VC/a" "$VC/c")" = "cpu match=no"
 check "F9 valkey: every gate passes cpu_info" \
-  test "$(grep -c 'cpu_fingerprint_matches .*cpu_info' "$ROOT/tools/valkey-build.sh")" -eq 5
+  test "$(grep -c 'cpu_fingerprint_matches .*cpu_info' "$ROOT/tools/valkey-build.sh")" -eq 6
 
 check "F4: the report says a crash starts empty" \
   bash -c 'sed -n "/^optimize_valkey_tune()/,/^}/p" "$1" | grep -q "Snapshot loaded only after a clean stop"' _ "$ALL_SRC_FILE"
@@ -1108,6 +1108,21 @@ check "one restart: ... and the next activate drops it without a restart" \
   bash -c '[[ $(grep -c . "$1") == 0 && ! -e $2/restart-pending && $(cat "$2/bin/valkey-server") == old ]]' _ "$T1/restarts" "$T1/root"
 check "one restart: dispatch, main and the usage know 'restart'" \
   bash -c 'grep -qE "^    restart\)[[:space:]]+cmd_restart ;;" "$1" && grep -q "build|activate|restart|bolt|bolt-tolerant|rebuild|rebuild-cpu|fetch) need_root; run_locked" "$1" && grep -q "usage: \$0 build \[--cpu-only\]|activate|restart|" "$1"' _ "$ROOT/tools/valkey-build.sh"
+
+# 1.22.106: the CPU chain's second attempt leaves a Valkey build alone that
+# already matches this CPU, and only that.
+rs_cpu() { # recorded-cpu [marker-text] -> the steps
+  rs_setup; printf 'valkey=9.0.1\ncpu=%s\n' "$1" > "$T1/root/build.info"
+  if [[ -n ${2:-} ]]; then printf '%s\n' "$2" > "$T1/root/restart-pending"; fi
+  rs_tool 'cpu_fingerprint_matches() { [[ $1 == here ]]; }
+    cmd_build() { echo "build $*"; }; cmd_activate() { echo activate; }
+    cmd_rebuild_cpu 2>&1' | tr '\n' ' '
+}
+check "rebuild-cpu: a build for this CPU is not built again" test "$(rs_cpu here)" = "Valkey: the build already matches this CPU "
+check "rebuild-cpu: a build for another CPU is rebuilt" test "$(rs_cpu other)" = "build --cpu-only activate "
+check "rebuild-cpu: a cut-off rollback (marker prev) is rebuilt" test "$(rs_cpu here 'prev pid=')" = "build --cpu-only activate "
+check "rebuild: a forced rebuild always builds" \
+  test "$(rs_tool 'cmd_build() { echo build; }; cmd_activate() { echo activate; }; bolt_tolerant() { :; }; cmd_rebuild' | tr '\n' ' ')" = "build activate "
 
 # cmd_bolt on a host without branch samples: perf (a stub) fails with perf's
 # words and the probes confirm it; bolt=nolbr / noperf, exit 3, and the next

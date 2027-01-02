@@ -1,11 +1,16 @@
 # Full-stack stress test reports
 
 One section per audit cycle, newest first, from 1.22.0 on.  The current
-cycle report is `AUDIT-20270101-1.22.102.md`.  Older cycle reports and the
+cycle report is `AUDIT-20270102-1.22.106.md`.  Older cycle reports and the
 1.21.x sections of this file were removed from the tree;
 every one is still in git history, for example
 `git show b066be9:tests/stress-site/RESULTS.md` (sections back to 1.19.1)
 or `git show b066be9:tests/stress-site/AUDIT-20261130-1.22.36.md`.
+
+## 1.22.106 against 1.22.105 (2027-01-02)
+
+No measurable difference on cached, PHP-built and static pages; numbers and method
+in `AUDIT-20270102-1.22.106.md`.
 
 ## 1.22.101: nginx tree 1.7.42 against 1.7.41 (2027-01-01)
 

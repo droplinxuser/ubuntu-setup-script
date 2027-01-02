@@ -841,14 +841,16 @@ main() {
   # and the database grants can be inspected.  --basic installs the OS
   # security packages and hardens any WordPress tree already present;
   # --domain applies the safe subset without installing anything.
+  local wfail_before
+  wfail_before=$(write_fail_count)
   if [[ ${ENABLED[basic]:-0} -eq 1 ]]; then
-    harden_system 1 || warn "Security hardening reported an issue (see the run log)"
-    harden_wordpress || warn "WordPress hardening reported an issue (see the run log)"
-    tune_xenforo_gzip || warn "XenForo gzip handover reported an issue (see the run log)"
+    harden_system 1 || post_failed hardening "Security hardening reported an issue (see the run log)"
+    harden_wordpress || post_failed wordpress "WordPress hardening reported an issue (see the run log)"
+    tune_xenforo_gzip || post_failed xf-gzip "XenForo gzip handover reported an issue (see the run log)"
   elif [[ ${ENABLED[domain]:-0} -eq 1 ]]; then
-    harden_system 0 || true
-    harden_wordpress || warn "WordPress hardening reported an issue (see the run log)"
-    tune_xenforo_gzip || warn "XenForo gzip handover reported an issue (see the run log)"
+    harden_system 0 || post_failed hardening "Security hardening reported an issue (see the run log)"
+    harden_wordpress || post_failed wordpress "WordPress hardening reported an issue (see the run log)"
+    tune_xenforo_gzip || post_failed xf-gzip "XenForo gzip handover reported an issue (see the run log)"
   fi
   # The managed crontab depends on what the security pass found (the wp-cron
   # entry is added only once DISABLE_WP_CRON exists), so regenerate it after
@@ -861,9 +863,20 @@ main() {
     [[ ${ENABLED[$svc]:-0} -eq 1 ]] && svc_any=1
   done
   if (( svc_any )); then
-    write_cron || warn "Could not refresh the managed crontab"
+    # Without cron there is no crontab to write (as in optimize_cron).
+    if ! write_cron; then
+      if command -v crontab >/dev/null 2>&1; then
+        post_failed crontab "Could not refresh the managed crontab"
+      else
+        warn "The managed crontab was not written: crontab is not installed"
+      fi
+    fi
     # The units this run installed get the service watchdog (lib/watchdog.sh).
-    watchdog_ensure info || warn "Could not install the service watchdog"
+    watchdog_ensure info || post_failed watchdog "Could not install the service watchdog"
+  fi
+  # A step can return 0 although a write failed (write_failed).
+  if (( $(write_fail_count) > wfail_before )); then
+    post_failed writes "Files not written after the installs: $(tail -n "+$(( wfail_before + 1 ))" "$WRITE_FAIL_LOG" 2>/dev/null | paste -sd' ' -)"
   fi
 
   local summary_ok=1
