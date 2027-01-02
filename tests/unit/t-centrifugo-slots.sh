@@ -98,7 +98,8 @@ case $args in
 esac
 E
 printf '#!/bin/bash\nprintf "systemd-run %%s\\n" "$*" >> "$CFS/calls"\n' > "$STUB/systemd-run"
-for c in sleep sync php prlimit; do printf '#!/bin/sh\nexit 0\n' > "$STUB/$c"; done
+printf '#!/bin/sh\necho "sleep $1 $(ls "$CENTRIFUGO_BUILD_ROOT" | grep -c active-b)" >> "$CFS/calls"\n' > "$STUB/sleep"
+for c in sync php prlimit; do printf '#!/bin/sh\nexit 0\n' > "$STUB/$c"; done
 chmod 755 "$STUB"/*
 export PATH="$STUB:$PATH"
 chown() { :; }
@@ -222,6 +223,8 @@ check "update: the report says how many websockets stay where they are" has "$OU
 check "update: a timer looks once a minute" bash -c 'grep -q "^systemd-run .*--unit=setup-centrifugo-drain .*--on-calendar" "$1"' _ "$CFS/calls"
 check "update: the move signal went to the old slot only, to each board's online_0, without history" \
   eq "$(cat "$CFS/broadcast")|$(grep -c '^8003 .*broadcast' "$CFS/api")" '{"channels":["xf:online_0","xf2:online_0"],"data":{"t":"move","within":600},"skip_history":true}|0'
+check "update: nobody is sent to the new process before pages that skipped it have ended (1.22.105)" \
+  bash -c 'awk "/^start centrifugo-b/ { s = 1 } s && /^sleep (5[0-9]|60) 0\$/ { ok = 1 } END { exit !ok }" "$1"' _ "$CFS/calls"
 check "update: the trial flag is gone; health, unit and ports now name slot B" \
   eq "$(ls "$TMP/cfrun")|$CENTRIFUGO_UNIT|$CENTRIFUGO_HEALTH_URL" "drain|centrifugo-b|http://127.0.0.1:8003/health"
 check "update: the API key reached curl on stdin only" bash -c '! grep -qF "$1" "$2"' _ "$KEY" "$CFS/api"
@@ -327,10 +330,16 @@ check "ports: never on a host where another program uses one, also while that pr
 # The real script on free high ports: nobody else gets the idle pair.
 sed 's/(8000, 8001) : (8002, 8003)/(38460, 38461) : (38462, 38463)/' "$TMP/cf/hold-ports.pl" > "$TMP/hp.pl"
 taken() { perl -MSocket -e 'for (@ARGV) { socket(my $s, PF_INET, SOCK_STREAM, 0); setsockopt($s, SOL_SOCKET, SO_REUSEADDR, 1); print bind($s, pack_sockaddr_in($_, INADDR_ANY)) && listen($s, 1) ? "free " : "held " }' "$@"; }
-rm -f "$TMP/mark"; perl "$TMP/hp.pl" "$TMP/mark" & hp=$!; /bin/sleep 1.2; r1=$(taken 38460 38461 38462 38463)
+mkdir -p "$TMP/idle"
+rm -f "$TMP/mark"; RUNTIME_DIRECTORY=$TMP/idle perl "$TMP/hp.pl" "$TMP/mark" & hp=$!; /bin/sleep 1.2; r1=$(taken 38460 38461 38462 38463); i1=$(ls "$TMP/idle" | tr '\n' ' ')
 r2=$(perl -MSocket -e 'socket(my $s, PF_INET, SOCK_STREAM, 0); print connect($s, pack_sockaddr_in(38463, INADDR_LOOPBACK)) ? "open" : $!'); : > "$TMP/mark"; /bin/sleep 1.5; r3=$(taken 38460 38461 38462 38463); kill "$hp"; wait "$hp" 2>/dev/null
 check "ports: the idle pair is held, refuses connections and follows the marker" \
   eq "$r1|$r2|$r3" "free free held held |Connection refused|held held free free "
+check "ports: a file names each held port, readable by PHP, and goes with it (1.22.105)" \
+  eq "$i1|$(ls "$TMP/idle" | tr '\n' ' ')|$(grep -cx 'RuntimeDirectory=setup-centrifugo-idle\|RuntimeDirectoryMode=0755' "$TMP/units/centrifugo-ports.service")|$CENTRIFUGO_IDLE_DIR" \
+  "38462 38463 |38460 38461 |2|/run/setup-centrifugo-idle"
+: > "$CFS/calls"; "$T" layout >/dev/null 2>&1; r1=$(grep -c '^try-restart centrifugo-ports' "$CFS/calls"); echo '# old' >> "$TMP/cf/hold-ports.pl"; "$T" layout >/dev/null 2>&1
+check "ports: a changed script restarts the service, an unchanged one does not" eq "$r1 $(grep -c '^try-restart centrifugo-ports' "$CFS/calls")" "0 1"
 
 # ------------------------------------------------------------- the drain
 drained() { fresh; conv 6.11.0; : > "$CFS/calls"; : > "$CFS/broadcast"; }

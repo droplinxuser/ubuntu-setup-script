@@ -8050,11 +8050,13 @@ check_tree "centrifugo nginx: upstream xf_centrifugo is 127.0.0.1:8000, no keepa
 check_tree "centrifugo nginx: slot B's upstream is 127.0.0.1:8002; each slot is the other's backup (1.7.44)" \
   bash -c 'f=$1/http.d/xf_centrifugo.conf; b=$(awk "/^upstream xf_centrifugo_b /,/^}/" "$f"); grep -qE "^ +server 127\.0\.0\.1:8002 max_fails=0;" <<<"$b" && grep -qE "^ +server 127\.0\.0\.1:8000 max_fails=0 backup;" <<<"$b" && [[ $(grep -cE "^ +server 127\.0\.0\.1:8002 max_fails=0 backup;" "$f") == 1 ]]' _ "$NGINX_TREE"
 check_tree "centrifugo nginx: both locations look for the marker the slots module writes (1.7.44)" \
-  bash -c '[[ $(grep -cxF "    if (-e /usr/local/lib/setup-centrifugo/active-b) { set \$xf_centrifugo_slot xf_centrifugo_b; }" "$1/h5bp/location/xf_centrifugo.conf") == 2 ]]' _ "$NGINX_TREE"
-check_tree "centrifugo nginx: one exact GET-only location with the lean include and no header of its own" \
-  bash -c 'f=$1/h5bp/location/xf_centrifugo.conf; grep -qx "location = /connection/websocket {" "$f" && grep -qx "    if (\$request_method != GET) { return 405; }" "$f" && grep -qx "    include h5bp/proxy_ws_lean.conf;" "$f" && grep -qx "    proxy_pass http://\$xf_centrifugo_slot;" "$f" && ! grep -qE "^[^#]*proxy_set_header" "$f"' _ "$NGINX_TREE"
+  bash -c '[[ $(grep -cxF "    if (-e /usr/local/lib/setup-centrifugo/active-b) { proxy_pass http://xf_centrifugo_b; }" "$1/h5bp/location/xf_centrifugo.conf") == 2 ]]' _ "$NGINX_TREE"
+check_tree "centrifugo nginx: one exact GET-only location with its include and no header of its own" \
+  bash -c 'f=$1/h5bp/location/xf_centrifugo.conf; grep -qx "location = /connection/websocket {" "$f" && grep -qx "    if (\$request_method != GET) { return 405; }" "$f" && grep -qx "    include h5bp/proxy_ws_centrifugo.conf;" "$f" && grep -qx "    proxy_pass http://xf_centrifugo;" "$f" && ! grep -qE "^[^#]*proxy_set_header" "$f"' _ "$NGINX_TREE"
 check_tree "centrifugo nginx: HTTP streaming is one exact POST-only location with a 16k body (1.7.36)" \
-  bash -c 'b=$(awk "/^location = \/connection\/http_stream \{/,/^}/" "$1/h5bp/location/xf_centrifugo.conf"); grep -qx "    if (\$request_method != POST) { return 405; }" <<<"$b" && grep -qx "    client_max_body_size 16k;" <<<"$b" && grep -qx "    proxy_pass http://\$xf_centrifugo_slot;" <<<"$b"' _ "$NGINX_TREE"
+  bash -c 'b=$(awk "/^location = \/connection\/http_stream \{/,/^}/" "$1/h5bp/location/xf_centrifugo.conf"); grep -qx "    if (\$request_method != POST) { return 405; }" <<<"$b" && grep -qx "    client_max_body_size 16k;" <<<"$b" && grep -qx "    proxy_pass http://xf_centrifugo;" <<<"$b"' _ "$NGINX_TREE"
+check_tree "centrifugo nginx: the board's cookies stay out of Centrifugo (1.7.45)" \
+  grep -qE '^proxy_set_header Cookie +"";$' "$NGINX_TREE/h5bp/proxy_ws_centrifugo.conf"
 check_tree "centrifugo nginx: proxy_ws_lean.conf sends exactly proxy_ws.conf's headers" \
   bash -c 'diff <(grep -E "^proxy_set_header" "$1/h5bp/proxy_ws.conf") <(grep -E "^proxy_set_header" "$1/h5bp/proxy_ws_lean.conf") >/dev/null' _ "$NGINX_TREE"
 check_tree "centrifugo nginx: the lean tunnel buffer is 8k, no proxy_buffers / busy size" \

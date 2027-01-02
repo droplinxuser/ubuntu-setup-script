@@ -1012,6 +1012,15 @@ if [[ -n $real_php ]] && "$real_php" -r 'exit(function_exists("token_get_all") ?
   { cat "$TMP/conf_a.orig"; printf '?>\n\n\n'; centrifugo_xf_block_text; } > "$CONF_A"
   out=$(xf_real)
   check "xf: a block that already leaks below ?> is repaired" eq "$(xf_sees "$CONF_A")" "0|$CF_HMAC_SECRET"
+  # A page request skips the idle slot's API, the command line never does (1.22.105).
+  xf_apis() { # sapi: the ports PHP publishes to
+    ( CENTRIFUGO_IDLE_DIR=$TMP/idle; centrifugo_xf_line ) | sed "s/PHP_SAPI/'$1'/;1i<?php" > "$TMP/apis.php"
+    "$real_php" -n -r 'include $argv[1]; foreach ($config["ussAccelerator"]["realtime"]["apis"] as $a) echo parse_url($a["url"], PHP_URL_PORT), " ";' "$TMP/apis.php"
+  }
+  mkdir -p "$TMP/idle"; r=$(xf_apis fpm-fcgi)
+  : > "$TMP/idle/8003"; : > "$TMP/idle/8002"; r+="|$(xf_apis fpm-fcgi)|$(xf_apis cli)"
+  rm -f "$TMP/idle/"*; : > "$TMP/idle/8001"; r+="|$(xf_apis fpm-fcgi)"; rm -rf "${TMP:?}/idle"
+  check "xf: a page publishes to the slots that may run, a job to both (1.22.105)" eq "$r" "8001 8003 |8001 |8001 8003 |8003 "
   { cat "$TMP/conf_a.orig"; printf '$config["x"] = 1 ?>\n\n'; centrifugo_xf_block_text; } > "$CONF_A"
   xf_real >/dev/null
   check "xf: ... also when the last statement had no semicolon" eq "$(xf_sees "$CONF_A")" "0|$CF_HMAC_SECRET"

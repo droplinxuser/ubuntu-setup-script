@@ -410,20 +410,25 @@ cmd_ensure_user() {
 # The idle slot's two ports, bound but not listening: a connection is refused
 # as on a free port, and no other local account can take them and receive
 # PHP's batches with the API key.  No SO_REUSEADDR, which would let another
-# socket share the address.  Follows the marker once a second.
+# socket share the address.  Follows the marker once a second.  A file named
+# after the port exists exactly while it is held: removed before the port is
+# given back, and by systemd when the service ends.
 ports_script() {
   cat <<'PL'
 # Written by setup.sh (tools/centrifugo-build.sh); do not edit.
 use strict; use warnings; use Socket;
 my ($mark) = @ARGV;
+my $dir = $ENV{RUNTIME_DIRECTORY};
 my %held;
 while (1) {
     my %want = map { $_ => 1 } -e $mark ? (8000, 8001) : (8002, 8003);
-    for (keys %held) { delete $held{$_} unless $want{$_} }
+    for (keys %held) { next if $want{$_}; unlink "$dir/$_" if $dir; delete $held{$_} }
     for my $p (sort keys %want) {
         next if $held{$p};
         socket(my $s, PF_INET, SOCK_STREAM, 0) or next;
-        $held{$p} = $s if bind($s, pack_sockaddr_in($p, inet_aton('127.0.0.1')));
+        bind($s, pack_sockaddr_in($p, inet_aton('127.0.0.1'))) or next;
+        $held{$p} = $s;
+        if ($dir && open my $f, '>', "$dir/$p") { close $f }
     }
     sleep 1;
 }
@@ -441,6 +446,8 @@ ExecStart=/usr/bin/perl $ROOT/hold-ports.pl $SLOT_MARK
 Restart=always
 RestartSec=2
 DynamicUser=yes
+RuntimeDirectory=setup-centrifugo-idle
+RuntimeDirectoryMode=0755
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
@@ -461,7 +468,7 @@ E
 }
 
 cmd_layout() {
-  local t s f l=$LINK_DIR/centrifugo changed=0
+  local t s f l=$LINK_DIR/centrifugo changed=0 ports=0
   need_root
   cmd_ensure_user
   [[ -d $ETC_DIR ]] || install -d -o root -g centrifugo -m 750 "$ETC_DIR"
@@ -480,19 +487,22 @@ cmd_layout() {
       changed=1
     fi
   done
-  ports_script > "$ROOT/hold-ports.pl.new"; chmod 644 "$ROOT/hold-ports.pl.new"; mv -f "$ROOT/hold-ports.pl.new" "$ROOT/hold-ports.pl"
+  ports_script > "$ROOT/hold-ports.pl.new"; chmod 644 "$ROOT/hold-ports.pl.new"
+  cmp -s "$ROOT/hold-ports.pl.new" "$ROOT/hold-ports.pl" || ports=1
+  mv -f "$ROOT/hold-ports.pl.new" "$ROOT/hold-ports.pl"
   f=$UNIT_DIR/$PORTS_UNIT
   if [[ ! -e $f ]] || grep -qxF "$UNIT_MARKER" "$f"; then
     t=$(ports_unit_text)
     if [[ ! -f $f || $(cat "$f") != "$t" ]]; then
       printf '%s\n' "$t" > "$f.new"; chmod 644 "$f.new"; mv -f "$f.new" "$f"
-      changed=1
+      changed=1 ports=1
     fi
   fi
   if (( changed )); then
     systemctl daemon-reload 2>/dev/null || true
     echo unit-changed
   fi
+  (( ! ports )) || systemctl try-restart "$PORTS_UNIT" >/dev/null 2>&1 || true
   # Enabled only once a configuration exists (setup.sh writes it after this
   # step): an enabled unit without one would fail at every boot (1.22.48
   # live test: a failed first run left it enabled).  The first start

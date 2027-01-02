@@ -46,6 +46,13 @@ CENTRIFUGO_HOLD=0            # 1: this run keeps the running binary
 CENTRIFUGO_DRAIN_SEEN=""     # the slot that was being emptied when the run began
 CENTRIFUGO_PORTS_UNIT=centrifugo-ports.service
 CENTRIFUGO_PORTS_FOREIGN="${CENTRIFUGO_BUILD_ROOT}/ports-foreign"
+# That service puts a file named after each port it holds here, so a file means
+# that no Centrifugo can answer there: PHP then leaves the address out instead
+# of being refused on every publish (1.22.105; the config.php line).
+CENTRIFUGO_IDLE_DIR=/run/setup-centrifugo-idle
+# A page that read config.php before the files went away publishes to the old
+# slot only; a switch gives it this long before anyone is on the new one.
+CENTRIFUGO_IDLE_SETTLE_SECS=60
 
 centrifugo_slot() { if [[ -e $CENTRIFUGO_SLOT_MARK ]]; then printf b; else printf a; fi; }
 centrifugo_slot_other() { if [[ $1 == b ]]; then printf a; else printf b; fi; }
@@ -293,14 +300,14 @@ centrifugo_route_reaches() { # slot
 # marker flips nobody notices anything; after a failure the old process is
 # still the active one and the caller puts the files back.  1 on failure.
 centrifugo_switch() {
-  local from to u n
+  local from to u n t0
   from=$(centrifugo_slot) to=$(centrifugo_slot_other "$from")
   u=$(centrifugo_slot_unit "$to")
   (( ${#CENTRIFUGO_ORIGINS[@]} )) || { cf_warn "no forum address to check the new process with"; return 1; }
-  n=$(centrifugo_slot_sockets "$from")
   install -d -m 755 "$CENTRIFUGO_RUN_DIR" && : > "${CENTRIFUGO_RUN_DIR}/start-${to}" || return 1
   systemctl reset-failed "$u" >/dev/null 2>&1 || true
   centrifugo_ports_release
+  t0=$SECONDS
   if ! systemctl start "$u" 2>/dev/null || ! wait_for_cmd 10 centrifugo_healthy "$to"; then
     cf_warn "the new process (${u}.service) did not answer http://127.0.0.1:$(centrifugo_slot_api "$to")/health (journalctl -u ${u}); the running one stays, no websocket was closed"
     centrifugo_switch_abort "$to"; return 1
@@ -309,6 +316,9 @@ centrifugo_switch() {
     cf_warn "the new process (${u}.service) failed its check; the running one stays, no websocket was closed"
     centrifugo_switch_abort "$to"; return 1
   fi
+  n=$(( CENTRIFUGO_IDLE_SETTLE_SECS - SECONDS + t0 ))
+  (( n <= 0 )) || sleep "$n"
+  n=$(centrifugo_slot_sockets "$from")
   if ! centrifugo_slot_mark "$to" || ! centrifugo_route_reaches "$to"; then
     centrifugo_slot_mark "$from" || true
     cf_warn "nginx did not send a new connection to ${u}.service (reload it: systemctl reload nginx); the running process stays"

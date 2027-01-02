@@ -8,6 +8,19 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.105 (2027-01-02)
+
+nginx tree 1.7.45 (from 1.7.44).
+
+- **Publishing from PHP is as fast as before 1.22.104 again.**  PHP also tried the
+  idle second Centrifugo on every publish and was refused there, about 60 µs each
+  time.  `centrifugo-ports.service` now marks the idle process
+  (`/run/setup-centrifugo-idle`), and the config.php line leaves it out.  Command-line
+  jobs still address both, because they can run through an update.
+- **New websocket connections cost no more than before 1.22.104** (nginx tree).
+- An update waits a minute before it sends visitors to the new process, so pages
+  already being built have ended by then and every later one publishes to both.
+
 ## 1.22.104 (2027-01-02)
 
 nginx tree 1.7.44 (from 1.7.43).

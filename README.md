@@ -1104,7 +1104,9 @@ still connected then reconnects once.
   waits for the next run; `rotate=` is refused.
 - `centrifugo-ports.service` keeps the two ports of the idle process bound
   without listening, so that no other local account can take them and receive
-  what PHP publishes (with the API key).  It stays off where another program
+  what PHP publishes (with the API key).  Its files in
+  `/run/setup-centrifugo-idle` tell config.php which process is idle, so a page
+  does not try it (1.22.105).  It stays off where another program
   already uses one of them (8002, 8003); remove
   `/usr/local/lib/setup-centrifugo/ports-foreign` once that has changed.
 - `/usr/local/lib/setup-centrifugo/active-b` exists while the second process is

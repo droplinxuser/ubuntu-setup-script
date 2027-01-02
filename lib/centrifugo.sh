@@ -831,8 +831,13 @@ centrifugo_nginx_unwire() { centrifugo_nginx_apply unwire; }
 centrifugo_xf_line() {
   # 'apis' (1.22.104): both slots, always.  The add-on publishes to each
   # (1.83.0+).  An older one ignores the key and uses 'apiUrl', the active slot.
+  # The second line (1.22.105) takes the idle one out for this page request:
+  # being refused there made each publish 60 µs slower.  Not on the command
+  # line: a job may run through an update.
   printf "\$config['ussAccelerator']['realtime'] = ['apiUrl' => '%s', 'apiKey' => '%s', 'secret' => '%s', 'wsUrl' => '', 'audience' => '', %s];" \
     "$CENTRIFUGO_ACTIVE_API_URL" "$CF_API_KEY" "$CF_HMAC_SECRET" "$(centrifugo_xf_apis)"
+  printf "\nif (PHP_SAPI !== 'cli') { if (@is_file('%s/%s')) { unset(\$config['ussAccelerator']['realtime']['apis'][1]); } elseif (@is_file('%s/%s')) { unset(\$config['ussAccelerator']['realtime']['apis'][0]); } }" \
+    "$CENTRIFUGO_IDLE_DIR" "$(centrifugo_slot_api b)" "$CENTRIFUGO_IDLE_DIR" "$(centrifugo_slot_api a)"
 }
 centrifugo_xf_block_text() {
   printf '%s\n' "${CENTRIFUGO_XF_BEGIN} (setup.sh --centrifugo; values from ${CENTRIFUGO_SECRETS})"
