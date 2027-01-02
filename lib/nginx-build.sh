@@ -251,11 +251,14 @@ nginx_build_tmpfiles_apply() {
 # ports at the next boot.  Sets NGINX_UNIT_RESTART=1 when a running nginx
 # needs a restart to pick up a changed limit or type, and
 # NGINX_UNIT_NOFILE_ONLY=1 when LimitNOFILE is all that changed (1.22.106).
+# A change no restart has applied yet is kept in NGINX_ROOT/unit-restart-pending
+# with the start time of the nginx it waits for (1.22.107): a run whose build
+# failed left the unit file current, and no later run saw the change.
 # CONTEXT is kept for the callers' signature.
 NGINX_UNIT_RESTART=0
 NGINX_UNIT_NOFILE_ONLY=0
 nginx_build_install_units() { # context
-  local old="" new changed=0
+  local old="" new changed=0 pend=${NGINX_ROOT}/unit-restart-pending since=""
   NGINX_UNIT_RESTART=0
   NGINX_UNIT_NOFILE_ONLY=0
   new=$(nginx_unit_text)
@@ -274,11 +277,25 @@ nginx_build_install_units() { # context
       fi
     fi
   fi
+  if (( NGINX_UNIT_RESTART )) || [[ -f $pend ]]; then
+    since=$(systemctl show -p ActiveEnterTimestampMonotonic --value nginx.service 2>/dev/null || true)
+    if (( NGINX_UNIT_RESTART )); then
+      # An earlier change that still waits is not the limit alone.
+      [[ ! -f $pend || $(<"$pend") != "$since" ]] || NGINX_UNIT_NOFILE_ONLY=0
+      { printf '%s\n' "$since" > "$pend"; } 2>/dev/null || true
+    elif [[ -n $since && $(<"$pend") == "$since" ]]; then
+      NGINX_UNIT_RESTART=1
+    else
+      rm -f -- "$pend"
+    fi
+  fi
   setup_build_write "$NGINX_BUILD_UNIT" "$(nginx_build_unit_text)" && changed=1
   (( changed )) && systemctl daemon-reload 2>/dev/null
   setup_build_install_shared_units
   return 0
 }
+
+_nginx_unit_restart_done() { NGINX_UNIT_RESTART=0; rm -f -- "${NGINX_ROOT}/unit-restart-pending" || true; }
 
 # Before an in-place upgrade (1.22.106): the new master is a child of the old
 # one and inherits its limits, and the next run finds the unit unchanged, so a
@@ -290,14 +307,14 @@ _nginx_build_unit_limits() { # out
   local out=$1 pid hard soft
   (( NGINX_UNIT_RESTART )) || return 0
   # Not running: the unit applies when it starts.
-  if ! systemctl is-active -q nginx.service; then NGINX_UNIT_RESTART=0; return 0; fi
+  if ! systemctl is-active -q nginx.service; then _nginx_unit_restart_done; return 0; fi
   (( NGINX_UNIT_NOFILE_ONLY )) || return 0
   pid=$(systemctl show -p MainPID --value nginx.service 2>/dev/null || true)
   hard=$(systemctl show -p LimitNOFILE --value nginx.service 2>/dev/null || true)
   soft=$(systemctl show -p LimitNOFILESoft --value nginx.service 2>/dev/null || true)
   [[ $pid =~ ^[1-9][0-9]*$ && $hard =~ ^[1-9][0-9]*$ && $soft =~ ^[1-9][0-9]*$ ]] || return 0
   prlimit --pid "$pid" --nofile="${soft}:${hard}" 2>/dev/null || return 0
-  NGINX_UNIT_RESTART=0
+  _nginx_unit_restart_done
   "$out" "- nginx: LimitNOFILE=${hard} set on the running master; the new build inherits it (no restart)"
 }
 
@@ -501,7 +518,7 @@ nginx_build_ensure() {
         # Before the build: a failed one must not lose the limit (1.22.106).
         _nginx_build_unit_limits "$out"
         if _nginx_build_stage "$context" "$out" && _nginx_build_activate "$context" "$out"; then :; else rc=1; fi
-        if (( rc && NGINX_UNIT_RESTART )); then "$out" "- nginx: the changed unit settings apply at the next nginx restart (none forced after a failed build)"; fi
+        if (( rc && NGINX_UNIT_RESTART )); then "$out" "- nginx: the changed unit settings wait for the next successful run or nginx restart (none forced after a failed build)"; fi
       elif [[ -f ${NGINX_ROOT}/staging/build.info ]]; then
         _nginx_build_activate "$context" "$out" || rc=1
       else
@@ -523,7 +540,7 @@ _nginx_build_ensure_running() { # out
   local out=$1
   if systemctl is-active -q nginx.service; then
     if (( NGINX_UNIT_RESTART )); then
-      if systemctl restart nginx.service; then "$out" "- nginx: restarted for the changed unit limits"
+      if systemctl restart nginx.service; then _nginx_unit_restart_done; "$out" "- nginx: restarted for the changed unit limits"
       else "$out" "- **FAILED: nginx did not restart after the unit change** (systemctl status nginx)"; return 1
       fi
     fi

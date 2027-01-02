@@ -82,6 +82,7 @@ case $1 in
   is-system-running) cat "$FAKE_SD/system" 2>/dev/null || echo running ;;
   list-units) cat "$FAKE_SD/busy" 2>/dev/null; exit 0 ;;
   show) u=${*: -1}; cat "$FAKE_SD/props/$u" 2>/dev/null; exit 0 ;;
+  start) if [[ -s $FAKE_SD/start-fails ]]; then sed -i 1d "$FAKE_SD/start-fails"; exit 1; fi ;;
   restart|reset-failed) exit 0 ;;
   *) exit 0 ;;
 esac
@@ -305,6 +306,49 @@ if command -v flock >/dev/null 2>&1; then
   run_wd 1200; run_wd 1260
   check "paused: ... started once its lock is gone" restarted nginx.service
 fi
+# `resume` (1.22.107): what the pause starts where the timer is off.
+if command -v flock >/dev/null 2>&1; then
+  resume_wd() { PATH="$FAKE/bin:$PATH" FAKE_SD=$FAKE SETUP_RUN_LOCK=$TMP/run.lock timeout 20 bash "$ROOT/lib/watchdog.sh" resume; }
+  reset_fake; mkdir -p "$ST"
+  props nginx.service inactive dead success enabled 987654
+  props php8.5-fpm.service inactive dead success enabled 987654
+  props php8.4-fpm.service inactive dead success enabled 987654
+  paused nginx.service; paused php8.5-fpm.service
+  exec 7>>"$TMP/run.lock"; flock -x 7
+  resume_wd 7>&- & rpid=$!
+  sleep 1
+  check "resume: waits while the run holds its lock" bash -c '! grep -q "^start" "$1" && kill -0 "$2"' _ "$FAKE/calls" "$rpid"
+  flock -u 7; exec 7>&-
+  wait "$rpid" || true
+  check "resume: then starts PHP-FPM, then nginx, and nothing else" \
+    test "$(grep '^start' "$FAKE/calls" | paste -sd, -)" = "start -- php8.5-fpm.service,start -- nginx.service"
+  check "resume: the records are gone" not compgen -G "$ST/*.paused"
+  : > "$FAKE/calls"; resume_wd
+  check "resume: without records nothing starts" test "$(grep -c '^start' "$FAKE/calls")" = 0
+  starts() { grep -c '^start -- nginx.service' "$FAKE/calls" || true; }
+  props nginx.service deactivating stop-sigquit success enabled 987654; paused nginx.service; : > "$FAKE/calls"
+  ( sleep 1; props nginx.service inactive dead success enabled 987654 ) &
+  resume_wd
+  check "resume: a unit still stopping is waited for, then started" test "$(starts)" = 1
+  paused nginx.service; : > "$FAKE/calls"; echo x > "$FAKE/start-fails"
+  SETUP_WATCHDOG_RETRY_SECS=1 resume_wd
+  check "resume: a failed start is tried again" bash -c '[[ $1 == 2 && ! -e $2 ]]' _ "$(starts)" "$ST/nginx.service.paused"
+  : > "$FAKE/calls"; paused nginx.service; printf 'x\n%.0s' 1 2 3 4 5 > "$FAKE/start-fails"
+  SETUP_WATCHDOG_RETRY_SECS=1 resume_wd || true
+  check "resume: ... at most 3 times" test "$(starts)" = 3
+  rm -f "$FAKE/start-fails"; : > "$FAKE/calls"
+  paused nginx.service 555; resume_wd
+  check "resume: a unit started since the pause is the operator's" test "$(grep -c '^start' "$FAKE/calls")" = 0
+fi
+guard() { # LOCK_HELD timer-active -> the unit it starts
+  ( LOCK_HELD=$1; T=$2
+    systemctl() { [[ $* == "is-active -q setup-service-watchdog.timer" ]] && return "$(( 1 - T ))"; return 0; }
+    systemd-run() { printf '%s' "$*" > "$TMP/guard"; }
+    rm -f "$TMP/guard"; wd_pause_guard; cat "$TMP/guard" 2>/dev/null || true )
+}
+check "pause guard: none with the watchdog's timer running, or without the run lock" test -z "$(guard 1 1)$(guard 0 0)"
+check "pause guard: else a unit that runs this file's resume" \
+  bash -c '[[ $1 == *"--unit=setup-web-resume.service"*"/bin/bash /"*"/lib/watchdog.sh resume" ]]' _ "$(guard 1 0)"
 reset_fake
 props nginx.service inactive dead success enabled 987654
 run_wd 1000

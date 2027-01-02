@@ -8,6 +8,24 @@ Reports of the 1.21.33-1.21.61 cycles that measured the removed Anubis
 filter were deleted from the tree on 2026-11-23 for the same reason;
 `git show <commit>:<path>` recovers them.
 
+## 1.22.107 (2027-01-02)
+
+nginx tree unchanged (1.7.46).  The four low findings left open by 1.22.106.
+Nothing changes on a server where every step succeeds.
+
+- **A build killed with `kill -9` no longer blocks later runs.**  Its progress
+  messages ran on and kept the run lock, so the next setup.sh refused to start and
+  the service watchdog stayed idle.
+- **Sites also come back after a hard kill with `SERVICE_WATCHDOG=0`.**  While nginx
+  and PHP-FPM are paused for MariaDB, a small helper unit
+  (`setup-web-resume.service`) waits for the run to end and starts what is still
+  paused.  After a normal run it does nothing.
+- `--optimize` ends with status 1 when the service watchdog could not be installed,
+  as an install does.
+- A changed nginx unit setting (for example `UMask`) that could not be applied
+  because the nginx build failed is applied by the next successful run.  It used to
+  wait for the next nginx restart.
+
 ## 1.22.106 (2027-01-02)
 
 nginx tree 1.7.46 (from 1.7.45).  The low findings left open by the audits of

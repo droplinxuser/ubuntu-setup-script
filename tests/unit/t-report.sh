@@ -758,6 +758,14 @@ out=$(
   opt_report_watchdog_refresh; printf '%s\n' "${OPT_REPORT[@]}" )
 check "watchdog line: an unchanged unit set leaves the line and does not re-run the watchdog" \
   test "$out" = "- Service watchdog: on for nginx.service (x)"
+check "watchdog: a failed refresh fails the run, a good one clears it (1.22.107)" test "$(
+  for r in 1 0; do
+    OPT_REPORT=("- Service watchdog: on (x)") OPT_WATCHDOG_IDX=0 OPT_WATCHDOG_UNITS="a " OPT_WATCHDOG_FAILED=$(( 1 - r ))
+    wd_units() { printf 'b\n'; }; watchdog_ensure() { "$1" "- Service watchdog: x"; return "$r"; }
+    opt_report_watchdog_refresh; printf '%s' "$OPT_WATCHDOG_FAILED"
+  done)" = 10
+check "watchdog: run_optimize counts its failure, with and without services (1.22.107)" \
+  bash -c '[[ $1 == *"watchdog_ensure opt_report"*"|| OPT_WATCHDOG_FAILED=1"*"OPT_WATCHDOG_FAILED ))"*"rc=1"*handled_return*opt_report_system_health*"OPT_WATCHDOG_FAILED ))"*"rc=1"* ]]' _ "$(declare -f run_optimize)"
 check "watchdog line: run_optimize records the line index before watchdog_ensure" \
   bash -c '[[ $1 == *"OPT_WATCHDOG_IDX=\${#OPT_REPORT[@]}"*"watchdog_ensure opt_report"* ]]' _ "$(declare -f run_optimize)"
 printf '\nTOTAL pass=%d fail=%d skip=%d\n' "$PASS" "$FAIL" "$SKIP"

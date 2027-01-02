@@ -890,6 +890,7 @@ opt_pause_web_frontends() {
   local why=${1:-the MariaDB restart} unit
   OPT_WEB_PAUSED_NGINX=0
   OPT_WEB_PAUSED_PHP=()
+  wd_pause_guard
   if systemctl is-active --quiet nginx 2>/dev/null; then
     OPT_WEB_PAUSED_NGINX=1
     wd_pause_record nginx.service
@@ -3697,7 +3698,8 @@ opt_report_watchdog_refresh() {
   now=$(wd_units 2>/dev/null | tr '\n' ' ' || true)
   [[ $now != "${OPT_WATCHDOG_UNITS:-}" ]] || return 0
   _wd_refresh_out() { lines+=("$*"); }
-  watchdog_ensure _wd_refresh_out "- " || true
+  OPT_WATCHDOG_FAILED=0
+  watchdog_ensure _wd_refresh_out "- " || OPT_WATCHDOG_FAILED=1
   unset -f _wd_refresh_out
   (( ${#lines[@]} )) || return 0
   OPT_REPORT[idx]=${lines[0]}

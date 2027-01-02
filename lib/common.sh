@@ -32,14 +32,23 @@ heartbeat_start() { # label [log]
   local label=$1 log=${2:-} secs=${SETUP_HEARTBEAT_SECS:-30} t0
   [[ $secs =~ ^[1-9][0-9]*$ ]] || return 0
   t0=$(date +%s)
+  local parent=$BASHPID fd
   # sleep runs detached from the run log's pipe (an orphaned sleep would
   # hold tee open), and the TERM trap ends it at once.
+  # After a kill -9 of this shell the ticker ends at its next tick, and it never
+  # holds the run or build lock: a leftover one kept later runs and the
+  # watchdog waiting (1.22.107).
   ( trap - ERR
+    exec 9>&-
+    for fd in "${NGINX_BUILD_LOCK_FD:-}" "${PHP_UPGRADE_LOCK_FD:-}"; do
+      if [[ $fd =~ ^[0-9]+$ ]]; then exec {fd}>&-; fi
+    done
     s=""
     trap '[[ -n $s ]] && kill "$s" 2>/dev/null; exit 0' TERM
     while :; do
       sleep "$secs" >/dev/null 2>&1 & s=$!
       wait "$s"
+      kill -0 "$parent" 2>/dev/null || exit 0
       info "${label}: still running ($(( $(date +%s) - t0 )) s${log:+; log: ${log}})"
     done ) >&2 &
   HEARTBEAT_PID=$!

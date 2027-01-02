@@ -18,6 +18,8 @@ declare -gA OPT_UNIT_START=()
 # (opt_report_watchdog_refresh).
 OPT_WATCHDOG_IDX=""
 OPT_WATCHDOG_UNITS=""
+# 1 when the watchdog could not be installed or refreshed in this run.
+OPT_WATCHDOG_FAILED=0
 OPT_REPORT_STARTED=0
 OPT_REPORT_WRITTEN=0
 # Set when any service actually reloaded/restarted during this run.  Cache

@@ -439,7 +439,8 @@ run_optimize() {
   # by opt_report_watchdog_refresh at the end.
   OPT_WATCHDOG_IDX=${#OPT_REPORT[@]}
   OPT_WATCHDOG_UNITS=$(wd_units 2>/dev/null | tr '\n' ' ' || true)
-  watchdog_ensure opt_report "- " || true
+  OPT_WATCHDOG_FAILED=0
+  watchdog_ensure opt_report "- " || OPT_WATCHDOG_FAILED=1
   step "Optimizing installed services"
   if (( ${#OPT_DETECTED[@]} == 0 )); then
     info "No supported installed services detected (nginx, PHP-FPM, MariaDB, Valkey, Elasticsearch)"
@@ -453,6 +454,7 @@ run_optimize() {
     # OPT_REPORT_WRITTEN flag does not reach this shell.  Set it here so the
     # EXIT trap does not write a duplicate partial report.
     OPT_REPORT_WRITTEN=1
+    if (( OPT_WATCHDOG_FAILED )); then rc=1; fi
     info "Report: ${report}"
     if (( rc == 0 )); then
       ok "OS tuning and legacy repair completed"
@@ -503,6 +505,8 @@ run_optimize() {
 
   verify_optimized_services || rc=1
   opt_report_system_health
+  # As an install does (1.22.107); the report has the FAILED line.
+  if (( OPT_WATCHDOG_FAILED )); then rc=1; fi
   # A configuration write that failed (disk full, read-only /etc) kept the
   # previous file; the run must not end OK (write_failed, 1.22.53).
   local wfail

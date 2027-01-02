@@ -321,29 +321,30 @@ check "lib nginx_build_ensure: a stale build names the serving version and the r
 #   nobuild  the build is current   failbuild  the build fails  refuse prlimit fails   down  nginx is stopped
 # -> the calls that matter, in order, and the status.
 nul() {
-  local d=$TMP/nul-$RANDOM
-  mkdir -p "$d/build" "$d/sbin"; : > "$d/build/build.info"; : > "$d/log"
+  local d=${NUL_DIR:-$(mktemp -d "$TMP/nul.XXXXXX")}
+  mkdir -p "$d/build" "$d/sbin"; : > "$d/build/build.info"; : > "$d/log"; [[ -f $d/since ]] || echo 100 > "$d/since"
   printf '#!/bin/sh\nexit 0\n' > "$d/sbin/nginx"
   printf '#!/bin/sh\n[ "$1" = check ] && exit %s\nexit 0\n' "$([[ " $* " == *" nobuild "* ]] && echo 0 || echo 10)" > "$d/tool"
   chmod +x "$d/sbin/nginx" "$d/tool"
-  printf 'Type=forking\nLimitNOFILE=524288\nUMask=0027\n' > "$d/unit"
+  [[ -f $d/unit ]] || printf 'Type=forking\nLimitNOFILE=524288\nUMask=0027\n' > "$d/unit"
   # shellcheck disable=SC2016
   bash -c 'set -uo pipefail; M=" $3 "; D=$2
-    for f in nginx_build_install_units _nginx_build_unit_limits _nginx_build_activate nginx_build_ensure _nginx_build_ensure_running; do
+    for f in nginx_build_install_units _nginx_unit_restart_done _nginx_build_unit_limits _nginx_build_activate nginx_build_ensure _nginx_build_ensure_running; do
       eval "$(sed -n "/^$f() {/,/^}/p" "$1/lib/nginx-build.sh")"; done
     for f in nginx_build_install_tools _nginx_build_lock _nginx_build_report_disabled _nginx_build_enable_if_running build_reason_line \
       _nginx_build_disabled_seen _nginx_build_unlock _nginx_build_bolt _nginx_build_report_notes setup_build_install_shared_units \
       nginx_build_unit_text; do eval "$f() { :; }"; done
-    rep() { [[ $* != *"apply at the next nginx restart"* ]] || echo waits >> "$D/log"; }
+    rep() { [[ $* != *"wait for the next successful run or nginx restart"* ]] || echo waits >> "$D/log"; }
     NGINX_ROOT=$D NGINX_BIN=$D/sbin/nginx NGINX_BUILD_TOOL=$D/tool NGINX_UNIT_FILE=$D/unit NGINX_BUILD_UNIT=$D/bunit NGINX_BUILD_LAST_OUT=""
     : > "$D/bunit"
     nginx_unit_text() { case $M in *" limit "*) printf "Type=forking\nLimitNOFILE=1048576\nUMask=0027\n" ;;
-      *" umask "*) printf "Type=forking\nLimitNOFILE=1048576\nUMask=0022\n" ;; *) cat "$D/unit" ;; esac; }
+      *" umask "*) printf "Type=forking\nLimitNOFILE=1048576\nUMask=0022\n" ;;
+      *" limit2 "*) printf "Type=forking\nLimitNOFILE=2097152\nUMask=0022\n" ;; *) cat "$D/unit" ;; esac; }
     setup_build_write() { cmp -s "$1" <(printf "%s\n" "$2") && return 1; printf "%s\n" "$2" > "$1"; }
     systemctl() { case $* in
       "is-active -q nginx.service") [[ $M != *" down "* ]] ;;
-      *MainPID*) echo 4242 ;; *LimitNOFILESoft*|*LimitNOFILE*) echo 1048576 ;;
-      restart*|start*) echo "$1" >> "$D/log" ;; esac; }
+      *ActiveEnter*) cat "$D/since" ;; *MainPID*) echo 4242 ;; *LimitNOFILESoft*|*LimitNOFILE*) echo 1048576 ;;
+      restart*|start*) echo "$1" >> "$D/log"; echo 200 > "$D/since" ;; esac; }
     prlimit() { [[ $M != *" refuse "* ]] || return 1; echo "prlimit $*" >> "$D/log"; }
     _nginx_build_stage() { echo build >> "$D/log"; [[ $M != *" failbuild "* ]]; }
     nginx_build_run_tool() { echo activate >> "$D/log"; }
@@ -357,6 +358,21 @@ check "unit limit + failed build: the limit is not lost, nothing restarts" \
   test "$(nul limit failbuild)" = "prlimit --pid 4242 --nofile=1048576:1048576,build rc=1"
 check "unit UMask + new build: one restart after the activation" test "$(nul umask)" = "build,activate,restart rc=0"
 check "unit UMask + failed build: no restart, the report says the change waits" test "$(nul umask failbuild)" = "build,waits rc=1"
+# 1.22.107: the change a failed build left waiting is applied by the next run.
+NUL_DIR=$TMP/nul-pend; nul umask failbuild >/dev/null
+check "unit UMask + failed build: still waiting after another failed build" test "$(NUL_DIR=$NUL_DIR nul umask failbuild)" = "build,waits rc=1"
+check "... the next run with a build restarts once after it" test "$(NUL_DIR=$NUL_DIR nul umask)" = "build,activate,restart rc=0"
+check "... and the one after that not" test "$(NUL_DIR=$NUL_DIR nul umask nobuild)" = " rc=0"
+NUL_DIR=$TMP/nul-pend2; nul umask failbuild >/dev/null
+check "unit UMask + failed build: a current build next time restarts once" test "$(NUL_DIR=$NUL_DIR nul umask nobuild)" = "restart rc=0"
+NUL_DIR=$TMP/nul-pend3; nul umask failbuild >/dev/null; echo 300 > "$NUL_DIR/since"
+check "unit UMask + failed build: an nginx restarted since needs no other restart" \
+  bash -c '[[ $1 == " rc=0" && ! -e $2/unit-restart-pending ]]' _ "$(NUL_DIR=$NUL_DIR nul umask nobuild)" "$NUL_DIR"
+NUL_DIR=$TMP/nul-pend4; nul umask failbuild >/dev/null
+check "unit UMask + failed build: then the limit changes too: one restart, no prlimit" test "$(NUL_DIR=$NUL_DIR nul limit2)" = "build,activate,restart rc=0"
+NUL_DIR=$TMP/nul-pend5; nul limit failbuild >/dev/null
+check "unit limit + failed build: set at once, nothing waits" bash -c '[[ $1 == " rc=0" ]]' _ "$(NUL_DIR=$NUL_DIR nul limit nobuild)"
+unset NUL_DIR
 check "unit unchanged + failed build: no such line" test "$(nul same failbuild)" = "build rc=1"
 check "unit unchanged + new build: no prlimit, no restart" test "$(nul same)" = "build,activate rc=0"
 check "unit limit + stopped nginx: neither" test "$(nul limit down)" = "build,activate rc=0"
@@ -388,6 +404,27 @@ check "heartbeat: prints the label, elapsed seconds and log while running" \
   bash -c '[[ $1 == *"PHP 8.5: build: still running ("[1-3]" s; log: /x.log)"* ]]' _ "$out"
 check "heartbeat: a caller in \$(...) returns its own output" bash -c '[[ $1 == *"x=captured"* ]]' _ "$out"
 check "heartbeat: stop returns at once" bash -c '[[ $1 == *"stop=0"* ]]' _ "$out"
+# 1.22.107: a kill -9 of the run: the ticker holds neither lock and ends.
+hb_kill() { # -> locks= and ticker=
+  local d=$TMP/hbk p
+  mkdir -p "$d"
+  cat > "$d/run.sh" <<'EOF'
+_timestamp() { :; }; C_BLUE=; C_RESET=
+eval "$(sed -n "/^info() /p" "$1/lib/common.sh")"
+eval "$(awk '/^HEARTBEAT_PID=/{f=1} f{print} f&&/^heartbeat_stop\(\)/{g=1} g&&/^}/{exit}' "$1/lib/common.sh")"
+exec 9>"$2/run"; flock 9
+exec {NGINX_BUILD_LOCK_FD}>"$2/build"; flock "$NGINX_BUILD_LOCK_FD"
+SETUP_HEARTBEAT_SECS=1
+heartbeat_start test; echo "$HEARTBEAT_PID" > "$2/pid"; sleep 0.3
+kill -9 $$
+EOF
+  bash "$d/run.sh" "$ROOT" "$d" >/dev/null 2>&1 || true
+  p=$(cat "$d/pid")
+  printf 'locks=%s ' "$(flock -n "$d/run" flock -n "$d/build" echo free || echo held)"
+  for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$p" 2>/dev/null || { printf 'ticker=ended'; return 0; }; sleep 0.5; done
+  kill "$p"; printf 'ticker=runs'
+}
+check "heartbeat: after a kill -9 of the run no lock is held and the ticker ends" test "$(hb_kill 2>/dev/null)" = "locks=free ticker=ended"
 check "--optimize passes the live reporter to the three build ensures" \
   test "$(grep -cE '(nginx_build_ensure full|php_build_ensure "\$ver" full|valkey_build_ensure full) optimize opt_report_live' "$ROOT/lib/service-optimizers.sh")" -eq 3
 

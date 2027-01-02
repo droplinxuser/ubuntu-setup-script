@@ -1516,7 +1516,8 @@ it with the last service):
   600 s of start.
 - Max 3 restarts per unit per hour (`journalctl -t setup-watchdog`; a probe failure and its recovery logged once each). Units
   stopped with `systemctl stop` stay down (except nginx/PHP-FPM a killed
-  setup.sh left paused, `/run/setup-watchdog/<unit>.paused`); idle while setup.sh or a build runs, and after a failed
+  setup.sh left paused, `/run/setup-watchdog/<unit>.paused`; with the watchdog off,
+  `setup-web-resume.service` starts those); idle while setup.sh or a build runs, and after a failed
   CPU-change rebuild until a successful `--optimize` or a reboot.
 
 Builds (one-run):

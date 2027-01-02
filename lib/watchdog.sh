@@ -284,6 +284,44 @@ wd_paused() { # unit
   return 0
 }
 
+# `resume` (1.22.107): with the watchdog off no timer reads those records, so
+# the pause starts this next to the run (wd_pause_guard).  It waits for the
+# run to let go of its lock, however it ended, and starts what is still
+# recorded: PHP-FPM, then nginx.  After a normal end nothing is.  A unit that
+# is still stopping is waited for (2 min at most); a failed start is tried 3 times.
+wd_resume() {
+  local f u n fails=0 wait
+  local -a start
+  for (( n = 0; n < 60; n++ )); do
+    ( exec 8<"$WD_RUN_LOCK" && flock -s 8 ) 2>/dev/null || return 1
+    [[ $(systemctl is-system-running 2>/dev/null || true) != stopping ]] || return 0
+    # All are judged before the first start: a run that begins meanwhile
+    # takes the lock, and nginx would wait for its end.
+    start=() wait=0
+    for f in "$WD_STATE_DIR"/php*.paused "$WD_STATE_DIR"/nginx.service.paused; do
+      [[ -f $f ]] || continue
+      u=${f##*/}; u=${u%.paused}
+      wd_classify "$u"
+      wd_paused "$u"
+      if [[ $WD_CLS == down\ * ]]; then start+=("$u"); elif [[ -f $f ]]; then wait=2; fi
+    done
+    for u in ${start[@]+"${start[@]}"}; do
+      if systemctl start -- "$u" >/dev/null 2>&1; then
+        wd_pause_forget "$u"
+        wd_log warning "$u started again (left paused by an interrupted setup.sh run)"
+      else
+        wd_log err "$u did not start again (left paused by an interrupted setup.sh run; journalctl -u $u)"
+        wait=${SETUP_WATCHDOG_RETRY_SECS:-10}
+      fi
+    done
+    if (( wait != 0 && wait != 2 )) && (( ++fails >= 3 )); then return 1; fi
+    # Another run that took the lock meanwhile relies on this one too.
+    if (( ! wait )) && ! wd_lock_held "$WD_RUN_LOCK"; then return 0; fi
+    sleep "$wait"
+  done
+  return 1
+}
+
 # The rate limit shared by the down and hang layers: WD_KEEP holds the
 # restarts of UNIT in the rolling hour before NOW.
 WD_KEEP=()
@@ -868,7 +906,8 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
   export LC_ALL=C
   case ${1:-run} in
     run) wd_run; exit $? ;;
-    *) printf 'usage: %s run\n' "$0" >&2; exit 2 ;;
+    resume) wd_resume; exit $? ;;
+    *) printf 'usage: %s run|resume\n' "$0" >&2; exit 2 ;;
   esac
 fi
 
@@ -1116,6 +1155,18 @@ watchdog_cpu_attempts_clear() { # [out] [prefix]
   rm -f -- "$WD_CPU_ATTEMPTS" || return 0
   "$out" "${pre}CPU rebuild: every build matches this CPU; removed the counter of the failed rebuild (\`${WD_CPU_ATTEMPTS}\`), so the service watchdog no longer pauses for it"
   return 0
+}
+
+# Before a pause on a host without the running timer: wd_resume in a unit of
+# its own, which a kill -9 of this run does not reach.  Needs the run lock: it
+# is what the unit waits for.  One that is there already does for this pause.
+WATCHDOG_RESUME_UNIT=setup-web-resume.service
+wd_pause_guard() {
+  (( ${LOCK_HELD:-0} )) && command -v systemd-run >/dev/null 2>&1 || return 0
+  if systemctl is-active -q "$WATCHDOG_TIMER" 2>/dev/null; then return 0; fi
+  systemd-run --quiet --collect --unit="$WATCHDOG_RESUME_UNIT" \
+    --description="Start the sites again if setup.sh is killed while they are paused (setup.sh)" \
+    /bin/bash "$(readlink -f -- "$WATCHDOG_SRC")" resume 9>&- >/dev/null 2>&1 || true
 }
 
 # Remove both layers and the /run state.  Idempotent.
